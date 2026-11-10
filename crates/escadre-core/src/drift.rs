@@ -1,7 +1,7 @@
 use escadre_provider::Diagnostic;
 
 use crate::ansi::{red, yellow};
-use crate::hosts::{Hosts, dedupe_unreachable, provider_id};
+use crate::hosts::{Hosts, dedupe_unreachable, display_label, provider_id};
 use crate::plan::unavailable;
 use crate::resolve::ProviderResolver;
 use crate::state::{State, hash_content};
@@ -77,30 +77,30 @@ pub fn detect_drift(
     DriftOutput { items, diagnostics }
 }
 
-/// Spec §10.
+/// M1 spec §10; a remote resource is labeled `<host key>:<label>` (M2 spec §5).
 pub fn render_drift(items: &[DriftItem], color: bool) -> String {
     if items.is_empty() {
         return "\n  No drift. Everything matches the last apply.\n".to_string();
     }
+    let labels: Vec<String> = items
+        .iter()
+        .map(|i| display_label(i.host.as_deref(), &i.label))
+        .collect();
     let agent_width = items
         .iter()
         .map(|i| i.agent.chars().count())
         .max()
         .unwrap_or(0);
-    let label_width = items
-        .iter()
-        .map(|i| i.label.chars().count())
-        .max()
-        .unwrap_or(0);
+    let label_width = labels.iter().map(|l| l.chars().count()).max().unwrap_or(0);
     let mut out = String::from("\n");
-    for item in items {
+    for (item, label) in items.iter().zip(&labels) {
         let (symbol, word) = match item.kind {
             DriftKind::Changed => (yellow(color, "~"), "changed"),
             DriftKind::Deleted => (red(color, "-"), "deleted"),
         };
         out.push_str(&format!(
-            "  {symbol} {:<agent_width$}  {:<label_width$}  {word} outside Escadre\n",
-            item.agent, item.label
+            "  {symbol} {:<agent_width$}  {label:<label_width$}  {word} outside Escadre\n",
+            item.agent
         ));
     }
     if items.len() == 1 {

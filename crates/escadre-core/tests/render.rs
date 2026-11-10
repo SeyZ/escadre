@@ -187,3 +187,111 @@ fn renders_a_valid_config() {
         "\n  \x1b[32m✓\x1b[39m fleet.yaml is valid (2 agents)\n"
     );
 }
+
+fn on(host: &str, label: &str, action: ResourceAction, outside: Option<Outside>) -> ResourceChange {
+    ResourceChange {
+        host: Some(host.into()),
+        ..resource(label, action, outside)
+    }
+}
+
+/// `reviewer` created on `ci`, `triager` updated on two hosts, `support` moved off `ci`.
+fn fleet() -> Plan {
+    let mut reviewer = change("reviewer", "claude-code", AgentAction::Create);
+    reviewer.target = Some("ci".into());
+    reviewer.rights = vec![right(Sign::Plus, Level::Allow, "files.read")];
+    let mut triager = change("triager", "claude-code", AgentAction::Update);
+    triager.target = Some("ci".into());
+    triager.resources = vec![
+        on(
+            "ci-2.internal",
+            "CLAUDE.md",
+            ResourceAction::Update,
+            Some(Outside::Changed),
+        ),
+        on("ci-3.internal", "CLAUDE.md", ResourceAction::Create, None),
+        on("ci-1.internal", "CLAUDE.md", ResourceAction::Delete, None),
+        resource("CLAUDE.md", ResourceAction::Delete, None),
+    ];
+    let mut old = change("support", "claude-code", AgentAction::Destroy);
+    old.after_create = true;
+    old.target = Some("ci".into());
+    Plan {
+        changes: vec![
+            reviewer,
+            triager,
+            change("support", "codex", AgentAction::Create),
+            old,
+        ],
+        ..Plan::default()
+    }
+}
+
+#[test]
+fn renders_targets_and_hosts_in_a_plan() {
+    assert_eq!(
+        render_plan(&fleet(), false, "escadre.yaml"),
+        [
+            "",
+            "  + reviewer  claude-code  create  on ci",
+            "      + allow  files.read",
+            "  ~ triager   claude-code  update  on ci",
+            "      ~ ci-2.internal:CLAUDE.md  (changed outside Escadre)",
+            "      + ci-3.internal:CLAUDE.md",
+            "      - ci-1.internal:CLAUDE.md",
+            "      - CLAUDE.md",
+            "  + support   codex        create",
+            "  - support   claude-code  destroy (after create)  on ci",
+            "",
+            "  2 to create, 1 to update, 1 to destroy",
+            "",
+        ]
+        .join("\n")
+    );
+    let plan = fleet();
+    let columns = plan_columns(&plan);
+    assert_eq!(
+        render_apply_line(&plan.changes[0], &columns, false),
+        "  ✓ reviewer  claude-code  created  on ci"
+    );
+    assert_eq!(
+        render_apply_line(&plan.changes[2], &columns, false),
+        "  ✓ support   codex        created"
+    );
+}
+
+#[test]
+fn dims_the_target() {
+    let plan = Plan {
+        changes: vec![fleet().changes.remove(0)],
+        ..Plan::default()
+    };
+    assert_eq!(
+        render_plan(&plan, true, "escadre.yaml"),
+        "\n  \x1b[32m+\x1b[39m reviewer  \x1b[2mclaude-code\x1b[22m  create  \x1b[2mon ci\x1b[22m\n      \x1b[32m+\x1b[39m allow  files.read\n\n  1 to create\n"
+    );
+    assert_eq!(
+        render_apply_line(&plan.changes[0], &plan_columns(&plan), true),
+        "  \x1b[32m✓\x1b[39m reviewer  \x1b[2mclaude-code\x1b[22m  created  \x1b[2mon ci\x1b[22m"
+    );
+}
+
+#[test]
+fn renders_drift_on_hosts() {
+    let item = |host: Option<&str>, label: &str, kind| DriftItem {
+        agent: "reviewer".into(),
+        host: host.map(Into::into),
+        label: label.into(),
+        kind,
+    };
+    assert_eq!(
+        render_drift(
+            &[
+                item(Some("ci-2.internal"), "CLAUDE.md", DriftKind::Changed),
+                item(None, ".mcp.json", DriftKind::Deleted)
+            ],
+            false
+        ),
+        "\n  ~ reviewer  ci-2.internal:CLAUDE.md  changed outside Escadre\n  - reviewer  .mcp.json                deleted outside Escadre\n\n  2 resources changed outside Escadre. Run escadre apply to restore them.\n"
+    );
+}
