@@ -1,0 +1,4 @@
+packages:
+  - "npm/*"
+# pnpm 12 installs before every script by default; this workspace has no dependencies to install.
+verifyDepsBeforeRun: false

@@ -1,0 +1,199 @@
+//! The messages both ends exchange, and reading and writing them one per line.
+
+use std::collections::BTreeMap;
+use std::io::{BufRead, Write};
+
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+
+use crate::{AgentSpec, Diagnostic, Error, Resource, Result};
+
+/// A JSON-RPC 2.0 request (has `method`) or response (has `result` or `error`).
+#[derive(Debug, Default, Serialize, Deserialize)]
+pub(crate) struct Message {
+    pub jsonrpc: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub id: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub method: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub params: Option<Value>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub result: Option<Value>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<RpcError>,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+pub(crate) struct RpcError {
+    pub code: i64,
+    pub message: String,
+    /// A [`Diagnostic`] when the failure is one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub data: Option<Value>,
+}
+
+pub(crate) const METHOD_NOT_FOUND: i64 = -32601;
+pub(crate) const INVALID_PARAMS: i64 = -32602;
+pub(crate) const PROVIDER_ERROR: i64 = -32000;
+
+impl Message {
+    pub fn request(id: u64, method: &str, params: Value) -> Message {
+        Message {
+            jsonrpc: "2.0".into(),
+            id: Some(id),
+            method: Some(method.into()),
+            params: Some(params),
+            ..Message::default()
+        }
+    }
+
+    pub fn response(id: Option<u64>, outcome: std::result::Result<Value, RpcError>) -> Message {
+        let (result, error) = match outcome {
+            Ok(result) => (Some(result), None),
+            Err(error) => (None, Some(error)),
+        };
+        Message {
+            jsonrpc: "2.0".into(),
+            id,
+            result,
+            error,
+            ..Message::default()
+        }
+    }
+}
+
+impl RpcError {
+    pub fn new(code: i64, message: impl Into<String>) -> RpcError {
+        RpcError {
+            code,
+            message: message.into(),
+            data: None,
+        }
+    }
+}
+
+/// A provider error on the wire: a diagnostic travels in `data`.
+impl From<Error> for RpcError {
+    fn from(error: Error) -> RpcError {
+        match error {
+            Error::Diagnostic(d) => RpcError {
+                code: PROVIDER_ERROR,
+                message: d.message.clone(),
+                data: serde_json::to_value(&*d).ok(),
+            },
+            Error::Message(message) => RpcError::new(PROVIDER_ERROR, message),
+        }
+    }
+}
+
+impl From<RpcError> for Error {
+    fn from(error: RpcError) -> Error {
+        match error
+            .data
+            .and_then(|data| serde_json::from_value::<Diagnostic>(data).ok())
+        {
+            Some(d) => Error::from(d),
+            None => Error::Message(error.message),
+        }
+    }
+}
+
+/// Writes `message` as one line and flushes.
+pub(crate) fn send(output: &mut dyn Write, message: &Message) -> Result<()> {
+    let mut line = serde_json::to_string(message).map_err(|e| Error::Message(e.to_string()))?;
+    line.push('\n');
+    output.write_all(line.as_bytes())?;
+    output.flush()?;
+    Ok(())
+}
+
+/// The next message, skipping blank lines. `Ok(None)` at end of input.
+pub(crate) fn receive(input: &mut dyn BufRead) -> Result<Option<Message>> {
+    loop {
+        let mut line = String::new();
+        if input.read_line(&mut line)? == 0 {
+            return Ok(None);
+        }
+        if line.trim().is_empty() {
+            continue;
+        }
+        return serde_json::from_str(&line)
+            .map(Some)
+            .map_err(|e| Error::Message(format!("invalid message: {e}")));
+    }
+}
+
+pub(crate) type Env = BTreeMap<String, String>;
+
+#[derive(Serialize, Deserialize)]
+pub(crate) struct InitializeParams {
+    pub protocol: u64,
+}
+
+#[derive(Serialize, Deserialize)]
+pub(crate) struct InitializeResult {
+    pub name: String,
+    pub protocol: u64,
+}
+
+#[derive(Serialize, Deserialize)]
+pub(crate) struct AgentParams {
+    pub agent: AgentSpec,
+}
+
+#[derive(Serialize, Deserialize)]
+pub(crate) struct InspectParams {
+    pub agent: AgentSpec,
+    pub home: String,
+    pub env: Env,
+}
+
+#[derive(Serialize, Deserialize)]
+pub(crate) struct IdParams {
+    pub id: String,
+    pub home: String,
+    pub env: Env,
+}
+
+#[derive(Serialize, Deserialize)]
+pub(crate) struct WriteParams {
+    pub resource: Resource,
+    pub home: String,
+    pub env: Env,
+}
+
+#[derive(Serialize, Deserialize)]
+pub(crate) struct DiagnosticsResult {
+    pub diagnostics: Vec<Diagnostic>,
+}
+
+#[derive(Serialize, Deserialize)]
+pub(crate) struct ResourcesResult {
+    pub resources: Vec<Resource>,
+}
+
+/// `{ "content": string | null }`.
+#[derive(Serialize, Deserialize)]
+pub(crate) struct ContentResult {
+    pub content: Option<String>,
+}
+
+#[derive(Serialize, Deserialize)]
+pub(crate) struct PathParams {
+    pub path: String,
+}
+
+#[derive(Serialize, Deserialize)]
+pub(crate) struct FsWriteParams {
+    pub path: String,
+    pub content: String,
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct FsRemoveParams {
+    pub path: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub prune_up_to: Option<String>,
+}

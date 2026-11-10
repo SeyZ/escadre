@@ -1,0 +1,12 @@
+{
+  "name": "escadre-workspace",
+  "private": true,
+  "packageManager": "pnpm@12.18.0",
+  "scripts": {
+    "build": "cargo build --workspace --locked",
+    "test": "cargo test --workspace --locked",
+    "typecheck": "cargo check --workspace --all-targets --locked",
+    "lint": "cargo fmt --all --check && cargo clippy --workspace --all-targets --locked -- -D warnings",
+    "package:test": "node scripts/package-test.mjs"
+  }
+}

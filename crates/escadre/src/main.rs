@@ -1,0 +1,16 @@
+//! The `escadre` command.
+#![forbid(unsafe_code)]
+
+mod cli;
+mod color;
+mod paths;
+mod prompt;
+mod providers;
+mod run;
+
+use std::process::ExitCode;
+
+fn main() -> ExitCode {
+    // Return instead of calling `process::exit`, so providers get dropped and plugin processes stop.
+    ExitCode::from(run::main(std::env::args_os()))
+}

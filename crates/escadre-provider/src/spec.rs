@@ -1,0 +1,162 @@
+use indexmap::IndexMap;
+use serde::{Deserialize, Serialize};
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum BuiltinRight {
+    #[serde(rename = "shell")]
+    Shell,
+    #[serde(rename = "files.read")]
+    FilesRead,
+    #[serde(rename = "files.write")]
+    FilesWrite,
+    #[serde(rename = "web.fetch")]
+    WebFetch,
+    #[serde(rename = "web.search")]
+    WebSearch,
+}
+
+impl BuiltinRight {
+    /// Every built-in right: `shell`, `files.read`, `files.write`, `web.fetch`, `web.search`.
+    pub const ALL: [BuiltinRight; 5] = [
+        BuiltinRight::Shell,
+        BuiltinRight::FilesRead,
+        BuiltinRight::FilesWrite,
+        BuiltinRight::WebFetch,
+        BuiltinRight::WebSearch,
+    ];
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            BuiltinRight::Shell => "shell",
+            BuiltinRight::FilesRead => "files.read",
+            BuiltinRight::FilesWrite => "files.write",
+            BuiltinRight::WebFetch => "web.fetch",
+            BuiltinRight::WebSearch => "web.search",
+        }
+    }
+
+    pub fn from_name(name: &str) -> Option<BuiltinRight> {
+        BuiltinRight::ALL
+            .into_iter()
+            .find(|right| right.as_str() == name)
+    }
+}
+
+/// A right an agent gets. MCP rights name a tool of the agent; `name` `"*"` means every tool of that server.
+#[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(from = "RightRepr", into = "RightRepr")]
+pub enum Right {
+    Builtin(BuiltinRight),
+    Mcp { tool: String, name: String },
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "lowercase")]
+enum RightRepr {
+    Builtin { name: BuiltinRight },
+    Mcp { tool: String, name: String },
+}
+
+impl From<RightRepr> for Right {
+    fn from(repr: RightRepr) -> Self {
+        match repr {
+            RightRepr::Builtin { name } => Right::Builtin(name),
+            RightRepr::Mcp { tool, name } => Right::Mcp { tool, name },
+        }
+    }
+}
+
+impl From<Right> for RightRepr {
+    fn from(right: Right) -> Self {
+        match right {
+            Right::Builtin(name) => RightRepr::Builtin { name },
+            Right::Mcp { tool, name } => RightRepr::Mcp { tool, name },
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "transport", rename_all = "lowercase")]
+pub enum ToolSpec {
+    Stdio {
+        name: String,
+        command: String,
+        args: Vec<String>,
+        env: IndexMap<String, String>,
+    },
+    Http {
+        name: String,
+        url: String,
+        headers: IndexMap<String, String>,
+    },
+}
+
+impl ToolSpec {
+    pub fn name(&self) -> &str {
+        match self {
+            ToolSpec::Stdio { name, .. } | ToolSpec::Http { name, .. } => name,
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SkillFile {
+    /// Posix path relative to the skill directory.
+    pub path: String,
+    pub content: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SkillSpec {
+    pub name: String,
+    /// Sorted by path.
+    pub files: Vec<SkillFile>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Rights {
+    pub allow: Vec<Right>,
+    pub ask: Vec<Right>,
+    pub deny: Vec<Right>,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Budget {
+    pub amount: f64,
+    /// Always `"usd"` in M1.
+    pub currency: String,
+    /// Always `"month"` in M1.
+    pub period: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AgentSpec {
+    pub name: String,
+    pub provider: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
+    /// Absolute path.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub workspace: Option<String>,
+    /// The role file's content, front matter stripped.
+    pub role: String,
+    pub skills: Vec<SkillSpec>,
+    /// In the agent's order.
+    pub tools: Vec<ToolSpec>,
+    pub rights: Rights,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub budget: Option<Budget>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Resource {
+    pub id: String,
+    pub label: String,
+    pub content: String,
+}

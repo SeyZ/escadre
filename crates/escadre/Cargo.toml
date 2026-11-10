@@ -1,0 +1,20 @@
+[package]
+name = "escadre"
+description = "Infrastructure as code for AI agents"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+clap.workspace = true
+escadre-claude-code.workspace = true
+escadre-core.workspace = true
+escadre-provider.workspace = true
+
+[dev-dependencies]
+assert_cmd.workspace = true
+predicates.workspace = true
+serde_json.workspace = true
+tempfile.workspace = true

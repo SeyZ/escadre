@@ -1,0 +1,43 @@
+//! Load, validate, plan and apply Escadre configurations.
+#![forbid(unsafe_code)]
+
+mod ansi;
+mod apply;
+mod diagnostics;
+mod drift;
+mod fs;
+mod grammar;
+mod load;
+mod paths;
+mod plan;
+mod render;
+mod resolve;
+mod rights;
+mod schema;
+mod state;
+mod yaml;
+
+pub use apply::apply_plan;
+pub use diagnostics::{format_diagnostic, has_errors};
+pub use drift::{DriftItem, DriftKind, DriftOutput, detect_drift, render_drift};
+pub use fs::LocalFs;
+pub use grammar::is_name;
+pub use load::{
+    LoadOutcome, LoadedConfig, RawAgent, RawConfig, RawRights, RawTool, config_not_found,
+    find_config, load_config,
+};
+pub use plan::{
+    AgentAction, AgentChange, Level, Outside, Plan, PlanOutput, ResourceAction, ResourceChange,
+    RightsChange, Sign, StaleHash, compute_plan, diff_rights,
+};
+pub use render::{
+    Columns, plan_columns, render_apply_line, render_apply_summary, render_plan, render_valid,
+};
+pub use resolve::{
+    ProviderResolver, Resolution, ResolvedAgent, resolve_config, strip_front_matter,
+};
+pub use rights::{format_right, parse_right};
+pub use schema::config_json_schema;
+pub use state::{
+    AgentState, ResourceState, RightsState, State, hash_content, read_state, write_state,
+};
