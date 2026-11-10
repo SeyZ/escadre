@@ -6,6 +6,8 @@ pub enum Shape {
     /// A whole number.
     Int,
     Str,
+    /// A string matching `^[a-z_][a-z0-9_.-]{0,31}$`: an SSH user name.
+    User,
     List(&'static Shape),
     /// A map with any keys.
     MapOf(&'static Shape),
@@ -35,6 +37,16 @@ const fn required(key: &'static str, shape: Shape) -> Field {
     }
 }
 
+/// `^[a-z_][a-z0-9_.-]{0,31}$`, the pattern `grammar::is_user` matches.
+const USER_PATTERN: &str = "^[a-z_][a-z0-9_.-]{0,31}$";
+
+const TARGET: Shape = Shape::Object(&[
+    required("hosts", Shape::List(&Shape::Str)),
+    optional("user", Shape::User),
+    optional("port", Shape::Int),
+    optional("identity", Shape::Str),
+]);
+
 const TOOL: Shape = Shape::Object(&[
     optional("command", Shape::Str),
     optional("args", Shape::List(&Shape::Str)),
@@ -51,6 +63,7 @@ const RIGHTS: Shape = Shape::Object(&[
 
 const AGENT: Shape = Shape::Object(&[
     required("provider", Shape::Str),
+    optional("on", Shape::Str),
     required("role", Shape::Str),
     optional("workspace", Shape::Str),
     optional("model", Shape::Str),
@@ -63,6 +76,7 @@ const AGENT: Shape = Shape::Object(&[
 /// The root of `escadre.yaml`. `schema.json` lists the keys in this order.
 pub const CONFIG: Shape = Shape::Object(&[
     optional("version", Shape::Int),
+    optional("targets", Shape::MapOf(&TARGET)),
     optional("tools", Shape::MapOf(&TOOL)),
     required("agents", Shape::MapOf(&AGENT)),
 ]);
@@ -84,6 +98,7 @@ fn shape_schema(shape: &Shape) -> Json {
     match shape {
         Shape::Int => json!({ "type": "integer" }),
         Shape::Str => json!({ "type": "string" }),
+        Shape::User => json!({ "type": "string", "pattern": USER_PATTERN }),
         Shape::List(item) => json!({ "type": "array", "items": shape_schema(item) }),
         Shape::MapOf(value) => {
             json!({ "type": "object", "additionalProperties": shape_schema(value) })

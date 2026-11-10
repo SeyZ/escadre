@@ -8,9 +8,10 @@ use escadre_provider::{
 };
 
 use crate::grammar::{RESERVED_TOOL_NAMES, is_name, malformed_variable, parse_budget};
-use crate::load::{LoadedConfig, RawAgent, RawTool, dotted};
+use crate::load::{LoadedConfig, RawAgent, RawTarget, RawTool, dotted};
 use crate::paths::resolve_path;
 use crate::rights::parse_right;
+use crate::targets::{BadHost, Host, ResolvedTarget, parse_host};
 
 /// Finds providers by name: built-ins first, then community providers.
 pub trait ProviderResolver {
@@ -21,15 +22,21 @@ pub trait ProviderResolver {
 }
 
 pub struct ResolvedAgent {
+    /// For an agent on a target, `workspace` is as written (`/...` or `~/...`) until plan time.
     pub spec: AgentSpec,
     pub provider: Arc<dyn Provider>,
-    /// `provider.render(&spec)`.
+    /// `provider.render(&spec)` for a local agent; empty for an agent on a target, which is
+    /// rendered per host at plan time.
     pub resources: Vec<Resource>,
+    /// The target the agent runs on; `None` for this machine.
+    pub target: Option<ResolvedTarget>,
 }
 
 pub struct Resolution {
     /// Agents whose own checks passed, in config order.
     pub agents: Vec<ResolvedAgent>,
+    /// Targets whose checks passed, in config order.
+    pub targets: Vec<ResolvedTarget>,
     /// Any error here means the caller must stop.
     pub diagnostics: Vec<Diagnostic>,
 }
@@ -45,11 +52,13 @@ pub fn resolve_config(
         home,
         diagnostics: Vec::new(),
         valid_tools: HashSet::new(),
+        targets: Vec::new(),
         agents: Vec::new(),
     };
     resolver.resolve();
     Resolution {
         agents: resolver.agents,
+        targets: resolver.targets,
         diagnostics: resolver.diagnostics,
     }
 }
@@ -60,6 +69,7 @@ struct Resolver<'a> {
     home: &'a str,
     diagnostics: Vec<Diagnostic>,
     valid_tools: HashSet<String>,
+    targets: Vec<ResolvedTarget>,
     agents: Vec<ResolvedAgent>,
 }
 
@@ -78,6 +88,11 @@ impl<'a> Resolver<'a> {
     }
 
     fn resolve(&mut self) {
+        for (name, target) in &self.config.raw.targets {
+            if let Some(target) = self.target(name, target, self.home) {
+                self.targets.push(target);
+            }
+        }
         self.resolve_tools();
         self.resolve_agents();
         self.check_duplicate_resources();
@@ -115,6 +130,97 @@ impl<'a> Resolver<'a> {
                 self.valid_tools.insert(name.clone());
             }
         }
+    }
+
+    /// Checks one target; `None` when it has an error.
+    fn target(&mut self, name: &str, raw: &RawTarget, home: &str) -> Option<ResolvedTarget> {
+        let at = |segments: &[PathSegment]| {
+            let mut p = vec!["targets".into(), name.into()];
+            p.extend_from_slice(segments);
+            p
+        };
+        if !is_name(name) {
+            let message =
+                format!("target name \"{name}\" should use lowercase letters, digits and dashes");
+            self.push(Diagnostic::error("name/target", message), at(&[]));
+            return None;
+        }
+        if name == "local" {
+            let d = Diagnostic::error("name/reserved", "\"local\" is a reserved name")
+                .with_fix("rename this target");
+            self.push(d, at(&[]));
+            return None;
+        }
+        let errors_before = self.diagnostics.len();
+        if raw.hosts.is_empty() {
+            let d = Diagnostic::error(
+                "target/no-hosts",
+                format!("target \"{name}\" needs at least one host"),
+            );
+            self.push(d, at(&[]));
+        }
+        let bad_port =
+            || Diagnostic::error("target/bad-port", "port should be between 1 and 65535");
+        let port = raw
+            .port
+            .and_then(|p| u16::try_from(p).ok())
+            .filter(|p| *p >= 1);
+        let identity = raw.identity.as_ref().map(|written| {
+            resolve_path(written, &self.config.dir, home)
+                .to_string_lossy()
+                .into_owned()
+        });
+        let mut hosts: Vec<Host> = Vec::new();
+        for (i, written) in raw.hosts.iter().enumerate() {
+            let here = at(&["hosts".into(), i.into()]);
+            let parsed = match parse_host(written) {
+                Ok(parsed) => parsed,
+                Err(BadHost::Malformed) => {
+                    let d = Diagnostic::error(
+                        "target/bad-host",
+                        format!("\"{written}\" isn't a valid host"),
+                    )
+                    .with_fix("use host, user@host or user@host:port");
+                    self.push(d, here);
+                    continue;
+                }
+                Err(BadHost::Port) => {
+                    self.push(bad_port(), here);
+                    continue;
+                }
+            };
+            let host = Host::new(
+                &parsed.host,
+                parsed.user.as_deref().or(raw.user.as_deref()),
+                parsed.port.or(port),
+                identity.as_deref(),
+            );
+            if hosts.iter().any(|h| h.key == host.key) {
+                let d = Diagnostic::error(
+                    "target/duplicate-host",
+                    format!("{} appears twice in target \"{name}\"", host.key),
+                );
+                self.push(d, here);
+                continue;
+            }
+            hosts.push(host);
+        }
+        if raw.port.is_some() && port.is_none() {
+            self.push(bad_port(), at(&["port".into()]));
+        }
+        if let (Some(written), Some(path)) = (&raw.identity, &identity) {
+            if !Path::new(path).is_file() {
+                let d = Diagnostic::error(
+                    "target/identity-not-found",
+                    format!("identity file not found: {written}"),
+                );
+                self.push(d, at(&["identity".into()]));
+            }
+        }
+        (self.diagnostics.len() == errors_before).then(|| ResolvedTarget {
+            name: name.to_string(),
+            hosts,
+        })
     }
 
     fn check_tool_transport(&mut self, name: &str, tool: &RawTool, path: &[PathSegment]) -> bool {
@@ -272,6 +378,23 @@ impl<'a> Resolver<'a> {
                 return None;
             }
         };
+        let target = match raw.on.as_deref() {
+            None | Some("local") => None,
+            Some(on) => match self.targets.iter().find(|t| t.name == on) {
+                Some(target) => Some(target.clone()),
+                // A target with errors was already reported.
+                None if self.config.raw.targets.contains_key(on) => return None,
+                None => {
+                    let d = Diagnostic::error(
+                        "target/undefined",
+                        format!("target \"{on}\" isn't defined"),
+                    )
+                    .with_fix("add it under targets:");
+                    self.push(d, [path, &["on".into()]].concat());
+                    return None;
+                }
+            },
+        };
 
         let role_path = resolve_path(&raw.role, &self.config.dir, self.home);
         let role = match std::fs::read_to_string(&role_path) {
@@ -295,19 +418,42 @@ impl<'a> Resolver<'a> {
             self.resolve_rights(name, &raw.rights, &raw.tools, path, &mut agent_diagnostics);
         let budget = self.resolve_budget(&raw.budget, path, &mut agent_diagnostics);
 
+        if let (Some(target), Some(workspace)) = (&target, &raw.workspace) {
+            if !(workspace.starts_with('/') || workspace.starts_with("~/")) {
+                let d = Diagnostic::error(
+                    "target/relative-workspace",
+                    format!(
+                        "{name} runs on {}, so its workspace must start with / or ~/",
+                        target.name
+                    ),
+                )
+                .with_fix(format!("use workspace: ~/agents/{name}"));
+                agent_diagnostics.push(d.with_path([path, &["workspace".into()]].concat()));
+            }
+        }
+
         if !agent_diagnostics.is_empty() {
-            for mut d in agent_diagnostics {
-                d.agent = Some(name.to_string());
+            for d in agent_diagnostics {
+                let path = d.path.clone();
+                let mut d = d.with_agent(name);
+                if d.location.is_none() {
+                    d.location = Some(self.config.locate(&path));
+                }
                 self.diagnostics.push(d);
             }
             return None;
         }
 
-        let workspace = raw.workspace.as_ref().map(|w| {
-            resolve_path(w, &self.config.dir, self.home)
-                .to_string_lossy()
-                .into_owned()
-        });
+        let workspace = if target.is_some() {
+            // Expanded per host at plan time, against that host's home.
+            raw.workspace.clone()
+        } else {
+            raw.workspace.as_ref().map(|w| {
+                resolve_path(w, &self.config.dir, self.home)
+                    .to_string_lossy()
+                    .into_owned()
+            })
+        };
 
         let spec = AgentSpec {
             name: name.to_string(),
@@ -342,6 +488,15 @@ impl<'a> Resolver<'a> {
             return None;
         }
 
+        if target.is_some() {
+            return Some(ResolvedAgent {
+                spec,
+                provider,
+                resources: Vec::new(),
+                target,
+            });
+        }
+
         let resources = match provider.render(&spec) {
             Ok(r) => r,
             Err(e) => {
@@ -354,6 +509,7 @@ impl<'a> Resolver<'a> {
             spec,
             provider,
             resources,
+            target: None,
         })
     }
 

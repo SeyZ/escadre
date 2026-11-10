@@ -15,6 +15,7 @@ mod resolve;
 mod rights;
 mod schema;
 mod state;
+mod targets;
 mod yaml;
 
 pub use apply::apply_plan;
@@ -23,8 +24,8 @@ pub use drift::{DriftItem, DriftKind, DriftOutput, detect_drift, render_drift};
 pub use fs::LocalFs;
 pub use grammar::is_name;
 pub use load::{
-    LoadOutcome, LoadedConfig, RawAgent, RawConfig, RawRights, RawTool, config_not_found,
-    find_config, load_config,
+    LoadOutcome, LoadedConfig, RawAgent, RawConfig, RawRights, RawTarget, RawTool,
+    config_not_found, find_config, load_config,
 };
 pub use plan::{
     AgentAction, AgentChange, Level, Outside, Plan, PlanOutput, ResourceAction, ResourceChange,
@@ -41,3 +42,4 @@ pub use schema::config_json_schema;
 pub use state::{
     AgentState, ResourceState, RightsState, State, hash_content, read_state, write_state,
 };
+pub use targets::{BadHost, Host, ResolvedTarget, parse_host};

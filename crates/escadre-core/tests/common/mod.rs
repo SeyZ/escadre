@@ -187,6 +187,7 @@ pub fn resolved(spec: AgentSpec, provider: &Arc<dyn Provider>) -> ResolvedAgent 
         spec,
         provider: provider.clone(),
         resources,
+        target: None,
     }
 }
 
