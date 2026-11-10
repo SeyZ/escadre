@@ -28,7 +28,7 @@ pub use load::{
 };
 pub use plan::{
     AgentAction, AgentChange, Level, Outside, Plan, PlanOutput, ResourceAction, ResourceChange,
-    RightsChange, Sign, compute_plan, diff_rights,
+    RightsChange, Sign, StaleHash, compute_plan, diff_rights,
 };
 pub use render::{
     Columns, plan_columns, render_apply_line, render_apply_summary, render_plan, render_valid,

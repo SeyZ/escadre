@@ -2,10 +2,12 @@ mod common;
 
 use std::sync::Arc;
 
-use common::{MemoryFs, ctx_for, fake, fakes, resolved, resolver, spec, write_fixture};
+use common::{
+    MemoryFs, by_workspace, ctx_for, fake, fakes, resolved, resolver, spec, spec_in, write_fixture,
+};
 use escadre_core::{
     AgentAction, AgentState, Outside, ResolvedAgent, ResourceAction, ResourceState, RightsState,
-    State, apply_plan, compute_plan, hash_content, read_state,
+    State, apply_plan, compute_plan, detect_drift, hash_content, read_state,
 };
 use escadre_provider::{Diagnostic, Error, Provider};
 use indexmap::IndexMap;
@@ -194,5 +196,132 @@ fn recovers_after_a_failed_write() {
     assert_eq!(
         (change.resources[0].action, change.resources[0].outside),
         (ResourceAction::Update, Some(Outside::Deleted))
+    );
+}
+
+/// Each agent's recorded ids in `dir`, in state order.
+fn recorded(dir: &std::path::Path) -> Vec<(String, Vec<String>)> {
+    read_state(dir)
+        .unwrap()
+        .agents
+        .into_iter()
+        .map(|(name, a)| (name, a.resources.into_keys().collect()))
+        .collect()
+}
+
+#[test]
+fn renames_an_agent_without_removing_its_files() {
+    let provider = by_workspace();
+    let providers = [provider.clone()];
+    let (dir, fs) = (write_fixture(&[]), MemoryFs::new());
+    let at = |name: &str| resolved(spec_in(name, "/ws", "Review.\n"), &provider);
+    run(&[at("reviewer")], &providers, &fs, dir.path());
+    let (_, seen) = run(&[at("code-reviewer")], &providers, &fs, dir.path());
+    assert_eq!(seen, ["code-reviewer:create", "reviewer:destroy"]);
+    assert_eq!(
+        fs.files().get("mem:/ws/role").map(String::as_str),
+        Some("Review.\n")
+    );
+    assert_eq!(
+        recorded(dir.path()),
+        [(
+            "code-reviewer".to_string(),
+            vec!["mem:/ws/role".to_string()]
+        )]
+    );
+}
+
+#[test]
+fn hands_a_workspace_to_another_agent() {
+    let provider = by_workspace();
+    let providers = [provider.clone()];
+    let (dir, fs) = (write_fixture(&[]), MemoryFs::new());
+    let at = |name: &str, ws: &str, role: &str| resolved(spec_in(name, ws, role), &provider);
+    run(&[at("a", "/one", "A.\n")], &providers, &fs, dir.path());
+    let (_, seen) = run(
+        &[at("b", "/one", "B.\n"), at("a", "/two", "A.\n")],
+        &providers,
+        &fs,
+        dir.path(),
+    );
+    assert_eq!(seen, ["b:create", "a:update"]);
+    let files = fs.files();
+    assert_eq!(
+        (
+            files.get("mem:/one/role").map(String::as_str),
+            files.get("mem:/two/role").map(String::as_str)
+        ),
+        (Some("B.\n"), Some("A.\n"))
+    );
+    assert_eq!(
+        recorded(dir.path()),
+        [
+            ("a".to_string(), vec!["mem:/two/role".to_string()]),
+            ("b".to_string(), vec!["mem:/one/role".to_string()]),
+        ]
+    );
+}
+
+#[test]
+fn records_a_stale_hash_when_the_content_already_matches() {
+    let (fake, fake2) = fakes();
+    let providers = [fake.clone(), fake2];
+    let (dir, fs) = (write_fixture(&[]), MemoryFs::new());
+    run(
+        &[resolved(spec("reviewer"), &fake)],
+        &providers,
+        &fs,
+        dir.path(),
+    );
+    // Edited by hand, then the same edit made in the config.
+    fs.set("mem:/reviewer/role", "Edited.\n");
+    let mut edited = spec("reviewer");
+    edited.role = "Edited.\n".into();
+    let before = fs.ops().len();
+    let (next, seen) = run(&[resolved(edited, &fake)], &providers, &fs, dir.path());
+    assert_eq!(seen, Vec::<String>::new());
+    assert_eq!(fs.ops()[before..], [] as [String; 0]);
+    let state = read_state(dir.path()).unwrap();
+    assert_eq!(
+        state.agents["reviewer"].resources["mem:/reviewer/role"].hash,
+        hash_content("Edited.\n")
+    );
+    assert_eq!(next, state);
+    let drift = detect_drift(&state, &resolver(providers), &ctx_for(&fs));
+    assert_eq!((drift.items, drift.diagnostics), (vec![], vec![]));
+}
+
+#[test]
+fn records_a_stale_hash_alongside_other_changes() {
+    let (fake, fake2) = fakes();
+    let providers = [fake.clone(), fake2];
+    let (dir, fs) = (write_fixture(&[]), MemoryFs::new());
+    run(
+        &[resolved(spec("a"), &fake), resolved(spec("b"), &fake)],
+        &providers,
+        &fs,
+        dir.path(),
+    );
+    fs.set("mem:/a/role", "Edited.\n");
+    let mut edited = spec("a");
+    edited.role = "Edited.\n".into();
+    let mut changed = spec("b");
+    changed.role = "New.\n".into();
+    let (_, seen) = run(
+        &[resolved(edited, &fake), resolved(changed, &fake)],
+        &providers,
+        &fs,
+        dir.path(),
+    );
+    assert_eq!(seen, ["b:update"]);
+    let state = read_state(dir.path()).unwrap();
+    let hash = |agent: &str| {
+        state.agents[agent].resources[&format!("mem:/{agent}/role")]
+            .hash
+            .clone()
+    };
+    assert_eq!(
+        (hash("a"), hash("b")),
+        (hash_content("Edited.\n"), hash_content("New.\n"))
     );
 }

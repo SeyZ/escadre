@@ -2,7 +2,7 @@ use escadre_provider::{Diagnostic, Severity};
 
 use crate::ansi::{cyan, dim, red, yellow};
 
-/// Spec §4 rendering, without a trailing newline.
+/// `  ✕ agent: message  file:line:col`, then `    → fix` on its own line, without a trailing newline.
 pub fn format_diagnostic(d: &Diagnostic, color: bool) -> String {
     let symbol = match d.severity {
         Severity::Error => red(color, "✕"),

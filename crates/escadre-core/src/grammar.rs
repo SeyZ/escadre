@@ -1,4 +1,4 @@
-//! The small grammars of spec §3, without a regex engine.
+//! The small grammars of `escadre.yaml` (names, variables, budgets), without a regex engine.
 
 /// Tool names that would clash with built-in rights.
 pub const RESERVED_TOOL_NAMES: [&str; 3] = ["shell", "files", "web"];

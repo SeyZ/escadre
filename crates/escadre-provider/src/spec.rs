@@ -16,7 +16,7 @@ pub enum BuiltinRight {
 }
 
 impl BuiltinRight {
-    /// Every built-in right, in the order the spec lists them.
+    /// Every built-in right: `shell`, `files.read`, `files.write`, `web.fetch`, `web.search`.
     pub const ALL: [BuiltinRight; 5] = [
         BuiltinRight::Shell,
         BuiltinRight::FilesRead,

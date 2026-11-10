@@ -49,3 +49,13 @@ fn keeps_the_readme_getting_started_config_valid() {
         vec![]
     );
 }
+
+#[test]
+fn keeps_the_example_state_out_of_git() {
+    let ignore =
+        std::fs::read_to_string(repo().join("examples/basic/.gitignore")).unwrap_or_default();
+    assert!(
+        ignore.lines().any(|line| line == ".escadre/"),
+        "examples/basic/.gitignore should list .escadre/"
+    );
+}

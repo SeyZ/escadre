@@ -60,7 +60,7 @@ const AGENT: Shape = Shape::Object(&[
     optional("budget", Shape::Str),
 ]);
 
-/// The root of `escadre.yaml`, keys in spec §3 order.
+/// The root of `escadre.yaml`. `schema.json` lists the keys in this order.
 pub const CONFIG: Shape = Shape::Object(&[
     optional("version", Shape::Int),
     optional("tools", Shape::MapOf(&TOOL)),

@@ -228,3 +228,26 @@ pub fn fakes() -> (Arc<dyn Provider>, Arc<dyn Provider>) {
     });
     (fake().arc(), fake2.arc())
 }
+
+/// Named `fake`, rendering only `mem:<workspace>/role` (the role), so the id depends on the
+/// workspace and not on the agent's name.
+pub fn by_workspace() -> Arc<dyn Provider> {
+    fake()
+        .with_render(|a| {
+            vec![Resource {
+                id: format!("mem:{}/role", a.workspace.as_deref().unwrap_or("")),
+                label: "role".into(),
+                content: a.role.clone(),
+            }]
+        })
+        .arc()
+}
+
+/// `spec(name)` with `workspace` and `role`.
+pub fn spec_in(name: &str, workspace: &str, role: &str) -> AgentSpec {
+    AgentSpec {
+        workspace: Some(workspace.into()),
+        role: role.into(),
+        ..spec(name)
+    }
+}

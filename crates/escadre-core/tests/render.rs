@@ -56,6 +56,7 @@ fn plan() -> Plan {
             change("support", "codex", AgentAction::Create),
             old,
         ],
+        ..Plan::default()
     }
 }
 
@@ -94,7 +95,8 @@ fn colors_signs_providers_and_notes() {
     assert_eq!(
         render_plan(
             &Plan {
-                changes: vec![deleted]
+                changes: vec![deleted],
+                ..Plan::default()
             },
             true,
             "escadre.yaml"
@@ -133,7 +135,8 @@ fn renders_apply_progress_and_summary() {
     );
     assert_eq!(
         render_apply_summary(&Plan {
-            changes: vec![change("a", "fake", AgentAction::Create)]
+            changes: vec![change("a", "fake", AgentAction::Create)],
+            ..Plan::default()
         }),
         "\n  Done. 1 created.\n"
     );

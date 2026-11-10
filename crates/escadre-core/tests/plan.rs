@@ -1,9 +1,11 @@
 mod common;
 
-use common::{MemoryFs, ctx_for, fake, fakes, resolved, resolver, spec, state_for};
+use common::{
+    MemoryFs, by_workspace, ctx_for, fake, fakes, resolved, resolver, spec, spec_in, state_for,
+};
 use escadre_core::{
-    AgentAction, AgentChange, Level, Outside, ResourceAction, ResourceChange, RightsChange,
-    RightsState, Sign, State, compute_plan,
+    AgentAction, AgentChange, Level, Outside, Plan, ResourceAction, ResourceChange, RightsChange,
+    RightsState, Sign, StaleHash, State, compute_plan, hash_content,
 };
 use escadre_provider::{BuiltinRight, Diagnostic, Right, SkillFile, SkillSpec};
 
@@ -386,5 +388,94 @@ fn destroys_everything_with_no_agents() {
     assert_eq!(
         destroyed,
         [("a", AgentAction::Destroy), ("b", AgentAction::Destroy)]
+    );
+}
+
+/// Each change as `agent action`, followed by its resources as `id action`.
+fn outline(plan: &Plan) -> Vec<String> {
+    plan.changes
+        .iter()
+        .map(|c| {
+            let resources = c
+                .resources
+                .iter()
+                .map(|r| format!(", {} {:?}", r.id, r.action));
+            format!(
+                "{} {:?}{}",
+                c.agent,
+                c.action,
+                resources.collect::<String>()
+            )
+        })
+        .collect()
+}
+
+#[test]
+fn renames_an_agent_in_place() {
+    let provider = by_workspace();
+    let (fs, state) = setup(&[resolved(spec_in("reviewer", "/ws", "Review.\n"), &provider)]);
+    let out = compute_plan(
+        &[resolved(
+            spec_in("code-reviewer", "/ws", "Review.\n"),
+            &provider,
+        )],
+        &state,
+        &resolver([provider.clone()]),
+        &ctx_for(&fs),
+    );
+    assert_eq!(out.diagnostics, vec![]);
+    assert_eq!(
+        outline(&out.plan),
+        [
+            "code-reviewer Create, mem:/ws/role Create",
+            "reviewer Destroy"
+        ]
+    );
+}
+
+#[test]
+fn never_deletes_what_another_agent_takes_over() {
+    let provider = by_workspace();
+    let (fs, state) = setup(&[resolved(spec_in("a", "/one", "A.\n"), &provider)]);
+    let out = compute_plan(
+        &[
+            resolved(spec_in("b", "/one", "B.\n"), &provider),
+            resolved(spec_in("a", "/two", "A.\n"), &provider),
+        ],
+        &state,
+        &resolver([provider.clone()]),
+        &ctx_for(&fs),
+    );
+    assert_eq!(out.diagnostics, vec![]);
+    assert_eq!(
+        outline(&out.plan),
+        [
+            "b Create, mem:/one/role Create",
+            "a Update, mem:/two/role Create"
+        ]
+    );
+}
+
+#[test]
+fn plans_no_change_for_a_stale_hash_but_records_it() {
+    let (fake, fake2) = fakes();
+    let (fs, state) = setup(&[resolved(spec("reviewer"), &fake)]);
+    fs.set("mem:/reviewer/role", "Edited.\n");
+    let mut edited = spec("reviewer");
+    edited.role = "Edited.\n".into();
+    let out = compute_plan(
+        &[resolved(edited, &fake)],
+        &state,
+        &resolver([fake, fake2]),
+        &ctx_for(&fs),
+    );
+    assert_eq!((out.plan.changes, out.diagnostics), (vec![], vec![]));
+    assert_eq!(
+        out.plan.stale_hashes,
+        vec![StaleHash {
+            agent: "reviewer".into(),
+            id: "mem:/reviewer/role".into(),
+            hash: hash_content("Edited.\n"),
+        }]
     );
 }

@@ -377,3 +377,103 @@ fn ignores_a_right_repeated_in_the_same_list() {
         vec![Right::Builtin(BuiltinRight::Shell)]
     );
 }
+
+/// Resolves a `reviewer` using `./skills/code-review` after `prepare` adds to the project dir.
+fn resolve_code_review(prepare: impl FnOnce(&std::path::Path)) -> (tempfile::TempDir, Resolution) {
+    let dir = write_config(
+        &agents(&format!("{REVIEWER}    skills: [./skills/code-review]\n")),
+        FILES,
+    );
+    prepare(dir.path());
+    let loaded = load_config(&config_path(&dir), "escadre.yaml");
+    let out = resolve_config(
+        &loaded.config.unwrap(),
+        &resolver([fake().arc()]),
+        "/home/test",
+    );
+    (dir, out)
+}
+
+fn codes_and_messages(out: &Resolution) -> Vec<(String, String)> {
+    out.diagnostics
+        .iter()
+        .map(|d| (d.code.clone(), d.message.clone()))
+        .collect()
+}
+
+#[test]
+fn skips_hidden_entries_in_a_skill() {
+    let (_dir, out) = resolve_code_review(|root| {
+        let skill = root.join("skills/code-review");
+        for (path, bytes) in [
+            (".DS_Store", &b"\0\0\0\x01Bud1\xff"[..]),
+            (".git/HEAD", b"ref: refs/heads/main\n"),
+            (".git/objects/4e/16aa", b"x\x01\xff"),
+            ("scripts/.env", b"TOKEN=x\n"),
+            ("scripts/.cache/run", b"cached\n"),
+        ] {
+            let full = skill.join(path);
+            std::fs::create_dir_all(full.parent().unwrap()).unwrap();
+            std::fs::write(full, bytes).unwrap();
+        }
+    });
+    assert_eq!(out.diagnostics, vec![]);
+    let paths: Vec<&str> = out.agents[0].spec.skills[0]
+        .files
+        .iter()
+        .map(|f| f.path.as_str())
+        .collect();
+    assert_eq!(paths, ["SKILL.md", "scripts/run.sh"]);
+}
+
+/// Sets the mode of `path` and returns whether reading it now fails (it never does as root).
+fn chmod(path: &std::path::Path, mode: u32) -> bool {
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode)).unwrap();
+    std::fs::read_dir(path).is_err() && std::fs::read(path).is_err()
+}
+
+#[test]
+fn reports_an_unreadable_skill_directory() {
+    let mut reason = None;
+    let (dir, out) = resolve_code_review(|root| {
+        let private = root.join("skills/code-review/private");
+        std::fs::create_dir_all(&private).unwrap();
+        std::fs::write(private.join("notes.md"), "notes\n").unwrap();
+        if chmod(&private, 0o000) {
+            reason = Some(std::fs::read_dir(&private).unwrap_err().to_string());
+        }
+    });
+    chmod(&dir.path().join("skills/code-review/private"), 0o755);
+    let Some(reason) = reason else { return };
+    assert_eq!(
+        codes_and_messages(&out),
+        [(
+            "skill/unreadable".to_string(),
+            format!("can't read ./skills/code-review/private: {reason}")
+        )]
+    );
+    assert!(out.agents.is_empty());
+}
+
+#[test]
+fn reports_an_unreadable_skill_file() {
+    let mut reason = None;
+    let (dir, out) = resolve_code_review(|root| {
+        let secret = root.join("skills/code-review/secret.md");
+        std::fs::write(&secret, "secret\n").unwrap();
+        if chmod(&secret, 0o000) {
+            reason = Some(std::fs::read(&secret).unwrap_err().to_string());
+        }
+    });
+    chmod(&dir.path().join("skills/code-review/secret.md"), 0o644);
+    let Some(reason) = reason else { return };
+    assert_eq!(
+        codes_and_messages(&out),
+        [(
+            "skill/unreadable".to_string(),
+            format!("can't read ./skills/code-review/secret.md: {reason}")
+        )]
+    );
+    assert!(out.agents.is_empty());
+}

@@ -1,3 +1,5 @@
+use std::collections::HashSet;
+
 use escadre_provider::{Diagnostic, ProviderContext, Rights};
 
 use crate::resolve::{ProviderResolver, ResolvedAgent};
@@ -99,10 +101,22 @@ pub struct AgentChange {
     pub next_rights: Option<RightsState>,
 }
 
+/// A resource that already holds the desired content but was recorded with another hash (edited
+/// by hand, then the same edit made in the config).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct StaleHash {
+    pub agent: String,
+    pub id: String,
+    /// The hash of the content on disk, which is also the desired content.
+    pub hash: String,
+}
+
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Plan {
     /// Unchanged agents are left out.
     pub changes: Vec<AgentChange>,
+    /// Hashes apply records without writing anything. They aren't changes, so the plan doesn't show them.
+    pub stale_hashes: Vec<StaleHash>,
 }
 
 pub struct PlanOutput {
@@ -135,7 +149,7 @@ pub fn diff_rights(previous: &RightsState, next: &RightsState) -> Vec<RightsChan
     changes
 }
 
-/// Diffs the configured agents against state and what providers read back (spec §8).
+/// Diffs the configured agents against state and what providers read back.
 /// Destroying everything is `compute_plan(&[], ..)`.
 pub fn compute_plan(
     agents: &[ResolvedAgent],
@@ -146,6 +160,15 @@ pub fn compute_plan(
     let mut diagnostics = Vec::new();
     let mut changes = Vec::new();
     let mut after_create = Vec::new();
+    let mut stale_hashes = Vec::new();
+    // No delete or destroy removes an id a configured agent renders, so a file another agent takes
+    // over (after a rename, or a workspace handed on) is never removed once it's written.
+    let desired: HashSet<&str> = agents
+        .iter()
+        .flat_map(|a| &a.resources)
+        .map(|r| r.id.as_str())
+        .collect();
+    let released = released(agents, state);
 
     for agent in agents {
         let name = &agent.spec.name;
@@ -174,17 +197,27 @@ pub fn compute_plan(
                 }
             };
             let recorded = same_provider.and_then(|p| p.resources.get(&resource.id));
-            // A switch may render ids the previous provider recorded: those are managed, not unmanaged.
-            let managed = previous.is_some_and(|p| p.resources.contains_key(&resource.id));
             let (action, outside) = match (recorded, actual) {
-                (Some(_), Some(actual)) if actual == resource.content => continue,
+                (Some(recorded), Some(actual)) if actual == resource.content => {
+                    let hash = hash_content(&actual);
+                    if hash != recorded.hash {
+                        stale_hashes.push(StaleHash {
+                            agent: name.clone(),
+                            id: resource.id.clone(),
+                            hash,
+                        });
+                    }
+                    continue;
+                }
                 (Some(_), None) => (ResourceAction::Update, Some(Outside::Deleted)),
                 (Some(recorded), Some(actual)) if hash_content(&actual) != recorded.hash => {
                     (ResourceAction::Update, Some(Outside::Changed))
                 }
                 (Some(_), Some(_)) => (ResourceAction::Update, None),
                 (None, None) => (ResourceAction::Create, None),
-                (None, Some(_)) if managed => (ResourceAction::Create, None),
+                (None, Some(_)) if released.contains(resource.id.as_str()) => {
+                    (ResourceAction::Create, None)
+                }
                 (None, Some(_)) => {
                     diagnostics.push(
                         Diagnostic::error(
@@ -212,7 +245,7 @@ pub fn compute_plan(
         }
         if let Some(previous) = same_provider {
             for (id, recorded) in &previous.resources {
-                if !agent.resources.iter().any(|r| &r.id == id) {
+                if !desired.contains(id.as_str()) {
                     resources.push(deleted(id, &recorded.label));
                 }
             }
@@ -227,8 +260,7 @@ pub fn compute_plan(
                 diff_rights(&RightsState::default(), &next_rights),
             ),
             (Some(previous), None) => {
-                let keep: Vec<&str> = agent.resources.iter().map(|r| r.id.as_str()).collect();
-                match destroy(name, previous, true, &keep, providers) {
+                match destroy(name, previous, true, &desired, providers) {
                     Ok(change) => after_create.push(change),
                     Err(d) => {
                         diagnostics.push(*d);
@@ -264,15 +296,40 @@ pub fn compute_plan(
         if agents.iter().any(|a| &a.spec.name == name) {
             continue;
         }
-        match destroy(name, previous, false, &[], providers) {
+        match destroy(name, previous, false, &desired, providers) {
             Ok(change) => changes.push(change),
             Err(d) => diagnostics.push(*d),
         }
     }
     PlanOutput {
-        plan: Plan { changes },
+        plan: Plan {
+            changes,
+            stale_hashes,
+        },
         diagnostics,
     }
+}
+
+/// Ids the plan takes from the state entry that recorded them: every id of an entry it destroys (an
+/// agent no longer configured, or the previous provider of a switch), and the ids a kept entry's
+/// agent no longer renders. An agent that renders one of them creates it, rather than finding it
+/// unmanaged.
+fn released<'a>(agents: &[ResolvedAgent], state: &'a State) -> HashSet<&'a str> {
+    let mut ids = HashSet::new();
+    for (name, previous) in &state.agents {
+        let kept = agents
+            .iter()
+            .find(|a| &a.spec.name == name && a.spec.provider == previous.provider);
+        let renders = |id: &str| kept.is_some_and(|a| a.resources.iter().any(|r| r.id == id));
+        ids.extend(
+            previous
+                .resources
+                .keys()
+                .map(String::as_str)
+                .filter(|id| !renders(id)),
+        );
+    }
+    ids
 }
 
 fn deleted(id: &str, label: &str) -> ResourceChange {
@@ -290,7 +347,7 @@ fn destroy(
     name: &str,
     previous: &AgentState,
     after_create: bool,
-    keep: &[&str],
+    keep: &HashSet<&str>,
     providers: &dyn ProviderResolver,
 ) -> Result<AgentChange, Box<Diagnostic>> {
     match providers.resolve(&previous.provider) {

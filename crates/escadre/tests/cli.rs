@@ -1,6 +1,6 @@
 mod common;
 
-use common::{REVIEWER, project};
+use common::{REVIEWER, TOOLS, project};
 use predicates::str::contains;
 
 #[test]
@@ -223,4 +223,110 @@ fn prints_its_version_and_help_and_exits_1_on_usage_errors() {
         .code(1)
         .stderr(contains("unrecognized subcommand"));
     p.escadre().assert().code(1);
+}
+
+#[test]
+fn keeps_a_workspace_under_a_claude_directory_on_destroy() {
+    let p = project(&REVIEWER.replace("./ws", "~/.claude/agents/x"));
+    let ws = p.home.path().join(".claude/agents/x");
+    p.escadre().args(["apply", "--yes"]).assert().code(0);
+    assert!(ws.join("CLAUDE.md").exists());
+    p.escadre().args(["destroy", "--yes"]).assert().code(0);
+    for gone in ["CLAUDE.md", ".mcp.json", ".claude"] {
+        assert!(!ws.join(gone).exists(), "{gone} is still there");
+    }
+    assert!(ws.is_dir(), "the workspace was removed");
+}
+
+#[test]
+fn refuses_state_ids_claude_code_doesnt_render() {
+    let p = project(REVIEWER);
+    p.escadre().args(["apply", "--yes"]).assert().code(0);
+    std::fs::write(p.path("unrelated.txt"), "mine\n").unwrap();
+    let id = format!("file:{}", p.path("unrelated.txt").display());
+    let mut state: serde_json::Value =
+        serde_json::from_str(&p.read(".escadre/state.json")).unwrap();
+    state["agents"]["reviewer"]["resources"][&id] =
+        serde_json::json!({ "label": "unrelated.txt", "hash": "sha256-0" });
+    std::fs::write(
+        p.path(".escadre/state.json"),
+        serde_json::to_string_pretty(&state).unwrap() + "\n",
+    )
+    .unwrap();
+    let refused = format!("  ✕ reviewer: claude-code doesn't manage {id}\n");
+    p.escadre()
+        .args(["apply", "--yes"])
+        .assert()
+        .code(1)
+        .stderr(refused.clone());
+    p.escadre()
+        .args(["destroy", "--yes"])
+        .assert()
+        .code(1)
+        .stderr(refused);
+    assert_eq!(p.read("unrelated.txt"), "mine\n");
+}
+
+#[test]
+fn renames_an_agent_in_place() {
+    let p = project(REVIEWER);
+    p.escadre().args(["apply", "--yes"]).assert().code(0);
+    std::fs::write(
+        p.path("escadre.yaml"),
+        format!("{TOOLS}agents:\n  code-reviewer:\n{REVIEWER}"),
+    )
+    .unwrap();
+    p.escadre().arg("plan").assert().code(0).stderr("").stdout(
+        "\n  + code-reviewer  claude-code  create\n      + allow  files.read\n  - reviewer       claude-code  destroy\n\n  1 to create, 1 to destroy\n",
+    );
+    p.escadre()
+        .args(["apply", "--yes"])
+        .assert()
+        .code(0)
+        .stdout(contains(
+            "  ✓ code-reviewer  claude-code  created\n  ✓ reviewer       claude-code  destroyed\n\n  Done. 1 created, 1 destroyed.\n",
+        ));
+    for file in ["ws/CLAUDE.md", "ws/.mcp.json", "ws/.claude/settings.json"] {
+        assert!(p.path(file).exists(), "{file} is gone");
+    }
+    let state: serde_json::Value = serde_json::from_str(&p.read(".escadre/state.json")).unwrap();
+    let agents = state["agents"].as_object().unwrap();
+    assert_eq!(agents.keys().collect::<Vec<_>>(), ["code-reviewer"]);
+    assert_eq!(
+        agents["code-reviewer"]["resources"]
+            .as_object()
+            .unwrap()
+            .len(),
+        3
+    );
+    p.escadre()
+        .arg("drift")
+        .assert()
+        .code(0)
+        .stdout("\n  No drift. Everything matches the last apply.\n");
+}
+
+#[test]
+fn records_a_hand_edit_that_escadre_yaml_now_matches() {
+    let p = project(REVIEWER);
+    p.escadre().args(["apply", "--yes"]).assert().code(0);
+    let edited = p.read("ws/CLAUDE.md") + "Be brief.\n";
+    std::fs::write(p.path("ws/CLAUDE.md"), &edited).unwrap();
+    std::fs::write(p.path("reviewer.md"), "Review pull requests.\nBe brief.\n").unwrap();
+    let no_changes = "\n  No changes. Your agents match escadre.yaml.\n";
+    let state = p.read(".escadre/state.json");
+    p.escadre().arg("plan").assert().code(0).stdout(no_changes);
+    assert_eq!(p.read(".escadre/state.json"), state, "plan wrote state");
+    p.escadre()
+        .arg("apply")
+        .assert()
+        .code(0)
+        .stderr("")
+        .stdout(no_changes);
+    p.escadre()
+        .arg("drift")
+        .assert()
+        .code(0)
+        .stdout("\n  No drift. Everything matches the last apply.\n");
+    assert_eq!(p.read("ws/CLAUDE.md"), edited);
 }

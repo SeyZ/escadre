@@ -8,10 +8,11 @@ use crate::plan::{AgentAction, AgentChange, Plan, ResourceAction, unavailable};
 use crate::resolve::ProviderResolver;
 use crate::state::{AgentState, ResourceState, State, hash_content, write_state};
 
-/// Runs `plan` in order (spec §9). For a create or update: record the agent in state and save,
-/// write, then remove deleted resources and save again. For a destroy: remove, drop the agent, save.
-/// Calls `on_change` after each completed change. Returns the final state; on failure, the state
-/// on disk reflects every completed step and the error is an `apply/failed` diagnostic with the agent.
+/// Records the plan's stale hashes, then runs its changes in order. For a create or update: record
+/// the agent in state and save, write, then remove deleted resources and save again. For a destroy:
+/// remove, drop the agent, save. Calls `on_change` after each completed change. Returns the final
+/// state; on failure, the state on disk reflects every completed step, and a failed change is an
+/// `apply/failed` diagnostic with the agent.
 pub fn apply_plan(
     plan: &Plan,
     state: &State,
@@ -21,6 +22,18 @@ pub fn apply_plan(
     on_change: &mut dyn FnMut(&AgentChange),
 ) -> Result<State> {
     let mut state = state.clone();
+    if !plan.stale_hashes.is_empty() {
+        for stale in &plan.stale_hashes {
+            if let Some(recorded) = state
+                .agents
+                .get_mut(&stale.agent)
+                .and_then(|a| a.resources.get_mut(&stale.id))
+            {
+                recorded.hash = stale.hash.clone();
+            }
+        }
+        write_state(state_dir, &state)?;
+    }
     for change in &plan.changes {
         apply_change(change, &mut state, state_dir, providers, ctx).map_err(|error| {
             Error::from(
@@ -88,6 +101,14 @@ fn apply_change(
                 hash: hash_content(&resource.content),
             },
         );
+    }
+    // An id another agent recorded is taken over in the same save, so no two agents record it.
+    for (agent, entry) in state.agents.iter_mut() {
+        if agent != &change.agent {
+            entry
+                .resources
+                .retain(|id, _| !written.iter().any(|r| &r.id == id));
+        }
     }
     let rights = change.next_rights.clone().unwrap_or_default();
     state.agents.insert(

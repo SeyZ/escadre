@@ -136,7 +136,11 @@ For monitoring, `apply` connects each agent's telemetry to the tools you already
 
 ## State
 
-Escadre records what it manages in `.escadre/state.json`, next to your `escadre.yaml`. The file holds hashes, never secrets, so it's safe to commit.
+Escadre records what it manages in `.escadre/state.json`, next to your `escadre.yaml`. The file holds hashes, never secrets. It also records paths on this machine, so keep `.escadre/` out of git:
+
+```gitignore
+.escadre/
+```
 
 ## Contributing
 

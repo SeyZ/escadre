@@ -54,23 +54,51 @@ impl Provider for ClaudeCode {
     }
 
     fn read(&self, id: &str, ctx: &ProviderContext) -> Result<Option<String>> {
-        ctx.fs.read(path_of(id)?)
+        ctx.fs.read(target(id)?.path)
     }
 
     fn write(&self, resource: &Resource, ctx: &ProviderContext) -> Result<()> {
-        ctx.fs.write(path_of(&resource.id)?, &resource.content)
+        ctx.fs.write(target(&resource.id)?.path, &resource.content)
     }
 
     fn remove(&self, id: &str, ctx: &ProviderContext) -> Result<()> {
-        let path = path_of(id)?;
-        // The workspace is what precedes the last `/.claude/`, so a workspace that itself sits
-        // under a `.claude` directory still prunes only inside the workspace.
-        let workspace = path.rfind("/.claude/").map(|i| &path[..i]);
-        ctx.fs.remove(path, workspace)
+        let target = target(id)?;
+        ctx.fs.remove(target.path, target.prune_up_to)
     }
 }
 
-fn path_of(id: &str) -> Result<&str> {
-    id.strip_prefix("file:")
-        .ok_or_else(|| Error::Message(format!("claude-code doesn't manage {id}")))
+/// The file a resource id names.
+struct Target<'a> {
+    path: &'a str,
+    /// The workspace, for files under `<W>/.claude/`: removing one prunes empty parents up to it.
+    prune_up_to: Option<&'a str>,
+}
+
+/// Accepts only the ids `render` produces: `file:<W>/CLAUDE.md`, `file:<W>/.mcp.json`,
+/// `file:<W>/.claude/settings.json` and `file:<W>/.claude/skills/<skill>/<path>`, where `W` is
+/// absolute and no segment is empty, `.` or `..`. Shapes are tried from the deepest workspace to
+/// the shallowest, so an id that fits two of them never prunes above its workspace.
+fn target(id: &str) -> Result<Target<'_>> {
+    let refuse = || Error::Message(format!("claude-code doesn't manage {id}"));
+    let path = id.strip_prefix("file:").ok_or_else(refuse)?;
+    let segments = path.strip_prefix('/').ok_or_else(refuse)?;
+    if segments.split('/').any(|s| matches!(s, "" | "." | "..")) {
+        return Err(refuse());
+    }
+    let workspace = |suffix: &str| path.strip_suffix(suffix).filter(|w| !w.is_empty());
+    let prune_up_to = if workspace("/CLAUDE.md")
+        .or_else(|| workspace("/.mcp.json"))
+        .is_some()
+    {
+        None
+    } else if let Some(w) = workspace("/.claude/settings.json") {
+        Some(w)
+    } else {
+        // The last `/.claude/skills/`, so a workspace under a `.claude/skills` directory still works.
+        match path.rsplit_once("/.claude/skills/") {
+            Some((w, skill_file)) if !w.is_empty() && skill_file.contains('/') => Some(w),
+            _ => return Err(refuse()),
+        }
+    };
+    Ok(Target { path, prune_up_to })
 }

@@ -392,21 +392,29 @@ impl<'a> Resolver<'a> {
                 );
                 continue;
             }
-            match read_skill(&dir) {
+            let error = match read_skill(&dir) {
                 Ok(files) => {
                     result.push(SkillSpec { name, files });
+                    continue;
                 }
-                Err(relative) => {
-                    diagnostics.push(
-                        Diagnostic::error(
-                            "skill/not-text",
-                            format!("{}/{} isn't a text file", written, relative),
-                        )
-                        .with_path(skill_path.clone())
-                        .with_location(self.config.locate(&skill_path)),
-                    );
+                Err(SkillError::NotText(relative)) => Diagnostic::error(
+                    "skill/not-text",
+                    format!("{}/{} isn't a text file", written, relative),
+                ),
+                Err(SkillError::Unreadable(relative, reason)) => {
+                    let shown = if relative.is_empty() {
+                        written.clone()
+                    } else {
+                        format!("{written}/{relative}")
+                    };
+                    Diagnostic::error("skill/unreadable", format!("can't read {shown}: {reason}"))
                 }
-            }
+            };
+            diagnostics.push(
+                error
+                    .with_path(skill_path.clone())
+                    .with_location(self.config.locate(&skill_path)),
+            );
         }
         result
     }
@@ -587,33 +595,50 @@ pub fn strip_front_matter(content: &str) -> &str {
     content
 }
 
-/// Every file under `dir`, posix paths relative to it, sorted. `Err` names a file that isn't UTF-8.
-fn read_skill(dir: &Path) -> std::result::Result<Vec<SkillFile>, String> {
+/// Why a skill can't be loaded. Paths are relative to the skill directory.
+enum SkillError {
+    /// A file that isn't UTF-8.
+    NotText(String),
+    /// A file or directory that can't be read; `""` is the skill directory itself.
+    Unreadable(String, std::io::Error),
+}
+
+/// Every file under `dir`, posix paths relative to it, sorted. Hidden entries (`.git`, `.DS_Store`)
+/// and symlinks are skipped at every level.
+fn read_skill(dir: &Path) -> std::result::Result<Vec<SkillFile>, SkillError> {
     let mut files = Vec::new();
     walk(dir, "", &mut files)?;
     files.sort_by(|a, b| a.path.cmp(&b.path));
     Ok(files)
 }
 
-fn walk(dir: &Path, prefix: &str, files: &mut Vec<SkillFile>) -> std::result::Result<(), String> {
-    let Ok(entries) = std::fs::read_dir(dir) else {
-        return Ok(());
-    };
-    for entry in entries.flatten() {
+fn walk(
+    dir: &Path,
+    prefix: &str,
+    files: &mut Vec<SkillFile>,
+) -> std::result::Result<(), SkillError> {
+    let unreadable = |e| SkillError::Unreadable(prefix.to_string(), e);
+    for entry in std::fs::read_dir(dir).map_err(unreadable)? {
+        let entry = entry.map_err(unreadable)?;
         let name = entry.file_name().to_string_lossy().into_owned();
+        if name.starts_with('.') {
+            continue;
+        }
         let relative = if prefix.is_empty() {
             name
         } else {
             format!("{prefix}/{name}")
         };
-        let Ok(kind) = entry.file_type() else {
-            continue;
-        };
+        let kind = entry
+            .file_type()
+            .map_err(|e| SkillError::Unreadable(relative.clone(), e))?;
         if kind.is_dir() {
             walk(&entry.path(), &relative, files)?;
         } else if kind.is_file() {
-            let bytes = std::fs::read(entry.path()).map_err(|_| relative.clone())?;
-            let content = String::from_utf8(bytes).map_err(|_| relative.clone())?;
+            let bytes = std::fs::read(entry.path())
+                .map_err(|e| SkillError::Unreadable(relative.clone(), e))?;
+            let content =
+                String::from_utf8(bytes).map_err(|_| SkillError::NotText(relative.clone()))?;
             files.push(SkillFile {
                 path: relative,
                 content,

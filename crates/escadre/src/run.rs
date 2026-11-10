@@ -142,7 +142,7 @@ fn drift(state: &State, providers: &dyn ProviderResolver, ctx: &ProviderContext,
     if out.items.is_empty() { 0 } else { 2 }
 }
 
-/// `plan`, `apply` and `destroy` (spec §8, §9, §11).
+/// `plan`, `apply` and `destroy`: prints the plan, then confirms and applies it unless planning.
 fn change(
     cli: &Cli,
     config: &LoadedConfig,
@@ -158,14 +158,17 @@ fn change(
         return 1;
     }
     ui.out(&render_plan(&out.plan, ui.color, &config.file_name()));
-    if cli.command == Command::Plan || out.plan.changes.is_empty() {
+    if cli.command == Command::Plan {
         return 0;
     }
+    // With no changes there's nothing to confirm or report, but the hashes of files that already
+    // match are still recorded.
+    let silent = out.plan.changes.is_empty();
     let (verb, question) = match cli.command {
         Command::Destroy => ("destroy", "  Destroy these agents? (y/N) "),
         _ => ("apply", "  Apply these changes? (y/N) "),
     };
-    if !cli.yes {
+    if !cli.yes && !silent {
         if !(std::io::stdin().is_terminal() && std::io::stdout().is_terminal()) {
             return ui.fail(
                 Diagnostic::error(
@@ -187,12 +190,15 @@ fn change(
             return 0;
         }
     }
-    ui.out("\n");
+    if !silent {
+        ui.out("\n");
+    }
     let columns = plan_columns(&out.plan);
     let result = apply_plan(&out.plan, state, &config.dir, providers, ctx, &mut |c| {
         ui.out(&format!("{}\n", render_apply_line(c, &columns, ui.color)));
     });
     match result {
+        Ok(_) if silent => 0,
         Ok(_) => {
             ui.out(&render_apply_summary(&out.plan));
             0

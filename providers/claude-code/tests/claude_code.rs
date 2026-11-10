@@ -4,8 +4,8 @@ use std::sync::Mutex;
 use escadre_claude_code::{ClaudeCode, to_permission_rule};
 use escadre_provider::testing::MemoryFs;
 use escadre_provider::{
-    AgentSpec, Budget, BuiltinRight, Diagnostic, FileSystem, Provider, ProviderContext, Resource,
-    Result, Right, Rights, SkillFile, SkillSpec, ToolSpec,
+    AgentSpec, Budget, BuiltinRight, Diagnostic, Error, FileSystem, Provider, ProviderContext,
+    Resource, Result, Right, Rights, SkillFile, SkillSpec, ToolSpec,
 };
 use indexmap::IndexMap;
 use serde_json::json;
@@ -341,9 +341,6 @@ fn reads_writes_and_removes_through_ctx_fs() {
             &c,
         )
         .unwrap();
-    ClaudeCode
-        .remove("file:/home/me/.claude/agents/x/.claude/settings.json", &c)
-        .unwrap();
     assert_eq!(
         *fs.removed.lock().unwrap(),
         vec![
@@ -352,11 +349,68 @@ fn reads_writes_and_removes_through_ctx_fs() {
                 format!("{WS}/.claude/skills/code-review/SKILL.md"),
                 Some(WS.to_string())
             ),
+        ]
+    );
+}
+
+#[test]
+fn prunes_only_inside_a_workspace_that_sits_under_a_claude_directory() {
+    let fs = RecordingFs::default();
+    let c = ctx(&fs, &[]);
+    let ws = "/home/me/.claude/agents/x";
+    let skills_ws = "/home/me/.claude/skills/w";
+    for id in [
+        format!("file:{ws}/CLAUDE.md"),
+        format!("file:{ws}/.mcp.json"),
+        format!("file:{ws}/.claude/settings.json"),
+        format!("file:{ws}/.claude/skills/review/SKILL.md"),
+        format!("file:{skills_ws}/.claude/skills/review/scripts/run.sh"),
+    ] {
+        ClaudeCode.remove(&id, &c).unwrap();
+    }
+    let some = |w: &str| Some(w.to_string());
+    assert_eq!(
+        *fs.removed.lock().unwrap(),
+        vec![
+            (format!("{ws}/CLAUDE.md"), None),
+            (format!("{ws}/.mcp.json"), None),
+            (format!("{ws}/.claude/settings.json"), some(ws)),
+            (format!("{ws}/.claude/skills/review/SKILL.md"), some(ws)),
             (
-                "/home/me/.claude/agents/x/.claude/settings.json".to_string(),
-                Some("/home/me/.claude/agents/x".to_string())
+                format!("{skills_ws}/.claude/skills/review/scripts/run.sh"),
+                some(skills_ws)
             ),
         ]
     );
-    assert!(ClaudeCode.read("mem:/x", &c).is_err());
+}
+
+#[test]
+fn refuses_ids_it_doesnt_render() {
+    let fs = RecordingFs::default();
+    fs.write("/tmp/project/unrelated.txt", "mine\n").unwrap();
+    let c = ctx(&fs, &[]);
+    for id in [
+        "mem:/x",
+        "file:/tmp/project/unrelated.txt",
+        "file:/home/me/.ssh/id_ed25519",
+        "file:relative/CLAUDE.md",
+        "file:/CLAUDE.md",
+        "file:/home/me/ws//CLAUDE.md",
+        "file:/home/me/ws/./CLAUDE.md",
+        "file:/home/me/ws/.claude/settings.local.json",
+        "file:/home/me/ws/.claude/skills/review",
+        "file:/home/me/ws/.claude/skills/x/../../../../.ssh/id_ed25519",
+    ] {
+        let refused = Some(Error::Message(format!("claude-code doesn't manage {id}")));
+        let resource = Resource {
+            id: id.into(),
+            label: "x".into(),
+            content: "x".into(),
+        };
+        assert_eq!(ClaudeCode.read(id, &c).err(), refused, "read {id}");
+        assert_eq!(ClaudeCode.write(&resource, &c).err(), refused, "write {id}");
+        assert_eq!(ClaudeCode.remove(id, &c).err(), refused, "remove {id}");
+    }
+    assert_eq!(fs.files.lock().unwrap().len(), 1);
+    assert_eq!(*fs.removed.lock().unwrap(), vec![]);
 }
