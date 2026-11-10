@@ -3,6 +3,7 @@
 
 mod diagnostic;
 mod error;
+pub mod plugin;
 mod provider;
 mod spec;
 #[cfg(any(test, feature = "testing"))]

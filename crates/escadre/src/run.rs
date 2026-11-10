@@ -94,7 +94,7 @@ fn run(cli: &Cli, env: BTreeMap<String, String>, ui: &Ui) -> u8 {
         );
     };
     let home = home.to_string_lossy().into_owned();
-    let providers = Providers::new();
+    let providers = Providers::new(std::env::var_os("PATH"));
     let resolution = resolve_config(&config, &providers, &home);
     ui.diagnostics(&resolution.diagnostics);
     if has_errors(&resolution.diagnostics) {
