@@ -59,3 +59,36 @@ fn keeps_the_example_state_out_of_git() {
         "examples/basic/.gitignore should list .escadre/"
     );
 }
+
+/// The first yaml block after `heading` in the README.
+fn readme_yaml(readme: &str, heading: &str) -> String {
+    let section = &readme[readme.find(heading).expect("README has the section")..];
+    let start = section
+        .find("```yaml\n")
+        .expect("the section has a yaml block")
+        + "```yaml\n".len();
+    section[start..start + section[start..].find("```").unwrap()].to_string()
+}
+
+#[test]
+fn keeps_the_readme_fleet_example_valid() {
+    let readme = std::fs::read_to_string(repo().join("README.md")).unwrap();
+    let dir = TempDir::new().unwrap();
+    let path = dir.path().join("escadre.yaml");
+    std::fs::write(&path, readme_yaml(&readme, "## Deploying to Machines")).unwrap();
+    let loaded = escadre_core::load_config(&path, "escadre.yaml");
+    assert_eq!(loaded.diagnostics, vec![]);
+    let raw = loaded.config.unwrap().raw;
+    assert_eq!(
+        raw.targets["ci"].hosts,
+        ["ci-1.internal", "deploy@ci-2.internal:2222"]
+    );
+    let reviewer = &raw.agents["reviewer"];
+    assert_eq!(reviewer.on.as_deref(), Some("ci"));
+    assert_eq!(reviewer.workspace.as_deref(), Some("~/agents/reviewer"));
+    assert!(readme.contains("npx escadre plan --json"));
+    assert!(
+        !readme.contains('\u{2014}'),
+        "the README never uses em dashes"
+    );
+}
