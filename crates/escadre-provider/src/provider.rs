@@ -23,6 +23,11 @@ pub struct ProviderContext<'a> {
 
 pub trait Provider: Send + Sync {
     fn name(&self) -> &str;
+    /// Environment variables this provider reads from `ctx.env`. On a remote host, `ctx.env`
+    /// holds only these, when they are set there.
+    fn env(&self) -> &[&str] {
+        &[]
+    }
     /// Static checks, no I/O.
     fn check(&self, agent: &AgentSpec) -> Vec<Diagnostic>;
     /// The files (or other resources) this agent needs. Pure for built-in providers.

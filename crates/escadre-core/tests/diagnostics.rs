@@ -51,3 +51,33 @@ fn detects_errors() {
         Diagnostic::error("x/y", "e")
     ]));
 }
+
+#[test]
+fn names_the_agent_and_the_host() {
+    let boom = || Diagnostic::error("x/y", "boom");
+    let line = |d: Diagnostic| format_diagnostic(&d, false);
+    assert_eq!(
+        line(boom().with_agent("reviewer").with_host("ci-1.internal")),
+        "  ✕ reviewer on ci-1.internal: boom"
+    );
+    assert_eq!(
+        line(boom().with_host("ci-1.internal")),
+        "  ✕ ci-1.internal: boom"
+    );
+    assert_eq!(line(boom().with_agent("reviewer")), "  ✕ reviewer: boom");
+    assert_eq!(
+        format_diagnostic(
+            &Diagnostic::warning("x/y", "careful")
+                .with_agent("reviewer")
+                .with_host("ci-2.internal")
+                .with_fix("look")
+                .with_location(Location {
+                    file: "escadre.yaml".into(),
+                    line: 2,
+                    col: 3
+                }),
+            false
+        ),
+        "  ! reviewer on ci-2.internal: careful  escadre.yaml:2:3\n    → look"
+    );
+}

@@ -414,3 +414,8 @@ fn refuses_ids_it_doesnt_render() {
     assert_eq!(fs.files.lock().unwrap().len(), 1);
     assert_eq!(*fs.removed.lock().unwrap(), vec![]);
 }
+
+#[test]
+fn declares_the_environment_it_reads() {
+    assert_eq!(ClaudeCode.env(), ["CLAUDE_CONFIG_DIR"]);
+}

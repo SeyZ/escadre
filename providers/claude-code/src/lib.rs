@@ -15,6 +15,10 @@ impl Provider for ClaudeCode {
         "claude-code"
     }
 
+    fn env(&self) -> &[&str] {
+        &["CLAUDE_CONFIG_DIR"]
+    }
+
     fn check(&self, agent: &AgentSpec) -> Vec<Diagnostic> {
         let name = agent.name.as_str();
         let mut found = Vec::new();
