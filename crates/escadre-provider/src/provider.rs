@@ -36,6 +36,11 @@ pub trait Provider: Send + Sync {
     fn inspect(&self, _agent: &AgentSpec, _ctx: &ProviderContext) -> Result<Vec<Diagnostic>> {
         Ok(Vec::new())
     }
+    /// Whether this provider could have written `id`, without any I/O. Escadre checks it before
+    /// deleting anything, so an id from a hand-edited state file never reaches `remove`.
+    fn owns(&self, _id: &str) -> bool {
+        true
+    }
     fn read(&self, id: &str, ctx: &ProviderContext) -> Result<Option<String>>;
     fn write(&self, resource: &Resource, ctx: &ProviderContext) -> Result<()>;
     fn remove(&self, id: &str, ctx: &ProviderContext) -> Result<()>;

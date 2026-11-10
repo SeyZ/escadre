@@ -175,6 +175,24 @@ fn names_the_port_and_user_in_the_unreachable_fix() {
 }
 
 #[test]
+fn tells_you_to_forget_an_unreachable_host_no_target_lists() {
+    let host = Host {
+        unlisted: true,
+        ..ci1()
+    };
+    let d = error_of(SshFs::new(host, fixed(255, "Connection refused\n"), None).read("/x"));
+    assert_eq!(
+        (d.message.as_str(), d.fix.as_deref()),
+        (
+            "can't reach ci-1.internal: Connection refused",
+            Some(
+                "if ci-1.internal is gone for good, remove its resources from .escadre/state.json"
+            )
+        )
+    );
+}
+
+#[test]
 fn falls_back_to_the_exit_code_without_stderr() {
     let fs = SshFs::new(ci1(), fixed(255, " \n"), None);
     let d = error_of(ssh_context(&fs, &[]).map(|ctx| ctx.home));

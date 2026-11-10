@@ -303,7 +303,7 @@ fn connects_with_the_targets_user_port_and_identity() {
         .arg("drift")
         .assert()
         .code(2)
-        .stdout("\n  - reviewer  deploy@ci-1.internal:2222:CLAUDE.md  deleted outside Escadre\n\n  1 resource changed outside Escadre. Run escadre apply to restore it.\n");
+        .stdout("\n  - reviewer  ci-1.internal:CLAUDE.md  deleted outside Escadre\n\n  1 resource changed outside Escadre. Run escadre apply to restore it.\n");
 }
 
 #[test]
@@ -351,5 +351,132 @@ fn local_environment_does_not_leak_to_fake_hosts() {
     assert!(
         !stderr.contains("Bash"),
         "Local Bash permission leaked to remote host: {stderr}"
+    );
+}
+
+#[test]
+fn keeps_the_files_when_the_target_gains_a_default_user_and_port() {
+    let f = fleet();
+    f.escadre().args(["apply", "--yes"]).assert().code(0);
+    f.configure(&format!(
+        "{TARGET}    user: deploy\n    port: 22\nagents:\n{REMOTE}"
+    ));
+    f.escadre()
+        .arg("plan")
+        .assert()
+        .code(0)
+        .stderr("")
+        .stdout("\n  No changes. Your agents match escadre.yaml.\n");
+    f.escadre().args(["apply", "--yes"]).assert().code(0);
+    for host in ["ci-1.internal", "ci-2.internal"] {
+        assert_eq!(f.read(host, "agents/reviewer/CLAUDE.md"), CLAUDE_MD);
+        assert!(
+            f.home(host)
+                .join("agents/reviewer/.claude/settings.json")
+                .exists()
+        );
+    }
+    assert!(
+        f.calls()
+            .iter()
+            .any(|c| c.contains(" -p 22 -l deploy -- ci-1.internal "))
+    );
+}
+
+#[test]
+fn keeps_the_files_when_a_host_entry_names_its_user() {
+    let f = fleet();
+    f.escadre().args(["apply", "--yes"]).assert().code(0);
+    f.configure(&format!(
+        "{}agents:\n{REMOTE}",
+        TARGET.replace("[ci-1.internal", "[deploy@ci-1.internal")
+    ));
+    f.escadre().arg("plan").assert().code(0).stderr("").stdout(
+        "\n  ~ reviewer  claude-code  update  on ci\n      + deploy@ci-1.internal:CLAUDE.md\n      + deploy@ci-1.internal:.claude/settings.json\n\n  1 to update\n",
+    );
+    f.escadre()
+        .args(["apply", "--yes"])
+        .assert()
+        .code(0)
+        .stdout(contains("  Done. 1 updated.\n"));
+    assert_eq!(
+        f.read("ci-1.internal", "agents/reviewer/CLAUDE.md"),
+        CLAUDE_MD
+    );
+    assert!(
+        f.home("ci-1.internal")
+            .join("agents/reviewer/.claude/settings.json")
+            .exists()
+    );
+    let state: serde_json::Value =
+        serde_json::from_str(&f.project.read(".escadre/state.json")).unwrap();
+    let hosts: Vec<&str> = state["agents"]["reviewer"]["resources"]
+        .as_object()
+        .unwrap()
+        .values()
+        .map(|r| r["host"].as_str().unwrap())
+        .collect();
+    assert_eq!(
+        hosts,
+        [
+            "ci-2.internal",
+            "ci-2.internal",
+            "deploy@ci-1.internal",
+            "deploy@ci-1.internal"
+        ]
+    );
+    f.escadre()
+        .arg("plan")
+        .assert()
+        .code(0)
+        .stdout("\n  No changes. Your agents match escadre.yaml.\n");
+    f.escadre().arg("drift").assert().code(0);
+}
+
+#[test]
+fn tells_you_how_to_forget_a_host_that_is_gone() {
+    let f = fleet();
+    f.escadre().args(["apply", "--yes"]).assert().code(0);
+    f.take_down("ci-2.internal");
+    f.configure(&format!(
+        "{}agents:\n{REMOTE}",
+        TARGET.replace(", ci-2.internal", "")
+    ));
+    let unreachable = "  ✕ reviewer on ci-2.internal: can't reach ci-2.internal: ssh: connect to host ci-2.internal port 22: Connection refused\n    → if ci-2.internal is gone for good, remove its resources from .escadre/state.json\n";
+    f.escadre()
+        .args(["apply", "--yes"])
+        .assert()
+        .code(1)
+        .stderr(unreachable);
+    f.escadre()
+        .arg("drift")
+        .assert()
+        .code(1)
+        .stdout("")
+        .stderr(unreachable);
+}
+
+#[test]
+fn refuses_a_second_agent_on_a_deployed_workspace() {
+    let f = fleet();
+    f.escadre().args(["apply", "--yes"]).assert().code(0);
+    f.configure(&format!(
+        "{TARGET}agents:\n{REMOTE}{}",
+        REMOTE.replace("  reviewer:", "  triager:")
+    ));
+    let both = |label: &str| {
+        format!(
+            "  ✕ reviewer and triager both write {label}\n    → give each agent its own workspace\n"
+        )
+    };
+    f.escadre().arg("plan").assert().code(1).stdout("").stderr(
+        [
+            "ci-1.internal:CLAUDE.md",
+            "ci-1.internal:.claude/settings.json",
+            "ci-2.internal:CLAUDE.md",
+            "ci-2.internal:.claude/settings.json",
+        ]
+        .map(both)
+        .concat(),
     );
 }

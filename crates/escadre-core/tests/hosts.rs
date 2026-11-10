@@ -171,7 +171,10 @@ fn knows_the_hosts_of_targets_then_the_hosts_in_state() {
         known_hosts(&targets, &state),
         [
             ci1,
-            Host::new("old.internal", Some("admin"), Some(2222), None)
+            Host {
+                unlisted: true,
+                ..Host::new("old.internal", Some("admin"), Some(2222), None)
+            }
         ]
     );
 }

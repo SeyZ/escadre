@@ -88,6 +88,11 @@ fn keeps_the_readme_fleet_example_valid() {
     assert_eq!(reviewer.workspace.as_deref(), Some("~/agents/reviewer"));
     assert!(readme.contains("npx escadre plan --json"));
     assert!(
+        readme.contains(
+            "If a host is gone for good, remove its resources from `.escadre/state.json`"
+        )
+    );
+    assert!(
         !readme.contains('\u{2014}'),
         "the README never uses em dashes"
     );

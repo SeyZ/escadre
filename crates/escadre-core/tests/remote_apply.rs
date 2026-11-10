@@ -7,8 +7,8 @@ use common::{
 };
 use escadre_core::{
     AgentAction, AgentChange, AgentState, DriftItem, DriftKind, Plan, ResolvedAgent,
-    ResourceAction, ResourceChange, ResourceState, RightsState, State, apply_plan, compute_plan,
-    detect_drift, hash_content, read_state,
+    ResolvedTarget, ResourceAction, ResourceChange, ResourceState, RightsState, State, apply_plan,
+    compute_plan, detect_drift, hash_content, parse_host, read_state,
 };
 use escadre_provider::{Diagnostic, Error, Provider};
 use indexmap::IndexMap;
@@ -182,6 +182,7 @@ fn keeps_a_host_failure_as_is_and_names_the_agent() {
                 create("down.internal", "mem:/home/down/role"),
             ],
             next_rights: Some(RightsState::default()),
+            replaces: vec![],
         }],
         stale_hashes: vec![],
     };
@@ -285,5 +286,49 @@ fn reports_an_unreachable_host_once_in_drift() {
     assert_eq!(
         found,
         [("ssh/unreachable", Some("reviewer"), Some("down.internal"))]
+    );
+}
+
+#[test]
+fn keeps_a_file_another_key_takes_over_and_forgets_the_old_record() {
+    let (provider, dir) = (in_workspace(), write_fixture(&[]));
+    let hosts = MemoryHosts::new(&["ci-1.internal", "deploy@ci-1.internal"]);
+    let on = |name: &str, target: &str, host: &str| {
+        let target = ResolvedTarget {
+            name: target.into(),
+            hosts: vec![parse_host(host).unwrap()],
+        };
+        let mut agent = on_target(name, target, &provider);
+        agent.spec.workspace = Some("/srv/reviewer".into());
+        agent
+    };
+    run(
+        &[on("old", "old", "ci-1.internal")],
+        &provider,
+        &hosts,
+        dir.path(),
+    );
+    let before = hosts.fs.ops().len();
+    let seen = run(
+        &[on("reviewer", "ci", "deploy@ci-1.internal")],
+        &provider,
+        &hosts,
+        dir.path(),
+    );
+    assert_eq!(seen, ["reviewer:create", "old:destroy"]);
+    assert_eq!(hosts.fs.ops()[before..], ["write mem:/srv/reviewer/role"]);
+    assert_eq!(hosts.fs.files().len(), 1);
+    let state = read_state(dir.path()).unwrap();
+    let recorded: Vec<(&str, Vec<&String>)> = state
+        .agents
+        .iter()
+        .map(|(name, a)| (name.as_str(), a.resources.keys().collect()))
+        .collect();
+    assert_eq!(
+        recorded,
+        [(
+            "reviewer",
+            vec![&"ssh://deploy@ci-1.internal/mem:/srv/reviewer/role".to_string()]
+        )]
     );
 }

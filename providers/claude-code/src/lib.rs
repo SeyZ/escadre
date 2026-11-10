@@ -57,6 +57,10 @@ impl Provider for ClaudeCode {
         Ok(inspect::inspect(agent, ctx))
     }
 
+    fn owns(&self, id: &str) -> bool {
+        target(id).is_ok()
+    }
+
     fn read(&self, id: &str, ctx: &ProviderContext) -> Result<Option<String>> {
         ctx.fs.read(target(id)?.path)
     }

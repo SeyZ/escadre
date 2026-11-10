@@ -434,3 +434,17 @@ fn refuses_to_delete_foreign_ids_as_json() {
     assert!(p.path("ws/CLAUDE.md").exists());
     assert!(unrelated_path.exists());
 }
+
+#[test]
+fn destroys_a_managed_file_that_isnt_text() {
+    let p = project(REVIEWER);
+    p.escadre().args(["apply", "--yes"]).assert().code(0);
+    std::fs::write(p.path("ws/CLAUDE.md"), [0xff, 0xfe, b'\n']).unwrap();
+    p.escadre()
+        .args(["destroy", "--yes"])
+        .assert()
+        .code(0)
+        .stderr("");
+    assert!(!p.path("ws/CLAUDE.md").exists());
+    assert!(!p.path("ws/.mcp.json").exists());
+}

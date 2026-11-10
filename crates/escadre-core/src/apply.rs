@@ -102,6 +102,9 @@ fn apply_change(
         .iter()
         .filter(|r| r.content.is_some())
         .collect();
+    // A record under another key for a file written here goes in the same save, never with the file.
+    let replaced = |id: &String| change.replaces.contains(id);
+    resources.retain(|id, _| !replaced(id));
     for resource in &written {
         resources.insert(
             resource.id.clone(),
@@ -117,7 +120,7 @@ fn apply_change(
         if agent != &change.agent {
             entry
                 .resources
-                .retain(|id, _| !written.iter().any(|r| &r.id == id));
+                .retain(|id, _| !written.iter().any(|r| &r.id == id) && !replaced(id));
         }
     }
     let rights = change.next_rights.clone().unwrap_or_default();

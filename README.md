@@ -97,6 +97,8 @@ $ npx escadre plan
 
 Escadre connects with the `ssh` you already use, so your keys and `~/.ssh/config` apply. Nothing gets installed on the host: Escadre writes the agent's files and nothing else. Hosts need a POSIX shell as the login shell (sh, bash, zsh, dash; fish and csh are not supported). Escadre replaces each managed file when it writes it, so permissions you set on a managed file by hand are reset.
 
+If a host is gone for good, remove its resources from `.escadre/state.json`, since Escadre can't reach it to delete them.
+
 ## Channels
 
 Declare where work comes from once, then attach it to any agent. Channels follow the agent when it changes provider.

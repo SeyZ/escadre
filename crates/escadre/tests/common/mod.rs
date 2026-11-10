@@ -62,8 +62,8 @@ impl Project {
 /// The fake `ssh` of M2 spec §7. It logs each call to `$ESCADRE_FAKE_SSH_ROOT/calls`, skips the
 /// options up to `--` (`-O exit` exits 0), then runs the command with `sh -c`, stdin passed
 /// through, in `HOME=$ESCADRE_FAKE_SSH_ROOT/<host>/home`, after sourcing `<host>/env` if present.
-/// `down.internal` is unreachable. Commands run under `env -i` plus the host's env file, so this
-/// machine's environment never leaks to a fake host.
+/// `down.internal` is unreachable, and so is any host with a `<host>/down` file. Commands run
+/// under `env -i` plus the host's env file, so this machine's environment never leaks to a fake host.
 pub const FAKE_SSH: &str = r#"#!/bin/sh
 printf '%s\n' "$*" >> "$ESCADRE_FAKE_SSH_ROOT/calls"
 while [ "$#" -gt 0 ] && [ "$1" != "--" ]; do
@@ -73,8 +73,8 @@ done
 shift
 host=$1
 shift
-if [ "$host" = down.internal ]; then
-  echo "ssh: connect to host down.internal port 22: Connection refused" >&2
+if [ "$host" = down.internal ] || [ -e "$ESCADRE_FAKE_SSH_ROOT/$host/down" ]; then
+  echo "ssh: connect to host $host port 22: Connection refused" >&2
   exit 255
 fi
 HOME="$ESCADRE_FAKE_SSH_ROOT/$host/home"
@@ -140,6 +140,13 @@ impl Fleet {
             .lines()
             .map(str::to_string)
             .collect()
+    }
+
+    /// Makes `host` unreachable from now on.
+    pub fn take_down(&self, host: &str) {
+        let dir = self.root.path().join(host);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("down"), "").unwrap();
     }
 
     /// Rewrites `escadre.yaml`.

@@ -2,8 +2,8 @@ mod common;
 
 use common::{MemoryHosts, in_workspace, on_target, resolver, spec, target};
 use escadre_core::{
-    AgentAction, AgentState, Outside, ResolvedAgent, ResourceAction, ResourceChange, ResourceState,
-    RightsState, State, compute_plan, hash_content,
+    AgentAction, AgentChange, AgentState, Outside, ResolvedAgent, ResolvedTarget, ResourceAction,
+    ResourceChange, ResourceState, RightsState, State, compute_plan, hash_content, parse_host,
 };
 use escadre_provider::Diagnostic;
 use indexmap::IndexMap;
@@ -487,15 +487,89 @@ fn refuses_a_newcomer_taking_over_a_kept_agents_file_on_a_host() {
     assert_eq!(
         out.diagnostics,
         [Diagnostic::error(
-            "resource/unmanaged",
-            "ci-1.internal:role already exists and isn't managed by Escadre"
+            "resource/duplicate",
+            "b and a both write ci-1.internal:role"
         )
-        .with_fix("remove it, or point b at an empty workspace")
-        .with_agent("b")
-        .with_path(vec!["agents".into(), "b".into()])]
+        .with_fix("give each agent its own workspace")]
     );
-    // "a" has no changes (file already exists and matches), so it's not in the plan.
     assert!(out.plan.changes.is_empty());
+}
+
+#[test]
+fn refuses_a_second_agent_on_a_deployed_workspace_on_a_host() {
+    let provider = in_workspace();
+    let hosts = MemoryHosts::new(&["ci-1.internal"]);
+    let state = applied(&hosts, "a", "ci", &["ci-1.internal"]);
+    let ci = target("ci", &["ci-1.internal"]);
+    let mut b_agent = on_target("b", ci.clone(), &provider);
+    b_agent.spec.workspace = Some("~/agents/a".into());
+    let out = compute_plan(
+        &[on_target("a", ci, &provider), b_agent],
+        &state,
+        &resolver([provider.clone()]),
+        &hosts,
+    );
+    assert_eq!(
+        out.diagnostics,
+        [Diagnostic::error(
+            "resource/duplicate",
+            "a and b both write ci-1.internal:role"
+        )
+        .with_fix("give each agent its own workspace")]
+    );
+}
+
+#[test]
+fn takes_over_a_file_another_key_for_the_same_machine_recorded() {
+    let provider = in_workspace();
+    let hosts = MemoryHosts::new(&["ci-1.internal", "deploy@ci-1.internal"]);
+    let old = "ssh://ci-1.internal/mem:/srv/reviewer/role";
+    hosts.fs.set("mem:/srv/reviewer/role", "Review.\n");
+    let mut state = State::empty();
+    state.agents.insert(
+        "reviewer".into(),
+        AgentState {
+            provider: "fake".into(),
+            target: Some("ci".into()),
+            rights: RightsState::default(),
+            resources: indexmap::indexmap! {
+                old.into() => ResourceState {
+                    label: "role".into(),
+                    host: Some("ci-1.internal".into()),
+                    hash: hash_content("Review.\n"),
+                },
+            },
+        },
+    );
+    let ci = ResolvedTarget {
+        name: "ci".into(),
+        hosts: vec![parse_host("deploy@ci-1.internal").unwrap()],
+    };
+    let mut reviewer = on_target("reviewer", ci, &provider);
+    reviewer.spec.workspace = Some("/srv/reviewer".into());
+    let out = compute_plan(&[reviewer], &state, &resolver([provider.clone()]), &hosts);
+    assert_eq!(out.diagnostics, vec![]);
+    assert_eq!(
+        out.plan.changes,
+        [AgentChange {
+            agent: "reviewer".into(),
+            provider: "fake".into(),
+            target: Some("ci".into()),
+            action: AgentAction::Update,
+            after_create: false,
+            rights: vec![],
+            resources: vec![ResourceChange {
+                id: "ssh://deploy@ci-1.internal/mem:/srv/reviewer/role".into(),
+                host: Some("deploy@ci-1.internal".into()),
+                label: "role".into(),
+                action: ResourceAction::Create,
+                outside: None,
+                content: Some("Review.\n".into()),
+            }],
+            next_rights: Some(RightsState::default()),
+            replaces: vec![old.into()],
+        }]
+    );
 }
 
 #[test]

@@ -65,6 +65,7 @@ fn a_provider_only_implements_the_required_methods() {
     };
     assert_eq!(provider.name(), "minimal");
     assert_eq!(provider.inspect(&agent(), &ctx), Ok(vec![]));
+    assert!(provider.owns("mem:/anything"));
 }
 
 #[test]

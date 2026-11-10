@@ -189,16 +189,14 @@ impl<'a> Resolver<'a> {
                     continue;
                 }
             };
-            let host = Host::new(
-                &parsed.host,
-                parsed.user.as_deref().or(raw.user.as_deref()),
-                parsed.port.or(port),
-                identity.as_deref(),
-            );
-            if hosts.iter().any(|h| h.key == host.key) {
+            let host = parsed.with_defaults(raw.user.as_deref(), port, identity.as_deref());
+            // Entries that differ only by a part the target's defaults fill in reach the same account.
+            let same = |h: &Host| (&h.host, &h.user, h.port) == (&host.host, &host.user, host.port);
+            if hosts.iter().any(same) {
+                let reached = Host::new(&host.host, host.user.as_deref(), host.port, None).key;
                 let d = Diagnostic::error(
                     "target/duplicate-host",
-                    format!("{} appears twice in target \"{name}\"", host.key),
+                    format!("{reached} appears twice in target \"{name}\""),
                 );
                 self.push(d, here);
                 continue;

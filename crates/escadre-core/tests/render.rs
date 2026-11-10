@@ -14,6 +14,7 @@ fn change(agent: &str, provider: &str, action: AgentAction) -> AgentChange {
         rights: vec![],
         resources: vec![],
         next_rights: None,
+        replaces: vec![],
     }
 }
 

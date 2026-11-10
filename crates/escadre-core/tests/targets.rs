@@ -34,6 +34,7 @@ fn host(key: &str, host: &str, user: Option<&str>, port: Option<u16>) -> Host {
         user: user.map(Into::into),
         port,
         identity: None,
+        unlisted: false,
     }
 }
 
@@ -113,12 +114,7 @@ fn resolves_targets_into_effective_hosts() {
         hosts: vec![
             Host {
                 identity: identity.clone(),
-                ..host(
-                    "deploy@ci-1.internal:22",
-                    "ci-1.internal",
-                    Some("deploy"),
-                    Some(22),
-                )
+                ..host("ci-1.internal", "ci-1.internal", Some("deploy"), Some(22))
             },
             Host {
                 identity,

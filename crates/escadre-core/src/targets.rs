@@ -5,16 +5,20 @@ use crate::grammar::{is_host_name, is_user};
 /// One host of a target, with the target's defaults applied.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Host {
-    /// `[user@]host[:port]`, with only the parts that are set. Unique within a target.
+    /// The `hosts` entry as written, `[user@]host[:port]`, unique within a target. The target's
+    /// defaults never go into it, so adding a default `user` or `port` keeps every id in state.
     pub key: String,
     pub host: String,
     pub user: Option<String>,
     pub port: Option<u16>,
     /// Absolute path of a private key on this machine.
     pub identity: Option<String>,
+    /// Known only from state: no target in the config lists this host any more.
+    pub unlisted: bool,
 }
 
 impl Host {
+    /// `host` reached as `user` on `port`; the key holds exactly these parts.
     pub fn new(host: &str, user: Option<&str>, port: Option<u16>, identity: Option<&str>) -> Host {
         let mut key = String::new();
         if let Some(user) = user {
@@ -31,6 +35,23 @@ impl Host {
             user: user.map(str::to_string),
             port,
             identity: identity.map(str::to_string),
+            unlisted: false,
+        }
+    }
+
+    /// This host reached with a target's defaults for the parts its entry leaves out. The key
+    /// stays the entry as written.
+    pub fn with_defaults(
+        self,
+        user: Option<&str>,
+        port: Option<u16>,
+        identity: Option<&str>,
+    ) -> Host {
+        Host {
+            user: self.user.or_else(|| user.map(str::to_string)),
+            port: self.port.or(port),
+            identity: identity.map(str::to_string),
+            ..self
         }
     }
 }

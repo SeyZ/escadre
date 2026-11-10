@@ -2,10 +2,12 @@ use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 use std::path::Path;
 
-use escadre_provider::{AgentSpec, Diagnostic, Error, Resource, Rights};
+use escadre_provider::{AgentSpec, Diagnostic, Error, Provider, Resource, Rights};
 use serde::Serialize;
 
-use crate::hosts::{Hosts, dedupe_unreachable, display_label, located_id};
+use crate::hosts::{
+    Hosts, Place, dedupe_unreachable, display_label, located_id, place, provider_id,
+};
 use crate::paths::resolve_path;
 use crate::resolve::{ProviderResolver, ResolvedAgent};
 use crate::rights::format_right;
@@ -125,6 +127,11 @@ pub struct AgentChange {
     /// The rights to record, for `Create` and `Update`. Never serialized.
     #[serde(skip)]
     pub next_rights: Option<RightsState>,
+    /// State records of files this change writes under another key for the same machine (the
+    /// host entry changed, `ci-1.internal` to `deploy@ci-1.internal`). Apply drops them in the
+    /// same save that records the change, instead of removing the file. Never serialized.
+    #[serde(skip)]
+    pub replaces: Vec<String>,
 }
 
 /// A resource that already holds the desired content but was recorded with another hash (edited
@@ -200,6 +207,27 @@ struct Placement<'a> {
     rendered: Vec<Resource>,
 }
 
+/// What the configured agents render, by located id and by `Place`, since two host keys can
+/// reach one machine.
+#[derive(Default)]
+struct Desired {
+    ids: HashSet<String>,
+    places: HashSet<Place>,
+}
+
+impl Desired {
+    fn insert(&mut self, host: Option<&str>, located: &str) {
+        self.places.insert(place(host, located));
+        self.ids.insert(located.to_string());
+    }
+
+    /// Whether a configured agent renders the file `located` (on `host`) names, under this key
+    /// or another one for the same machine. Such a file is never removed.
+    fn keeps(&self, host: Option<&str>, located: &str) -> bool {
+        self.ids.contains(located) || self.places.contains(&place(host, located))
+    }
+}
+
 /// Diffs the configured agents against state and what providers read back (M1 spec §8), on every
 /// placement: one agent on one host (M2 spec §5). Destroying everything is `compute_plan(&[], ..)`.
 pub fn compute_plan(
@@ -211,18 +239,23 @@ pub fn compute_plan(
     let mut changes = Vec::new();
     let mut after_create = Vec::new();
     let mut stale_hashes = Vec::new();
-    // No delete or destroy removes an id a configured agent renders, so a file another agent takes
-    // over (after a rename, or a workspace handed on) is never removed once it's written.
-    let mut desired: HashSet<String> = HashSet::new();
+    // No delete or destroy removes a file a configured agent renders, so a file another agent takes
+    // over (after a rename, a workspace handed on, or a new key for the same machine) is never
+    // removed once it's written.
+    let mut desired = Desired::default();
     // What each agent renders (located ids), keyed by (name, provider) so `released` knows what a
     // kept agent (same name and provider) still writes.
     let mut rendered_by: HashMap<(&str, &str), Vec<String>> = HashMap::new();
+    // The first agent to render each remote id, in config order, and the ids a later agent also
+    // renders. Ids depend on each host's home, so remote duplicates show up only here.
+    let mut owners: HashMap<String, &str> = HashMap::new();
+    let mut shared: HashSet<String> = HashSet::new();
     // Diagnostics buffered per agent, so M1 order is kept (agent A's inspect, then A's resources, then B's).
     let mut agent_diagnostics: HashMap<&str, Vec<Diagnostic>> = HashMap::new();
     // The rendered resources for each agent and placement, so the main loop doesn't render again.
     let mut placements_map: HashMap<&str, Vec<Placement>> = HashMap::new();
 
-    // One pass: inspect and render each placement, build `desired` and `rendered_by`, buffer diagnostics.
+    // One pass: inspect and render each placement, record what it renders, buffer diagnostics.
     for agent in agents {
         let name = agent.spec.name.as_str();
         let provider = agent.spec.provider.as_str();
@@ -233,17 +266,10 @@ pub fn compute_plan(
 
         for host in placements(agent) {
             let key = host.map(|h| h.key.as_str());
-            let failed = |error: Error| {
-                let mut d = error.into_diagnostic("provider/failed").with_agent(name);
-                if let (Some(key), None) = (key, &d.host) {
-                    d.host = Some(key.to_string());
-                }
-                d
-            };
             let ctx = match hosts.context(key, agent.provider.env()) {
                 Ok(ctx) => ctx,
                 Err(error) => {
-                    agent_diags.push(failed(error));
+                    agent_diags.push(failed(error, name, key));
                     blocked = true;
                     continue;
                 }
@@ -260,14 +286,14 @@ pub fn compute_plan(
                     }
                     d
                 })),
-                Err(error) => agent_diags.push(failed(error)),
+                Err(error) => agent_diags.push(failed(error, name, key)),
             }
             let rendered: Vec<Resource> = match key {
                 None => agent.resources.clone(),
                 Some(_) => match agent.provider.render(&spec) {
                     Ok(r) => r,
                     Err(error) => {
-                        agent_diags.push(failed(error));
+                        agent_diags.push(failed(error, name, key));
                         blocked = true;
                         continue;
                     }
@@ -275,7 +301,13 @@ pub fn compute_plan(
             };
             for resource in &rendered {
                 let id = located_id(key, &resource.id);
-                desired.insert(id.clone());
+                desired.insert(key, &id);
+                if key.is_some() {
+                    let owner = owners.entry(id.clone()).or_insert(name);
+                    if *owner != name {
+                        shared.insert(id.clone());
+                    }
+                }
                 agent_renders.push(id);
             }
             placements_list.push(Placement { key, rendered });
@@ -300,8 +332,17 @@ pub fn compute_plan(
     }
 
     let released = released(&rendered_by, state);
-    // Who renders each remote id: ids depend on each host's home, so duplicates show up only here.
-    let mut owners: HashMap<String, String> = HashMap::new();
+    // Records no configured agent renders under their own key, though one renders their file under
+    // another key for the same machine: kept, and replaced by the change that writes that file.
+    let mut superseded: HashMap<Place, Vec<&str>> = HashMap::new();
+    for previous in state.agents.values() {
+        for (id, recorded) in &previous.resources {
+            let here = place(recorded.host.as_deref(), id);
+            if !desired.ids.contains(id) && desired.places.contains(&here) {
+                superseded.entry(here).or_default().push(id);
+            }
+        }
+    }
     let mut diagnostics = Vec::new();
 
     for agent in agents {
@@ -314,6 +355,7 @@ pub fn compute_plan(
         let same_provider = previous.filter(|p| p.provider == agent.spec.provider);
         let next_rights = RightsState::from_rights(&agent.spec.rights);
         let mut resources = Vec::new();
+        let mut replaces = Vec::new();
         let mut blocked = false;
 
         let Some(placements_list) = placements_map.get(name.as_str()) else {
@@ -322,17 +364,10 @@ pub fn compute_plan(
 
         for placement in placements_list {
             let key = placement.key;
-            let failed = |error: Error| {
-                let mut d = error.into_diagnostic("provider/failed").with_agent(name);
-                if let (Some(key), None) = (key, &d.host) {
-                    d.host = Some(key.to_string());
-                }
-                d
-            };
             let ctx = match hosts.context(key, agent.provider.env()) {
                 Ok(ctx) => ctx,
                 Err(error) => {
-                    diagnostics.push(failed(error));
+                    diagnostics.push(failed(error, name, key));
                     blocked = true;
                     continue;
                 }
@@ -341,14 +376,28 @@ pub fn compute_plan(
             for resource in &placement.rendered {
                 let id = located_id(key, &resource.id);
                 let label = display_label(key, &resource.label);
+                // An earlier agent in the file renders this id on this host: a duplicate,
+                // whether or not either side changed.
+                if let Some(owner) = owners.get(&id).filter(|owner| **owner != name) {
+                    diagnostics.push(
+                        Diagnostic::error(
+                            "resource/duplicate",
+                            format!("{owner} and {name} both write {label}"),
+                        )
+                        .with_fix("give each agent its own workspace"),
+                    );
+                    blocked = true;
+                    continue;
+                }
                 let actual = match agent.provider.read(&resource.id, &ctx) {
                     Ok(actual) => actual,
                     Err(error) => {
-                        diagnostics.push(failed(error));
+                        diagnostics.push(failed(error, name, key));
                         blocked = true;
                         continue;
                     }
                 };
+                let replaced = superseded.get(&place(key, &id));
                 let recorded = same_provider.and_then(|p| p.resources.get(&id));
                 let (action, outside) = match (recorded, actual) {
                     (Some(recorded), Some(actual)) if actual == resource.content => {
@@ -368,8 +417,13 @@ pub fn compute_plan(
                     }
                     (Some(_), Some(_)) => (ResourceAction::Update, None),
                     (None, None) => (ResourceAction::Create, None),
-                    (None, Some(_)) if released.contains(id.as_str()) => {
+                    (None, Some(_)) if released.contains(id.as_str()) || replaced.is_some() => {
                         (ResourceAction::Create, None)
+                    }
+                    // A later agent renders this id too; its duplicate says why.
+                    (None, Some(_)) if shared.contains(&id) => {
+                        blocked = true;
+                        continue;
                     }
                     (None, Some(_)) => {
                         diagnostics.push(
@@ -385,25 +439,8 @@ pub fn compute_plan(
                         continue;
                     }
                 };
-                // Check for duplicates on remote hosts after validation passes.
-                if key.is_some() {
-                    match owners.get(&id) {
-                        Some(owner) if owner != name => {
-                            diagnostics.push(
-                                Diagnostic::error(
-                                    "resource/duplicate",
-                                    format!("{owner} and {name} both write {label}"),
-                                )
-                                .with_fix("give each agent its own workspace"),
-                            );
-                            blocked = true;
-                            continue;
-                        }
-                        Some(_) => {}
-                        None => {
-                            owners.insert(id.clone(), name.clone());
-                        }
-                    }
+                if let Some(ids) = replaced {
+                    replaces.extend(ids.iter().map(|id| id.to_string()));
                 }
                 resources.push(ResourceChange {
                     id,
@@ -417,7 +454,7 @@ pub fn compute_plan(
         }
         if let Some(previous) = same_provider {
             for (id, recorded) in &previous.resources {
-                if !desired.contains(id) {
+                if !desired.keeps(recorded.host.as_deref(), id) {
                     resources.push(deleted(id, recorded));
                 }
             }
@@ -425,35 +462,8 @@ pub fn compute_plan(
         if blocked {
             continue;
         }
-
-        // Verify that the provider can read every resource marked for deletion.
-        for resource in &resources {
-            if resource.action != ResourceAction::Delete {
-                continue;
-            }
-            let key = resource.host.as_deref();
-            let failed = |error: Error| {
-                let mut d = error.into_diagnostic("provider/failed").with_agent(name);
-                if let (Some(key), None) = (key, &d.host) {
-                    d.host = Some(key.to_string());
-                }
-                d
-            };
-            let ctx = match hosts.context(key, agent.provider.env()) {
-                Ok(ctx) => ctx,
-                Err(error) => {
-                    diagnostics.push(failed(error));
-                    blocked = true;
-                    break;
-                }
-            };
-            if let Err(error) = agent.provider.read(bare_id(&resource.id, key), &ctx) {
-                diagnostics.push(failed(error));
-                blocked = true;
-                break;
-            }
-        }
-        if blocked {
+        if let Err(d) = refuse_foreign(agent.provider.as_ref(), name, &resources) {
+            diagnostics.push(*d);
             continue;
         }
 
@@ -463,7 +473,7 @@ pub fn compute_plan(
                 diff_rights(&RightsState::default(), &next_rights),
             ),
             (Some(previous), None) => {
-                match destroy(name, previous, true, &desired, providers, hosts) {
+                match destroy(name, previous, true, &desired, providers) {
                     Ok(change) => after_create.push(change),
                     Err(d) => {
                         diagnostics.push(*d);
@@ -493,6 +503,7 @@ pub fn compute_plan(
             rights,
             resources,
             next_rights: Some(next_rights),
+            replaces,
         });
     }
 
@@ -501,7 +512,7 @@ pub fn compute_plan(
         if agents.iter().any(|a| &a.spec.name == name) {
             continue;
         }
-        match destroy(name, previous, false, &desired, providers, hosts) {
+        match destroy(name, previous, false, &desired, providers) {
             Ok(change) => changes.push(change),
             Err(d) => diagnostics.push(*d),
         }
@@ -514,6 +525,36 @@ pub fn compute_plan(
         },
         diagnostics,
     }
+}
+
+/// `provider/failed` for `agent`, on `host` unless the error names its own.
+fn failed(error: Error, agent: &str, host: Option<&str>) -> Diagnostic {
+    let mut d = error.into_diagnostic("provider/failed").with_agent(agent);
+    if d.host.is_none() {
+        d.host = host.map(str::to_string);
+    }
+    d
+}
+
+/// Refuses, before anything is removed, a deleted id its provider doesn't manage (a hand-edited
+/// state file). No I/O, so a file that can't be read, or a host that's gone, is still removable.
+fn refuse_foreign(
+    provider: &dyn Provider,
+    agent: &str,
+    resources: &[ResourceChange],
+) -> Result<(), Box<Diagnostic>> {
+    for resource in resources
+        .iter()
+        .filter(|r| r.action == ResourceAction::Delete)
+    {
+        let host = resource.host.as_deref();
+        let id = provider_id(host, &resource.id);
+        if !provider.owns(id) {
+            let message = format!("{} doesn't manage {id}", provider.name());
+            return Err(Box::new(failed(Error::Message(message), agent, host)));
+        }
+    }
+    Ok(())
 }
 
 /// The hosts an agent is placed on: this machine (`None`), or every host of its target, in order.
@@ -546,24 +587,14 @@ fn deleted(id: &str, recorded: &ResourceState) -> ResourceChange {
     }
 }
 
-/// Extracts the bare resource id, stripping the `ssh://<key>/` prefix for remote resources.
-fn bare_id<'a>(located_id: &'a str, host_key: Option<&str>) -> &'a str {
-    match host_key {
-        None => located_id,
-        Some(key) => located_id
-            .strip_prefix(&format!("ssh://{key}/"))
-            .unwrap_or(located_id),
-    }
-}
-
-/// Deletes every resource `previous` recorded except `keep`, through its provider, which must still be available.
+/// Deletes every resource `previous` recorded except the files `keep` still renders, through its
+/// provider, which must still be available.
 fn destroy(
     name: &str,
     previous: &AgentState,
     after_create: bool,
-    keep: &HashSet<String>,
+    keep: &Desired,
     providers: &dyn ProviderResolver,
-    hosts: &dyn Hosts,
 ) -> Result<AgentChange, Box<Diagnostic>> {
     let provider = match providers.resolve(&previous.provider) {
         Ok(Some(p)) => p,
@@ -574,33 +605,13 @@ fn destroy(
             ));
         }
     };
-
     let resources: Vec<ResourceChange> = previous
         .resources
         .iter()
-        .filter(|(id, _)| !keep.contains(id.as_str()))
+        .filter(|(id, r)| !keep.keeps(r.host.as_deref(), id))
         .map(|(id, r)| deleted(id, r))
         .collect();
-
-    // Verify that the provider can read every resource marked for deletion.
-    for resource in &resources {
-        let key = resource.host.as_deref();
-        let failed = |error: Error| {
-            let mut d = error.into_diagnostic("provider/failed").with_agent(name);
-            if let (Some(key), None) = (key, &d.host) {
-                d.host = Some(key.to_string());
-            }
-            d
-        };
-        let ctx = match hosts.context(key, provider.env()) {
-            Ok(ctx) => ctx,
-            Err(error) => return Err(Box::new(failed(error))),
-        };
-        if let Err(error) = provider.read(bare_id(&resource.id, key), &ctx) {
-            return Err(Box::new(failed(error)));
-        }
-    }
-
+    refuse_foreign(provider.as_ref(), name, &resources)?;
     Ok(AgentChange {
         agent: name.to_string(),
         provider: previous.provider.clone(),
@@ -610,6 +621,7 @@ fn destroy(
         rights: Vec::new(),
         resources,
         next_rights: None,
+        replaces: Vec::new(),
     })
 }
 

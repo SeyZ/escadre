@@ -194,6 +194,7 @@ fn renders_settings_mcp_servers_and_skills() {
             ".claude/skills/code-review/SKILL.md"
         ]
     );
+    assert!(resources.iter().all(|r| ClaudeCode.owns(&r.id)));
     assert_eq!(
         resources[1].content,
         json_file(json!({
@@ -410,6 +411,7 @@ fn refuses_ids_it_doesnt_render() {
         assert_eq!(ClaudeCode.read(id, &c).err(), refused, "read {id}");
         assert_eq!(ClaudeCode.write(&resource, &c).err(), refused, "write {id}");
         assert_eq!(ClaudeCode.remove(id, &c).err(), refused, "remove {id}");
+        assert!(!ClaudeCode.owns(id), "owns {id}");
     }
     assert_eq!(fs.files.lock().unwrap().len(), 1);
     assert_eq!(*fs.removed.lock().unwrap(), vec![]);

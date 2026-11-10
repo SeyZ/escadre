@@ -56,6 +56,7 @@ fn creates_a_new_agent_with_its_rights() {
                 ask: vec![],
                 deny: vec![]
             }),
+            replaces: vec![],
         }]
     );
 }

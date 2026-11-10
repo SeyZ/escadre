@@ -180,6 +180,26 @@ impl SshFs {
         self.contacted.load(Ordering::Relaxed)
     }
 
+    /// A command to try, or for a host no target lists any more, the way to forget it.
+    fn unreachable_fix(&self) -> String {
+        let host = &self.host;
+        if host.unlisted {
+            return format!(
+                "if {} is gone for good, remove its resources from .escadre/state.json",
+                host.key
+            );
+        }
+        let mut dest = String::new();
+        if let Some(port) = host.port {
+            dest.push_str(&format!("-p {port} "));
+        }
+        if let Some(user) = &host.user {
+            dest.push_str(&format!("{user}@"));
+        }
+        dest.push_str(&host.host);
+        format!("check that ssh {dest} works without a password prompt")
+    }
+
     /// Runs `command`; exit codes outside `expected` are errors (255 means unreachable).
     fn exec(&self, command: &str, input: Option<&str>, expected: &[i32]) -> Result<SshOutput> {
         let mut unreachable = self
@@ -206,19 +226,9 @@ impl SshFs {
             );
         let key = &self.host.key;
         if out.code == 255 {
-            let mut dest = String::new();
-            if let Some(port) = self.host.port {
-                dest.push_str(&format!("-p {port} "));
-            }
-            if let Some(user) = &self.host.user {
-                dest.push_str(&format!("{user}@"));
-            }
-            dest.push_str(&self.host.host);
             let error = Error::from(
                 Diagnostic::error("ssh/unreachable", format!("can't reach {key}: {line}"))
-                    .with_fix(format!(
-                        "check that ssh {dest} works without a password prompt"
-                    ))
+                    .with_fix(self.unreachable_fix())
                     .with_host(key),
             );
             *unreachable = Some(error.clone());

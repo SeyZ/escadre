@@ -95,7 +95,7 @@ impl Hosts for HostPool<'_> {
 }
 
 /// Every host a command may reach: the hosts of `targets` in config order, then the hosts state
-/// records that no target lists, reached through their key alone (no identity), so
+/// records that no target lists (`unlisted`), reached through their key alone (no identity), so
 /// `~/.ssh/config` still applies after a target is removed from the file.
 pub fn known_hosts(targets: &[ResolvedTarget], state: &State) -> Vec<Host> {
     let mut hosts: Vec<Host> = Vec::new();
@@ -104,7 +104,11 @@ pub fn known_hosts(targets: &[ResolvedTarget], state: &State) -> Vec<Host> {
         .values()
         .flat_map(|agent| agent.resources.values())
         .filter_map(|resource| resource.host.as_deref())
-        .filter_map(|key| parse_host(key).ok());
+        .filter_map(|key| parse_host(key).ok())
+        .map(|host| Host {
+            unlisted: true,
+            ..host
+        });
     for host in targets
         .iter()
         .flat_map(|t| t.hosts.iter().cloned())
@@ -134,6 +138,21 @@ pub fn provider_id<'a>(host: Option<&str>, located: &'a str) -> &'a str {
             .strip_prefix('/')
     })
     .unwrap_or(located)
+}
+
+/// Where a resource sits, whichever key reached it: the bare host name (`None` on this machine)
+/// and the provider id. `ci-1.internal` and `deploy@ci-1.internal` are two keys for one machine.
+pub(crate) type Place = (Option<String>, String);
+
+/// The `Place` of the resource `located`, on `host` (a host key).
+pub(crate) fn place(host: Option<&str>, located: &str) -> Place {
+    let bare = host.map(|key| {
+        let host = key.split_once('@').map_or(key, |(_, rest)| rest);
+        host.split_once(':')
+            .map_or(host, |(name, _)| name)
+            .to_string()
+    });
+    (bare, provider_id(host, located).to_string())
 }
 
 /// How output names a resource: `<host key>:<label>` on a remote host, the label on this machine.
