@@ -260,7 +260,93 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::Mutex;
 
-use escadre_core::{SshOutput, SshRunner};
+use escadre_core::{Hosts, ResolvedTarget, SshOutput, SshRunner};
+
+/// `Hosts` over one in-memory `fs`, so operations on every host show up in one `ops()` list. This
+/// machine is `ctx_for(&fs)`; each remote host `<key>` has home `/home/<key>` and an empty
+/// environment. `down.internal` is unreachable; any other host not given to `new` is unknown.
+pub struct MemoryHosts {
+    pub fs: MemoryFs,
+    hosts: Vec<String>,
+}
+
+impl MemoryHosts {
+    pub fn new(hosts: &[&str]) -> MemoryHosts {
+        MemoryHosts {
+            fs: MemoryFs::new(),
+            hosts: hosts.iter().map(|h| h.to_string()).collect(),
+        }
+    }
+}
+
+impl Hosts for MemoryHosts {
+    fn context(
+        &self,
+        host: Option<&str>,
+        _env_keys: &[&str],
+    ) -> escadre_provider::Result<ProviderContext<'_>> {
+        let Some(key) = host else {
+            return Ok(ctx_for(&self.fs));
+        };
+        if key == "down.internal" {
+            return Err(Diagnostic::error(
+                "ssh/unreachable",
+                "can't reach down.internal: ssh: connect to host down.internal port 22: Connection refused",
+            )
+            .with_fix("check that ssh down.internal works without a password prompt")
+            .with_host(key)
+            .into());
+        }
+        if !self.hosts.iter().any(|h| h == key) {
+            return Err(Error::Message(format!("{key} isn't a known host")));
+        }
+        Ok(ProviderContext {
+            fs: &self.fs,
+            home: format!("/home/{key}"),
+            env: BTreeMap::new(),
+        })
+    }
+}
+
+/// Target `name` with these bare hosts.
+pub fn target(name: &str, hosts: &[&str]) -> ResolvedTarget {
+    ResolvedTarget {
+        name: name.into(),
+        hosts: hosts
+            .iter()
+            .map(|h| escadre_core::Host::new(h, None, None, None))
+            .collect(),
+    }
+}
+
+/// `fake`, rendering one resource `mem:<workspace>/role` (label `role`) from the agent's workspace.
+pub fn in_workspace() -> Arc<dyn Provider> {
+    fake()
+        .with_render(|a| {
+            vec![Resource {
+                id: format!("mem:{}/role", a.workspace.clone().unwrap_or_default()),
+                label: "role".into(),
+                content: a.role.clone(),
+            }]
+        })
+        .arc()
+}
+
+/// `name` on `target`, workspace `~/agents/<name>`, for `provider`; resources render per host.
+pub fn on_target(
+    name: &str,
+    target: ResolvedTarget,
+    provider: &Arc<dyn Provider>,
+) -> ResolvedAgent {
+    let mut spec = spec(name);
+    spec.workspace = Some(format!("~/agents/{name}"));
+    ResolvedAgent {
+        spec,
+        provider: provider.clone(),
+        resources: Vec::new(),
+        target: Some(target),
+    }
+}
 
 /// `<root>/<host>/home`: a host's home for `FakeSsh`.
 pub fn home_of(root: &Path, host: &str) -> PathBuf {

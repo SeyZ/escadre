@@ -8,6 +8,7 @@ fn change(agent: &str, provider: &str, action: AgentAction) -> AgentChange {
     AgentChange {
         agent: agent.into(),
         provider: provider.into(),
+        target: None,
         action,
         after_create: false,
         rights: vec![],
@@ -27,6 +28,7 @@ fn right(sign: Sign, level: Level, right: &str) -> RightsChange {
 fn resource(label: &str, action: ResourceAction, outside: Option<Outside>) -> ResourceChange {
     ResourceChange {
         id: label.into(),
+        host: None,
         label: label.into(),
         action,
         outside,

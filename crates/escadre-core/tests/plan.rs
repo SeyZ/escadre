@@ -35,6 +35,7 @@ fn creates_a_new_agent_with_its_rights() {
         vec![AgentChange {
             agent: "reviewer".into(),
             provider: "fake".into(),
+            target: None,
             action: AgentAction::Create,
             after_create: false,
             rights: vec![RightsChange {
@@ -44,6 +45,7 @@ fn creates_a_new_agent_with_its_rights() {
             }],
             resources: vec![ResourceChange {
                 id: "mem:/reviewer/role".into(),
+                host: None,
                 label: "role".into(),
                 action: ResourceAction::Create,
                 outside: None,
@@ -89,6 +91,7 @@ fn updates_a_resource_whose_config_changed() {
         change.resources,
         vec![ResourceChange {
             id: "mem:/reviewer/role".into(),
+            host: None,
             label: "role".into(),
             action: ResourceAction::Update,
             outside: None,
@@ -112,6 +115,7 @@ fn marks_a_resource_edited_outside_escadre() {
         out.plan.changes[0].resources,
         vec![ResourceChange {
             id: "mem:/reviewer/role".into(),
+            host: None,
             label: "role".into(),
             action: ResourceAction::Update,
             outside: Some(Outside::Changed),
@@ -160,6 +164,7 @@ fn deletes_resources_that_are_no_longer_rendered() {
         out.plan.changes[0].resources,
         vec![ResourceChange {
             id: "mem:/reviewer/skills/x".into(),
+            host: None,
             label: "skills/x".into(),
             action: ResourceAction::Delete,
             outside: None,
@@ -280,6 +285,7 @@ fn orders_creates_switches_then_destroys() {
         out.plan.changes[3].resources,
         vec![ResourceChange {
             id: "mem:/c/role".into(),
+            host: None,
             label: "role".into(),
             action: ResourceAction::Delete,
             outside: None,

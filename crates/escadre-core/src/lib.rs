@@ -25,7 +25,7 @@ pub use diagnostics::{format_diagnostic, has_errors};
 pub use drift::{DriftItem, DriftKind, DriftOutput, detect_drift, render_drift};
 pub use fs::LocalFs;
 pub use grammar::is_name;
-pub use hosts::{HostPool, Hosts, known_hosts, located_id, provider_id};
+pub use hosts::{HostPool, Hosts, display_label, known_hosts, located_id, provider_id};
 pub use load::{
     LoadOutcome, LoadedConfig, RawAgent, RawConfig, RawRights, RawTarget, RawTool,
     config_not_found, find_config, load_config,

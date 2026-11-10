@@ -1,9 +1,9 @@
 //! Where resources live: this machine, or one host of a target (M2 spec §5).
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::{Arc, Mutex};
 
-use escadre_provider::{Error, ProviderContext, Result};
+use escadre_provider::{Diagnostic, Error, ProviderContext, Result};
 
 use crate::ssh::{SshFs, SshRunner, ssh_context};
 use crate::state::State;
@@ -134,4 +134,21 @@ pub fn provider_id<'a>(host: Option<&str>, located: &'a str) -> &'a str {
             .strip_prefix('/')
     })
     .unwrap_or(located)
+}
+
+/// How output names a resource: `<host key>:<label>` on a remote host, the label on this machine.
+pub fn display_label(host: Option<&str>, label: &str) -> String {
+    match host {
+        Some(key) => format!("{key}:{label}"),
+        None => label.to_string(),
+    }
+}
+
+/// Keeps the first `ssh/unreachable` of each host: once a host is down, every later operation on
+/// it fails the same way.
+pub(crate) fn dedupe_unreachable(diagnostics: &mut Vec<Diagnostic>) {
+    let mut seen = HashSet::new();
+    diagnostics.retain(|d| {
+        d.code != "ssh/unreachable" || d.host.as_ref().is_none_or(|h| seen.insert(h.clone()))
+    });
 }
