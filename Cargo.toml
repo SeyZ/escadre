@@ -1,6 +1,6 @@
 [workspace]
 resolver = "3"
-members = ["crates/escadre-provider", "crates/escadre-core"]
+members = ["crates/escadre-provider", "crates/escadre-core", "providers/claude-code"]
 
 [workspace.package]
 version = "0.1.0"
@@ -12,6 +12,7 @@ repository = "https://github.com/escadre/escadre"
 [workspace.dependencies]
 escadre-provider = { path = "crates/escadre-provider", version = "0.1.0" }
 escadre-core = { path = "crates/escadre-core", version = "0.1.0" }
+escadre-claude-code = { path = "providers/claude-code", version = "0.1.0" }
 indexmap = { version = "2", features = ["serde"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = { version = "1", features = ["preserve_order"] }

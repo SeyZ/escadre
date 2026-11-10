@@ -1,0 +1,362 @@
+use std::collections::BTreeMap;
+use std::sync::Mutex;
+
+use escadre_claude_code::{ClaudeCode, to_permission_rule};
+use escadre_provider::testing::MemoryFs;
+use escadre_provider::{
+    AgentSpec, Budget, BuiltinRight, Diagnostic, FileSystem, Provider, ProviderContext, Resource,
+    Result, Right, Rights, SkillFile, SkillSpec, ToolSpec,
+};
+use indexmap::IndexMap;
+use serde_json::json;
+
+const WS: &str = "/home/me/agents/reviewer";
+
+fn base() -> AgentSpec {
+    AgentSpec {
+        name: "reviewer".into(),
+        provider: "claude-code".into(),
+        model: None,
+        workspace: Some(WS.into()),
+        role: "Review pull requests.".into(),
+        skills: vec![],
+        tools: vec![],
+        rights: Rights::default(),
+        budget: None,
+    }
+}
+
+fn json_file(value: serde_json::Value) -> String {
+    serde_json::to_string_pretty(&value).unwrap() + "\n"
+}
+
+fn ctx<'a>(fs: &'a dyn FileSystem, env: &[(&str, &str)]) -> ProviderContext<'a> {
+    let env: BTreeMap<String, String> = env
+        .iter()
+        .map(|(k, v)| (k.to_string(), v.to_string()))
+        .collect();
+    ProviderContext {
+        fs,
+        home: "/home/me".into(),
+        env,
+    }
+}
+
+fn mcp(tool: &str, name: &str) -> Right {
+    Right::Mcp {
+        tool: tool.into(),
+        name: name.into(),
+    }
+}
+
+#[test]
+fn needs_a_workspace() {
+    let agent = AgentSpec {
+        workspace: None,
+        ..base()
+    };
+    assert_eq!(
+        ClaudeCode.check(&agent),
+        vec![
+            Diagnostic::error(
+                "claude-code/needs-workspace",
+                "claude-code needs a workspace"
+            )
+            .with_fix("add workspace: ./agents/reviewer")
+            .with_agent("reviewer")
+            .with_path(vec!["agents".into(), "reviewer".into()])
+        ]
+    );
+}
+
+#[test]
+fn has_no_spend_limits() {
+    let agent = AgentSpec {
+        budget: Some(Budget {
+            amount: 50.0,
+            currency: "usd".into(),
+            period: "month".into(),
+        }),
+        ..base()
+    };
+    assert_eq!(
+        ClaudeCode.check(&agent),
+        vec![
+            Diagnostic::error(
+                "claude-code/no-budget",
+                "claude-code has no spend limits, but budget is set"
+            )
+            .with_fix("remove budget, or move reviewer to a provider that supports it")
+            .with_agent("reviewer")
+            .with_path(vec!["agents".into(), "reviewer".into(), "budget".into()])
+        ]
+    );
+}
+
+#[test]
+fn maps_rights_to_permission_rules() {
+    let cases = [
+        (Right::Builtin(BuiltinRight::Shell), "Bash"),
+        (Right::Builtin(BuiltinRight::FilesRead), "Read"),
+        (Right::Builtin(BuiltinRight::FilesWrite), "Edit"),
+        (Right::Builtin(BuiltinRight::WebFetch), "WebFetch"),
+        (Right::Builtin(BuiltinRight::WebSearch), "WebSearch"),
+        (
+            mcp("github", "get_pull_request"),
+            "mcp__github__get_pull_request",
+        ),
+        (mcp("github", "*"), "mcp__github"),
+    ];
+    for (right, rule) in cases {
+        assert_eq!(to_permission_rule(&right), rule);
+    }
+}
+
+#[test]
+fn renders_claude_md_and_a_locked_down_settings_file_for_a_bare_agent() {
+    assert_eq!(
+        ClaudeCode.render(&base()).unwrap(),
+        vec![
+            Resource {
+                id: format!("file:{WS}/CLAUDE.md"),
+                label: "CLAUDE.md".into(),
+                content: "<!-- Managed by Escadre. Edit escadre.yaml instead. -->\n\nReview pull requests.\n".into(),
+            },
+            Resource {
+                id: format!("file:{WS}/.claude/settings.json"),
+                label: ".claude/settings.json".into(),
+                content: json_file(json!({ "permissions": { "defaultMode": "default" } })),
+            },
+        ]
+    );
+}
+
+#[test]
+fn ends_claude_md_with_exactly_one_newline() {
+    let agent = AgentSpec {
+        role: "Review.\n\n\n".into(),
+        ..base()
+    };
+    assert!(
+        ClaudeCode.render(&agent).unwrap()[0]
+            .content
+            .ends_with("-->\n\nReview.\n")
+    );
+}
+
+#[test]
+fn renders_settings_mcp_servers_and_skills() {
+    let mut env = IndexMap::new();
+    env.insert(
+        "GITHUB_PERSONAL_ACCESS_TOKEN".to_string(),
+        "${GITHUB_TOKEN}".to_string(),
+    );
+    let agent = AgentSpec {
+        model: Some("opus".into()),
+        skills: vec![SkillSpec {
+            name: "code-review".into(),
+            files: vec![SkillFile {
+                path: "SKILL.md".into(),
+                content: "# Code review\n".into(),
+            }],
+        }],
+        tools: vec![
+            ToolSpec::Stdio {
+                name: "github".into(),
+                command: "npx".into(),
+                args: vec!["-y".into(), "@modelcontextprotocol/server-github".into()],
+                env,
+            },
+            ToolSpec::Http {
+                name: "docs".into(),
+                url: "https://mcp.example.com/mcp".into(),
+                headers: IndexMap::new(),
+            },
+        ],
+        rights: Rights {
+            allow: vec![
+                Right::Builtin(BuiltinRight::FilesRead),
+                mcp("github", "get_pull_request"),
+            ],
+            ask: vec![mcp("github", "add_issue_comment")],
+            deny: vec![Right::Builtin(BuiltinRight::Shell)],
+        },
+        ..base()
+    };
+    let resources = ClaudeCode.render(&agent).unwrap();
+    let labels: Vec<&str> = resources.iter().map(|r| r.label.as_str()).collect();
+    assert_eq!(
+        labels,
+        [
+            "CLAUDE.md",
+            ".claude/settings.json",
+            ".mcp.json",
+            ".claude/skills/code-review/SKILL.md"
+        ]
+    );
+    assert_eq!(
+        resources[1].content,
+        json_file(json!({
+            "model": "opus",
+            "permissions": {
+                "defaultMode": "default",
+                "allow": ["Read", "mcp__github__get_pull_request"],
+                "ask": ["mcp__github__add_issue_comment"],
+                "deny": ["Bash"]
+            },
+            "enabledMcpjsonServers": ["github", "docs"]
+        }))
+    );
+    assert_eq!(
+        resources[2].content,
+        json_file(json!({
+            "mcpServers": {
+                "github": {
+                    "command": "npx",
+                    "args": ["-y", "@modelcontextprotocol/server-github"],
+                    "env": { "GITHUB_PERSONAL_ACCESS_TOKEN": "${GITHUB_TOKEN}" }
+                },
+                "docs": { "type": "http", "url": "https://mcp.example.com/mcp" }
+            }
+        }))
+    );
+    assert_eq!(
+        resources[3],
+        Resource {
+            id: format!("file:{WS}/.claude/skills/code-review/SKILL.md"),
+            label: ".claude/skills/code-review/SKILL.md".into(),
+            content: "# Code review\n".into(),
+        }
+    );
+}
+
+#[test]
+fn is_quiet_on_a_clean_host() {
+    assert_eq!(
+        ClaudeCode.inspect(&base(), &ctx(&MemoryFs::new(), &[])),
+        Ok(vec![])
+    );
+}
+
+#[test]
+fn warns_about_a_local_settings_file_in_the_workspace() {
+    let fs = MemoryFs::new();
+    fs.set(&format!("{WS}/.claude/settings.local.json"), "{}");
+    assert_eq!(
+        ClaudeCode.inspect(&base(), &ctx(&fs, &[])),
+        Ok(vec![
+            Diagnostic::warning(
+                "claude-code/local-settings",
+                ".claude/settings.local.json overrides what Escadre writes in this workspace"
+            )
+            .with_fix("delete it, or move its rules into escadre.yaml")
+            .with_agent("reviewer")
+            .with_path(vec!["agents".into(), "reviewer".into()])
+        ])
+    );
+}
+
+#[test]
+fn warns_about_rights_granted_in_user_settings() {
+    let fs = MemoryFs::new();
+    fs.set(
+        "/home/me/.claude/settings.json",
+        &json_file(json!({ "permissions": { "allow": ["Bash", "WebFetch"], "ask": ["Bash"] } })),
+    );
+    assert_eq!(
+        ClaudeCode.inspect(&base(), &ctx(&fs, &[])),
+        Ok(vec![
+            Diagnostic::warning(
+                "claude-code/user-rights",
+                "your user settings also allow: Bash, WebFetch"
+            )
+            .with_fix(
+                "remove them from /home/me/.claude/settings.json, or deny them in escadre.yaml"
+            )
+            .with_agent("reviewer")
+            .with_path(vec!["agents".into(), "reviewer".into()])
+        ])
+    );
+}
+
+#[test]
+fn follows_claude_config_dir_and_ignores_unreadable_files() {
+    let fs = MemoryFs::new();
+    let env = [("CLAUDE_CONFIG_DIR", "/opt/claude")];
+    fs.set(
+        "/opt/claude/settings.json",
+        r#"{ "permissions": { "ask": ["Read"], "allow": ["Edit", "Read"] } }"#,
+    );
+    let found = ClaudeCode.inspect(&base(), &ctx(&fs, &env)).unwrap();
+    assert_eq!(
+        found[0].message,
+        "your user settings also allow: Read, Edit"
+    );
+    fs.set("/opt/claude/settings.json", "not json");
+    assert_eq!(ClaudeCode.inspect(&base(), &ctx(&fs, &env)), Ok(vec![]));
+}
+
+/// Records every call, so the test sees what `remove` passes as `prune_up_to`.
+#[derive(Default)]
+struct RecordingFs {
+    files: Mutex<BTreeMap<String, String>>,
+    removed: Mutex<Vec<(String, Option<String>)>>,
+}
+
+impl FileSystem for RecordingFs {
+    fn read(&self, path: &str) -> Result<Option<String>> {
+        Ok(self.files.lock().unwrap().get(path).cloned())
+    }
+    fn write(&self, path: &str, content: &str) -> Result<()> {
+        self.files
+            .lock()
+            .unwrap()
+            .insert(path.into(), content.into());
+        Ok(())
+    }
+    fn remove(&self, path: &str, prune_up_to: Option<&str>) -> Result<()> {
+        self.removed
+            .lock()
+            .unwrap()
+            .push((path.into(), prune_up_to.map(String::from)));
+        Ok(())
+    }
+}
+
+#[test]
+fn reads_writes_and_removes_through_ctx_fs() {
+    let fs = RecordingFs::default();
+    let c = ctx(&fs, &[]);
+    let resource = Resource {
+        id: format!("file:{WS}/CLAUDE.md"),
+        label: "CLAUDE.md".into(),
+        content: "x".into(),
+    };
+    ClaudeCode.write(&resource, &c).unwrap();
+    assert_eq!(ClaudeCode.read(&resource.id, &c), Ok(Some("x".into())));
+    ClaudeCode.remove(&resource.id, &c).unwrap();
+    ClaudeCode
+        .remove(
+            &format!("file:{WS}/.claude/skills/code-review/SKILL.md"),
+            &c,
+        )
+        .unwrap();
+    ClaudeCode
+        .remove("file:/home/me/.claude/agents/x/.claude/settings.json", &c)
+        .unwrap();
+    assert_eq!(
+        *fs.removed.lock().unwrap(),
+        vec![
+            (format!("{WS}/CLAUDE.md"), None),
+            (
+                format!("{WS}/.claude/skills/code-review/SKILL.md"),
+                Some(WS.to_string())
+            ),
+            (
+                "/home/me/.claude/agents/x/.claude/settings.json".to_string(),
+                Some("/home/me/.claude/agents/x".to_string())
+            ),
+        ]
+    );
+    assert!(ClaudeCode.read("mem:/x", &c).is_err());
+}
