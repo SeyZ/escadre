@@ -334,3 +334,76 @@ fn keeps_a_file_another_key_takes_over_and_forgets_the_old_record() {
         )]
     );
 }
+
+#[test]
+fn never_removes_a_file_the_same_apply_wrote_whatever_the_records_say() {
+    let (provider, dir) = (in_workspace(), write_fixture(&[]));
+    let hosts = MemoryHosts::new(&["ci-1.internal", "deploy@ci-1.internal"]);
+    let old = "ssh://ci-1.internal/mem:/srv/reviewer/role";
+    let new = "ssh://deploy@ci-1.internal/mem:/srv/reviewer/role";
+    hosts.fs.set("mem:/srv/reviewer/role", "Review.\n");
+    // The record says port 2222, but both keys now reach ci-1.internal on 22.
+    let mut state = State::empty();
+    state.agents.insert(
+        "reviewer".into(),
+        AgentState {
+            provider: "fake".into(),
+            target: Some("ci".into()),
+            rights: RightsState::default(),
+            resources: indexmap::indexmap! {
+                old.to_string() => ResourceState {
+                    label: "role".into(),
+                    host: Some("ci-1.internal".into()),
+                    user: None,
+                    port: Some(2222),
+                    hash: hash_content("Review.\n"),
+                },
+            },
+        },
+    );
+    // What a plan trusting that port would do: write through the new key, remove through the old.
+    let change = |id: &str, host: &str, action, content: Option<&str>| ResourceChange {
+        id: id.into(),
+        host: Some(host.into()),
+        label: "role".into(),
+        action,
+        outside: None,
+        content: content.map(Into::into),
+    };
+    let plan = Plan {
+        changes: vec![AgentChange {
+            agent: "reviewer".into(),
+            provider: "fake".into(),
+            target: Some("ci".into()),
+            action: AgentAction::Update,
+            after_create: false,
+            rights: vec![],
+            resources: vec![
+                change(
+                    new,
+                    "deploy@ci-1.internal",
+                    ResourceAction::Create,
+                    Some("Review.\n"),
+                ),
+                change(old, "ci-1.internal", ResourceAction::Delete, None),
+            ],
+            next_rights: Some(RightsState::default()),
+            replaces: vec![],
+        }],
+        stale_hashes: vec![],
+    };
+    let applied = apply_plan(
+        &plan,
+        &state,
+        dir.path(),
+        &resolver([provider.clone()]),
+        &hosts,
+        &mut |_| {},
+    )
+    .unwrap();
+    assert_eq!(hosts.fs.ops(), ["write mem:/srv/reviewer/role"]);
+    assert_eq!(hosts.fs.files().len(), 1);
+    let ids: Vec<&String> = applied.agents["reviewer"].resources.keys().collect();
+    assert_eq!(ids, [new]);
+    assert_eq!(read_state(dir.path()).unwrap(), applied);
+}

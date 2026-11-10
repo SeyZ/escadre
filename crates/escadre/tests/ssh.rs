@@ -645,3 +645,91 @@ fn reaches_hosts_an_older_state_recorded_by_their_key_alone() {
             .exists()
     );
 }
+
+/// The re-review's repro D: a port change the files survive, then a move to another key for
+/// the same machine, with the old target kept in the file.
+#[test]
+fn keeps_the_files_when_the_agent_moves_after_a_port_change_they_survived() {
+    let old = |port: u16| format!("  old:\n    hosts: [ci-1.internal]\n    port: {port}\n");
+    let new = "  new:\n    hosts: [deploy@ci-1.internal]\n    port: 2201\n";
+    let on = |target: &str| REMOTE.replace("on: ci", &format!("on: {target}"));
+    let f = Fleet::new(&format!("targets:\n{}agents:\n{}", old(2222), on("old")));
+    f.escadre().args(["apply", "--yes"]).assert().code(0);
+    f.configure(&format!("targets:\n{}agents:\n{}", old(2201), on("old")));
+    f.escadre()
+        .arg("plan")
+        .assert()
+        .code(0)
+        .stdout("\n  No changes. Your agents match escadre.yaml.\n");
+    f.configure(&format!(
+        "targets:\n{}{new}agents:\n{}",
+        old(2201),
+        on("new")
+    ));
+    f.escadre().arg("plan").assert().code(0).stderr("").stdout(
+        "\n  ~ reviewer  claude-code  update  on new\n      + deploy@ci-1.internal:CLAUDE.md\n      + deploy@ci-1.internal:.claude/settings.json\n\n  1 to update\n",
+    );
+    f.escadre().args(["apply", "--yes"]).assert().code(0);
+    assert_eq!(
+        f.read("ci-1.internal", "agents/reviewer/CLAUDE.md"),
+        CLAUDE_MD
+    );
+    assert!(
+        f.home("ci-1.internal")
+            .join("agents/reviewer/.claude/settings.json")
+            .exists()
+    );
+    f.escadre()
+        .arg("drift")
+        .assert()
+        .code(0)
+        .stdout("\n  No drift. Everything matches the last apply.\n");
+}
+
+/// The re-review's repro C: a port change, a role edit that rewrites only CLAUDE.md, then a new
+/// entry for the same machine.
+#[test]
+fn keeps_the_files_when_the_entry_changes_after_a_port_change_and_a_role_edit() {
+    let config = |port: u16, entry: &str| {
+        format!("targets:\n  ci:\n    hosts: [{entry}]\n    port: {port}\nagents:\n{REMOTE}")
+    };
+    let f = Fleet::new(&config(2222, "ci-1.internal"));
+    f.escadre().args(["apply", "--yes"]).assert().code(0);
+    f.configure(&config(2201, "ci-1.internal"));
+    std::fs::write(
+        f.project.path("reviewer.md"),
+        "Review pull requests carefully.\n",
+    )
+    .unwrap();
+    f.escadre().args(["apply", "--yes"]).assert().code(0);
+    // The settings file didn't change, but its record now remembers the port it's reached on.
+    let state: serde_json::Value =
+        serde_json::from_str(&f.project.read(".escadre/state.json")).unwrap();
+    let ports: Vec<&serde_json::Value> = state["agents"]["reviewer"]["resources"]
+        .as_object()
+        .unwrap()
+        .values()
+        .map(|r| &r["port"])
+        .collect();
+    assert_eq!(ports, [&serde_json::json!(2201), &serde_json::json!(2201)]);
+
+    f.configure(&config(2201, "deploy@ci-1.internal"));
+    f.escadre().arg("plan").assert().code(0).stderr("").stdout(
+        "\n  ~ reviewer  claude-code  update  on ci\n      + deploy@ci-1.internal:CLAUDE.md\n      + deploy@ci-1.internal:.claude/settings.json\n\n  1 to update\n",
+    );
+    f.escadre().args(["apply", "--yes"]).assert().code(0);
+    assert!(
+        f.read("ci-1.internal", "agents/reviewer/CLAUDE.md")
+            .ends_with("Review pull requests carefully.\n")
+    );
+    assert!(
+        f.home("ci-1.internal")
+            .join("agents/reviewer/.claude/settings.json")
+            .exists()
+    );
+    f.escadre()
+        .arg("drift")
+        .assert()
+        .code(0)
+        .stdout("\n  No drift. Everything matches the last apply.\n");
+}

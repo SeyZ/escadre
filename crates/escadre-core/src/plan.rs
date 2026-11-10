@@ -5,12 +5,15 @@ use std::path::Path;
 use escadre_provider::{AgentSpec, Diagnostic, Error, Provider, Resource, Rights};
 use serde::Serialize;
 
-use crate::hosts::{Hosts, dedupe_unreachable, display_label, located_id, machine, provider_id};
+use crate::hosts::{
+    Hosts, Place, dedupe_unreachable, display_label, key_machine, located_id, machine, provider_id,
+    reached_place,
+};
 use crate::paths::resolve_path;
 use crate::resolve::{ProviderResolver, ResolvedAgent};
 use crate::rights::format_right;
 use crate::state::{AgentState, ResourceState, RightsState, State, hash_content};
-use crate::targets::{Host, parse_host};
+use crate::targets::Host;
 
 // The plan types serialize to the `changes` of `--json` (M2 spec §6).
 
@@ -205,9 +208,6 @@ struct Placement<'a> {
     rendered: Vec<Resource>,
 }
 
-/// Where a resource sits: its machine (see `machine`; `None` for this one) and its provider id.
-type Place = (Option<(String, u16)>, String);
-
 /// The place of `resource`, rendered on `host`.
 fn rendered_place(host: Option<&Host>, resource: &Resource) -> Place {
     (host.map(machine), resource.id.clone())
@@ -217,23 +217,27 @@ fn rendered_place(host: Option<&Host>, resource: &Resource) -> Place {
 /// key's own, else 22. Never the current config's targets, which may have changed since.
 fn recorded_place(located: &str, recorded: &ResourceState) -> Place {
     let key = recorded.host.as_deref();
-    let on = key.map(|key| match parse_host(key) {
-        Ok(host) => (host.host, recorded.port.or(host.port).unwrap_or(22)),
-        // No target can list such a key, so no rendered resource shares its machine.
-        Err(_) => (key.to_string(), 22),
-    });
+    let on = key.map(|key| key_machine(key, recorded.port));
     (on, provider_id(key, located).to_string())
 }
 
 /// What the configured agents render, by located id and by `Place`, since two host keys can
 /// reach one machine.
-#[derive(Default)]
-struct Desired {
+struct Desired<'h> {
     ids: HashSet<String>,
     places: HashSet<Place>,
+    hosts: &'h dyn Hosts,
 }
 
-impl Desired {
+impl<'h> Desired<'h> {
+    fn new(hosts: &'h dyn Hosts) -> Desired<'h> {
+        Desired {
+            ids: HashSet::new(),
+            places: HashSet::new(),
+            hosts,
+        }
+    }
+
     /// Records `resource`, rendered on `host`, and returns its located id.
     fn insert(&mut self, host: Option<&Host>, resource: &Resource) -> String {
         let id = located_id(host.map(|h| h.key.as_str()), &resource.id);
@@ -242,10 +246,25 @@ impl Desired {
         id
     }
 
+    /// The rendered places a record's file may sit at: where it was recorded, and where its key
+    /// is reached now (a port can change while the files stay).
+    fn rendered_places_of(&self, located: &str, recorded: &ResourceState) -> Vec<Place> {
+        let mut found = Vec::new();
+        for place in [
+            recorded_place(located, recorded),
+            reached_place(self.hosts, recorded.host.as_deref(), located),
+        ] {
+            if self.places.contains(&place) && !found.contains(&place) {
+                found.push(place);
+            }
+        }
+        found
+    }
+
     /// Whether a configured agent renders the file a record names, under its key or another one
     /// for the same machine. Such a file is never removed.
     fn keeps(&self, located: &str, recorded: &ResourceState) -> bool {
-        self.ids.contains(located) || self.places.contains(&recorded_place(located, recorded))
+        self.ids.contains(located) || !self.rendered_places_of(located, recorded).is_empty()
     }
 }
 
@@ -263,7 +282,7 @@ pub fn compute_plan(
     // No delete or destroy removes a file a configured agent renders, so a file another agent takes
     // over (after a rename, a workspace handed on, or a new key for the same machine) is never
     // removed once it's written.
-    let mut desired = Desired::default();
+    let mut desired = Desired::new(hosts);
     // What each agent renders (located ids), keyed by (name, provider) so `released` knows what a
     // kept agent (same name and provider) still writes.
     let mut rendered_by: HashMap<(&str, &str), Vec<String>> = HashMap::new();
@@ -357,9 +376,11 @@ pub fn compute_plan(
     let mut superseded: HashMap<Place, Vec<&str>> = HashMap::new();
     for previous in state.agents.values() {
         for (id, recorded) in &previous.resources {
-            let here = recorded_place(id, recorded);
-            if !desired.ids.contains(id) && desired.places.contains(&here) {
-                superseded.entry(here).or_default().push(id);
+            if desired.ids.contains(id) {
+                continue;
+            }
+            for place in desired.rendered_places_of(id, recorded) {
+                superseded.entry(place).or_default().push(id);
             }
         }
     }
@@ -460,7 +481,11 @@ pub fn compute_plan(
                     }
                 };
                 if let Some(ids) = replaced {
-                    replaces.extend(ids.iter().map(|id| id.to_string()));
+                    for id in ids {
+                        if !replaces.iter().any(|r| r == id) {
+                            replaces.push(id.to_string());
+                        }
+                    }
                 }
                 resources.push(ResourceChange {
                     id,
@@ -613,7 +638,7 @@ fn destroy(
     name: &str,
     previous: &AgentState,
     after_create: bool,
-    keep: &Desired,
+    keep: &Desired<'_>,
     providers: &dyn ProviderResolver,
 ) -> Result<AgentChange, Box<Diagnostic>> {
     let provider = match providers.resolve(&previous.provider) {

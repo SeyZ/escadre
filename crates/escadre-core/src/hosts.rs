@@ -160,6 +160,29 @@ pub(crate) fn machine(host: &Host) -> (String, u16) {
     (host.host.clone(), host.port.unwrap_or(22))
 }
 
+/// Where a resource sits: its machine (`None` for this one) and its provider id.
+pub(crate) type Place = (Option<(String, u16)>, String);
+
+/// The machine a host key names on `port`, else the key's own port, else 22.
+pub(crate) fn key_machine(key: &str, port: Option<u16>) -> (String, u16) {
+    match parse_host(key) {
+        Ok(host) => (host.host, port.or(host.port).unwrap_or(22)),
+        // No target can list such a key, so no rendered resource shares its machine.
+        Err(_) => (key.to_string(), 22),
+    }
+}
+
+/// Where the resource `located`, on `host` (a host key), is reached now: the machine the key's
+/// connection reaches (from the key alone when `hosts` doesn't know it), and its provider id.
+pub(crate) fn reached_place(hosts: &dyn Hosts, host: Option<&str>, located: &str) -> Place {
+    let on = host.map(|key| {
+        hosts
+            .host(key)
+            .map_or_else(|| key_machine(key, None), machine)
+    });
+    (on, provider_id(host, located).to_string())
+}
+
 /// How output names a resource: `<host key>:<label>` on a remote host, the label on this machine.
 pub fn display_label(host: Option<&str>, label: &str) -> String {
     match host {
