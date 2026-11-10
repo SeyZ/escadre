@@ -1,0 +1,88 @@
+#!/usr/bin/env node
+// Packs the npm launcher and this platform's binary package, installs both into a temp project and
+// checks that the installed escadre runs. Then checks a `cargo install --path` build the same way.
+import { spawnSync } from "node:child_process";
+import { chmodSync, copyFileSync, cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { dirname, join } from "node:path";
+import { fileURLToPath } from "node:url";
+
+const repo = join(dirname(fileURLToPath(import.meta.url)), "..");
+const launcher = JSON.parse(readFileSync(join(repo, "npm/escadre/package.json"), "utf8"));
+const platform = `${process.platform}-${process.arch}`;
+const platformName = `@escadre/cli-${platform}`;
+const platformDir = join(repo, "npm", `cli-${platform}`);
+const example = join(repo, "examples/basic/escadre.yaml");
+const temp = mkdtempSync(join(tmpdir(), "escadre-package-"));
+const home = join(temp, "home");
+mkdirSync(home);
+
+function fail(message) {
+  console.error(`package test failed: ${message}`);
+  process.exit(1);
+}
+
+function run(command, args, options = {}) {
+  const result = spawnSync(command, args, { encoding: "utf8", stdio: ["ignore", "pipe", "pipe"], ...options });
+  if (result.error) fail(`${command}: ${result.error.message}`);
+  return result;
+}
+
+function must(command, args, options = {}) {
+  const result = run(command, args, options);
+  if (result.status !== 0) fail(`${command} ${args.join(" ")} exited with ${result.status}\n${result.stdout}${result.stderr}`);
+  return result;
+}
+
+function expect(label, result, status, stdout) {
+  if (result.status !== status || (stdout !== undefined && result.stdout !== stdout)) {
+    fail(`${label}: expected exit ${status} and ${JSON.stringify(stdout)}, got ${result.status} and ${JSON.stringify(result.stdout)}\n${result.stderr}`);
+  }
+}
+
+/** Runs the installed escadre the way a user would, with a fresh home. */
+function check(label, binary, extraEnv = {}) {
+  const env = { ...process.env, HOME: home, NO_COLOR: "1", ...extraEnv };
+  delete env.CLAUDE_CONFIG_DIR;
+  expect(`${label} --version`, run(binary, ["--version"], { env }), 0, `escadre ${launcher.version}\n`);
+  expect(`${label} validate`, run(binary, ["validate", "--config", example], { env }), 0, "\n  ✓ escadre.yaml is valid (1 agent)\n");
+  expect(`${label} validate (missing config)`, run(binary, ["validate", "--config", join(temp, "missing.yaml")], { env }), 1);
+}
+
+if (!existsSync(platformDir)) fail(`there's no npm/cli-${platform} package`);
+must("cargo", ["build", "--release", "--locked", "-p", "escadre"], { cwd: repo, stdio: ["ignore", "inherit", "inherit"] });
+const binary = join(repo, "target/release/escadre");
+
+// Stage the two packages as they would be published. Only this platform's binary package is built,
+// so the launcher keeps only that optional dependency and the install stays offline.
+const stage = join(temp, "stage");
+cpSync(join(repo, "npm/escadre"), join(stage, "escadre"), { recursive: true });
+copyFileSync(join(repo, "crates/escadre/schema.json"), join(stage, "escadre/schema.json"));
+copyFileSync(join(repo, "README.md"), join(stage, "escadre/README.md"));
+const staged = { ...launcher, optionalDependencies: { [platformName]: launcher.optionalDependencies[platformName] } };
+writeFileSync(join(stage, "escadre/package.json"), `${JSON.stringify(staged, null, 2)}\n`);
+cpSync(platformDir, join(stage, "cli"), { recursive: true });
+mkdirSync(join(stage, "cli/bin"), { recursive: true });
+copyFileSync(binary, join(stage, "cli/bin/escadre"));
+chmodSync(join(stage, "cli/bin/escadre"), 0o755);
+
+const packs = join(temp, "packs");
+mkdirSync(packs);
+for (const dir of ["escadre", "cli"]) must("npm", ["pack", "--pack-destination", packs], { cwd: join(stage, dir) });
+const tarballs = readdirSync(packs).map((name) => join(packs, name));
+if (tarballs.length !== 2) fail(`expected 2 tarballs, got ${tarballs.join(", ")}`);
+
+const project = join(temp, "project");
+mkdirSync(project);
+must("npm", ["init", "-y"], { cwd: project });
+must("npm", ["install", "--offline", "--no-audit", "--no-fund", ...tarballs], { cwd: project });
+const installed = join(project, "node_modules/.bin/escadre");
+check("npm package", installed);
+check("npm launcher with ESCADRE_BINARY", installed, { ESCADRE_BINARY: binary });
+
+const root = join(temp, "cargo");
+must("cargo", ["install", "--path", "crates/escadre", "--root", root, "--locked", "--target-dir", join(repo, "target")], { cwd: repo });
+check("cargo install", join(root, "bin/escadre"));
+
+rmSync(temp, { recursive: true, force: true });
+console.log("package test passed");

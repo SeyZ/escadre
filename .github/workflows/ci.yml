@@ -24,3 +24,4 @@ jobs:
           node-version: 22
       - run: corepack enable && pnpm --version
       - run: pnpm build && pnpm test && pnpm typecheck && pnpm lint
+      - run: pnpm package:test

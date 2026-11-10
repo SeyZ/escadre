@@ -16,14 +16,23 @@ npx escadre init
 `init` finds the agent tools installed on your machine and writes an `escadre.yaml` for the agents you already have:
 
 ```yaml
+tools:
+  github:
+    command: npx
+    args: ["-y", "@modelcontextprotocol/server-github"]
+    env:
+      GITHUB_PERSONAL_ACCESS_TOKEN: ${GITHUB_TOKEN}
+
 agents:
   reviewer:
     provider: claude-code
-    role: ./agents/reviewer.md
+    workspace: ./agents/reviewer
+    role: ./roles/reviewer.md
     skills: [./skills/code-review]
+    tools: [github]
     rights:
-      allow: [github.read]
-      ask: [github.comment]
+      allow: [files.read, github.get_pull_request]
+      ask: [github.add_issue_comment]
 ```
 
 Preview the changes, then apply them:
@@ -102,7 +111,7 @@ Secrets are read from your environment and `.env` files. They're never written t
 | Hermes Agent | `@escadre/hermes` | Planned |
 | Claude Managed Agents | `@escadre/claude-managed-agents` | Planned |
 
-Providers are regular npm packages: `provider: hermes` loads `@escadre/hermes`. Anyone can publish one. A guide is coming.
+Official providers ship inside the `escadre` binary. Anyone can publish one: `provider: acme` runs `escadre-provider-acme` from your `PATH`. A guide is coming.
 
 ## CLI
 
@@ -124,6 +133,10 @@ Escadre is a CLI and a state file. There's no server to run and nothing to host.
 Each provider package knows how to read and write its tool's native configuration, over SSH or through an API. Your providers keep running your agents and enforcing their permissions. Escadre writes the configuration, shows you the diff, and tells you when something drifts.
 
 For monitoring, `apply` connects each agent's telemetry to the tools you already use, through OpenTelemetry where the provider supports it.
+
+## State
+
+Escadre records what it manages in `.escadre/state.json`, next to your `escadre.yaml`. The file holds hashes, never secrets, so it's safe to commit.
 
 ## Contributing
 

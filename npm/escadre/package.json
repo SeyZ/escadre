@@ -1,0 +1,19 @@
+{
+  "name": "escadre",
+  "version": "0.1.0",
+  "description": "Infrastructure as code for AI agents",
+  "license": "MIT",
+  "bin": {
+    "escadre": "bin/escadre.js"
+  },
+  "files": [
+    "bin",
+    "schema.json"
+  ],
+  "optionalDependencies": {
+    "@escadre/cli-darwin-arm64": "0.1.0",
+    "@escadre/cli-darwin-x64": "0.1.0",
+    "@escadre/cli-linux-arm64": "0.1.0",
+    "@escadre/cli-linux-x64": "0.1.0"
+  }
+}
