@@ -2,6 +2,7 @@
 #![forbid(unsafe_code)]
 
 mod ansi;
+mod apply;
 mod diagnostics;
 mod drift;
 mod fs;
@@ -16,6 +17,7 @@ mod schema;
 mod state;
 mod yaml;
 
+pub use apply::apply_plan;
 pub use diagnostics::{format_diagnostic, has_errors};
 pub use drift::{DriftItem, DriftKind, DriftOutput, detect_drift, render_drift};
 pub use fs::LocalFs;
