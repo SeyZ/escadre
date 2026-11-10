@@ -497,3 +497,64 @@ fn refuses_a_newcomer_taking_over_a_kept_agents_file_on_a_host() {
     // "a" has no changes (file already exists and matches), so it's not in the plan.
     assert!(out.plan.changes.is_empty());
 }
+
+#[test]
+fn refuses_to_delete_ids_the_provider_doesnt_manage_on_a_host() {
+    use std::sync::Arc;
+    let hosts = MemoryHosts::new(&["ci-1.internal"]);
+    let home = "/home/ci-1.internal";
+    let workspace = format!("{home}/ws");
+    let claude_md = format!("ssh://ci-1.internal/file:{workspace}/CLAUDE.md");
+    let foreign = format!("ssh://ci-1.internal/file:{home}/unrelated.txt");
+
+    // Set up state with one valid and one foreign id
+    let mut state = State::empty();
+    state.agents.insert(
+        "old".into(),
+        AgentState {
+            provider: "claude-code".into(),
+            target: Some("ci".into()),
+            rights: RightsState::default(),
+            resources: indexmap::indexmap! {
+                claude_md.clone() => ResourceState {
+                    label: "CLAUDE.md".into(),
+                    host: Some("ci-1.internal".into()),
+                    hash: hash_content("role\n"),
+                },
+                foreign.clone() => ResourceState {
+                    label: "unrelated.txt".into(),
+                    host: Some("ci-1.internal".into()),
+                    hash: hash_content("content\n"),
+                },
+            },
+        },
+    );
+
+    // Write the managed file
+    hosts
+        .fs
+        .set(&format!("file:{workspace}/CLAUDE.md"), "role\n");
+    hosts
+        .fs
+        .set(&format!("file:{home}/unrelated.txt"), "content\n");
+
+    // Config has no agents (destroy)
+    let claude_code: Arc<dyn escadre_provider::Provider> =
+        Arc::new(escadre_claude_code::ClaudeCode);
+    let out = compute_plan(&[], &state, &resolver([claude_code]), &hosts);
+
+    // Should report error with agent and host
+    assert_eq!(out.plan.changes, vec![]);
+    assert_eq!(out.diagnostics.len(), 1);
+    assert_eq!(out.diagnostics[0].code, "provider/failed");
+    assert_eq!(out.diagnostics[0].agent, Some("old".into()));
+    assert_eq!(out.diagnostics[0].host, Some("ci-1.internal".into()));
+    assert!(
+        out.diagnostics[0]
+            .message
+            .contains("claude-code doesn't manage")
+    );
+
+    // No fs operations
+    assert_eq!(hosts.fs.ops(), Vec::<String>::new());
+}

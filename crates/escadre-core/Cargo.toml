@@ -18,4 +18,5 @@ strsim.workspace = true
 
 [dev-dependencies]
 escadre-provider = { workspace = true, features = ["testing"] }
+escadre-claude-code.workspace = true
 tempfile.workspace = true

@@ -426,13 +426,44 @@ pub fn compute_plan(
             continue;
         }
 
+        // Verify that the provider can read every resource marked for deletion.
+        for resource in &resources {
+            if resource.action != ResourceAction::Delete {
+                continue;
+            }
+            let key = resource.host.as_deref();
+            let failed = |error: Error| {
+                let mut d = error.into_diagnostic("provider/failed").with_agent(name);
+                if let (Some(key), None) = (key, &d.host) {
+                    d.host = Some(key.to_string());
+                }
+                d
+            };
+            let ctx = match hosts.context(key, agent.provider.env()) {
+                Ok(ctx) => ctx,
+                Err(error) => {
+                    diagnostics.push(failed(error));
+                    blocked = true;
+                    break;
+                }
+            };
+            if let Err(error) = agent.provider.read(bare_id(&resource.id, key), &ctx) {
+                diagnostics.push(failed(error));
+                blocked = true;
+                break;
+            }
+        }
+        if blocked {
+            continue;
+        }
+
         let (action, rights) = match (previous, same_provider) {
             (None, _) => (
                 AgentAction::Create,
                 diff_rights(&RightsState::default(), &next_rights),
             ),
             (Some(previous), None) => {
-                match destroy(name, previous, true, &desired, providers) {
+                match destroy(name, previous, true, &desired, providers, hosts) {
                     Ok(change) => after_create.push(change),
                     Err(d) => {
                         diagnostics.push(*d);
@@ -470,7 +501,7 @@ pub fn compute_plan(
         if agents.iter().any(|a| &a.spec.name == name) {
             continue;
         }
-        match destroy(name, previous, false, &desired, providers) {
+        match destroy(name, previous, false, &desired, providers, hosts) {
             Ok(change) => changes.push(change),
             Err(d) => diagnostics.push(*d),
         }
@@ -515,6 +546,16 @@ fn deleted(id: &str, recorded: &ResourceState) -> ResourceChange {
     }
 }
 
+/// Extracts the bare resource id, stripping the `ssh://<key>/` prefix for remote resources.
+fn bare_id<'a>(located_id: &'a str, host_key: Option<&str>) -> &'a str {
+    match host_key {
+        None => located_id,
+        Some(key) => located_id
+            .strip_prefix(&format!("ssh://{key}/"))
+            .unwrap_or(located_id),
+    }
+}
+
 /// Deletes every resource `previous` recorded except `keep`, through its provider, which must still be available.
 fn destroy(
     name: &str,
@@ -522,28 +563,54 @@ fn destroy(
     after_create: bool,
     keep: &HashSet<String>,
     providers: &dyn ProviderResolver,
+    hosts: &dyn Hosts,
 ) -> Result<AgentChange, Box<Diagnostic>> {
-    match providers.resolve(&previous.provider) {
-        Ok(Some(_)) => Ok(AgentChange {
-            agent: name.to_string(),
-            provider: previous.provider.clone(),
-            target: previous.target.clone(),
-            action: AgentAction::Destroy,
-            after_create,
-            rights: Vec::new(),
-            resources: previous
-                .resources
-                .iter()
-                .filter(|(id, _)| !keep.contains(id.as_str()))
-                .map(|(id, r)| deleted(id, r))
-                .collect(),
-            next_rights: None,
-        }),
-        Ok(None) => Err(Box::new(unavailable(name, &previous.provider))),
-        Err(error) => Err(Box::new(
-            error.into_diagnostic("provider/failed").with_agent(name),
-        )),
+    let provider = match providers.resolve(&previous.provider) {
+        Ok(Some(p)) => p,
+        Ok(None) => return Err(Box::new(unavailable(name, &previous.provider))),
+        Err(error) => {
+            return Err(Box::new(
+                error.into_diagnostic("provider/failed").with_agent(name),
+            ));
+        }
+    };
+
+    let resources: Vec<ResourceChange> = previous
+        .resources
+        .iter()
+        .filter(|(id, _)| !keep.contains(id.as_str()))
+        .map(|(id, r)| deleted(id, r))
+        .collect();
+
+    // Verify that the provider can read every resource marked for deletion.
+    for resource in &resources {
+        let key = resource.host.as_deref();
+        let failed = |error: Error| {
+            let mut d = error.into_diagnostic("provider/failed").with_agent(name);
+            if let (Some(key), None) = (key, &d.host) {
+                d.host = Some(key.to_string());
+            }
+            d
+        };
+        let ctx = match hosts.context(key, provider.env()) {
+            Ok(ctx) => ctx,
+            Err(error) => return Err(Box::new(failed(error))),
+        };
+        if let Err(error) = provider.read(bare_id(&resource.id, key), &ctx) {
+            return Err(Box::new(failed(error)));
+        }
     }
+
+    Ok(AgentChange {
+        agent: name.to_string(),
+        provider: previous.provider.clone(),
+        target: previous.target.clone(),
+        action: AgentAction::Destroy,
+        after_create,
+        rights: Vec::new(),
+        resources,
+        next_rights: None,
+    })
 }
 
 /// Ids the plan takes from the state entry that recorded them: every id of an entry it destroys (an

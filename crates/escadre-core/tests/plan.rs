@@ -4,8 +4,8 @@ use common::{
     MemoryFs, by_workspace, ctx_for, fake, fakes, resolved, resolver, spec, spec_in, state_for,
 };
 use escadre_core::{
-    AgentAction, AgentChange, Level, Outside, Plan, ResourceAction, ResourceChange, RightsChange,
-    RightsState, Sign, StaleHash, State, compute_plan, hash_content,
+    AgentAction, AgentChange, Level, Outside, Plan, ResolvedAgent, ResourceAction, ResourceChange,
+    RightsChange, RightsState, Sign, StaleHash, State, compute_plan, hash_content,
 };
 use escadre_provider::{BuiltinRight, Diagnostic, Right, SkillFile, SkillSpec};
 
@@ -485,3 +485,141 @@ fn plans_no_change_for_a_stale_hash_but_records_it() {
         }]
     );
 }
+
+#[test]
+fn refuses_to_delete_ids_the_provider_doesnt_manage() {
+    use std::sync::Arc;
+    let fs = MemoryFs::new();
+    let tmp = TempDir::new().unwrap();
+    let tmp_path = tmp.path().to_string_lossy().to_string();
+    let workspace = tmp.path().join("ws").to_string_lossy().to_string();
+    let claude_md = format!("file:{workspace}/CLAUDE.md");
+    let foreign = format!("file:{tmp_path}/unrelated.txt");
+
+    // Set up state with one valid and one foreign id
+    let mut state = State::empty();
+    state.agents.insert(
+        "old".into(),
+        escadre_core::AgentState {
+            provider: "claude-code".into(),
+            target: None,
+            rights: RightsState::default(),
+            resources: indexmap::indexmap! {
+                claude_md.clone() => escadre_core::ResourceState {
+                    label: "CLAUDE.md".into(),
+                    host: None,
+                    hash: hash_content("role\n"),
+                },
+                foreign.clone() => escadre_core::ResourceState {
+                    label: "unrelated.txt".into(),
+                    host: None,
+                    hash: hash_content("content\n"),
+                },
+            },
+        },
+    );
+
+    // Write the managed file
+    fs.set(&claude_md, "role\n");
+    fs.set(&foreign, "content\n");
+
+    // Config has no agents (destroy)
+    let claude_code: Arc<dyn escadre_provider::Provider> =
+        Arc::new(escadre_claude_code::ClaudeCode);
+    let out = compute_plan(&[], &state, &resolver([claude_code]), &ctx_for(&fs));
+
+    // Should report error with agent name
+    assert_eq!(out.plan.changes, vec![]);
+    assert_eq!(out.diagnostics.len(), 1);
+    assert_eq!(out.diagnostics[0].code, "provider/failed");
+    assert_eq!(out.diagnostics[0].agent, Some("old".into()));
+    assert!(out.diagnostics[0].message.contains(&foreign));
+    assert!(
+        out.diagnostics[0]
+            .message
+            .contains("claude-code doesn't manage")
+    );
+
+    // No fs operations
+    assert_eq!(fs.ops(), Vec::<String>::new());
+}
+
+#[test]
+fn refuses_to_delete_foreign_ids_during_update() {
+    use std::sync::Arc;
+    let fs = MemoryFs::new();
+    let tmp = TempDir::new().unwrap();
+    let tmp_path = tmp.path().to_string_lossy().to_string();
+    let workspace = tmp.path().join("ws").to_string_lossy().to_string();
+    let claude_md = format!("file:{workspace}/CLAUDE.md");
+    let mcp = format!("file:{workspace}/.mcp.json");
+    let foreign = format!("file:{tmp_path}/unrelated.txt");
+
+    // Set up state with managed files + foreign id
+    let mut state = State::empty();
+    state.agents.insert(
+        "reviewer".into(),
+        escadre_core::AgentState {
+            provider: "claude-code".into(),
+            target: None,
+            rights: RightsState::default(),
+            resources: indexmap::indexmap! {
+                claude_md.clone() => escadre_core::ResourceState {
+                    label: "CLAUDE.md".into(),
+                    host: None,
+                    hash: hash_content("Review.\n"),
+                },
+                mcp.clone() => escadre_core::ResourceState {
+                    label: ".mcp.json".into(),
+                    host: None,
+                    hash: hash_content("{}"),
+                },
+                foreign.clone() => escadre_core::ResourceState {
+                    label: "unrelated.txt".into(),
+                    host: None,
+                    hash: hash_content("content\n"),
+                },
+            },
+        },
+    );
+
+    // Write existing files
+    fs.set(&claude_md, "Review.\n");
+    fs.set(&mcp, "{}");
+    fs.set(&foreign, "content\n");
+
+    // Config still has the agent but foreign id no longer desired
+    let claude_code: Arc<dyn escadre_provider::Provider> =
+        Arc::new(escadre_claude_code::ClaudeCode);
+    let mut reviewer = spec("reviewer");
+    reviewer.provider = "claude-code".into();
+    reviewer.workspace = Some(workspace.clone());
+    let out = compute_plan(
+        &[ResolvedAgent {
+            spec: reviewer.clone(),
+            provider: claude_code.clone(),
+            resources: claude_code.render(&reviewer).unwrap(),
+            target: None,
+        }],
+        &state,
+        &resolver([claude_code]),
+        &ctx_for(&fs),
+    );
+
+    // Should report error with agent name
+    assert_eq!(out.plan.changes, vec![]);
+    assert_eq!(out.diagnostics.len(), 1);
+    assert_eq!(out.diagnostics[0].code, "provider/failed");
+    assert_eq!(out.diagnostics[0].agent, Some("reviewer".into()));
+    assert!(out.diagnostics[0].message.contains(&foreign));
+    assert!(
+        out.diagnostics[0]
+            .message
+            .contains("claude-code doesn't manage")
+    );
+
+    // No fs operations
+    assert_eq!(fs.ops(), Vec::<String>::new());
+}
+
+use tempfile::TempDir;
