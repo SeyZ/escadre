@@ -2,13 +2,15 @@ use std::collections::BTreeMap;
 use std::ffi::OsString;
 use std::io::{IsTerminal, Write};
 use std::path::PathBuf;
+use std::sync::Arc;
 
 use clap::Parser;
 use escadre_core::{
-    LoadedConfig, LocalFs, ProviderResolver, ResolvedAgent, State, apply_plan, compute_plan,
-    config_not_found, detect_drift, find_config, format_diagnostic, has_errors, load_config,
-    plan_columns, read_state, render_apply_line, render_apply_summary, render_drift, render_plan,
-    render_valid, resolve_config,
+    HostPool, Hosts, LoadedConfig, LocalFs, ProviderResolver, ResolvedAgent, SpawnSsh, SshRunner,
+    State, apply_plan, compute_plan, config_not_found, detect_drift, find_config,
+    format_diagnostic, has_errors, known_hosts, load_config, plan_columns, read_state,
+    render_apply_line, render_apply_summary, render_drift, render_plan, render_valid,
+    resolve_config, ssh_exit_args,
 };
 use escadre_provider::{Diagnostic, ProviderContext};
 
@@ -112,28 +114,44 @@ fn run(cli: &Cli, env: BTreeMap<String, String>, ui: &Ui) -> u8 {
         Ok(state) => state,
         Err(error) => return ui.fail(error.into_diagnostic("state/invalid")),
     };
-    let ctx = ProviderContext {
+    // One master connection per host for the whole run, closed before exiting (M2 spec §4).
+    let control_path = (env.get("ESCADRE_SSH_MULTIPLEX").map(String::as_str) != Some("0"))
+        .then(|| format!("/tmp/escadre-{}-%C", std::process::id()));
+    let ssh: Arc<dyn SshRunner> = Arc::new(SpawnSsh::default());
+    let local = ProviderContext {
         fs: &LocalFs,
         home,
         env,
     };
-    match cli.command {
-        Command::Drift => drift(&state, &providers, &ctx, ui),
-        Command::Destroy => change(cli, &config, &[], &state, &providers, &ctx, ui),
+    let hosts = HostPool::new(
+        local,
+        known_hosts(&resolution.targets, &state),
+        ssh.clone(),
+        control_path.clone(),
+    );
+    let code = match cli.command {
+        Command::Drift => drift(&state, &providers, &hosts, ui),
+        Command::Destroy => change(cli, &config, &[], &state, &providers, &hosts, ui),
         _ => change(
             cli,
             &config,
             &resolution.agents,
             &state,
             &providers,
-            &ctx,
+            &hosts,
             ui,
         ),
+    };
+    if let Some(control_path) = &control_path {
+        for host in hosts.contacted() {
+            ssh.run(&ssh_exit_args(host, control_path), None);
+        }
     }
+    code
 }
 
-fn drift(state: &State, providers: &dyn ProviderResolver, ctx: &ProviderContext, ui: &Ui) -> u8 {
-    let out = detect_drift(state, providers, ctx);
+fn drift(state: &State, providers: &dyn ProviderResolver, hosts: &dyn Hosts, ui: &Ui) -> u8 {
+    let out = detect_drift(state, providers, hosts);
     ui.diagnostics(&out.diagnostics);
     if has_errors(&out.diagnostics) {
         return 1;
@@ -149,10 +167,10 @@ fn change(
     agents: &[ResolvedAgent],
     state: &State,
     providers: &dyn ProviderResolver,
-    ctx: &ProviderContext,
+    hosts: &dyn Hosts,
     ui: &Ui,
 ) -> u8 {
-    let out = compute_plan(agents, state, providers, ctx);
+    let out = compute_plan(agents, state, providers, hosts);
     ui.diagnostics(&out.diagnostics);
     if has_errors(&out.diagnostics) {
         return 1;
@@ -194,7 +212,7 @@ fn change(
         ui.out("\n");
     }
     let columns = plan_columns(&out.plan);
-    let result = apply_plan(&out.plan, state, &config.dir, providers, ctx, &mut |c| {
+    let result = apply_plan(&out.plan, state, &config.dir, providers, hosts, &mut |c| {
         ui.out(&format!("{}\n", render_apply_line(c, &columns, ui.color)));
     });
     match result {
