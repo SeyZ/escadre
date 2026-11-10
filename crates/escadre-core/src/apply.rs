@@ -4,21 +4,23 @@ use std::sync::Arc;
 use escadre_provider::{Diagnostic, Error, Provider, ProviderContext, Resource, Result};
 use indexmap::IndexMap;
 
-use crate::plan::{AgentAction, AgentChange, Plan, ResourceAction, unavailable};
+use crate::hosts::{Hosts, provider_id};
+use crate::plan::{AgentAction, AgentChange, Plan, ResourceAction, ResourceChange, unavailable};
 use crate::resolve::ProviderResolver;
 use crate::state::{AgentState, ResourceState, State, hash_content, write_state};
 
-/// Records the plan's stale hashes, then runs its changes in order. For a create or update: record
-/// the agent in state and save, write, then remove deleted resources and save again. For a destroy:
-/// remove, drop the agent, save. Calls `on_change` after each completed change. Returns the final
-/// state; on failure, the state on disk reflects every completed step, and a failed change is an
-/// `apply/failed` diagnostic with the agent.
+/// Runs `plan` in order (M1 spec §9). For a create or update: record the agent in state and save,
+/// write, then remove deleted resources and save again. For a destroy: remove, drop the agent, save.
+/// Each resource is reached on its own host. Calls `on_change` after each completed change.
+/// Returns the final state; on failure, the state on disk reflects every completed step. A failure
+/// on a host keeps its diagnostic (`ssh/...`, with the host); any other is `apply/failed`. Both
+/// carry the agent.
 pub fn apply_plan(
     plan: &Plan,
     state: &State,
     state_dir: &Path,
     providers: &dyn ProviderResolver,
-    ctx: &ProviderContext,
+    hosts: &dyn Hosts,
     on_change: &mut dyn FnMut(&AgentChange),
 ) -> Result<State> {
     let mut state = state.clone();
@@ -35,14 +37,27 @@ pub fn apply_plan(
         write_state(state_dir, &state)?;
     }
     for change in &plan.changes {
-        apply_change(change, &mut state, state_dir, providers, ctx).map_err(|error| {
-            Error::from(
-                Diagnostic::error("apply/failed", error.to_string()).with_agent(&change.agent),
-            )
+        apply_change(change, &mut state, state_dir, providers, hosts).map_err(|error| {
+            let d = match error {
+                Error::Diagnostic(d) if d.host.is_some() => *d,
+                error => Diagnostic::error("apply/failed", error.to_string()),
+            };
+            Error::from(d.with_agent(&change.agent))
         })?;
         on_change(change);
     }
     Ok(state)
+}
+
+/// The context of the host `resource` lives on, and its id as the provider knows it.
+fn reach<'h, 'r>(
+    resource: &'r ResourceChange,
+    provider: &dyn Provider,
+    hosts: &'h dyn Hosts,
+) -> Result<(ProviderContext<'h>, &'r str)> {
+    let host = resource.host.as_deref();
+    let ctx = hosts.context(host, provider.env())?;
+    Ok((ctx, provider_id(host, &resource.id)))
 }
 
 fn apply_change(
@@ -50,7 +65,7 @@ fn apply_change(
     state: &mut State,
     state_dir: &Path,
     providers: &dyn ProviderResolver,
-    ctx: &ProviderContext,
+    hosts: &dyn Hosts,
 ) -> Result<()> {
     let provider: Arc<dyn Provider> = providers
         .resolve(&change.provider)?
@@ -64,7 +79,8 @@ fn apply_change(
 
     if change.action == AgentAction::Destroy {
         for resource in removed() {
-            provider.remove(&resource.id, ctx)?;
+            let (ctx, id) = reach(resource, provider.as_ref(), hosts)?;
+            provider.remove(id, &ctx)?;
         }
         if state
             .agents
@@ -81,25 +97,18 @@ fn apply_change(
         Some(previous) if change.action == AgentAction::Update => previous.resources.clone(),
         _ => IndexMap::new(),
     };
-    let written: Vec<Resource> = change
+    let written: Vec<&ResourceChange> = change
         .resources
         .iter()
-        .filter_map(|r| {
-            let content = r.content.clone()?;
-            Some(Resource {
-                id: r.id.clone(),
-                label: r.label.clone(),
-                content,
-            })
-        })
+        .filter(|r| r.content.is_some())
         .collect();
     for resource in &written {
         resources.insert(
             resource.id.clone(),
             ResourceState {
                 label: resource.label.clone(),
-                host: None,
-                hash: hash_content(&resource.content),
+                host: resource.host.clone(),
+                hash: hash_content(resource.content.as_deref().unwrap_or_default()),
             },
         );
     }
@@ -116,7 +125,7 @@ fn apply_change(
         change.agent.clone(),
         AgentState {
             provider: change.provider.clone(),
-            target: None,
+            target: change.target.clone(),
             rights,
             resources,
         },
@@ -125,18 +134,27 @@ fn apply_change(
 
     // 2. Write.
     for resource in &written {
-        provider.write(resource, ctx)?;
+        let (ctx, id) = reach(resource, provider.as_ref(), hosts)?;
+        let content = resource.content.clone().unwrap_or_default();
+        let resource = Resource {
+            id: id.to_string(),
+            label: resource.label.clone(),
+            content,
+        };
+        provider.write(&resource, &ctx)?;
     }
 
     // 3. Remove, then forget.
-    let removed_ids: Vec<String> = removed().map(|r| r.id.clone()).collect();
-    for id in &removed_ids {
-        provider.remove(id, ctx)?;
+    let mut any_removed = false;
+    for resource in removed() {
+        let (ctx, id) = reach(resource, provider.as_ref(), hosts)?;
+        provider.remove(id, &ctx)?;
+        any_removed = true;
     }
-    if !removed_ids.is_empty() {
+    if any_removed {
         if let Some(agent) = state.agents.get_mut(&change.agent) {
-            for id in &removed_ids {
-                agent.resources.shift_remove(id);
+            for resource in removed() {
+                agent.resources.shift_remove(&resource.id);
             }
         }
         write_state(state_dir, state)?;

@@ -1,99 +1,87 @@
-//! Drift detection: comparing the current state of resources to recorded state.
-
-use escadre_provider::{Diagnostic, ProviderContext};
+use escadre_provider::Diagnostic;
 
 use crate::ansi::{red, yellow};
+use crate::hosts::{Hosts, dedupe_unreachable, provider_id};
 use crate::plan::unavailable;
 use crate::resolve::ProviderResolver;
 use crate::state::{State, hash_content};
 
-/// The kind of drift detected.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum DriftKind {
     Changed,
     Deleted,
 }
 
-/// A single drifted resource.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct DriftItem {
     pub agent: String,
+    /// The host key of a remote resource; `None` on this machine.
+    pub host: Option<String>,
     pub label: String,
     pub kind: DriftKind,
 }
 
-/// The result of drift detection.
-#[derive(Debug, Default)]
 pub struct DriftOutput {
     pub items: Vec<DriftItem>,
     pub diagnostics: Vec<Diagnostic>,
 }
 
-/// Detects drift by comparing current resources to state.
+/// Every resource in state whose content no longer matches its hash, whatever the config says
+/// (M1 spec §10), each read on the host state records for it.
 pub fn detect_drift(
     state: &State,
     providers: &dyn ProviderResolver,
-    ctx: &ProviderContext,
+    hosts: &dyn Hosts,
 ) -> DriftOutput {
-    let mut out = DriftOutput::default();
-
-    for (agent_name, agent_state) in &state.agents {
-        let provider = match providers.resolve(&agent_state.provider) {
-            Ok(Some(p)) => p,
+    let mut items = Vec::new();
+    let mut diagnostics = Vec::new();
+    for (agent, recorded) in &state.agents {
+        let provider = match providers.resolve(&recorded.provider) {
+            Ok(Some(provider)) => provider,
             Ok(None) => {
-                out.diagnostics
-                    .push(unavailable(agent_name, &agent_state.provider));
+                diagnostics.push(unavailable(agent, &recorded.provider));
                 continue;
             }
             Err(error) => {
-                out.diagnostics.push(
-                    error
-                        .into_diagnostic("provider/failed")
-                        .with_agent(agent_name),
-                );
+                diagnostics.push(error.into_diagnostic("provider/failed").with_agent(agent));
                 continue;
             }
         };
-
-        for (resource_id, resource_state) in &agent_state.resources {
-            match provider.read(resource_id, ctx) {
-                Ok(Some(content)) => {
-                    let current_hash = hash_content(&content);
-                    if current_hash != resource_state.hash {
-                        out.items.push(DriftItem {
-                            agent: agent_name.clone(),
-                            label: resource_state.label.clone(),
-                            kind: DriftKind::Changed,
-                        });
-                    }
-                }
-                Ok(None) => {
-                    out.items.push(DriftItem {
-                        agent: agent_name.clone(),
-                        label: resource_state.label.clone(),
-                        kind: DriftKind::Deleted,
-                    });
-                }
+        for (id, resource) in &recorded.resources {
+            let host = resource.host.as_deref();
+            let read = hosts
+                .context(host, provider.env())
+                .and_then(|ctx| provider.read(provider_id(host, id), &ctx));
+            let kind = match read {
+                Ok(None) => DriftKind::Deleted,
+                Ok(Some(content)) if hash_content(&content) != resource.hash => DriftKind::Changed,
+                Ok(Some(_)) => continue,
                 Err(error) => {
-                    out.diagnostics.push(
-                        error
-                            .into_diagnostic("provider/failed")
-                            .with_agent(agent_name),
-                    );
+                    let mut d = error.into_diagnostic("provider/failed").with_agent(agent);
+                    if d.host.is_none() {
+                        d.host = resource.host.clone();
+                    }
+                    diagnostics.push(d);
+                    continue;
                 }
-            }
+            };
+            items.push(DriftItem {
+                agent: agent.clone(),
+                host: resource.host.clone(),
+                label: resource.label.clone(),
+                kind,
+            });
         }
     }
-
-    out
+    dedupe_unreachable(&mut diagnostics);
+    DriftOutput { items, diagnostics }
 }
 
-/// Renders drift items with optional ANSI colors.
+/// Spec §10.
 pub fn render_drift(items: &[DriftItem], color: bool) -> String {
     if items.is_empty() {
-        return String::from("\n  No drift. Everything matches the last apply.\n");
+        return "\n  No drift. Everything matches the last apply.\n".to_string();
     }
-
     let agent_width = items
         .iter()
         .map(|i| i.agent.chars().count())
@@ -104,28 +92,24 @@ pub fn render_drift(items: &[DriftItem], color: bool) -> String {
         .map(|i| i.label.chars().count())
         .max()
         .unwrap_or(0);
-
     let mut out = String::from("\n");
     for item in items {
-        let (sign, word) = match item.kind {
+        let (symbol, word) = match item.kind {
             DriftKind::Changed => (yellow(color, "~"), "changed"),
             DriftKind::Deleted => (red(color, "-"), "deleted"),
         };
-        let agent_padded = format!("{:<agent_width$}", item.agent);
-        let label_padded = format!("{:<label_width$}", item.label);
         out.push_str(&format!(
-            "  {sign} {agent_padded}  {label_padded}  {word} outside Escadre\n"
+            "  {symbol} {:<agent_width$}  {:<label_width$}  {word} outside Escadre\n",
+            item.agent, item.label
         ));
     }
-
-    let count = items.len();
-    if count == 1 {
+    if items.len() == 1 {
         out.push_str("\n  1 resource changed outside Escadre. Run escadre apply to restore it.\n");
     } else {
         out.push_str(&format!(
-            "\n  {count} resources changed outside Escadre. Run escadre apply to restore them.\n"
+            "\n  {} resources changed outside Escadre. Run escadre apply to restore them.\n",
+            items.len()
         ));
     }
-
     out
 }

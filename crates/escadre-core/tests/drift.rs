@@ -25,11 +25,13 @@ fn finds_changed_and_deleted_resources() {
         vec![
             DriftItem {
                 agent: "a".into(),
+                host: None,
                 label: "role".into(),
                 kind: DriftKind::Changed
             },
             DriftItem {
                 agent: "b".into(),
+                host: None,
                 label: "role".into(),
                 kind: DriftKind::Deleted
             },

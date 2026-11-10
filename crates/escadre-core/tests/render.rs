@@ -148,6 +148,7 @@ fn renders_apply_progress_and_summary() {
 fn renders_drift() {
     let item = |agent: &str, label: &str, kind| DriftItem {
         agent: agent.into(),
+        host: None,
         label: label.into(),
         kind,
     };
