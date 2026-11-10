@@ -372,3 +372,128 @@ fn destroys_what_state_recorded_on_each_host() {
         ]
     );
 }
+
+#[test]
+fn renames_a_remote_agent_in_place() {
+    let provider = in_workspace();
+    let hosts = MemoryHosts::new(&["ci-1.internal"]);
+    let state = applied(&hosts, "reviewer", "ci", &["ci-1.internal"]);
+    let ci = target("ci", &["ci-1.internal"]);
+    let mut critic_agent = on_target("critic", ci, &provider);
+    critic_agent.spec.workspace = Some("~/agents/reviewer".into());
+    let out = compute_plan(
+        &[critic_agent],
+        &state,
+        &resolver([provider.clone()]),
+        &hosts,
+    );
+    assert_eq!(out.diagnostics, vec![]);
+    assert_eq!(out.plan.changes.len(), 2);
+    let create = &out.plan.changes[0];
+    assert_eq!(
+        (create.agent.as_str(), create.action),
+        ("critic", AgentAction::Create)
+    );
+    assert_eq!(create.resources.len(), 1);
+    assert_eq!(create.resources[0].action, ResourceAction::Create);
+    let destroy = &out.plan.changes[1];
+    assert_eq!(
+        (destroy.agent.as_str(), destroy.action),
+        ("reviewer", AgentAction::Destroy)
+    );
+    assert!(destroy.resources.is_empty());
+}
+
+#[test]
+fn never_deletes_what_another_remote_agent_takes_over() {
+    let provider = in_workspace();
+    let hosts = MemoryHosts::new(&["ci-1.internal", "ci-2.internal"]);
+    let state = applied(&hosts, "a", "ci1", &["ci-1.internal"]);
+    let ci1 = target("ci1", &["ci-1.internal"]);
+    let ci2 = target("ci2", &["ci-2.internal"]);
+    let mut b_agent = on_target("b", ci1.clone(), &provider);
+    b_agent.spec.workspace = Some("~/agents/a".into());
+    let out = compute_plan(
+        &[on_target("a", ci2, &provider), b_agent],
+        &state,
+        &resolver([provider.clone()]),
+        &hosts,
+    );
+    assert_eq!(out.diagnostics, vec![]);
+    let a_change = &out.plan.changes[0];
+    assert_eq!(a_change.agent, "a");
+    let creates: Vec<&str> = a_change
+        .resources
+        .iter()
+        .filter(|r| r.action == ResourceAction::Create)
+        .map(|r| r.host.as_deref().unwrap())
+        .collect();
+    let deletes: Vec<&str> = a_change
+        .resources
+        .iter()
+        .filter(|r| r.action == ResourceAction::Delete)
+        .map(|r| r.host.as_deref().unwrap())
+        .collect();
+    assert_eq!(creates, ["ci-2.internal"]);
+    assert!(deletes.is_empty());
+    let b_change = &out.plan.changes[1];
+    assert_eq!(b_change.agent, "b");
+    assert_eq!(b_change.resources[0].action, ResourceAction::Create);
+}
+
+#[test]
+fn plans_no_change_for_a_stale_hash_on_a_host_but_records_it() {
+    let provider = in_workspace();
+    let hosts = MemoryHosts::new(&["ci-1.internal"]);
+    let state = applied(&hosts, "reviewer", "ci", &["ci-1.internal"]);
+    hosts
+        .fs
+        .set("mem:/home/ci-1.internal/agents/reviewer/role", "Edited.\n");
+    let mut edited = spec("reviewer");
+    edited.workspace = Some("~/agents/reviewer".into());
+    edited.role = "Edited.\n".into();
+    let ci = target("ci", &["ci-1.internal"]);
+    let mut edited_agent = on_target("reviewer", ci, &provider);
+    edited_agent.spec = edited;
+    let out = compute_plan(
+        &[edited_agent],
+        &state,
+        &resolver([provider.clone()]),
+        &hosts,
+    );
+    assert_eq!(out.plan.changes, vec![]);
+    assert_eq!(out.plan.stale_hashes.len(), 1);
+    assert_eq!(out.plan.stale_hashes[0].agent, "reviewer");
+    assert_eq!(
+        out.plan.stale_hashes[0].id,
+        "ssh://ci-1.internal/mem:/home/ci-1.internal/agents/reviewer/role"
+    );
+}
+
+#[test]
+fn refuses_a_newcomer_taking_over_a_kept_agents_file_on_a_host() {
+    let provider = in_workspace();
+    let hosts = MemoryHosts::new(&["ci-1.internal"]);
+    let state = applied(&hosts, "a", "ci", &["ci-1.internal"]);
+    let ci = target("ci", &["ci-1.internal"]);
+    let mut b_agent = on_target("b", ci.clone(), &provider);
+    b_agent.spec.workspace = Some("~/agents/a".into());
+    let out = compute_plan(
+        &[b_agent, on_target("a", ci, &provider)],
+        &state,
+        &resolver([provider.clone()]),
+        &hosts,
+    );
+    assert_eq!(
+        out.diagnostics,
+        [Diagnostic::error(
+            "resource/unmanaged",
+            "ci-1.internal:role already exists and isn't managed by Escadre"
+        )
+        .with_fix("remove it, or point b at an empty workspace")
+        .with_agent("b")
+        .with_path(vec!["agents".into(), "b".into()])]
+    );
+    // "a" has no changes (file already exists and matches), so it's not in the plan.
+    assert!(out.plan.changes.is_empty());
+}

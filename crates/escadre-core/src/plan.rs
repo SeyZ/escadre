@@ -160,6 +160,12 @@ pub fn diff_rights(previous: &RightsState, next: &RightsState) -> Vec<RightsChan
     changes
 }
 
+/// The resources an agent renders on one placement.
+struct Placement<'a> {
+    key: Option<&'a str>,
+    rendered: Vec<Resource>,
+}
+
 /// Diffs the configured agents against state and what providers read back (M1 spec §8), on every
 /// placement: one agent on one host (M2 spec §5). Destroying everything is `compute_plan(&[], ..)`.
 pub fn compute_plan(
@@ -168,40 +174,107 @@ pub fn compute_plan(
     providers: &dyn ProviderResolver,
     hosts: &dyn Hosts,
 ) -> PlanOutput {
-    let mut diagnostics = Vec::new();
     let mut changes = Vec::new();
     let mut after_create = Vec::new();
     let mut stale_hashes = Vec::new();
     // No delete or destroy removes an id a configured agent renders, so a file another agent takes
     // over (after a rename, or a workspace handed on) is never removed once it's written.
     let mut desired: HashSet<String> = HashSet::new();
+    // What each agent renders (located ids), keyed by (name, provider) so `released` knows what a
+    // kept agent (same name and provider) still writes.
+    let mut rendered_by: HashMap<(&str, &str), Vec<String>> = HashMap::new();
+    // Diagnostics buffered per agent, so M1 order is kept (agent A's inspect, then A's resources, then B's).
+    let mut agent_diagnostics: HashMap<&str, Vec<Diagnostic>> = HashMap::new();
+    // The rendered resources for each agent and placement, so the main loop doesn't render again.
+    let mut placements_map: HashMap<&str, Vec<Placement>> = HashMap::new();
+
+    // One pass: inspect and render each placement, build `desired` and `rendered_by`, buffer diagnostics.
     for agent in agents {
+        let name = agent.spec.name.as_str();
+        let provider = agent.spec.provider.as_str();
+        let mut agent_diags = Vec::new();
+        let mut placements_list = Vec::new();
+        let mut agent_renders = Vec::new();
+        let mut blocked = false;
+
         for host in placements(agent) {
             let key = host.map(|h| h.key.as_str());
-            if let Ok(ctx) = hosts.context(key, agent.provider.env()) {
-                let spec = match key {
-                    None => Cow::Borrowed(&agent.spec),
-                    Some(_) => Cow::Owned(on_host(&agent.spec, &ctx.home)),
-                };
-                let rendered: Cow<[Resource]> = match key {
-                    None => Cow::Borrowed(&agent.resources),
-                    Some(_) => match agent.provider.render(&spec) {
-                        Ok(r) => Cow::Owned(r),
-                        Err(_) => continue,
-                    },
-                };
-                for resource in rendered.iter() {
-                    desired.insert(located_id(key, &resource.id));
+            let failed = |error: Error| {
+                let mut d = error.into_diagnostic("provider/failed").with_agent(name);
+                if let (Some(key), None) = (key, &d.host) {
+                    d.host = Some(key.to_string());
                 }
+                d
+            };
+            let ctx = match hosts.context(key, agent.provider.env()) {
+                Ok(ctx) => ctx,
+                Err(error) => {
+                    agent_diags.push(failed(error));
+                    blocked = true;
+                    continue;
+                }
+            };
+            let spec = match key {
+                None => Cow::Borrowed(&agent.spec),
+                Some(_) => Cow::Owned(on_host(&agent.spec, &ctx.home)),
+            };
+            match agent.provider.inspect(&spec, &ctx) {
+                Ok(found) => agent_diags.extend(found.into_iter().map(|mut d| {
+                    d.agent.get_or_insert_with(|| name.to_string());
+                    if let Some(key) = key {
+                        d.host.get_or_insert_with(|| key.to_string());
+                    }
+                    d
+                })),
+                Err(error) => agent_diags.push(failed(error)),
             }
+            let rendered: Vec<Resource> = match key {
+                None => agent.resources.clone(),
+                Some(_) => match agent.provider.render(&spec) {
+                    Ok(r) => r,
+                    Err(error) => {
+                        agent_diags.push(failed(error));
+                        blocked = true;
+                        continue;
+                    }
+                },
+            };
+            for resource in &rendered {
+                let id = located_id(key, &resource.id);
+                desired.insert(id.clone());
+                agent_renders.push(id);
+            }
+            placements_list.push(Placement { key, rendered });
+        }
+
+        if blocked {
+            // If any placement failed, skip the agent entirely; diagnostics were buffered.
+            if !agent_diags.is_empty() {
+                agent_diagnostics.insert(name, agent_diags);
+            }
+            continue;
+        }
+        if !placements_list.is_empty() {
+            placements_map.insert(name, placements_list);
+        }
+        if !agent_renders.is_empty() {
+            rendered_by.insert((name, provider), agent_renders);
+        }
+        if !agent_diags.is_empty() {
+            agent_diagnostics.insert(name, agent_diags);
         }
     }
-    let released = released(agents, state);
+
+    let released = released(&rendered_by, state);
     // Who renders each remote id: ids depend on each host's home, so duplicates show up only here.
     let mut owners: HashMap<String, String> = HashMap::new();
+    let mut diagnostics = Vec::new();
 
     for agent in agents {
         let name = &agent.spec.name;
+        if let Some(diags) = agent_diagnostics.remove(name.as_str()) {
+            diagnostics.extend(diags);
+        }
         let target = agent.target.as_ref().map(|t| t.name.clone());
         let previous = state.agents.get(name);
         let same_provider = previous.filter(|p| p.provider == agent.spec.provider);
@@ -209,9 +282,12 @@ pub fn compute_plan(
         let mut resources = Vec::new();
         let mut blocked = false;
 
-        for host in placements(agent) {
-            let key = host.map(|h| h.key.as_str());
-            // A failure names the agent and, on a remote placement, the host.
+        let Some(placements_list) = placements_map.get(name.as_str()) else {
+            continue;
+        };
+
+        for placement in placements_list {
+            let key = placement.key;
             let failed = |error: Error| {
                 let mut d = error.into_diagnostic("provider/failed").with_agent(name);
                 if let (Some(key), None) = (key, &d.host) {
@@ -227,54 +303,10 @@ pub fn compute_plan(
                     continue;
                 }
             };
-            let spec = match key {
-                None => Cow::Borrowed(&agent.spec),
-                Some(_) => Cow::Owned(on_host(&agent.spec, &ctx.home)),
-            };
-            match agent.provider.inspect(&spec, &ctx) {
-                Ok(found) => diagnostics.extend(found.into_iter().map(|mut d| {
-                    d.agent.get_or_insert_with(|| name.clone());
-                    if let Some(key) = key {
-                        d.host.get_or_insert_with(|| key.to_string());
-                    }
-                    d
-                })),
-                Err(error) => diagnostics.push(failed(error)),
-            }
-            let rendered: Cow<[Resource]> = match key {
-                None => Cow::Borrowed(&agent.resources),
-                Some(_) => match agent.provider.render(&spec) {
-                    Ok(rendered) => Cow::Owned(rendered),
-                    Err(error) => {
-                        diagnostics.push(failed(error));
-                        blocked = true;
-                        continue;
-                    }
-                },
-            };
 
-            for resource in rendered.iter() {
+            for resource in &placement.rendered {
                 let id = located_id(key, &resource.id);
                 let label = display_label(key, &resource.label);
-                if key.is_some() {
-                    match owners.get(&id) {
-                        Some(owner) if owner != name => {
-                            diagnostics.push(
-                                Diagnostic::error(
-                                    "resource/duplicate",
-                                    format!("{owner} and {name} both write {label}"),
-                                )
-                                .with_fix("give each agent its own workspace"),
-                            );
-                            blocked = true;
-                            continue;
-                        }
-                        Some(_) => {}
-                        None => {
-                            owners.insert(id.clone(), name.clone());
-                        }
-                    }
-                }
                 let actual = match agent.provider.read(&resource.id, &ctx) {
                     Ok(actual) => actual,
                     Err(error) => {
@@ -319,6 +351,26 @@ pub fn compute_plan(
                         continue;
                     }
                 };
+                // Check for duplicates on remote hosts after validation passes.
+                if key.is_some() {
+                    match owners.get(&id) {
+                        Some(owner) if owner != name => {
+                            diagnostics.push(
+                                Diagnostic::error(
+                                    "resource/duplicate",
+                                    format!("{owner} and {name} both write {label}"),
+                                )
+                                .with_fix("give each agent its own workspace"),
+                            );
+                            blocked = true;
+                            continue;
+                        }
+                        Some(_) => {}
+                        None => {
+                            owners.insert(id.clone(), name.clone());
+                        }
+                    }
+                }
                 resources.push(ResourceChange {
                     id,
                     host: key.map(str::to_string),
@@ -464,13 +516,16 @@ fn destroy(
 /// agent no longer configured, or the previous provider of a switch), and the ids a kept entry's
 /// agent no longer renders. An agent that renders one of them creates it, rather than finding it
 /// unmanaged.
-fn released<'a>(agents: &[ResolvedAgent], state: &'a State) -> HashSet<&'a str> {
+fn released<'a>(
+    rendered_by: &HashMap<(&str, &str), Vec<String>>,
+    state: &'a State,
+) -> HashSet<&'a str> {
     let mut ids = HashSet::new();
     for (name, previous) in &state.agents {
-        let kept = agents
-            .iter()
-            .find(|a| &a.spec.name == name && a.spec.provider == previous.provider);
-        let renders = |id: &str| kept.is_some_and(|a| a.resources.iter().any(|r| r.id == id));
+        let key = (name.as_str(), previous.provider.as_str());
+        let still_renders = rendered_by.get(&key);
+        let renders =
+            |id: &str| still_renders.is_some_and(|located| located.iter().any(|loc| loc == id));
         ids.extend(
             previous
                 .resources
