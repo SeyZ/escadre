@@ -98,6 +98,7 @@ fn apply_change(
             resource.id.clone(),
             ResourceState {
                 label: resource.label.clone(),
+                host: None,
                 hash: hash_content(&resource.content),
             },
         );
@@ -115,6 +116,7 @@ fn apply_change(
         change.agent.clone(),
         AgentState {
             provider: change.provider.clone(),
+            target: None,
             rights,
             resources,
         },

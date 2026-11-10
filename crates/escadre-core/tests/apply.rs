@@ -52,6 +52,7 @@ fn creates_resources_and_records_them_in_state() {
         "mem:/reviewer/role".to_string(),
         ResourceState {
             label: "role".into(),
+            host: None,
             hash: hash_content("Review.\n"),
         },
     );
@@ -60,6 +61,7 @@ fn creates_resources_and_records_them_in_state() {
         "reviewer".to_string(),
         AgentState {
             provider: "fake".into(),
+            target: None,
             rights: RightsState::default(),
             resources,
         },

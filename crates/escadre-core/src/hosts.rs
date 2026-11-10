@@ -1,0 +1,137 @@
+//! Where resources live: this machine, or one host of a target (M2 spec §5).
+
+use std::collections::{BTreeMap, HashMap};
+use std::sync::{Arc, Mutex};
+
+use escadre_provider::{Error, ProviderContext, Result};
+
+use crate::ssh::{SshFs, SshRunner, ssh_context};
+use crate::state::State;
+use crate::targets::{Host, ResolvedTarget, parse_host};
+
+/// Gives each placement its `ProviderContext`.
+pub trait Hosts {
+    /// The context of `host` (a host key; `None` is this machine). On a remote host, `env` holds
+    /// only the `env_keys` that are set there.
+    fn context(&self, host: Option<&str>, env_keys: &[&str]) -> Result<ProviderContext<'_>>;
+}
+
+/// A bare context is this machine only, as in M1.
+impl Hosts for ProviderContext<'_> {
+    fn context(&self, host: Option<&str>, _env_keys: &[&str]) -> Result<ProviderContext<'_>> {
+        match host {
+            None => Ok(ProviderContext {
+                fs: self.fs,
+                home: self.home.clone(),
+                env: self.env.clone(),
+            }),
+            Some(key) => Err(Error::Message(format!("{key} isn't a known host"))),
+        }
+    }
+}
+
+/// Each remote host's `$HOME` and declared environment, by host key and environment keys.
+type Contexts = HashMap<(String, Vec<String>), Result<(String, BTreeMap<String, String>)>>;
+
+/// This machine and every host a command may reach. Each remote context is created once (one
+/// `ssh` invocation per host and set of environment keys) and reused.
+pub struct HostPool<'a> {
+    local: ProviderContext<'a>,
+    remotes: Vec<SshFs>,
+    contexts: Mutex<Contexts>,
+}
+
+impl<'a> HostPool<'a> {
+    pub fn new(
+        local: ProviderContext<'a>,
+        hosts: Vec<Host>,
+        run: Arc<dyn SshRunner>,
+        control_path: Option<String>,
+    ) -> HostPool<'a> {
+        HostPool {
+            local,
+            remotes: hosts
+                .into_iter()
+                .map(|host| SshFs::new(host, run.clone(), control_path.clone()))
+                .collect(),
+            contexts: Mutex::new(HashMap::new()),
+        }
+    }
+
+    /// The hosts `ssh` ran for, in the order the pool knows them.
+    pub fn contacted(&self) -> Vec<&Host> {
+        self.remotes
+            .iter()
+            .filter(|fs| fs.contacted())
+            .map(SshFs::host)
+            .collect()
+    }
+}
+
+impl Hosts for HostPool<'_> {
+    fn context(&self, host: Option<&str>, env_keys: &[&str]) -> Result<ProviderContext<'_>> {
+        let Some(key) = host else {
+            return self.local.context(None, env_keys);
+        };
+        let fs = self
+            .remotes
+            .iter()
+            .find(|fs| fs.host().key == key)
+            .ok_or_else(|| Error::Message(format!("{key} isn't a known host")))?;
+        let mut contexts = self
+            .contexts
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let cache_key = (
+            key.to_string(),
+            env_keys.iter().map(|k| k.to_string()).collect(),
+        );
+        let (home, env) = contexts
+            .entry(cache_key)
+            .or_insert_with(|| ssh_context(fs, env_keys).map(|ctx| (ctx.home, ctx.env)))
+            .clone()?;
+        Ok(ProviderContext { fs, home, env })
+    }
+}
+
+/// Every host a command may reach: the hosts of `targets` in config order, then the hosts state
+/// records that no target lists, reached through their key alone (no identity), so
+/// `~/.ssh/config` still applies after a target is removed from the file.
+pub fn known_hosts(targets: &[ResolvedTarget], state: &State) -> Vec<Host> {
+    let mut hosts: Vec<Host> = Vec::new();
+    let recorded = state
+        .agents
+        .values()
+        .flat_map(|agent| agent.resources.values())
+        .filter_map(|resource| resource.host.as_deref())
+        .filter_map(|key| parse_host(key).ok());
+    for host in targets
+        .iter()
+        .flat_map(|t| t.hosts.iter().cloned())
+        .chain(recorded)
+    {
+        if !hosts.iter().any(|h| h.key == host.key) {
+            hosts.push(host);
+        }
+    }
+    hosts
+}
+
+/// The state key of a resource: the provider id on this machine, `ssh://<host key>/<id>` on a host.
+pub fn located_id(host: Option<&str>, id: &str) -> String {
+    match host {
+        Some(key) => format!("ssh://{key}/{id}"),
+        None => id.to_string(),
+    }
+}
+
+/// The provider id inside a located id.
+pub fn provider_id<'a>(host: Option<&str>, located: &'a str) -> &'a str {
+    host.and_then(|key| {
+        located
+            .strip_prefix("ssh://")?
+            .strip_prefix(key)?
+            .strip_prefix('/')
+    })
+    .unwrap_or(located)
+}

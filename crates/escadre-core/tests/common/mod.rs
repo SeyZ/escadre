@@ -202,6 +202,7 @@ pub fn state_for(agents: &[ResolvedAgent], fs: &MemoryFs) -> State {
                 r.id.clone(),
                 ResourceState {
                     label: r.label.clone(),
+                    host: None,
                     hash: hash_content(&r.content),
                 },
             );
@@ -210,6 +211,7 @@ pub fn state_for(agents: &[ResolvedAgent], fs: &MemoryFs) -> State {
             agent.spec.name.clone(),
             AgentState {
                 provider: agent.spec.provider.clone(),
+                target: None,
                 rights: RightsState::from_rights(&agent.spec.rights),
                 resources,
             },

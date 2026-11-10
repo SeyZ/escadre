@@ -36,6 +36,7 @@ fn round_trips_state_atomically() {
         "mem:/r".to_string(),
         ResourceState {
             label: "role".into(),
+            host: None,
             hash: "sha256-x".into(),
         },
     );
@@ -44,6 +45,7 @@ fn round_trips_state_atomically() {
         "reviewer".to_string(),
         AgentState {
             provider: "fake".into(),
+            target: None,
             rights: RightsState {
                 allow: vec!["shell".into()],
                 ask: vec![],
@@ -95,5 +97,70 @@ fn reports_a_corrupted_state_file() {
         d.message.starts_with(".escadre/state.json isn't valid: "),
         "{}",
         d.message
+    );
+}
+#[test]
+fn records_targets_and_hosts_and_reads_m1_state_unchanged() {
+    let dir = write_fixture(&[]);
+    let mut resources = IndexMap::new();
+    resources.insert(
+        "ssh://ci-1.internal/file:/home/deploy/agents/reviewer/CLAUDE.md".to_string(),
+        ResourceState {
+            label: "CLAUDE.md".into(),
+            host: Some("ci-1.internal".into()),
+            hash: "sha256-x".into(),
+        },
+    );
+    let mut agents = IndexMap::new();
+    agents.insert(
+        "reviewer".to_string(),
+        AgentState {
+            provider: "claude-code".into(),
+            target: Some("ci".into()),
+            rights: RightsState::default(),
+            resources,
+        },
+    );
+    let state = State { version: 1, agents };
+    write_state(dir.path(), &state).unwrap();
+    assert_eq!(
+        std::fs::read_to_string(dir.path().join(".escadre/state.json")).unwrap(),
+        r#"{
+  "version": 1,
+  "agents": {
+    "reviewer": {
+      "provider": "claude-code",
+      "target": "ci",
+      "rights": {
+        "allow": [],
+        "ask": [],
+        "deny": []
+      },
+      "resources": {
+        "ssh://ci-1.internal/file:/home/deploy/agents/reviewer/CLAUDE.md": {
+          "label": "CLAUDE.md",
+          "host": "ci-1.internal",
+          "hash": "sha256-x"
+        }
+      }
+    }
+  }
+}
+"#
+    );
+    assert_eq!(read_state(dir.path()), Ok(state));
+
+    let m1 = "{\n  \"version\": 1,\n  \"agents\": {\n    \"reviewer\": {\n      \"provider\": \"claude-code\",\n      \"rights\": {\n        \"allow\": [],\n        \"ask\": [],\n        \"deny\": []\n      },\n      \"resources\": {\n        \"file:/w/CLAUDE.md\": {\n          \"label\": \"CLAUDE.md\",\n          \"hash\": \"sha256-x\"\n        }\n      }\n    }\n  }\n}\n";
+    std::fs::write(dir.path().join(".escadre/state.json"), m1).unwrap();
+    let read = read_state(dir.path()).unwrap();
+    assert_eq!(read.agents["reviewer"].target, None);
+    assert_eq!(
+        read.agents["reviewer"].resources["file:/w/CLAUDE.md"].host,
+        None
+    );
+    write_state(dir.path(), &read).unwrap();
+    assert_eq!(
+        std::fs::read_to_string(dir.path().join(".escadre/state.json")).unwrap(),
+        m1
     );
 }
