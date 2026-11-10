@@ -224,8 +224,11 @@ fn reports_a_real_remote_failure_through_sh() {
     std::fs::write(home.join("file"), "x").unwrap();
     let d = error_of(fs.write(home.join("file/x.md").to_str().unwrap(), "x"));
     assert_eq!(d.code, "ssh/failed");
+    // The prefix is "command failed on ci-1.internal: " (33 chars) and stderr must follow.
     assert!(
-        d.message.starts_with("command failed on ci-1.internal: ") && d.message.len() > 34,
+        d.message.starts_with("command failed on ci-1.internal: ")
+            && d.message.contains("file")
+            && d.message.len() > 33,
         "{}",
         d.message
     );
@@ -262,6 +265,118 @@ fn spawns_ssh_passing_arguments_and_stdin() {
     );
     let quiet = SpawnSsh::new(&script).run(&args(&["x"]), None);
     assert_eq!(quiet.stdout, "x\n");
+}
+
+#[test]
+fn refuses_to_write_over_a_directory() {
+    let (_root, home, fs) = remote();
+    let dir = home.join("dir");
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.to_str().unwrap();
+    let d = error_of(fs.write(path, "content"));
+    assert_eq!(d.code, "ssh/failed");
+    assert!(d.message.contains("is a directory"), "{}", d.message);
+    assert!(dir.is_dir());
+    assert!(
+        !dir.join(format!(
+            "{}.escadre-tmp",
+            dir.file_name().unwrap().to_str().unwrap()
+        ))
+        .exists()
+    );
+}
+
+#[test]
+fn leaves_no_temp_file_when_write_fails() {
+    let (_root, home, fs) = remote();
+    std::fs::create_dir_all(&home).unwrap();
+    std::fs::write(home.join("file"), "x").unwrap();
+    let path = home.join("file/nested.md");
+    let _ = fs.write(path.to_str().unwrap(), "content");
+    assert!(!home.join("file.escadre-tmp").exists());
+    assert!(!home.join("file/nested.md.escadre-tmp").exists());
+}
+
+#[test]
+fn refuses_non_normalized_paths() {
+    let (_root, _home, fs) = remote();
+    assert_eq!(
+        fs.read("/ws//a"),
+        Err(Error::Message("/ws//a isn't a normalized path".into()))
+    );
+    assert_eq!(
+        fs.write("/ws/./file", "x"),
+        Err(Error::Message("/ws/./file isn't a normalized path".into()))
+    );
+    assert_eq!(
+        fs.remove("/ws/../etc/file", None),
+        Err(Error::Message(
+            "/ws/../etc/file isn't a normalized path".into()
+        ))
+    );
+    assert_eq!(
+        fs.read("/ws/"),
+        Err(Error::Message("/ws/ isn't a normalized path".into()))
+    );
+    assert!(!fs.contacted());
+}
+
+#[test]
+fn refuses_an_empty_or_relative_home() {
+    let root = TempDir::new().unwrap();
+    let run = Arc::new(FakeSsh::new(root.path()).with_env("ci-1.internal", "HOME", "relative"));
+    let fs = SshFs::new(ci1(), run, None);
+    let d = error_of(ssh_context(&fs, &[]).map(|ctx| ctx.home));
+    assert_eq!(d.code, "ssh/failed");
+    assert_eq!(
+        d.message,
+        "command failed on ci-1.internal: $HOME isn't an absolute path"
+    );
+}
+
+#[test]
+fn round_trips_content_with_nul_bytes_and_no_trailing_newline() {
+    let (_root, home, fs) = remote();
+    let path = home.join("file").to_string_lossy().into_owned();
+    fs.write(&path, "a\0b").unwrap();
+    assert_eq!(fs.read(&path), Ok(Some("a\0b".into())));
+    fs.write(&path, "no newline").unwrap();
+    assert_eq!(fs.read(&path), Ok(Some("no newline".into())));
+}
+
+#[test]
+fn handles_a_home_with_spaces() {
+    let root = TempDir::new().unwrap();
+    let home_with_space = root.path().join("ci-1.internal").join("my home");
+    std::fs::create_dir_all(&home_with_space).unwrap();
+    let run = Arc::new(FakeSsh::new(root.path()).with_env(
+        "ci-1.internal",
+        "HOME",
+        home_with_space.to_str().unwrap(),
+    ));
+    let fs = SshFs::new(ci1(), run, None);
+    let ctx = ssh_context(&fs, &[]).unwrap();
+    assert_eq!(ctx.home, home_with_space.to_string_lossy());
+    let file = home_with_space
+        .join("test.md")
+        .to_string_lossy()
+        .into_owned();
+    ctx.fs.write(&file, "works").unwrap();
+    assert_eq!(ctx.fs.read(&file), Ok(Some("works".into())));
+}
+
+#[test]
+fn prunes_only_inside_the_boundary_not_siblings_with_matching_prefix() {
+    let (_root, home, fs) = remote();
+    let ws = home.join("ws");
+    let ws_other = home.join("ws-other");
+    std::fs::create_dir_all(ws.join("a")).unwrap();
+    std::fs::create_dir_all(&ws_other).unwrap();
+    let file = ws.join("a/file").to_string_lossy().into_owned();
+    fs.write(&file, "x").unwrap();
+    fs.remove(&file, ws.to_str()).unwrap();
+    assert!(!ws.join("a").exists());
+    assert!(ws_other.exists());
 }
 
 #[test]

@@ -233,11 +233,16 @@ impl SshFs {
 }
 
 fn absolute(path: &str) -> Result<&str> {
-    if path.starts_with('/') {
-        Ok(path)
-    } else {
-        Err(Error::Message(format!("{path} isn't an absolute path")))
+    if !path.starts_with('/') {
+        return Err(Error::Message(format!("{path} isn't an absolute path")));
     }
+    if path.ends_with('/') || path.contains("//") {
+        return Err(Error::Message(format!("{path} isn't a normalized path")));
+    }
+    if path.split('/').any(|s| s == "." || s == "..") {
+        return Err(Error::Message(format!("{path} isn't a normalized path")));
+    }
+    Ok(path)
 }
 
 /// The parents of `path` strictly inside `boundary`, nearest first.
@@ -272,11 +277,11 @@ impl FileSystem for SshFs {
             Some(("", _)) | None => "/",
             Some((dir, _)) => dir,
         };
+        let p = shell_quote(path);
         let temp = shell_quote(&format!("{path}.escadre-tmp"));
         let command = format!(
-            "mkdir -p {} && cat > {temp} && mv {temp} {}",
-            shell_quote(dir),
-            shell_quote(path)
+            "if [ -d {p} ]; then echo {p}': is a directory' >&2; exit 1; fi; mkdir -p {} && cat > {temp} && mv -f {temp} {p} || {{ rm -f {temp}; exit 1; }}",
+            shell_quote(dir)
         );
         self.exec(&command, Some(content), &[0]).map(|_| ())
     }
@@ -308,6 +313,17 @@ pub fn ssh_context<'a>(fs: &'a SshFs, env_keys: &[&str]) -> Result<ProviderConte
     let out = fs.exec(&command, None, &[0])?;
     let mut parts = out.stdout.split('\0');
     let home = parts.next().unwrap_or_default().to_string();
+    if home.is_empty() || !home.starts_with('/') {
+        return Err(Diagnostic::error(
+            "ssh/failed",
+            format!(
+                "command failed on {}: $HOME isn't an absolute path",
+                fs.host.key
+            ),
+        )
+        .with_host(&fs.host.key)
+        .into());
+    }
     let env: BTreeMap<String, String> = parts
         .filter_map(|part| part.split_once('='))
         .map(|(key, value)| (key.to_string(), value.to_string()))
