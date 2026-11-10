@@ -1,0 +1,16 @@
+//! The contract every Escadre provider implements.
+#![forbid(unsafe_code)]
+
+mod diagnostic;
+mod error;
+mod provider;
+mod spec;
+#[cfg(any(test, feature = "testing"))]
+pub mod testing;
+
+pub use diagnostic::{Diagnostic, Location, PathSegment, Severity};
+pub use error::{Error, Result};
+pub use provider::{FileSystem, Provider, ProviderContext};
+pub use spec::{
+    AgentSpec, Budget, BuiltinRight, Resource, Right, Rights, SkillFile, SkillSpec, ToolSpec,
+};
