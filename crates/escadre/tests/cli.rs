@@ -1,0 +1,226 @@
+mod common;
+
+use common::{REVIEWER, project};
+use predicates::str::contains;
+
+#[test]
+fn validates() {
+    project(REVIEWER)
+        .escadre()
+        .arg("validate")
+        .assert()
+        .code(0)
+        .stdout("\n  ✓ escadre.yaml is valid (1 agent)\n");
+}
+
+#[test]
+fn prints_diagnostics_on_stderr_and_exits_1() {
+    project(&REVIEWER.replace("    workspace: ./ws\n", ""))
+        .escadre()
+        .arg("validate")
+        .assert()
+        .code(1)
+        .stdout("")
+        .stderr("  ✕ reviewer: claude-code needs a workspace  escadre.yaml:7:3\n    → add workspace: ./agents/reviewer\n");
+}
+
+#[test]
+fn plans_applies_and_then_has_nothing_to_do() {
+    let p = project(REVIEWER);
+    p.escadre().arg("plan").assert().code(0).stdout(
+        "\n  + reviewer  claude-code  create\n      + allow  files.read\n\n  1 to create\n",
+    );
+    p.escadre()
+        .args(["apply", "--yes"])
+        .assert()
+        .code(0)
+        .stdout(contains(
+            "\n\n  ✓ reviewer  claude-code  created\n\n  Done. 1 created.\n",
+        ));
+    assert!(p.read("ws/CLAUDE.md").contains("Review pull requests."));
+    let mcp = p.read("ws/.mcp.json");
+    assert!(mcp.contains("${GITHUB_TOKEN}") && !mcp.contains("s3cret"));
+    assert!(!p.read(".escadre/state.json").contains("GITHUB"));
+    p.escadre()
+        .arg("plan")
+        .assert()
+        .code(0)
+        .stdout("\n  No changes. Your agents match escadre.yaml.\n");
+    p.escadre()
+        .args(["apply", "-y"])
+        .assert()
+        .code(0)
+        .stdout("\n  No changes. Your agents match escadre.yaml.\n");
+}
+
+#[test]
+fn detects_and_repairs_a_hand_edit() {
+    let p = project(REVIEWER);
+    p.escadre().args(["apply", "--yes"]).assert().code(0);
+    std::fs::write(p.path("ws/CLAUDE.md"), "edited\n").unwrap();
+    p.escadre()
+        .arg("drift")
+        .assert()
+        .code(2)
+        .stdout("\n  ~ reviewer  CLAUDE.md  changed outside Escadre\n\n  1 resource changed outside Escadre. Run escadre apply to restore it.\n");
+    p.escadre()
+        .arg("plan")
+        .assert()
+        .code(0)
+        .stdout(contains("      ~ CLAUDE.md  (changed outside Escadre)\n"));
+    p.escadre()
+        .args(["apply", "--yes"])
+        .assert()
+        .code(0)
+        .stdout(contains("  ✓ reviewer  claude-code  updated"));
+    p.escadre()
+        .arg("drift")
+        .assert()
+        .code(0)
+        .stdout("\n  No drift. Everything matches the last apply.\n");
+}
+
+#[test]
+fn refuses_to_apply_or_destroy_without_confirmation_when_not_interactive() {
+    let p = project(REVIEWER);
+    p.escadre()
+        .arg("apply")
+        .assert()
+        .code(1)
+        .stderr("  ✕ refusing to apply without confirmation\n    → run escadre apply --yes\n");
+    assert!(!p.path("ws").exists());
+    p.escadre().args(["apply", "--yes"]).assert().code(0);
+    p.escadre()
+        .arg("destroy")
+        .assert()
+        .code(1)
+        .stdout(contains("  - reviewer  claude-code  destroy\n"))
+        .stderr("  ✕ refusing to destroy without confirmation\n    → run escadre destroy --yes\n");
+    assert!(p.path("ws/CLAUDE.md").exists());
+}
+
+#[test]
+fn keeps_your_own_files_on_destroy() {
+    let p = project(REVIEWER);
+    p.escadre().args(["apply", "--yes"]).assert().code(0);
+    std::fs::write(p.path("ws/notes.md"), "mine\n").unwrap();
+    p.escadre()
+        .args(["destroy", "--yes"])
+        .assert()
+        .code(0)
+        .stdout(contains("  ✓ reviewer  claude-code  destroyed"));
+    assert!(!p.path("ws/CLAUDE.md").exists());
+    assert!(!p.path("ws/.mcp.json").exists());
+    assert!(!p.path("ws/.claude").exists());
+    assert_eq!(p.read("ws/notes.md"), "mine\n");
+    let state: serde_json::Value = serde_json::from_str(&p.read(".escadre/state.json")).unwrap();
+    assert_eq!(state["agents"], serde_json::json!({}));
+}
+
+#[test]
+fn works_with_config_from_another_directory_or_a_subdirectory() {
+    let p = project(REVIEWER);
+    let elsewhere = tempfile::TempDir::new().unwrap();
+    let config = p.path("escadre.yaml");
+    p.escadre_in(elsewhere.path())
+        .arg("validate")
+        .arg("--config")
+        .arg(&config)
+        .assert()
+        .code(0);
+    p.escadre_in(elsewhere.path())
+        .args(["apply", "--yes", "--config"])
+        .arg(&config)
+        .assert()
+        .code(0);
+    assert!(p.path("ws/CLAUDE.md").exists());
+    std::fs::create_dir(p.path("notes")).unwrap();
+    p.escadre_in(&p.path("notes"))
+        .arg("plan")
+        .assert()
+        .code(0)
+        .stdout("\n  No changes. Your agents match escadre.yaml.\n");
+    p.escadre_in(elsewhere.path())
+        .arg("validate")
+        .assert()
+        .code(1)
+        .stderr("  ✕ can't find escadre.yaml here or in any parent directory\n    → create it, or pass --config <path>\n");
+}
+
+#[test]
+fn warns_when_user_settings_widen_an_agents_rights() {
+    let p = project(REVIEWER);
+    std::fs::create_dir_all(p.home.path().join(".claude")).unwrap();
+    std::fs::write(
+        p.home.path().join(".claude/settings.json"),
+        r#"{"permissions":{"allow":["Bash"]}}"#,
+    )
+    .unwrap();
+    p.escadre()
+        .arg("plan")
+        .assert()
+        .code(0)
+        .stderr(contains(
+            "  ! reviewer: your user settings also allow: Bash\n",
+        ))
+        .stdout(contains("  + reviewer  claude-code  create"));
+}
+
+#[test]
+fn names_unknown_providers() {
+    let p = project("    provider: nope\n    role: ./reviewer.md\n");
+    p.escadre()
+        .arg("validate")
+        .assert()
+        .code(1)
+        .stderr(contains("unknown provider \"nope\""))
+        .stderr(contains("→ available providers: claude-code"));
+}
+
+#[test]
+fn stops_on_resolve_errors_before_computing_a_plan() {
+    let p = project(REVIEWER);
+    p.escadre().args(["apply", "--yes"]).assert().code(0);
+    std::fs::remove_file(p.path("reviewer.md")).unwrap();
+    // With a resolve error (missing role), plan/apply/destroy must exit 1 without computing a plan.
+    // If they computed a plan, an agent in state but skipped by resolve would show as a destroy.
+    p.escadre()
+        .arg("plan")
+        .assert()
+        .code(1)
+        .stdout("")
+        .stderr(contains("role file not found"));
+    p.escadre()
+        .args(["apply", "--yes"])
+        .assert()
+        .code(1)
+        .stdout("")
+        .stderr(contains("role file not found"));
+    p.escadre()
+        .args(["destroy", "--yes"])
+        .assert()
+        .code(1)
+        .stdout("")
+        .stderr(contains("role file not found"));
+}
+
+#[test]
+fn prints_its_version_and_help_and_exits_1_on_usage_errors() {
+    let p = project(REVIEWER);
+    p.escadre()
+        .arg("--version")
+        .assert()
+        .code(0)
+        .stdout(format!("escadre {}\n", env!("CARGO_PKG_VERSION")));
+    p.escadre()
+        .arg("--help")
+        .assert()
+        .code(0)
+        .stdout(contains("Usage: escadre"));
+    p.escadre()
+        .arg("nope")
+        .assert()
+        .code(1)
+        .stderr(contains("unrecognized subcommand"));
+    p.escadre().assert().code(1);
+}
