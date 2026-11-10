@@ -61,6 +61,8 @@ impl Host {
 pub struct ResolvedTarget {
     pub name: String,
     pub hosts: Vec<Host>,
+    /// The port its hosts use when their entry sets none (`port`); `None` means 22.
+    pub port: Option<u16>,
 }
 
 /// Why a host string was rejected.

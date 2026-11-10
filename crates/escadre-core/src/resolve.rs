@@ -165,6 +165,7 @@ impl<'a> Resolver<'a> {
             .port
             .and_then(|p| u16::try_from(p).ok())
             .filter(|p| *p >= 1);
+        let bad_target_port = raw.port.is_some() && port.is_none();
         let identity = raw.identity.as_ref().map(|written| {
             resolve_path(written, &self.config.dir, home)
                 .to_string_lossy()
@@ -201,9 +202,35 @@ impl<'a> Resolver<'a> {
                 self.push(d, here);
                 continue;
             }
+            // The host pool reaches a key through one connection, so every target that lists it
+            // must give it the same user and port. A bad `port` is reported once, below.
+            let differs =
+                |h: &Host| h.user != host.user || h.port.unwrap_or(22) != host.port.unwrap_or(22);
+            let conflict = self
+                .targets
+                .iter()
+                .find(|t| {
+                    !bad_target_port && t.hosts.iter().any(|h| h.key == host.key && differs(h))
+                })
+                .map(|t| t.name.clone());
+            if let Some(earlier) = conflict {
+                let d = Diagnostic::error(
+                    "target/conflicting-host",
+                    format!(
+                        "{} is in targets {earlier} and {name} with different users or ports",
+                        host.key
+                    ),
+                )
+                .with_fix(format!(
+                    "set the user and port on the host itself, e.g. deploy@{}:2222",
+                    host.host
+                ));
+                self.push(d, here);
+                continue;
+            }
             hosts.push(host);
         }
-        if raw.port.is_some() && port.is_none() {
+        if bad_target_port {
             self.push(bad_port(), at(&["port".into()]));
         }
         if let (Some(written), Some(path)) = (&raw.identity, &identity) {
@@ -218,6 +245,7 @@ impl<'a> Resolver<'a> {
         (self.diagnostics.len() == errors_before).then(|| ResolvedTarget {
             name: name.to_string(),
             hosts,
+            port,
         })
     }
 

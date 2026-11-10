@@ -124,10 +124,12 @@ fn knows_the_hosts_of_targets_then_the_hosts_in_state() {
         ResolvedTarget {
             name: "ci".into(),
             hosts: vec![ci1.clone()],
+            port: None,
         },
         ResolvedTarget {
             name: "also".into(),
             hosts: vec![Host::new("ci-1.internal", Some("deploy"), None, None)],
+            port: None,
         },
     ];
     let mut resources = IndexMap::new();

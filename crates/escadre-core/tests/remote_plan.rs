@@ -2,8 +2,9 @@ mod common;
 
 use common::{MemoryHosts, in_workspace, on_target, resolver, spec, target};
 use escadre_core::{
-    AgentAction, AgentChange, AgentState, Outside, ResolvedAgent, ResolvedTarget, ResourceAction,
-    ResourceChange, ResourceState, RightsState, State, compute_plan, hash_content, parse_host,
+    AgentAction, AgentChange, AgentState, Outside, PlanOutput, ResolvedAgent, ResolvedTarget,
+    ResourceAction, ResourceChange, ResourceState, RightsState, State, compute_plan, hash_content,
+    parse_host,
 };
 use escadre_provider::Diagnostic;
 use indexmap::IndexMap;
@@ -544,6 +545,7 @@ fn takes_over_a_file_another_key_for_the_same_machine_recorded() {
     let ci = ResolvedTarget {
         name: "ci".into(),
         hosts: vec![parse_host("deploy@ci-1.internal").unwrap()],
+        port: None,
     };
     let mut reviewer = on_target("reviewer", ci, &provider);
     reviewer.spec.workspace = Some("/srv/reviewer".into());
@@ -631,4 +633,104 @@ fn refuses_to_delete_ids_the_provider_doesnt_manage_on_a_host() {
 
     // No fs operations
     assert_eq!(hosts.fs.ops(), Vec::<String>::new());
+}
+
+/// Plans `reviewer` in `/srv/reviewer` on the single host `entry` of target `ci`, whose hosts
+/// default to `port`, against state that recorded its role there through the key `recorded`.
+/// With `on_disk`, the role file already exists.
+fn replan(recorded: &str, entry: &str, port: Option<u16>, on_disk: bool) -> PlanOutput {
+    let provider = in_workspace();
+    let hosts = MemoryHosts::new(&[recorded, entry]);
+    if on_disk {
+        hosts.fs.set("mem:/srv/reviewer/role", "Review.\n");
+    }
+    let mut state = State::empty();
+    state.agents.insert(
+        "reviewer".into(),
+        AgentState {
+            provider: "fake".into(),
+            target: Some("ci".into()),
+            rights: RightsState::default(),
+            resources: indexmap::indexmap! {
+                format!("ssh://{recorded}/mem:/srv/reviewer/role") => ResourceState {
+                    label: "role".into(),
+                    host: Some(recorded.into()),
+                    hash: hash_content("Review.\n"),
+                },
+            },
+        },
+    );
+    let ci = ResolvedTarget {
+        name: "ci".into(),
+        hosts: vec![parse_host(entry).unwrap().with_defaults(None, port, None)],
+        port,
+    };
+    let mut reviewer = on_target("reviewer", ci, &provider);
+    reviewer.spec.workspace = Some("/srv/reviewer".into());
+    compute_plan(&[reviewer], &state, &resolver([provider.clone()]), &hosts)
+}
+
+/// The (action, located id) of every resource change, and the records the change replaces.
+fn moves(out: &PlanOutput) -> (Vec<(ResourceAction, &str)>, Vec<&str>) {
+    let change = &out.plan.changes[0];
+    let resources = change
+        .resources
+        .iter()
+        .map(|r| (r.action, r.id.as_str()))
+        .collect();
+    (
+        resources,
+        change.replaces.iter().map(String::as_str).collect(),
+    )
+}
+
+#[test]
+fn tells_machines_apart_by_bare_host_and_effective_port() {
+    let gateway = |port: u16| format!("ssh://gateway.internal:{port}/mem:/srv/reviewer/role");
+
+    // Another port is another machine: its old copy goes, and the new path must be free.
+    let out = replan(
+        "gateway.internal:2201",
+        "gateway.internal:2202",
+        None,
+        false,
+    );
+    assert_eq!(out.diagnostics, vec![]);
+    assert_eq!(
+        moves(&out),
+        (
+            vec![
+                (ResourceAction::Create, gateway(2202).as_str()),
+                (ResourceAction::Delete, gateway(2201).as_str()),
+            ],
+            vec![]
+        )
+    );
+    let out = replan("gateway.internal:2201", "gateway.internal:2202", None, true);
+    assert_eq!(
+        out.diagnostics,
+        [Diagnostic::error(
+            "resource/unmanaged",
+            "gateway.internal:2202:role already exists and isn't managed by Escadre"
+        )
+        .with_fix("remove it, or point reviewer at an empty workspace")
+        .with_agent("reviewer")
+        .with_path(vec!["agents".into(), "reviewer".into()])]
+    );
+
+    // The port a key leaves out is the target's, else 22: the same machine, so the file stays.
+    let old = "ssh://ci-1.internal/mem:/srv/reviewer/role";
+    for (entry, port) in [
+        ("ci-1.internal:22", None),
+        ("deploy@ci-1.internal", Some(2222)),
+    ] {
+        let out = replan("ci-1.internal", entry, port, true);
+        assert_eq!(out.diagnostics, vec![], "{entry}");
+        let new = format!("ssh://{entry}/mem:/srv/reviewer/role");
+        assert_eq!(
+            moves(&out),
+            (vec![(ResourceAction::Create, new.as_str())], vec![old]),
+            "{entry}"
+        );
+    }
 }

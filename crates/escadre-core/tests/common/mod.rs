@@ -316,6 +316,7 @@ pub fn target(name: &str, hosts: &[&str]) -> ResolvedTarget {
             .iter()
             .map(|h| escadre_core::Host::new(h, None, None, None))
             .collect(),
+        port: None,
     }
 }
 

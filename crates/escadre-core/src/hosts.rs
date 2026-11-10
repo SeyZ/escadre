@@ -140,19 +140,11 @@ pub fn provider_id<'a>(host: Option<&str>, located: &'a str) -> &'a str {
     .unwrap_or(located)
 }
 
-/// Where a resource sits, whichever key reached it: the bare host name (`None` on this machine)
-/// and the provider id. `ci-1.internal` and `deploy@ci-1.internal` are two keys for one machine.
-pub(crate) type Place = (Option<String>, String);
-
-/// The `Place` of the resource `located`, on `host` (a host key).
-pub(crate) fn place(host: Option<&str>, located: &str) -> Place {
-    let bare = host.map(|key| {
-        let host = key.split_once('@').map_or(key, |(_, rest)| rest);
-        host.split_once(':')
-            .map_or(host, |(name, _)| name)
-            .to_string()
-    });
-    (bare, provider_id(host, located).to_string())
+/// The machine `host` reaches, whatever user its key names: the bare host name and the port, 22
+/// unless set. `ci-1.internal` and `deploy@ci-1.internal` are one machine; `gateway:2201` and
+/// `gateway:2202` are two.
+pub(crate) fn machine(host: &Host) -> (String, u16) {
+    (host.host.clone(), host.port.unwrap_or(22))
 }
 
 /// How output names a resource: `<host key>:<label>` on a remote host, the label on this machine.

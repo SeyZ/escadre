@@ -126,6 +126,7 @@ fn resolves_targets_into_effective_hosts() {
                 )
             },
         ],
+        port: Some(22),
     };
     assert_eq!(out.targets, vec![ci.clone()]);
     assert_eq!(out.agents[0].target, Some(ci));
@@ -287,6 +288,31 @@ fn rejects_bad_targets() {
         4,
         5,
     );
+}
+
+#[test]
+fn refuses_a_host_key_two_targets_reach_with_different_users_or_ports() {
+    let t = |s: &str| PathSegment::from(s);
+    let two = |a: &str, b: &str| {
+        format!(
+            "targets:\n  a:\n    hosts: [ci-1.internal]\n{a}  b:\n    hosts: [x, ci-1.internal]\n{b}agents:\n  reviewer:\n{LOCAL}"
+        )
+    };
+    let conflict = Diagnostic::error(
+        "target/conflicting-host",
+        "ci-1.internal is in targets a and b with different users or ports",
+    )
+    .with_fix("set the user and port on the host itself, e.g. deploy@ci-1.internal:2222");
+    let at = [t("targets"), t("b"), t("hosts"), 1.into()];
+    assert_rejected(&two("    user: deploy\n", ""), conflict.clone(), &at, 6, 16);
+    assert_rejected(&two("", "    port: 2222\n"), conflict, &at, 5, 16);
+    // Port 22 is the default, so these reach the same user on the same port.
+    let (_dir, out) = resolve(&two(
+        "    user: deploy\n    port: 22\n",
+        "    user: deploy\n",
+    ));
+    assert_eq!(out.diagnostics, vec![]);
+    assert_eq!(out.targets.len(), 2);
 }
 
 #[test]

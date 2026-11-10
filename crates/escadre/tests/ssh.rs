@@ -480,3 +480,49 @@ fn refuses_a_second_agent_on_a_deployed_workspace() {
         .concat(),
     );
 }
+
+#[test]
+fn keeps_the_files_when_a_host_entry_adds_the_default_port() {
+    let f = fleet();
+    f.escadre().args(["apply", "--yes"]).assert().code(0);
+    f.configure(&format!(
+        "{}agents:\n{REMOTE}",
+        TARGET.replace("[ci-1.internal", "[ci-1.internal:22")
+    ));
+    f.escadre().arg("plan").assert().code(0).stderr("").stdout(
+        "\n  ~ reviewer  claude-code  update  on ci\n      + ci-1.internal:22:CLAUDE.md\n      + ci-1.internal:22:.claude/settings.json\n\n  1 to update\n",
+    );
+    f.escadre().args(["apply", "--yes"]).assert().code(0);
+    assert_eq!(
+        f.read("ci-1.internal", "agents/reviewer/CLAUDE.md"),
+        CLAUDE_MD
+    );
+    assert!(
+        f.home("ci-1.internal")
+            .join("agents/reviewer/.claude/settings.json")
+            .exists()
+    );
+}
+
+#[test]
+fn checks_the_new_path_when_a_host_moves_to_another_port() {
+    let f = Fleet::new(&format!(
+        "targets:\n  ci:\n    hosts: [gateway.internal:2201]\nagents:\n{REMOTE}"
+    ));
+    f.escadre().args(["apply", "--yes"]).assert().code(0);
+    f.configure(&format!(
+        "targets:\n  ci:\n    hosts: [gateway.internal:2202]\nagents:\n{REMOTE}"
+    ));
+    // The fake ssh ignores -p, so the files the 2201 deploy wrote sit on the 2202 path too.
+    let unmanaged = |label: &str| {
+        format!(
+            "  ✕ reviewer: gateway.internal:2202:{label} already exists and isn't managed by Escadre\n    → remove it, or point reviewer at an empty workspace\n"
+        )
+    };
+    f.escadre()
+        .arg("plan")
+        .assert()
+        .code(1)
+        .stdout("")
+        .stderr(unmanaged("CLAUDE.md") + &unmanaged(".claude/settings.json"));
+}

@@ -297,6 +297,7 @@ fn keeps_a_file_another_key_takes_over_and_forgets_the_old_record() {
         let target = ResolvedTarget {
             name: target.into(),
             hosts: vec![parse_host(host).unwrap()],
+            port: None,
         };
         let mut agent = on_target(name, target, &provider);
         agent.spec.workspace = Some("/srv/reviewer".into());
