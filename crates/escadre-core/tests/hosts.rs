@@ -124,12 +124,10 @@ fn knows_the_hosts_of_targets_then_the_hosts_in_state() {
         ResolvedTarget {
             name: "ci".into(),
             hosts: vec![ci1.clone()],
-            port: None,
         },
         ResolvedTarget {
             name: "also".into(),
             hosts: vec![Host::new("ci-1.internal", Some("deploy"), None, None)],
-            port: None,
         },
     ];
     let mut resources = IndexMap::new();
@@ -147,15 +145,29 @@ fn knows_the_hosts_of_targets_then_the_hosts_in_state() {
             ResourceState {
                 label: "x".into(),
                 host: Some(host.into()),
+                user: None,
+                port: None,
                 hash: "sha256-x".into(),
             },
         );
     }
     resources.insert(
+        "ssh://gone.internal/file:/y".into(),
+        ResourceState {
+            label: "y".into(),
+            host: Some("gone.internal".into()),
+            user: Some("deploy".into()),
+            port: Some(2222),
+            hash: "sha256-x".into(),
+        },
+    );
+    resources.insert(
         "file:/local".into(),
         ResourceState {
             label: "local".into(),
             host: None,
+            user: None,
+            port: None,
             hash: "sha256-x".into(),
         },
     );
@@ -176,7 +188,12 @@ fn knows_the_hosts_of_targets_then_the_hosts_in_state() {
             Host {
                 unlisted: true,
                 ..Host::new("old.internal", Some("admin"), Some(2222), None)
-            }
+            },
+            Host {
+                key: "gone.internal".into(),
+                unlisted: true,
+                ..Host::new("gone.internal", Some("deploy"), Some(2222), None)
+            },
         ]
     );
 }

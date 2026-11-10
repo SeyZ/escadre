@@ -53,6 +53,8 @@ fn creates_resources_and_records_them_in_state() {
         ResourceState {
             label: "role".into(),
             host: None,
+            user: None,
+            port: None,
             hash: hash_content("Review.\n"),
         },
     );

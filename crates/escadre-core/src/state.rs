@@ -36,6 +36,13 @@ pub struct ResourceState {
     /// The host key of a remote resource; unset for this machine.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub host: Option<String>,
+    /// The user and port the host was reached with when this was recorded (its entry's own, else
+    /// the target's), so it's still reached that way once no target lists it. Unset when neither
+    /// was set, and in state written before they were recorded.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub user: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub port: Option<u16>,
     pub hash: String,
 }
 

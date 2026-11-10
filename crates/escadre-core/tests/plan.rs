@@ -509,11 +509,15 @@ fn refuses_to_delete_ids_the_provider_doesnt_manage() {
                 claude_md.clone() => escadre_core::ResourceState {
                     label: "CLAUDE.md".into(),
                     host: None,
+                    user: None,
+                    port: None,
                     hash: hash_content("role\n"),
                 },
                 foreign.clone() => escadre_core::ResourceState {
                     label: "unrelated.txt".into(),
                     host: None,
+                    user: None,
+                    port: None,
                     hash: hash_content("content\n"),
                 },
             },
@@ -568,16 +572,22 @@ fn refuses_to_delete_foreign_ids_during_update() {
                 claude_md.clone() => escadre_core::ResourceState {
                     label: "CLAUDE.md".into(),
                     host: None,
+                    user: None,
+                    port: None,
                     hash: hash_content("Review.\n"),
                 },
                 mcp.clone() => escadre_core::ResourceState {
                     label: ".mcp.json".into(),
                     host: None,
+                    user: None,
+                    port: None,
                     hash: hash_content("{}"),
                 },
                 foreign.clone() => escadre_core::ResourceState {
                     label: "unrelated.txt".into(),
                     host: None,
+                    user: None,
+                    port: None,
                     hash: hash_content("content\n"),
                 },
             },

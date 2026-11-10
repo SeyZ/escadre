@@ -213,17 +213,27 @@ fn rendered_place(host: Option<&Host>, resource: &Resource) -> Place {
     (host.map(machine), resource.id.clone())
 }
 
+/// Where a recorded resource sits: its key's host, on the port it was reached on, else its
+/// key's own, else 22. Never the current config's targets, which may have changed since.
+fn recorded_place(located: &str, recorded: &ResourceState) -> Place {
+    let key = recorded.host.as_deref();
+    let on = key.map(|key| match parse_host(key) {
+        Ok(host) => (host.host, recorded.port.or(host.port).unwrap_or(22)),
+        // No target can list such a key, so no rendered resource shares its machine.
+        Err(_) => (key.to_string(), 22),
+    });
+    (on, provider_id(key, located).to_string())
+}
+
 /// What the configured agents render, by located id and by `Place`, since two host keys can
 /// reach one machine.
 #[derive(Default)]
-struct Desired<'a> {
+struct Desired {
     ids: HashSet<String>,
     places: HashSet<Place>,
-    /// The port each target of a configured agent gives hosts whose entry sets none.
-    target_ports: HashMap<&'a str, Option<u16>>,
 }
 
-impl Desired<'_> {
+impl Desired {
     /// Records `resource`, rendered on `host`, and returns its located id.
     fn insert(&mut self, host: Option<&Host>, resource: &Resource) -> String {
         let id = located_id(host.map(|h| h.key.as_str()), &resource.id);
@@ -232,29 +242,10 @@ impl Desired<'_> {
         id
     }
 
-    /// Where a resource `agent` recorded sits. A key without its own port takes the port of the
-    /// target the agent was on, as when the file was written.
-    fn recorded_place(&self, agent: &AgentState, located: &str, recorded: &ResourceState) -> Place {
-        let key = recorded.host.as_deref();
-        let on = key.map(|key| match parse_host(key) {
-            Ok(host) => {
-                let target = agent.target.as_deref();
-                let port = target.and_then(|t| self.target_ports.get(t).copied().flatten());
-                machine(&host.with_defaults(None, port, None))
-            }
-            // No target can list such a key, so no rendered resource shares its machine.
-            Err(_) => (key.to_string(), 22),
-        });
-        (on, provider_id(key, located).to_string())
-    }
-
-    /// Whether a configured agent renders the file a record of `agent` names, under its key or
-    /// another one for the same machine. Such a file is never removed.
-    fn keeps(&self, agent: &AgentState, located: &str, recorded: &ResourceState) -> bool {
-        self.ids.contains(located)
-            || self
-                .places
-                .contains(&self.recorded_place(agent, located, recorded))
+    /// Whether a configured agent renders the file a record names, under its key or another one
+    /// for the same machine. Such a file is never removed.
+    fn keeps(&self, located: &str, recorded: &ResourceState) -> bool {
+        self.ids.contains(located) || self.places.contains(&recorded_place(located, recorded))
     }
 }
 
@@ -272,14 +263,7 @@ pub fn compute_plan(
     // No delete or destroy removes a file a configured agent renders, so a file another agent takes
     // over (after a rename, a workspace handed on, or a new key for the same machine) is never
     // removed once it's written.
-    let mut desired = Desired {
-        target_ports: agents
-            .iter()
-            .filter_map(|a| a.target.as_ref())
-            .map(|t| (t.name.as_str(), t.port))
-            .collect(),
-        ..Desired::default()
-    };
+    let mut desired = Desired::default();
     // What each agent renders (located ids), keyed by (name, provider) so `released` knows what a
     // kept agent (same name and provider) still writes.
     let mut rendered_by: HashMap<(&str, &str), Vec<String>> = HashMap::new();
@@ -373,7 +357,7 @@ pub fn compute_plan(
     let mut superseded: HashMap<Place, Vec<&str>> = HashMap::new();
     for previous in state.agents.values() {
         for (id, recorded) in &previous.resources {
-            let here = desired.recorded_place(previous, id, recorded);
+            let here = recorded_place(id, recorded);
             if !desired.ids.contains(id) && desired.places.contains(&here) {
                 superseded.entry(here).or_default().push(id);
             }
@@ -490,7 +474,7 @@ pub fn compute_plan(
         }
         if let Some(previous) = same_provider {
             for (id, recorded) in &previous.resources {
-                if !desired.keeps(previous, id, recorded) {
+                if !desired.keeps(id, recorded) {
                     resources.push(deleted(id, recorded));
                 }
             }
@@ -629,7 +613,7 @@ fn destroy(
     name: &str,
     previous: &AgentState,
     after_create: bool,
-    keep: &Desired<'_>,
+    keep: &Desired,
     providers: &dyn ProviderResolver,
 ) -> Result<AgentChange, Box<Diagnostic>> {
     let provider = match providers.resolve(&previous.provider) {
@@ -644,7 +628,7 @@ fn destroy(
     let resources: Vec<ResourceChange> = previous
         .resources
         .iter()
-        .filter(|(id, r)| !keep.keeps(previous, id, r))
+        .filter(|(id, r)| !keep.keeps(id, r))
         .map(|(id, r)| deleted(id, r))
         .collect();
     refuse_foreign(provider.as_ref(), name, &resources)?;

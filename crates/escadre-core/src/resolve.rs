@@ -245,7 +245,6 @@ impl<'a> Resolver<'a> {
         (self.diagnostics.len() == errors_before).then(|| ResolvedTarget {
             name: name.to_string(),
             hosts,
-            port,
         })
     }
 

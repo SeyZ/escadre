@@ -27,6 +27,8 @@ fn applied(hosts: &MemoryHosts, agent: &str, target: &str, on: &[&str]) -> State
             ResourceState {
                 label: "role".into(),
                 host: Some(host.to_string()),
+                user: None,
+                port: None,
                 hash: hash_content("Review.\n"),
             },
         );
@@ -537,6 +539,8 @@ fn takes_over_a_file_another_key_for_the_same_machine_recorded() {
                 old.into() => ResourceState {
                     label: "role".into(),
                     host: Some("ci-1.internal".into()),
+                    user: None,
+                    port: None,
                     hash: hash_content("Review.\n"),
                 },
             },
@@ -545,7 +549,6 @@ fn takes_over_a_file_another_key_for_the_same_machine_recorded() {
     let ci = ResolvedTarget {
         name: "ci".into(),
         hosts: vec![parse_host("deploy@ci-1.internal").unwrap()],
-        port: None,
     };
     let mut reviewer = on_target("reviewer", ci, &provider);
     reviewer.spec.workspace = Some("/srv/reviewer".into());
@@ -595,11 +598,15 @@ fn refuses_to_delete_ids_the_provider_doesnt_manage_on_a_host() {
                 claude_md.clone() => ResourceState {
                     label: "CLAUDE.md".into(),
                     host: Some("ci-1.internal".into()),
+                    user: None,
+                    port: None,
                     hash: hash_content("role\n"),
                 },
                 foreign.clone() => ResourceState {
                     label: "unrelated.txt".into(),
                     host: Some("ci-1.internal".into()),
+                    user: None,
+                    port: None,
                     hash: hash_content("content\n"),
                 },
             },
@@ -636,9 +643,17 @@ fn refuses_to_delete_ids_the_provider_doesnt_manage_on_a_host() {
 }
 
 /// Plans `reviewer` in `/srv/reviewer` on the single host `entry` of target `ci`, whose hosts
-/// default to `port`, against state that recorded its role there through the key `recorded`.
-/// With `on_disk`, the role file already exists.
-fn replan(recorded: &str, entry: &str, port: Option<u16>, on_disk: bool) -> PlanOutput {
+/// default to `port`, against state that recorded its role there through the key `recorded`,
+/// reached on `recorded_port` (`None`, as in state written before ports were recorded). The
+/// agent was recorded on another target, `old`, that the config no longer has. With `on_disk`,
+/// the role file already exists.
+fn replan(
+    recorded: &str,
+    recorded_port: Option<u16>,
+    entry: &str,
+    port: Option<u16>,
+    on_disk: bool,
+) -> PlanOutput {
     let provider = in_workspace();
     let hosts = MemoryHosts::new(&[recorded, entry]);
     if on_disk {
@@ -649,12 +664,14 @@ fn replan(recorded: &str, entry: &str, port: Option<u16>, on_disk: bool) -> Plan
         "reviewer".into(),
         AgentState {
             provider: "fake".into(),
-            target: Some("ci".into()),
+            target: Some("old".into()),
             rights: RightsState::default(),
             resources: indexmap::indexmap! {
                 format!("ssh://{recorded}/mem:/srv/reviewer/role") => ResourceState {
                     label: "role".into(),
                     host: Some(recorded.into()),
+                    user: None,
+                    port: recorded_port,
                     hash: hash_content("Review.\n"),
                 },
             },
@@ -663,7 +680,6 @@ fn replan(recorded: &str, entry: &str, port: Option<u16>, on_disk: bool) -> Plan
     let ci = ResolvedTarget {
         name: "ci".into(),
         hosts: vec![parse_host(entry).unwrap().with_defaults(None, port, None)],
-        port,
     };
     let mut reviewer = on_target("reviewer", ci, &provider);
     reviewer.spec.workspace = Some("/srv/reviewer".into());
@@ -685,16 +701,12 @@ fn moves(out: &PlanOutput) -> (Vec<(ResourceAction, &str)>, Vec<&str>) {
 }
 
 #[test]
-fn tells_machines_apart_by_bare_host_and_effective_port() {
+fn tells_machines_apart_by_bare_host_and_recorded_port() {
     let gateway = |port: u16| format!("ssh://gateway.internal:{port}/mem:/srv/reviewer/role");
+    let (g2201, g2202) = ("gateway.internal:2201", "gateway.internal:2202");
 
     // Another port is another machine: its old copy goes, and the new path must be free.
-    let out = replan(
-        "gateway.internal:2201",
-        "gateway.internal:2202",
-        None,
-        false,
-    );
+    let out = replan(g2201, Some(2201), g2202, None, false);
     assert_eq!(out.diagnostics, vec![]);
     assert_eq!(
         moves(&out),
@@ -706,7 +718,7 @@ fn tells_machines_apart_by_bare_host_and_effective_port() {
             vec![]
         )
     );
-    let out = replan("gateway.internal:2201", "gateway.internal:2202", None, true);
+    let out = replan(g2201, Some(2201), g2202, None, true);
     assert_eq!(
         out.diagnostics,
         [Diagnostic::error(
@@ -718,13 +730,14 @@ fn tells_machines_apart_by_bare_host_and_effective_port() {
         .with_path(vec!["agents".into(), "reviewer".into()])]
     );
 
-    // The port a key leaves out is the target's, else 22: the same machine, so the file stays.
+    // A record's port is the one it was reached on, else its key's, else 22, whatever targets
+    // the config has now: the same machine, so the file stays.
     let old = "ssh://ci-1.internal/mem:/srv/reviewer/role";
-    for (entry, port) in [
-        ("ci-1.internal:22", None),
-        ("deploy@ci-1.internal", Some(2222)),
+    for (recorded_port, entry, port) in [
+        (None, "ci-1.internal:22", None),
+        (Some(2222), "deploy@ci-1.internal", Some(2222)),
     ] {
-        let out = replan("ci-1.internal", entry, port, true);
+        let out = replan("ci-1.internal", recorded_port, entry, port, true);
         assert_eq!(out.diagnostics, vec![], "{entry}");
         let new = format!("ssh://{entry}/mem:/srv/reviewer/role");
         assert_eq!(
@@ -733,4 +746,18 @@ fn tells_machines_apart_by_bare_host_and_effective_port() {
             "{entry}"
         );
     }
+    // Without a recorded port, the key's own (none) gives 22: not the target's 2222.
+    let out = replan(
+        "ci-1.internal",
+        None,
+        "deploy@ci-1.internal",
+        Some(2222),
+        false,
+    );
+    let (actions, replaces) = moves(&out);
+    assert_eq!(
+        actions.iter().map(|(a, _)| *a).collect::<Vec<_>>(),
+        [ResourceAction::Create, ResourceAction::Delete]
+    );
+    assert!(replaces.is_empty());
 }

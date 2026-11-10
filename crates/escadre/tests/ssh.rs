@@ -526,3 +526,122 @@ fn checks_the_new_path_when_a_host_moves_to_another_port() {
         .stdout("")
         .stderr(unmanaged("CLAUDE.md") + &unmanaged(".claude/settings.json"));
 }
+
+#[test]
+fn reaches_a_removed_host_as_it_was_reached_when_deployed() {
+    let target = "targets:\n  ci:\n    hosts: [ci-1.internal, ci-2.internal]\n    user: deploy\n    port: 2222\n";
+    let f = Fleet::new(&format!("{target}agents:\n{REMOTE}"));
+    f.escadre().args(["apply", "--yes"]).assert().code(0);
+    let state: serde_json::Value =
+        serde_json::from_str(&f.project.read(".escadre/state.json")).unwrap();
+    for resource in state["agents"]["reviewer"]["resources"]
+        .as_object()
+        .unwrap()
+        .values()
+    {
+        let keys: Vec<&String> = resource.as_object().unwrap().keys().collect();
+        assert_eq!(keys, ["label", "host", "user", "port", "hash"]);
+        assert_eq!(
+            (&resource["user"], &resource["port"]),
+            (&"deploy".into(), &2222.into())
+        );
+    }
+
+    f.configure(&format!(
+        "{}agents:\n{REMOTE}",
+        target.replace(", ci-2.internal", "")
+    ));
+    let before = f.calls().len();
+    f.escadre().args(["apply", "--yes"]).assert().code(0);
+    assert!(
+        f.calls()[before..]
+            .iter()
+            .any(|c| c.contains(" -p 2222 -l deploy -- ci-2.internal rm -f ")),
+        "{:?}",
+        &f.calls()[before..]
+    );
+    assert!(
+        !f.home("ci-2.internal")
+            .join("agents/reviewer/CLAUDE.md")
+            .exists()
+    );
+
+    f.configure("agents: {}\n");
+    let before = f.calls().len();
+    f.escadre().args(["destroy", "--yes"]).assert().code(0);
+    assert!(
+        f.calls()[before..]
+            .iter()
+            .any(|c| c.contains(" -p 2222 -l deploy -- ci-1.internal rm -f ")),
+        "{:?}",
+        &f.calls()[before..]
+    );
+}
+
+#[test]
+fn keeps_the_files_when_the_agent_moves_to_another_key_for_its_machine() {
+    let old = "  old:\n    hosts: [ci-1.internal]\n    port: 2222\n";
+    let new = "  new:\n    hosts: [deploy@ci-1.internal]\n    port: 2222\n";
+    let f = Fleet::new(&format!(
+        "targets:\n{old}agents:\n{}",
+        REMOTE.replace("on: ci", "on: old")
+    ));
+    f.escadre().args(["apply", "--yes"]).assert().code(0);
+    f.configure(&format!(
+        "targets:\n{old}{new}agents:\n{}",
+        REMOTE.replace("on: ci", "on: new")
+    ));
+    f.escadre().arg("plan").assert().code(0).stderr("").stdout(
+        "\n  ~ reviewer  claude-code  update  on new\n      + deploy@ci-1.internal:CLAUDE.md\n      + deploy@ci-1.internal:.claude/settings.json\n\n  1 to update\n",
+    );
+    f.escadre().args(["apply", "--yes"]).assert().code(0);
+    assert_eq!(
+        f.read("ci-1.internal", "agents/reviewer/CLAUDE.md"),
+        CLAUDE_MD
+    );
+    assert!(
+        f.home("ci-1.internal")
+            .join("agents/reviewer/.claude/settings.json")
+            .exists()
+    );
+}
+
+#[test]
+fn reaches_hosts_an_older_state_recorded_by_their_key_alone() {
+    let target = "targets:\n  ci:\n    hosts: [ci-1.internal]\n    user: deploy\n    port: 2222\n";
+    let f = Fleet::new(&format!("{target}agents:\n{REMOTE}"));
+    f.escadre().args(["apply", "--yes"]).assert().code(0);
+    let path = f.project.path(".escadre/state.json");
+    let mut state: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+    for resource in state["agents"]["reviewer"]["resources"]
+        .as_object_mut()
+        .unwrap()
+        .values_mut()
+    {
+        let resource = resource.as_object_mut().unwrap();
+        resource.remove("user");
+        resource.remove("port");
+    }
+    std::fs::write(&path, serde_json::to_string_pretty(&state).unwrap() + "\n").unwrap();
+    f.escadre()
+        .arg("plan")
+        .assert()
+        .code(0)
+        .stdout("\n  No changes. Your agents match escadre.yaml.\n");
+    f.configure("agents: {}\n");
+    let before = f.calls().len();
+    f.escadre().args(["destroy", "--yes"]).assert().code(0);
+    assert!(
+        f.calls()[before..]
+            .iter()
+            .any(|c| c.contains("ControlPersist=60 -- ci-1.internal rm -f ")),
+        "{:?}",
+        &f.calls()[before..]
+    );
+    assert!(
+        !f.home("ci-1.internal")
+            .join("agents/reviewer/CLAUDE.md")
+            .exists()
+    );
+}

@@ -37,6 +37,8 @@ fn round_trips_state_atomically() {
         ResourceState {
             label: "role".into(),
             host: None,
+            user: None,
+            port: None,
             hash: "sha256-x".into(),
         },
     );
@@ -108,6 +110,8 @@ fn records_targets_and_hosts_and_reads_m1_state_unchanged() {
         ResourceState {
             label: "CLAUDE.md".into(),
             host: Some("ci-1.internal".into()),
+            user: None,
+            port: None,
             hash: "sha256-x".into(),
         },
     );
@@ -163,4 +167,40 @@ fn records_targets_and_hosts_and_reads_m1_state_unchanged() {
         std::fs::read_to_string(dir.path().join(".escadre/state.json")).unwrap(),
         m1
     );
+}
+
+#[test]
+fn records_how_a_host_was_reached() {
+    let dir = write_fixture(&[]);
+    let mut resources = IndexMap::new();
+    resources.insert(
+        "ssh://ci-1.internal/file:/home/deploy/CLAUDE.md".to_string(),
+        ResourceState {
+            label: "CLAUDE.md".into(),
+            host: Some("ci-1.internal".into()),
+            user: Some("deploy".into()),
+            port: Some(2222),
+            hash: "sha256-x".into(),
+        },
+    );
+    let mut agents = IndexMap::new();
+    agents.insert(
+        "reviewer".to_string(),
+        AgentState {
+            provider: "claude-code".into(),
+            target: Some("ci".into()),
+            rights: RightsState::default(),
+            resources,
+        },
+    );
+    let state = State { version: 1, agents };
+    write_state(dir.path(), &state).unwrap();
+    let written = std::fs::read_to_string(dir.path().join(".escadre/state.json")).unwrap();
+    assert!(
+        written.contains(
+            "\"label\": \"CLAUDE.md\",\n          \"host\": \"ci-1.internal\",\n          \"user\": \"deploy\",\n          \"port\": 2222,\n          \"hash\": \"sha256-x\"\n"
+        ),
+        "{written}"
+    );
+    assert_eq!(read_state(dir.path()), Ok(state));
 }

@@ -203,6 +203,8 @@ pub fn state_for(agents: &[ResolvedAgent], fs: &MemoryFs) -> State {
                 ResourceState {
                     label: r.label.clone(),
                     host: None,
+                    user: None,
+                    port: None,
                     hash: hash_content(&r.content),
                 },
             );
@@ -316,7 +318,6 @@ pub fn target(name: &str, hosts: &[&str]) -> ResolvedTarget {
             .iter()
             .map(|h| escadre_core::Host::new(h, None, None, None))
             .collect(),
-        port: None,
     }
 }
 

@@ -14,6 +14,11 @@ pub trait Hosts {
     /// The context of `host` (a host key; `None` is this machine). On a remote host, `env` holds
     /// only the `env_keys` that are set there.
     fn context(&self, host: Option<&str>, env_keys: &[&str]) -> Result<ProviderContext<'_>>;
+
+    /// How the remote host `key` is reached, when this knows it.
+    fn host(&self, _key: &str) -> Option<&Host> {
+        None
+    }
 }
 
 /// A bare context is this machine only, as in M1.
@@ -66,6 +71,10 @@ impl<'a> HostPool<'a> {
             .map(SshFs::host)
             .collect()
     }
+
+    fn remote(&self, key: &str) -> Option<&SshFs> {
+        self.remotes.iter().find(|fs| fs.host().key == key)
+    }
 }
 
 impl Hosts for HostPool<'_> {
@@ -74,9 +83,7 @@ impl Hosts for HostPool<'_> {
             return self.local.context(None, env_keys);
         };
         let fs = self
-            .remotes
-            .iter()
-            .find(|fs| fs.host().key == key)
+            .remote(key)
             .ok_or_else(|| Error::Message(format!("{key} isn't a known host")))?;
         let mut contexts = self
             .contexts
@@ -92,22 +99,28 @@ impl Hosts for HostPool<'_> {
             .clone()?;
         Ok(ProviderContext { fs, home, env })
     }
+
+    fn host(&self, key: &str) -> Option<&Host> {
+        self.remote(key).map(SshFs::host)
+    }
 }
 
 /// Every host a command may reach: the hosts of `targets` in config order, then the hosts state
-/// records that no target lists (`unlisted`), reached through their key alone (no identity), so
-/// `~/.ssh/config` still applies after a target is removed from the file.
+/// records that no target lists (`unlisted`). Those are reached with the user and port the first
+/// resource on them recorded, else their key alone, and never an identity, so `~/.ssh/config`
+/// still applies after a target is removed from the file.
 pub fn known_hosts(targets: &[ResolvedTarget], state: &State) -> Vec<Host> {
     let mut hosts: Vec<Host> = Vec::new();
     let recorded = state
         .agents
         .values()
         .flat_map(|agent| agent.resources.values())
-        .filter_map(|resource| resource.host.as_deref())
-        .filter_map(|key| parse_host(key).ok())
-        .map(|host| Host {
-            unlisted: true,
-            ..host
+        .filter_map(|resource| {
+            let host = parse_host(resource.host.as_deref()?).ok()?;
+            Some(Host {
+                unlisted: true,
+                ..host.with_defaults(resource.user.as_deref(), resource.port, None)
+            })
         });
     for host in targets
         .iter()

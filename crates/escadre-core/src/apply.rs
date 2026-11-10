@@ -106,11 +106,14 @@ fn apply_change(
     let replaced = |id: &String| change.replaces.contains(id);
     resources.retain(|id, _| !replaced(id));
     for resource in &written {
+        let reached = resource.host.as_deref().and_then(|key| hosts.host(key));
         resources.insert(
             resource.id.clone(),
             ResourceState {
                 label: resource.label.clone(),
                 host: resource.host.clone(),
+                user: reached.and_then(|h| h.user.clone()),
+                port: reached.and_then(|h| h.port),
                 hash: hash_content(resource.content.as_deref().unwrap_or_default()),
             },
         );
