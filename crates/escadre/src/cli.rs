@@ -18,6 +18,9 @@ pub struct Cli {
     /// Apply or destroy without asking
     #[arg(short = 'y', long, global = true)]
     pub yes: bool,
+    /// Print one JSON document instead of text, and never prompt
+    #[arg(long, global = true)]
+    pub json: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Subcommand)]
@@ -32,4 +35,16 @@ pub enum Command {
     Drift,
     /// Remove agents
     Destroy,
+}
+
+impl Command {
+    pub fn name(self) -> &'static str {
+        match self {
+            Command::Validate => "validate",
+            Command::Plan => "plan",
+            Command::Apply => "apply",
+            Command::Drift => "drift",
+            Command::Destroy => "destroy",
+        }
+    }
 }

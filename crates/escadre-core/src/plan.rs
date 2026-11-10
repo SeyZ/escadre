@@ -3,6 +3,7 @@ use std::collections::{HashMap, HashSet};
 use std::path::Path;
 
 use escadre_provider::{AgentSpec, Diagnostic, Error, Resource, Rights};
+use serde::Serialize;
 
 use crate::hosts::{Hosts, dedupe_unreachable, display_label, located_id};
 use crate::paths::resolve_path;
@@ -11,14 +12,18 @@ use crate::rights::format_right;
 use crate::state::{AgentState, ResourceState, RightsState, State, hash_content};
 use crate::targets::Host;
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+// The plan types serialize to the `changes` of `--json` (M2 spec §6).
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "lowercase")]
 pub enum AgentAction {
     Create,
     Update,
     Destroy,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "lowercase")]
 pub enum ResourceAction {
     Create,
     Update,
@@ -26,19 +31,23 @@ pub enum ResourceAction {
 }
 
 /// What happened to a managed resource since the last apply.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "lowercase")]
 pub enum Outside {
     Changed,
     Deleted,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
 pub enum Sign {
+    #[serde(rename = "+")]
     Plus,
+    #[serde(rename = "-")]
     Minus,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "lowercase")]
 pub enum Level {
     Allow,
     Ask,
@@ -76,39 +85,45 @@ impl RightsState {
     }
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 pub struct ResourceChange {
     /// The located id, the resource's key in state.
     pub id: String,
     /// The host key of a remote resource; `None` on this machine.
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub host: Option<String>,
     /// The provider's label; output shows `<host>:<label>` for a remote resource.
     pub label: String,
     pub action: ResourceAction,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub outside: Option<Outside>,
-    /// The content to write, for `Create` and `Update`.
+    /// The content to write, for `Create` and `Update`. Never serialized.
+    #[serde(skip)]
     pub content: Option<String>,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 pub struct RightsChange {
     pub sign: Sign,
     pub level: Level,
     pub right: String,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
 pub struct AgentChange {
     pub agent: String,
     pub provider: String,
     /// The target the agent is on after the change (before it, for a destroy); `None` on this machine.
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub target: Option<String>,
     pub action: AgentAction,
     /// A destroy of the previous provider's resources, run after the new provider's create.
     pub after_create: bool,
     pub rights: Vec<RightsChange>,
     pub resources: Vec<ResourceChange>,
-    /// The rights to record, for `Create` and `Update`.
+    /// The rights to record, for `Create` and `Update`. Never serialized.
+    #[serde(skip)]
     pub next_rights: Option<RightsState>,
 }
 
@@ -128,6 +143,25 @@ pub struct Plan {
     pub changes: Vec<AgentChange>,
     /// Hashes apply records without writing anything. They aren't changes, so the plan doesn't show them.
     pub stale_hashes: Vec<StaleHash>,
+}
+
+/// How many agent lines a plan has, by action.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize)]
+pub struct Summary {
+    pub create: usize,
+    pub update: usize,
+    pub destroy: usize,
+}
+
+impl Plan {
+    pub fn summary(&self) -> Summary {
+        let count = |action| self.changes.iter().filter(|c| c.action == action).count();
+        Summary {
+            create: count(AgentAction::Create),
+            update: count(AgentAction::Update),
+            destroy: count(AgentAction::Destroy),
+        }
+    }
 }
 
 pub struct PlanOutput {

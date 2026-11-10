@@ -295,3 +295,41 @@ fn renders_drift_on_hosts() {
         "\n  ~ reviewer  ci-2.internal:CLAUDE.md  changed outside Escadre\n  - reviewer  .mcp.json                deleted outside Escadre\n\n  2 resources changed outside Escadre. Run escadre apply to restore them.\n"
     );
 }
+
+#[test]
+fn serializes_changes_and_drift_for_json_output() {
+    let mut triager = fleet().changes.remove(1);
+    triager.resources[0].content = Some("never shown".into());
+    triager.next_rights = Some(escadre_core::RightsState::default());
+    assert_eq!(
+        serde_json::to_value(&triager).unwrap(),
+        serde_json::json!({
+            "agent": "triager", "provider": "claude-code", "target": "ci", "action": "update",
+            "afterCreate": false, "rights": [],
+            "resources": [
+                { "id": "CLAUDE.md", "host": "ci-2.internal", "label": "CLAUDE.md", "action": "update", "outside": "changed" },
+                { "id": "CLAUDE.md", "host": "ci-3.internal", "label": "CLAUDE.md", "action": "create" },
+                { "id": "CLAUDE.md", "host": "ci-1.internal", "label": "CLAUDE.md", "action": "delete" },
+                { "id": "CLAUDE.md", "label": "CLAUDE.md", "action": "delete" }
+            ]
+        })
+    );
+    assert_eq!(
+        serde_json::to_value(&fleet().changes[0].rights).unwrap(),
+        serde_json::json!([{ "sign": "+", "level": "allow", "right": "files.read" }])
+    );
+    assert_eq!(
+        serde_json::to_value(fleet().summary()).unwrap(),
+        serde_json::json!({ "create": 2, "update": 1, "destroy": 1 })
+    );
+    let item = DriftItem {
+        agent: "reviewer".into(),
+        host: None,
+        label: ".mcp.json".into(),
+        kind: DriftKind::Deleted,
+    };
+    assert_eq!(
+        serde_json::to_value(&item).unwrap(),
+        serde_json::json!({ "agent": "reviewer", "label": ".mcp.json", "kind": "deleted" })
+    );
+}

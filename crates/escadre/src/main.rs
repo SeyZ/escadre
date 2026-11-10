@@ -6,6 +6,7 @@ mod color;
 mod paths;
 mod prompt;
 mod providers;
+mod report;
 mod run;
 
 use std::process::ExitCode;

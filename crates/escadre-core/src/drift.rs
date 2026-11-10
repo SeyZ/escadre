@@ -1,4 +1,5 @@
 use escadre_provider::Diagnostic;
+use serde::Serialize;
 
 use crate::ansi::{red, yellow};
 use crate::hosts::{Hosts, dedupe_unreachable, display_label, provider_id};
@@ -6,16 +7,19 @@ use crate::plan::unavailable;
 use crate::resolve::ProviderResolver;
 use crate::state::{State, hash_content};
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "lowercase")]
 pub enum DriftKind {
     Changed,
     Deleted,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+/// One `drift` entry of `--json` (M2 spec §6).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 pub struct DriftItem {
     pub agent: String,
     /// The host key of a remote resource; `None` on this machine.
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub host: Option<String>,
     pub label: String,
     pub kind: DriftKind,

@@ -1,16 +1,14 @@
 use std::collections::BTreeMap;
 use std::ffi::OsString;
-use std::io::{IsTerminal, Write};
+use std::io::IsTerminal;
 use std::path::PathBuf;
 use std::sync::Arc;
 
 use clap::Parser;
 use escadre_core::{
     HostPool, Hosts, LoadedConfig, LocalFs, ProviderResolver, ResolvedAgent, SpawnSsh, SshRunner,
-    State, apply_plan, compute_plan, config_not_found, detect_drift, find_config,
-    format_diagnostic, has_errors, known_hosts, load_config, plan_columns, read_state,
-    render_apply_line, render_apply_summary, render_drift, render_plan, render_valid,
-    resolve_config, ssh_exit_args,
+    State, apply_plan, compute_plan, config_not_found, detect_drift, find_config, has_errors,
+    known_hosts, load_config, plan_columns, read_state, resolve_config, ssh_exit_args,
 };
 use escadre_provider::{Diagnostic, ProviderContext};
 
@@ -19,6 +17,7 @@ use crate::color::color_enabled;
 use crate::paths::{absolutize, display_path};
 use crate::prompt::confirm;
 use crate::providers::Providers;
+use crate::report::Report;
 
 /// Runs one command and returns the exit code: 0 success, 1 error, 2 drift found.
 pub fn main(args: impl IntoIterator<Item = OsString>) -> u8 {
@@ -33,44 +32,20 @@ pub fn main(args: impl IntoIterator<Item = OsString>) -> u8 {
     let env: BTreeMap<String, String> = std::env::vars_os()
         .filter_map(|(k, v)| Some((k.into_string().ok()?, v.into_string().ok()?)))
         .collect();
-    let ui = Ui {
-        color: color_enabled(&env, std::io::stdout().is_terminal()),
+    let report = if cli.json {
+        Report::json(cli.command.name())
+    } else {
+        Report::text(color_enabled(&env, std::io::stdout().is_terminal()))
     };
-    run(&cli, env, &ui)
+    let code = run(&cli, env, &report);
+    report.finish(code)
 }
 
-struct Ui {
-    color: bool,
-}
-
-impl Ui {
-    /// Writes to stdout, ignoring a closed pipe.
-    fn out(&self, text: &str) {
-        let mut stdout = std::io::stdout().lock();
-        let _ = stdout.write_all(text.as_bytes());
-        let _ = stdout.flush();
-    }
-
-    /// Writes each diagnostic to stderr.
-    fn diagnostics(&self, diagnostics: &[Diagnostic]) {
-        let mut stderr = std::io::stderr().lock();
-        for d in diagnostics {
-            let _ = writeln!(stderr, "{}", format_diagnostic(d, self.color));
-        }
-    }
-
-    /// Prints `d` and returns exit code 1.
-    fn fail(&self, d: Diagnostic) -> u8 {
-        self.diagnostics(&[d]);
-        1
-    }
-}
-
-fn run(cli: &Cli, env: BTreeMap<String, String>, ui: &Ui) -> u8 {
+fn run(cli: &Cli, env: BTreeMap<String, String>, report: &Report) -> u8 {
     let cwd = match std::env::current_dir() {
         Ok(cwd) => cwd,
         Err(e) => {
-            return ui.fail(Diagnostic::error(
+            return report.fail(Diagnostic::error(
                 "runtime/cwd",
                 format!("can't read the current directory: {e}"),
             ));
@@ -80,17 +55,17 @@ fn run(cli: &Cli, env: BTreeMap<String, String>, ui: &Ui) -> u8 {
         Some(path) => absolutize(&cwd, path),
         None => match find_config(&cwd) {
             Some(path) => path,
-            None => return ui.fail(config_not_found()),
+            None => return report.fail(config_not_found()),
         },
     };
     let path = std::fs::canonicalize(&path).unwrap_or(path);
     let loaded = load_config(&path, &display_path(&cwd, &path));
-    ui.diagnostics(&loaded.diagnostics);
+    report.diagnostics(&loaded.diagnostics);
     let Some(config) = loaded.config else {
         return 1;
     };
     let Some(home) = std::env::home_dir() else {
-        return ui.fail(
+        return report.fail(
             Diagnostic::error("runtime/home", "can't find your home directory")
                 .with_fix("set HOME, then rerun"),
         );
@@ -98,21 +73,18 @@ fn run(cli: &Cli, env: BTreeMap<String, String>, ui: &Ui) -> u8 {
     let home = home.to_string_lossy().into_owned();
     let providers = Providers::new(std::env::var_os("PATH"));
     let resolution = resolve_config(&config, &providers, &home);
-    ui.diagnostics(&resolution.diagnostics);
+    report.diagnostics(&resolution.diagnostics);
     if has_errors(&resolution.diagnostics) {
         return 1;
     }
     if cli.command == Command::Validate {
-        ui.out(&render_valid(
-            &config.file_name(),
-            resolution.agents.len(),
-            ui.color,
-        ));
+        let names = resolution.agents.iter().map(|a| a.spec.name.clone());
+        report.valid(&config.file_name(), names.collect());
         return 0;
     }
     let state = match read_state(&config.dir) {
         Ok(state) => state,
-        Err(error) => return ui.fail(error.into_diagnostic("state/invalid")),
+        Err(error) => return report.fail(error.into_diagnostic("state/invalid")),
     };
     // One master connection per host for the whole run, closed before exiting (M2 spec §4).
     let control_path = (env.get("ESCADRE_SSH_MULTIPLEX").map(String::as_str) != Some("0"))
@@ -130,8 +102,8 @@ fn run(cli: &Cli, env: BTreeMap<String, String>, ui: &Ui) -> u8 {
         control_path.clone(),
     );
     let code = match cli.command {
-        Command::Drift => drift(&state, &providers, &hosts, ui),
-        Command::Destroy => change(cli, &config, &[], &state, &providers, &hosts, ui),
+        Command::Drift => drift(&state, &providers, &hosts, report),
+        Command::Destroy => change(cli, &config, &[], &state, &providers, &hosts, report),
         _ => change(
             cli,
             &config,
@@ -139,7 +111,7 @@ fn run(cli: &Cli, env: BTreeMap<String, String>, ui: &Ui) -> u8 {
             &state,
             &providers,
             &hosts,
-            ui,
+            report,
         ),
     };
     if let Some(control_path) = &control_path {
@@ -150,17 +122,22 @@ fn run(cli: &Cli, env: BTreeMap<String, String>, ui: &Ui) -> u8 {
     code
 }
 
-fn drift(state: &State, providers: &dyn ProviderResolver, hosts: &dyn Hosts, ui: &Ui) -> u8 {
+fn drift(
+    state: &State,
+    providers: &dyn ProviderResolver,
+    hosts: &dyn Hosts,
+    report: &Report,
+) -> u8 {
     let out = detect_drift(state, providers, hosts);
-    ui.diagnostics(&out.diagnostics);
+    report.diagnostics(&out.diagnostics);
     if has_errors(&out.diagnostics) {
         return 1;
     }
-    ui.out(&render_drift(&out.items, ui.color));
+    report.drift(&out.items);
     if out.items.is_empty() { 0 } else { 2 }
 }
 
-/// `plan`, `apply` and `destroy`: prints the plan, then confirms and applies it unless planning.
+/// `plan`, `apply` and `destroy` (M1 spec §8, §9, §11).
 fn change(
     cli: &Cli,
     config: &LoadedConfig,
@@ -168,14 +145,14 @@ fn change(
     state: &State,
     providers: &dyn ProviderResolver,
     hosts: &dyn Hosts,
-    ui: &Ui,
+    report: &Report,
 ) -> u8 {
     let out = compute_plan(agents, state, providers, hosts);
-    ui.diagnostics(&out.diagnostics);
+    report.diagnostics(&out.diagnostics);
     if has_errors(&out.diagnostics) {
         return 1;
     }
-    ui.out(&render_plan(&out.plan, ui.color, &config.file_name()));
+    report.plan(&out.plan, &config.file_name());
     if cli.command == Command::Plan {
         return 0;
     }
@@ -187,8 +164,10 @@ fn change(
         _ => ("apply", "  Apply these changes? (y/N) "),
     };
     if !cli.yes && !silent {
-        if !(std::io::stdin().is_terminal() && std::io::stdout().is_terminal()) {
-            return ui.fail(
+        // `--json` never prompts, and neither does a pipe.
+        if report.is_json() || !(std::io::stdin().is_terminal() && std::io::stdout().is_terminal())
+        {
+            return report.fail(
                 Diagnostic::error(
                     format!("{verb}/needs-confirmation"),
                     format!("refusing to {verb} without confirmation"),
@@ -196,7 +175,7 @@ fn change(
                 .with_fix(format!("run escadre {verb} --yes")),
             );
         }
-        ui.out("\n");
+        report.out("\n");
         let confirmed = confirm(
             question,
             &mut std::io::stdin().lock(),
@@ -204,23 +183,23 @@ fn change(
         )
         .unwrap_or(false);
         if !confirmed {
-            ui.out("  Nothing changed.\n");
+            report.out("  Nothing changed.\n");
             return 0;
         }
     }
     if !silent {
-        ui.out("\n");
+        report.applying();
     }
     let columns = plan_columns(&out.plan);
     let result = apply_plan(&out.plan, state, &config.dir, providers, hosts, &mut |c| {
-        ui.out(&format!("{}\n", render_apply_line(c, &columns, ui.color)));
+        report.applied(c, &columns)
     });
     match result {
         Ok(_) if silent => 0,
         Ok(_) => {
-            ui.out(&render_apply_summary(&out.plan));
+            report.done(&out.plan);
             0
         }
-        Err(error) => ui.fail(error.into_diagnostic("apply/failed")),
+        Err(error) => report.fail(error.into_diagnostic("apply/failed")),
     }
 }
