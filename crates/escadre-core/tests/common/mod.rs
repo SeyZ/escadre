@@ -23,3 +23,141 @@ pub fn write_config(yaml: &str, files: &[(&str, &str)]) -> TempDir {
 pub fn config_path(dir: &TempDir) -> std::path::PathBuf {
     dir.path().join("escadre.yaml")
 }
+
+use std::collections::BTreeMap;
+use std::sync::Arc;
+
+use escadre_core::ProviderResolver;
+use escadre_provider::{
+    AgentSpec, Diagnostic, Error, FileSystem, Provider, ProviderContext, Resource, Result,
+};
+
+pub use escadre_provider::testing::MemoryFs;
+
+type Hook<T> = Box<dyn Fn(&AgentSpec) -> T + Send + Sync>;
+
+/// A provider that keeps each resource in `ctx.fs` at its id.
+pub struct FakeProvider {
+    name: String,
+    check: Option<Hook<Vec<Diagnostic>>>,
+    inspect: Option<Hook<Vec<Diagnostic>>>,
+    render: Option<Hook<Vec<Resource>>>,
+    fail_write_for: Option<String>,
+}
+
+/// Named `fake`. Renders `mem:/<agent>/role` (the role) and one `mem:/<agent>/skills/<skill>` per skill
+/// (its files' contents joined).
+pub fn fake() -> FakeProvider {
+    FakeProvider {
+        name: "fake".into(),
+        check: None,
+        inspect: None,
+        render: None,
+        fail_write_for: None,
+    }
+}
+
+impl FakeProvider {
+    pub fn named(mut self, name: &str) -> Self {
+        self.name = name.into();
+        self
+    }
+    pub fn with_check(
+        mut self,
+        f: impl Fn(&AgentSpec) -> Vec<Diagnostic> + Send + Sync + 'static,
+    ) -> Self {
+        self.check = Some(Box::new(f));
+        self
+    }
+    pub fn with_inspect(
+        mut self,
+        f: impl Fn(&AgentSpec) -> Vec<Diagnostic> + Send + Sync + 'static,
+    ) -> Self {
+        self.inspect = Some(Box::new(f));
+        self
+    }
+    pub fn with_render(
+        mut self,
+        f: impl Fn(&AgentSpec) -> Vec<Resource> + Send + Sync + 'static,
+    ) -> Self {
+        self.render = Some(Box::new(f));
+        self
+    }
+    /// `write` fails with "disk full" for ids under `mem:/<agent>/`.
+    pub fn failing_writes_for(mut self, agent: &str) -> Self {
+        self.fail_write_for = Some(agent.into());
+        self
+    }
+    pub fn arc(self) -> Arc<dyn Provider> {
+        Arc::new(self)
+    }
+}
+
+impl Provider for FakeProvider {
+    fn name(&self) -> &str {
+        &self.name
+    }
+    fn check(&self, agent: &AgentSpec) -> Vec<Diagnostic> {
+        self.check.as_ref().map_or_else(Vec::new, |f| f(agent))
+    }
+    fn render(&self, agent: &AgentSpec) -> Result<Vec<Resource>> {
+        if let Some(f) = &self.render {
+            return Ok(f(agent));
+        }
+        let mut resources = vec![Resource {
+            id: format!("mem:/{}/role", agent.name),
+            label: "role".into(),
+            content: agent.role.clone(),
+        }];
+        for skill in &agent.skills {
+            resources.push(Resource {
+                id: format!("mem:/{}/skills/{}", agent.name, skill.name),
+                label: format!("skills/{}", skill.name),
+                content: skill.files.iter().map(|f| f.content.as_str()).collect(),
+            });
+        }
+        Ok(resources)
+    }
+    fn inspect(&self, agent: &AgentSpec, _ctx: &ProviderContext) -> Result<Vec<Diagnostic>> {
+        Ok(self.inspect.as_ref().map_or_else(Vec::new, |f| f(agent)))
+    }
+    fn read(&self, id: &str, ctx: &ProviderContext) -> Result<Option<String>> {
+        ctx.fs.read(id)
+    }
+    fn write(&self, resource: &Resource, ctx: &ProviderContext) -> Result<()> {
+        if let Some(agent) = &self.fail_write_for {
+            if resource.id.starts_with(&format!("mem:/{agent}/")) {
+                return Err(Error::Message("disk full".into()));
+            }
+        }
+        ctx.fs.write(&resource.id, &resource.content)
+    }
+    fn remove(&self, id: &str, ctx: &ProviderContext) -> Result<()> {
+        ctx.fs.remove(id, None)
+    }
+}
+
+pub struct FakeResolver(Vec<Arc<dyn Provider>>);
+
+/// Resolves exactly these providers; they are also the built-ins.
+pub fn resolver(providers: impl IntoIterator<Item = Arc<dyn Provider>>) -> FakeResolver {
+    FakeResolver(providers.into_iter().collect())
+}
+
+impl ProviderResolver for FakeResolver {
+    fn builtins(&self) -> Vec<String> {
+        self.0.iter().map(|p| p.name().to_string()).collect()
+    }
+    fn resolve(&self, name: &str) -> Result<Option<Arc<dyn Provider>>> {
+        Ok(self.0.iter().find(|p| p.name() == name).cloned())
+    }
+}
+
+/// A context with a fake home and an empty environment.
+pub fn ctx_for(fs: &dyn FileSystem) -> ProviderContext<'_> {
+    ProviderContext {
+        fs,
+        home: "/home/test".into(),
+        env: BTreeMap::new(),
+    }
+}

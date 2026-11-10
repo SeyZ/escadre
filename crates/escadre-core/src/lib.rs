@@ -3,7 +3,11 @@
 
 mod ansi;
 mod diagnostics;
+mod grammar;
 mod load;
+mod paths;
+mod resolve;
+mod rights;
 mod schema;
 mod yaml;
 
@@ -12,4 +16,8 @@ pub use load::{
     LoadOutcome, LoadedConfig, RawAgent, RawConfig, RawRights, RawTool, config_not_found,
     find_config, load_config,
 };
+pub use resolve::{
+    ProviderResolver, Resolution, ResolvedAgent, resolve_config, strip_front_matter,
+};
+pub use rights::{format_right, parse_right};
 pub use schema::config_json_schema;

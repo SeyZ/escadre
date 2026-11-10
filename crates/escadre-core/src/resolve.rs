@@ -1,0 +1,626 @@
+use std::collections::{HashMap, HashSet};
+use std::path::Path;
+use std::sync::Arc;
+
+use escadre_provider::{
+    AgentSpec, Budget, Diagnostic, PathSegment, Provider, Resource, Result, Rights, SkillFile,
+    SkillSpec, ToolSpec,
+};
+
+use crate::grammar::{RESERVED_TOOL_NAMES, is_name, malformed_variable, parse_budget};
+use crate::load::{LoadedConfig, RawAgent, RawTool, dotted};
+use crate::paths::resolve_path;
+use crate::rights::parse_right;
+
+/// Finds providers by name: built-ins first, then community providers.
+pub trait ProviderResolver {
+    /// The built-in names, listed in the `provider/unknown` fix.
+    fn builtins(&self) -> Vec<String>;
+    /// `Ok(None)` when no provider has this name.
+    fn resolve(&self, name: &str) -> Result<Option<Arc<dyn Provider>>>;
+}
+
+pub struct ResolvedAgent {
+    pub spec: AgentSpec,
+    pub provider: Arc<dyn Provider>,
+    /// `provider.render(&spec)`.
+    pub resources: Vec<Resource>,
+}
+
+pub struct Resolution {
+    /// Agents whose own checks passed, in config order.
+    pub agents: Vec<ResolvedAgent>,
+    /// Any error here means the caller must stop.
+    pub diagnostics: Vec<Diagnostic>,
+}
+
+pub fn resolve_config(
+    config: &LoadedConfig,
+    providers: &dyn ProviderResolver,
+    home: &str,
+) -> Resolution {
+    let mut resolver = Resolver {
+        config,
+        providers,
+        home,
+        diagnostics: Vec::new(),
+        valid_tools: HashSet::new(),
+        agents: Vec::new(),
+    };
+    resolver.resolve();
+    Resolution {
+        agents: resolver.agents,
+        diagnostics: resolver.diagnostics,
+    }
+}
+
+struct Resolver<'a> {
+    config: &'a LoadedConfig,
+    providers: &'a dyn ProviderResolver,
+    home: &'a str,
+    diagnostics: Vec<Diagnostic>,
+    valid_tools: HashSet<String>,
+    agents: Vec<ResolvedAgent>,
+}
+
+impl<'a> Resolver<'a> {
+    /// Records `d` at `at`, with its location and, under `agents.<name>`, its agent.
+    fn push(&mut self, d: Diagnostic, at: Vec<PathSegment>) {
+        let location = self.config.locate(&at);
+        let mut d = d.with_location(location);
+        if let [PathSegment::Key(first), PathSegment::Key(agent), ..] = at.as_slice() {
+            if first == "agents" && d.agent.is_none() {
+                d.agent = Some(agent.clone());
+            }
+        }
+        d.path = at;
+        self.diagnostics.push(d);
+    }
+
+    fn resolve(&mut self) {
+        self.resolve_tools();
+        self.resolve_agents();
+        self.check_duplicate_resources();
+    }
+
+    fn resolve_tools(&mut self) {
+        if self.config.raw.tools.is_empty() {
+            return;
+        }
+        for (name, tool) in &self.config.raw.tools {
+            let path = vec!["tools".into(), name.clone().into()];
+            if !is_name(name) {
+                self.push(
+                    Diagnostic::error(
+                        "name/tool",
+                        format!(
+                            "tool name \"{}\" should use lowercase letters, digits and dashes",
+                            name
+                        ),
+                    ),
+                    path,
+                );
+                continue;
+            }
+            if RESERVED_TOOL_NAMES.contains(&name.as_str()) {
+                self.push(
+                    Diagnostic::error("name/reserved", format!("\"{}\" is a reserved name", name))
+                        .with_fix("rename this tool"),
+                    path,
+                );
+                continue;
+            }
+            if self.check_tool_transport(name, tool, &path) && self.check_tool_variables(name, tool)
+            {
+                self.valid_tools.insert(name.clone());
+            }
+        }
+    }
+
+    fn check_tool_transport(&mut self, name: &str, tool: &RawTool, path: &[PathSegment]) -> bool {
+        let has_command = tool.command.is_some();
+        let has_url = tool.url.is_some();
+        if !has_command && !has_url {
+            self.push(
+                Diagnostic::error(
+                    "tool/no-transport",
+                    format!("tool \"{}\" needs a command or a url", name),
+                ),
+                path.to_vec(),
+            );
+            return false;
+        }
+        if has_command && has_url {
+            self.push(
+                Diagnostic::error(
+                    "tool/two-transports",
+                    format!("tool \"{}\" can't have both a command and a url", name),
+                ),
+                path.to_vec(),
+            );
+            return false;
+        }
+        if has_url {
+            if tool.args.is_some() || tool.env.is_some() {
+                self.push(
+                    Diagnostic::error(
+                        "tool/url-options",
+                        format!("tool \"{}\" uses a url, so it can't have args or env", name),
+                    ),
+                    path.to_vec(),
+                );
+                return false;
+            }
+        }
+        if has_command && tool.headers.is_some() {
+            self.push(
+                Diagnostic::error(
+                    "tool/command-headers",
+                    format!("tool \"{}\" uses a command, so it can't have headers", name),
+                ),
+                path.to_vec(),
+            );
+            return false;
+        }
+        true
+    }
+
+    fn check_tool_variables(&mut self, name: &str, tool: &RawTool) -> bool {
+        let mut check = |value: &str, path: Vec<PathSegment>| -> bool {
+            if let Some(bad) = malformed_variable(value) {
+                self.push(
+                    Diagnostic::error(
+                        "tool/bad-variable",
+                        format!("malformed variable \"{}\" in {}", bad, dotted(&path, "")),
+                    )
+                    .with_fix("use ${NAME} with uppercase letters, digits and underscores"),
+                    path,
+                );
+                return false;
+            }
+            true
+        };
+        let mut ok = true;
+        if let Some(command) = &tool.command {
+            ok &= check(command, vec!["tools".into(), name.into(), "command".into()]);
+        }
+        if let Some(args) = &tool.args {
+            for (i, arg) in args.iter().enumerate() {
+                ok &= check(
+                    arg,
+                    vec!["tools".into(), name.into(), "args".into(), i.into()],
+                );
+            }
+        }
+        if let Some(env) = &tool.env {
+            for (key, value) in env {
+                ok &= check(
+                    value,
+                    vec![
+                        "tools".into(),
+                        name.into(),
+                        "env".into(),
+                        key.clone().into(),
+                    ],
+                );
+            }
+        }
+        if let Some(url) = &tool.url {
+            ok &= check(url, vec!["tools".into(), name.into(), "url".into()]);
+        }
+        if let Some(headers) = &tool.headers {
+            for (key, value) in headers {
+                ok &= check(
+                    value,
+                    vec![
+                        "tools".into(),
+                        name.into(),
+                        "headers".into(),
+                        key.clone().into(),
+                    ],
+                );
+            }
+        }
+        ok
+    }
+
+    fn resolve_agents(&mut self) {
+        for (name, raw) in &self.config.raw.agents {
+            let path = vec!["agents".into(), name.clone().into()];
+            if !is_name(name) {
+                self.push(
+                    Diagnostic::error(
+                        "name/agent",
+                        format!(
+                            "agent name \"{}\" should use lowercase letters, digits and dashes",
+                            name
+                        ),
+                    ),
+                    path,
+                );
+                continue;
+            }
+            if let Some(resolved) = self.resolve_agent(name, raw, &path) {
+                self.agents.push(resolved);
+            }
+        }
+    }
+
+    fn resolve_agent(
+        &mut self,
+        name: &str,
+        raw: &RawAgent,
+        path: &[PathSegment],
+    ) -> Option<ResolvedAgent> {
+        let provider = match self.providers.resolve(&raw.provider) {
+            Ok(Some(p)) => p,
+            Ok(None) => {
+                let builtins = self.providers.builtins().join(", ");
+                self.push(
+                    Diagnostic::error(
+                        "provider/unknown",
+                        format!("unknown provider \"{}\"", raw.provider),
+                    )
+                    .with_fix(format!("available providers: {}", builtins)),
+                    [path, &["provider".into()]].concat(),
+                );
+                return None;
+            }
+            Err(e) => {
+                self.push(
+                    e.into_diagnostic("provider/failed"),
+                    [path, &["provider".into()]].concat(),
+                );
+                return None;
+            }
+        };
+
+        let role_path = resolve_path(&raw.role, &self.config.dir, self.home);
+        let role = match std::fs::read_to_string(&role_path) {
+            Ok(content) => content,
+            Err(_) => {
+                self.push(
+                    Diagnostic::error(
+                        "role/not-found",
+                        format!("role file not found: {}", raw.role),
+                    ),
+                    [path, &["role".into()]].concat(),
+                );
+                return None;
+            }
+        };
+
+        let mut agent_diagnostics = Vec::new();
+        let skills = self.resolve_skills(&raw.skills, path, &mut agent_diagnostics);
+        let tools = self.resolve_agent_tools(&raw.tools, path, &mut agent_diagnostics);
+        let rights =
+            self.resolve_rights(name, &raw.rights, &raw.tools, path, &mut agent_diagnostics);
+        let budget = self.resolve_budget(&raw.budget, path, &mut agent_diagnostics);
+
+        if !agent_diagnostics.is_empty() {
+            for mut d in agent_diagnostics {
+                d.agent = Some(name.to_string());
+                self.diagnostics.push(d);
+            }
+            return None;
+        }
+
+        let workspace = raw.workspace.as_ref().map(|w| {
+            resolve_path(w, &self.config.dir, self.home)
+                .to_string_lossy()
+                .into_owned()
+        });
+
+        let spec = AgentSpec {
+            name: name.to_string(),
+            provider: raw.provider.clone(),
+            model: raw.model.clone(),
+            workspace,
+            role: strip_front_matter(&role).to_string(),
+            skills,
+            tools,
+            rights,
+            budget,
+        };
+
+        let check_diagnostics = provider.check(&spec);
+        for mut d in check_diagnostics {
+            if d.agent.is_none() {
+                d.agent = Some(name.to_string());
+            }
+            if d.path.is_empty() {
+                self.diagnostics.push(d);
+            } else {
+                let path = d.path.clone();
+                self.push(d, path);
+            }
+        }
+
+        if self
+            .diagnostics
+            .iter()
+            .any(|d| d.agent.as_deref() == Some(name) && d.is_error())
+        {
+            return None;
+        }
+
+        let resources = match provider.render(&spec) {
+            Ok(r) => r,
+            Err(e) => {
+                self.push(e.into_diagnostic("provider/failed"), path.to_vec());
+                return None;
+            }
+        };
+
+        Some(ResolvedAgent {
+            spec,
+            provider,
+            resources,
+        })
+    }
+
+    fn resolve_skills(
+        &self,
+        skills: &[String],
+        path: &[PathSegment],
+        diagnostics: &mut Vec<Diagnostic>,
+    ) -> Vec<SkillSpec> {
+        let mut result = Vec::new();
+        let mut seen = HashSet::new();
+        for (i, written) in skills.iter().enumerate() {
+            let skill_path = [path, &["skills".into(), i.into()]].concat();
+            let dir = resolve_path(written, &self.config.dir, self.home);
+            let name = dir
+                .file_name()
+                .and_then(|n| n.to_str())
+                .unwrap_or("")
+                .to_string();
+            if !dir.join("SKILL.md").exists() {
+                diagnostics.push(
+                    Diagnostic::error("skill/no-skill-md", format!("{} has no SKILL.md", written))
+                        .with_path(skill_path.clone())
+                        .with_location(self.config.locate(&skill_path)),
+                );
+                continue;
+            }
+            if !seen.insert(name.clone()) {
+                diagnostics.push(
+                    Diagnostic::error(
+                        "skill/duplicate",
+                        format!("two skills are named \"{}\"", name),
+                    )
+                    .with_path(skill_path.clone())
+                    .with_location(self.config.locate(&skill_path)),
+                );
+                continue;
+            }
+            match read_skill(&dir) {
+                Ok(files) => {
+                    result.push(SkillSpec { name, files });
+                }
+                Err(relative) => {
+                    diagnostics.push(
+                        Diagnostic::error(
+                            "skill/not-text",
+                            format!("{}/{} isn't a text file", written, relative),
+                        )
+                        .with_path(skill_path.clone())
+                        .with_location(self.config.locate(&skill_path)),
+                    );
+                }
+            }
+        }
+        result
+    }
+
+    fn resolve_agent_tools(
+        &self,
+        tools: &[String],
+        path: &[PathSegment],
+        diagnostics: &mut Vec<Diagnostic>,
+    ) -> Vec<ToolSpec> {
+        let mut result = Vec::new();
+        for (i, name) in tools.iter().enumerate() {
+            let tool_path = [path, &["tools".into(), i.into()]].concat();
+            if !self.config.raw.tools.contains_key(name) {
+                diagnostics.push(
+                    Diagnostic::error("tool/undefined", format!("tool \"{}\" isn't defined", name))
+                        .with_fix("add it under tools:")
+                        .with_path(tool_path.clone())
+                        .with_location(self.config.locate(&tool_path)),
+                );
+                continue;
+            }
+            if !self.valid_tools.contains(name) {
+                continue;
+            }
+            let tool = &self.config.raw.tools[name];
+            if let Some(command) = &tool.command {
+                result.push(ToolSpec::Stdio {
+                    name: name.clone(),
+                    command: command.clone(),
+                    args: tool.args.clone().unwrap_or_default(),
+                    env: tool.env.clone().unwrap_or_default(),
+                });
+            } else if let Some(url) = &tool.url {
+                result.push(ToolSpec::Http {
+                    name: name.clone(),
+                    url: url.clone(),
+                    headers: tool.headers.clone().unwrap_or_default(),
+                });
+            }
+        }
+        result
+    }
+
+    fn resolve_rights(
+        &self,
+        agent: &str,
+        rights: &crate::load::RawRights,
+        tools: &[String],
+        path: &[PathSegment],
+        diagnostics: &mut Vec<Diagnostic>,
+    ) -> Rights {
+        let mut result = Rights::default();
+        let mut first_level: HashMap<String, &str> = HashMap::new();
+
+        for (level_name, level_rights, output) in [
+            ("allow", &rights.allow, &mut result.allow),
+            ("ask", &rights.ask, &mut result.ask),
+            ("deny", &rights.deny, &mut result.deny),
+        ] {
+            for (i, s) in level_rights.iter().enumerate() {
+                let right_path = [path, &["rights".into(), level_name.into(), i.into()]].concat();
+                if let Some(first) = first_level.get(s.as_str()) {
+                    if *first == level_name {
+                        // Duplicate in same level - ignore silently
+                        continue;
+                    } else {
+                        // Conflict across levels
+                        diagnostics.push(
+                            Diagnostic::error(
+                                "right/conflict",
+                                format!("\"{}\" is in both {} and {}", s, first, level_name),
+                            )
+                            .with_fix("keep it in one list")
+                            .with_path(right_path.clone())
+                            .with_location(self.config.locate(&right_path)),
+                        );
+                        continue;
+                    }
+                }
+                first_level.insert(s.clone(), level_name);
+                let Some(right) = parse_right(s) else {
+                    diagnostics.push(
+                        Diagnostic::error("right/invalid", format!("\"{}\" isn't a valid right", s))
+                            .with_fix("use shell, files.read, files.write, web.fetch, web.search, or tool.name")
+                            .with_path(right_path.clone())
+                            .with_location(self.config.locate(&right_path)),
+                    );
+                    continue;
+                };
+                if let escadre_provider::Right::Mcp { tool, .. } = &right {
+                    if !tools.contains(tool) {
+                        diagnostics.push(
+                            Diagnostic::error(
+                                "right/missing-tool",
+                                format!("right \"{}\" needs tool \"{}\"", s, tool),
+                            )
+                            .with_fix(format!("add {} to agents.{}.tools", tool, agent))
+                            .with_path(right_path.clone())
+                            .with_location(self.config.locate(&right_path)),
+                        );
+                        continue;
+                    }
+                }
+                output.push(right);
+            }
+        }
+        result
+    }
+
+    fn resolve_budget(
+        &self,
+        budget: &Option<String>,
+        path: &[PathSegment],
+        diagnostics: &mut Vec<Diagnostic>,
+    ) -> Option<Budget> {
+        let Some(budget_str) = budget else {
+            return None;
+        };
+        match parse_budget(budget_str) {
+            Some(amount) => Some(Budget {
+                amount,
+                currency: "usd".to_string(),
+                period: "month".to_string(),
+            }),
+            None => {
+                diagnostics.push(
+                    Diagnostic::error("budget/format", "budget should look like 50usd/month")
+                        .with_path([path, &["budget".into()]].concat())
+                        .with_location(self.config.locate(&[path, &["budget".into()]].concat())),
+                );
+                None
+            }
+        }
+    }
+
+    fn check_duplicate_resources(&mut self) {
+        let mut seen: HashMap<String, (String, String)> = HashMap::new();
+        for agent in &self.agents {
+            for resource in &agent.resources {
+                if let Some((first_agent, first_label)) = seen.get(&resource.id) {
+                    self.diagnostics.push(
+                        Diagnostic::error(
+                            "resource/duplicate",
+                            format!(
+                                "{} and {} both write {}",
+                                first_agent, agent.spec.name, first_label
+                            ),
+                        )
+                        .with_fix("give each agent its own workspace"),
+                    );
+                    return;
+                }
+                seen.insert(
+                    resource.id.clone(),
+                    (agent.spec.name.clone(), resource.label.clone()),
+                );
+            }
+        }
+    }
+}
+
+/// Removes a leading `---` … `---` block.
+pub fn strip_front_matter(content: &str) -> &str {
+    let Some(rest) = content
+        .strip_prefix("---\n")
+        .or_else(|| content.strip_prefix("---\r\n"))
+    else {
+        return content;
+    };
+    let mut offset = content.len() - rest.len();
+    for line in rest.split_inclusive('\n') {
+        offset += line.len();
+        if line.trim_end_matches(['\r', '\n']) == "---" {
+            return &content[offset..];
+        }
+    }
+    content
+}
+
+/// Every file under `dir`, posix paths relative to it, sorted. `Err` names a file that isn't UTF-8.
+fn read_skill(dir: &Path) -> std::result::Result<Vec<SkillFile>, String> {
+    let mut files = Vec::new();
+    walk(dir, "", &mut files)?;
+    files.sort_by(|a, b| a.path.cmp(&b.path));
+    Ok(files)
+}
+
+fn walk(dir: &Path, prefix: &str, files: &mut Vec<SkillFile>) -> std::result::Result<(), String> {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return Ok(());
+    };
+    for entry in entries.flatten() {
+        let name = entry.file_name().to_string_lossy().into_owned();
+        let relative = if prefix.is_empty() {
+            name
+        } else {
+            format!("{prefix}/{name}")
+        };
+        let Ok(kind) = entry.file_type() else {
+            continue;
+        };
+        if kind.is_dir() {
+            walk(&entry.path(), &relative, files)?;
+        } else if kind.is_file() {
+            let bytes = std::fs::read(entry.path()).map_err(|_| relative.clone())?;
+            let content = String::from_utf8(bytes).map_err(|_| relative.clone())?;
+            files.push(SkillFile {
+                path: relative,
+                content,
+            });
+        }
+    }
+    Ok(())
+}
