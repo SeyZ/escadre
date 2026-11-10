@@ -14,6 +14,7 @@ mod render;
 mod resolve;
 mod rights;
 mod schema;
+mod ssh;
 mod state;
 mod targets;
 mod yaml;
@@ -39,6 +40,9 @@ pub use resolve::{
 };
 pub use rights::{format_right, parse_right};
 pub use schema::config_json_schema;
+pub use ssh::{
+    SpawnSsh, SshFs, SshOutput, SshRunner, shell_quote, ssh_args, ssh_context, ssh_exit_args,
+};
 pub use state::{
     AgentState, ResourceState, RightsState, State, hash_content, read_state, write_state,
 };

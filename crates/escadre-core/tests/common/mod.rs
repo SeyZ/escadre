@@ -252,3 +252,90 @@ pub fn spec_in(name: &str, workspace: &str, role: &str) -> AgentSpec {
         ..spec(name)
     }
 }
+
+use std::io::Write;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+use std::sync::Mutex;
+
+use escadre_core::{SshOutput, SshRunner};
+
+/// `<root>/<host>/home`: a host's home for `FakeSsh`.
+pub fn home_of(root: &Path, host: &str) -> PathBuf {
+    root.join(host).join("home")
+}
+
+/// An `SshRunner` that drops the ssh options and runs the command with `sh -c` in the host's
+/// home (`home_of`), which is also its `HOME` (M2 spec §7). `down.internal` is unreachable.
+pub struct FakeSsh {
+    root: PathBuf,
+    env: Vec<(String, String, String)>,
+    calls: Mutex<Vec<Vec<String>>>,
+}
+
+impl FakeSsh {
+    pub fn new(root: &Path) -> FakeSsh {
+        FakeSsh {
+            root: root.to_path_buf(),
+            env: Vec::new(),
+            calls: Mutex::new(Vec::new()),
+        }
+    }
+
+    /// Sets `key` to `value` in `host`'s environment.
+    pub fn with_env(mut self, host: &str, key: &str, value: &str) -> FakeSsh {
+        self.env.push((host.into(), key.into(), value.into()));
+        self
+    }
+
+    /// The arguments of every invocation so far.
+    pub fn calls(&self) -> Vec<Vec<String>> {
+        self.calls.lock().unwrap().clone()
+    }
+}
+
+impl SshRunner for FakeSsh {
+    fn run(&self, args: &[String], input: Option<&str>) -> SshOutput {
+        self.calls.lock().unwrap().push(args.to_vec());
+        let dashes = args.iter().position(|a| a == "--").unwrap();
+        let host = &args[dashes + 1];
+        if host == "down.internal" {
+            return SshOutput {
+                code: 255,
+                stdout: String::new(),
+                stderr: "ssh: connect to host down.internal port 22: Connection refused\n".into(),
+            };
+        }
+        let home = home_of(&self.root, host);
+        std::fs::create_dir_all(&home).unwrap();
+        let mut child = Command::new("sh")
+            .arg("-c")
+            .arg(args.last().unwrap())
+            .current_dir(&home)
+            .env_clear()
+            .env("PATH", std::env::var_os("PATH").unwrap_or_default())
+            .env("HOME", &home)
+            .envs(
+                self.env
+                    .iter()
+                    .filter(|(h, _, _)| h == host)
+                    .map(|(_, k, v)| (k, v)),
+            )
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let mut stdin = child.stdin.take().unwrap();
+        stdin
+            .write_all(input.unwrap_or_default().as_bytes())
+            .unwrap();
+        drop(stdin);
+        let out = child.wait_with_output().unwrap();
+        SshOutput {
+            code: out.status.code().unwrap_or(255),
+            stdout: String::from_utf8(out.stdout).unwrap(),
+            stderr: String::from_utf8(out.stderr).unwrap(),
+        }
+    }
+}
