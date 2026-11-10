@@ -1,5 +1,6 @@
 //! A minimal community provider. Build it with `cargo build --example escadre-provider-example`,
 //! put the binary on your `PATH`, and use `provider: example` in `escadre.yaml`.
+#![forbid(unsafe_code)]
 
 use std::process::ExitCode;
 

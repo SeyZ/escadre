@@ -4,7 +4,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
 use escadre_claude_code::ClaudeCode;
-use escadre_core::ProviderResolver;
+use escadre_core::{ProviderResolver, is_name};
 use escadre_provider::plugin::ExternalProvider;
 use escadre_provider::{Provider, Result};
 
@@ -57,16 +57,12 @@ impl ProviderResolver for Providers {
 /// `escadre-provider-<name>` in the first `PATH` directory that has it as an executable file.
 /// Names that aren't valid provider names are never looked up.
 fn find_plugin(name: &str, path: Option<&std::ffi::OsStr>) -> Option<PathBuf> {
-    let valid = !name.is_empty()
-        && name.starts_with(|c: char| c.is_ascii_lowercase())
-        && name
-            .chars()
-            .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-');
-    if !valid {
+    if !is_name(name) {
         return None;
     }
     let file = format!("escadre-provider-{name}");
     std::env::split_paths(path?)
+        .filter(|dir| dir.is_absolute())
         .map(|dir| dir.join(&file))
         .find(|candidate| is_executable(candidate))
 }
@@ -102,5 +98,16 @@ mod tests {
         }
         assert_eq!(find_plugin("../acme", path), None);
         assert_eq!(find_plugin("acme", None), None);
+        let long = "a".repeat(64);
+        assert_eq!(find_plugin(&long, path), None, "64 characters");
+    }
+
+    #[test]
+    fn skips_relative_path_entries() {
+        let relative = std::path::PathBuf::from("relative");
+        let path = std::ffi::OsString::from(relative);
+        assert_eq!(find_plugin("fake", Some(&path)), None, "relative path");
+        let empty = std::ffi::OsString::from(":");
+        assert_eq!(find_plugin("fake", Some(&empty)), None, "empty entry");
     }
 }

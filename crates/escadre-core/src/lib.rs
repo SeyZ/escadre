@@ -21,6 +21,7 @@ pub use apply::apply_plan;
 pub use diagnostics::{format_diagnostic, has_errors};
 pub use drift::{DriftItem, DriftKind, DriftOutput, detect_drift, render_drift};
 pub use fs::LocalFs;
+pub use grammar::is_name;
 pub use load::{
     LoadOutcome, LoadedConfig, RawAgent, RawConfig, RawRights, RawTool, config_not_found,
     find_config, load_config,

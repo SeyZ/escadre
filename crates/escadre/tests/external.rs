@@ -142,3 +142,37 @@ fn still_names_unknown_providers() {
         .code(1)
         .stderr("  ✕ a: unknown provider \"nope\"  escadre.yaml:3:5\n    → available providers: claude-code\n");
 }
+
+#[test]
+fn rejects_names_longer_than_63_characters() {
+    let (p, bin) = plugin_project();
+    let long = "a".repeat(64);
+    std::fs::write(
+        p.path("escadre.yaml"),
+        format!("agents:\n  a:\n    provider: {long}\n    role: ./role.md\n"),
+    )
+    .unwrap();
+    p.escadre()
+        .env("PATH", bin.path())
+        .arg("validate")
+        .assert()
+        .code(1)
+        .stderr(format!("  ✕ a: unknown provider \"{long}\"  escadre.yaml:3:5\n    → available providers: claude-code\n"));
+}
+
+#[test]
+fn ignores_relative_path_entries() {
+    let (p, _bin) = plugin_project();
+    std::fs::write(
+        p.path("escadre.yaml"),
+        "agents:\n  a:\n    provider: fake\n    role: ./role.md\n",
+    )
+    .unwrap();
+    let path = std::ffi::OsString::from("relative");
+    p.escadre()
+        .env("PATH", &path)
+        .arg("validate")
+        .assert()
+        .code(1)
+        .stderr("  ✕ a: unknown provider \"fake\"  escadre.yaml:3:5\n    → available providers: claude-code\n");
+}
