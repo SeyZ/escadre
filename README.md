@@ -1,0 +1,130 @@
+# Escadre
+
+Escadre is infrastructure as code for AI agents.
+
+Define your agents in a single file and deploy them to Claude Code, Codex, OpenClaw, Hermes or Claude Managed Agents. Review every change before it ships. Move an agent to another provider by changing one line.
+
+> [!NOTE]
+> Escadre is in early development and isn't published yet. The examples below show the API we're building.
+
+## Getting Started
+
+```bash
+npx escadre init
+```
+
+`init` finds the agent tools installed on your machine and writes an `escadre.yaml` for the agents you already have:
+
+```yaml
+agents:
+  reviewer:
+    provider: claude-code
+    role: ./agents/reviewer.md
+    skills: [./skills/code-review]
+    rights:
+      allow: [github.read]
+      ask: [github.comment]
+```
+
+Preview the changes, then apply them:
+
+```bash
+npx escadre plan
+npx escadre apply
+```
+
+## Switching Providers
+
+```diff
+ agents:
+   reviewer:
+-    provider: claude-code
++    provider: codex
+```
+
+```
+$ npx escadre plan
+
+  + reviewer  codex        create
+  - reviewer  claude-code  destroy (after create)
+
+  1 to create, 1 to destroy
+```
+
+Role, skills, tools, rights and channels move with the agent. If a provider can't do something your file asks for, the plan fails and tells you what to change. Nothing is dropped silently.
+
+```
+  ✕ support: openclaw has no spend limits, but budget is set
+    → remove budget, or move support to a provider that supports it
+```
+
+## Deploying to Machines
+
+Agents that run on a machine are deployed over SSH. Nothing gets installed on the host.
+
+```yaml
+targets:
+  ci:
+    hosts: [ci-1.internal, ci-2.internal]
+
+agents:
+  reviewer:
+    provider: claude-code
+    on: ci
+```
+
+## Channels
+
+Declare where work comes from once, then attach it to any agent. Channels follow the agent when it changes provider.
+
+```yaml
+channels:
+  support:
+    type: slack
+    channel: "#support"
+    token: ${SLACK_BOT_TOKEN}
+
+agents:
+  support:
+    provider: hermes
+    listens: [support]
+```
+
+Secrets are read from your environment and `.env` files. They're never written to your repo or to Escadre's state.
+
+## Providers
+
+| Provider | Package | Status |
+|---|---|---|
+| Claude Code | `@escadre/claude-code` | Planned |
+| Codex | `@escadre/codex` | Planned |
+| OpenClaw | `@escadre/openclaw` | Planned |
+| Hermes Agent | `@escadre/hermes` | Planned |
+| Claude Managed Agents | `@escadre/claude-managed-agents` | Planned |
+
+Providers are regular npm packages: `provider: hermes` loads `@escadre/hermes`. Anyone can publish one. A guide is coming.
+
+## CLI
+
+| Command | Description |
+|---|---|
+| `escadre init` | Create `escadre.yaml` from the agents on this machine |
+| `escadre validate` | Check your configuration |
+| `escadre plan` | Preview changes |
+| `escadre apply` | Apply changes |
+| `escadre drift` | Show changes made outside Escadre |
+| `escadre import` | Bring existing agents under management |
+| `escadre status` | List all agents across providers |
+| `escadre destroy` | Remove agents |
+
+## How It Works
+
+Escadre is a CLI and a state file. There's no server to run and nothing to host.
+
+Each provider package knows how to read and write its tool's native configuration, over SSH or through an API. Your providers keep running your agents and enforcing their permissions. Escadre writes the configuration, shows you the diff, and tells you when something drifts.
+
+For monitoring, `apply` connects each agent's telemetry to the tools you already use, through OpenTelemetry where the provider supports it.
+
+## Contributing
+
+Escadre is early, and design feedback is the most useful contribution right now. Open an issue, especially if you know a provider's internals well.
