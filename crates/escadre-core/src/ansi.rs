@@ -12,6 +12,10 @@ pub(crate) fn red(on: bool, text: &str) -> String {
     paint(on, 31, 39, text)
 }
 
+pub(crate) fn green(on: bool, text: &str) -> String {
+    paint(on, 32, 39, text)
+}
+
 pub(crate) fn yellow(on: bool, text: &str) -> String {
     paint(on, 33, 39, text)
 }

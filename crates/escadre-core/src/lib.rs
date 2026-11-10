@@ -3,11 +3,13 @@
 
 mod ansi;
 mod diagnostics;
+mod drift;
 mod fs;
 mod grammar;
 mod load;
 mod paths;
 mod plan;
+mod render;
 mod resolve;
 mod rights;
 mod schema;
@@ -15,6 +17,7 @@ mod state;
 mod yaml;
 
 pub use diagnostics::{format_diagnostic, has_errors};
+pub use drift::{DriftItem, DriftKind, DriftOutput, detect_drift, render_drift};
 pub use fs::LocalFs;
 pub use load::{
     LoadOutcome, LoadedConfig, RawAgent, RawConfig, RawRights, RawTool, config_not_found,
@@ -23,6 +26,9 @@ pub use load::{
 pub use plan::{
     AgentAction, AgentChange, Level, Outside, Plan, PlanOutput, ResourceAction, ResourceChange,
     RightsChange, Sign, compute_plan, diff_rights,
+};
+pub use render::{
+    Columns, plan_columns, render_apply_line, render_apply_summary, render_plan, render_valid,
 };
 pub use resolve::{
     ProviderResolver, Resolution, ResolvedAgent, resolve_config, strip_front_matter,
