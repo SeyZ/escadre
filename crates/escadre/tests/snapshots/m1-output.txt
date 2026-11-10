@@ -1,0 +1,187 @@
+$ escadre validate
+[exit 0]
+[stdout]
+
+  ✓ escadre.yaml is valid (1 agent)
+[stderr]
+
+$ escadre plan
+[exit 0]
+[stdout]
+
+  + reviewer  claude-code  create
+      + allow  files.read
+      + allow  github.get_pull_request
+      + deny   shell
+
+  1 to create
+[stderr]
+
+$ escadre apply
+[exit 1]
+[stdout]
+
+  + reviewer  claude-code  create
+      + allow  files.read
+      + allow  github.get_pull_request
+      + deny   shell
+
+  1 to create
+[stderr]
+  ✕ refusing to apply without confirmation
+    → run escadre apply --yes
+
+$ escadre apply --yes
+[exit 0]
+[stdout]
+
+  + reviewer  claude-code  create
+      + allow  files.read
+      + allow  github.get_pull_request
+      + deny   shell
+
+  1 to create
+
+  ✓ reviewer  claude-code  created
+
+  Done. 1 created.
+[stderr]
+
+[state]
+{
+  "version": 1,
+  "agents": {
+    "reviewer": {
+      "provider": "claude-code",
+      "rights": {
+        "allow": [
+          "files.read",
+          "github.get_pull_request"
+        ],
+        "ask": [],
+        "deny": [
+          "shell"
+        ]
+      },
+      "resources": {
+        "file:<DIR>/ws/CLAUDE.md": {
+          "label": "CLAUDE.md",
+          "hash": "sha256-670331d63d5fd5d8aa9ee6ffcf15d52de6dc7fc8065128764d87cbbd921ff455"
+        },
+        "file:<DIR>/ws/.claude/settings.json": {
+          "label": ".claude/settings.json",
+          "hash": "sha256-2d014f9a8021ecfeeb780d484a0815fcd0a6c8738b960c4a723a31d932546ba0"
+        },
+        "file:<DIR>/ws/.mcp.json": {
+          "label": ".mcp.json",
+          "hash": "sha256-ecf6e9d5c2ad90cc4544d876ea5888d9be7b0fab7b8efaf13cb6417046c03d73"
+        }
+      }
+    }
+  }
+}
+
+$ escadre plan
+[exit 0]
+[stdout]
+
+  No changes. Your agents match escadre.yaml.
+[stderr]
+
+$ escadre drift
+[exit 2]
+[stdout]
+
+  ~ reviewer  CLAUDE.md  changed outside Escadre
+  - reviewer  .mcp.json  deleted outside Escadre
+
+  2 resources changed outside Escadre. Run escadre apply to restore them.
+[stderr]
+
+$ escadre plan
+[exit 0]
+[stdout]
+
+  ~ reviewer  claude-code  update
+      ~ CLAUDE.md  (changed outside Escadre)
+      ~ .mcp.json  (deleted outside Escadre)
+
+  1 to update
+[stderr]
+
+$ escadre apply -y
+[exit 0]
+[stdout]
+
+  ~ reviewer  claude-code  update
+      ~ CLAUDE.md  (changed outside Escadre)
+      ~ .mcp.json  (deleted outside Escadre)
+
+  1 to update
+
+  ✓ reviewer  claude-code  updated
+
+  Done. 1 updated.
+[stderr]
+
+$ escadre drift
+[exit 0]
+[stdout]
+
+  No drift. Everything matches the last apply.
+[stderr]
+
+$ escadre plan
+[exit 0]
+[stdout]
+
+  No changes. Your agents match escadre.yaml.
+[stderr]
+  ! reviewer: your user settings also allow: Bash
+    → remove them from <HOME>/.claude/settings.json, or deny them in escadre.yaml
+
+$ escadre destroy
+[exit 1]
+[stdout]
+
+  - reviewer  claude-code  destroy
+
+  1 to destroy
+[stderr]
+  ✕ refusing to destroy without confirmation
+    → run escadre destroy --yes
+
+$ escadre destroy --yes
+[exit 0]
+[stdout]
+
+  - reviewer  claude-code  destroy
+
+  1 to destroy
+
+  ✓ reviewer  claude-code  destroyed
+
+  Done. 1 destroyed.
+[stderr]
+
+$ escadre plan
+[exit 0]
+[stdout]
+
+  + reviewer  claude-code  create
+      + allow  files.read
+      + allow  github.get_pull_request
+      + deny   shell
+
+  1 to create
+[stderr]
+  ! reviewer: your user settings also allow: Bash
+    → remove them from <HOME>/.claude/settings.json, or deny them in escadre.yaml
+
+$ escadre validate
+[exit 1]
+[stdout]
+[stderr]
+  ✕ reviewer: unknown key "rigths"  escadre.yaml:12:5
+    → did you mean "rights"?
+
