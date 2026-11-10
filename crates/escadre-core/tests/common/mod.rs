@@ -161,3 +161,70 @@ pub fn ctx_for(fs: &dyn FileSystem) -> ProviderContext<'_> {
         env: BTreeMap::new(),
     }
 }
+
+use escadre_core::{AgentState, ResolvedAgent, ResourceState, RightsState, State, hash_content};
+use escadre_provider::Rights;
+
+/// An agent named `name` for the `fake` provider, role `"Review.\n"`, nothing else.
+pub fn spec(name: &str) -> AgentSpec {
+    AgentSpec {
+        name: name.into(),
+        provider: "fake".into(),
+        model: None,
+        workspace: None,
+        role: "Review.\n".into(),
+        skills: vec![],
+        tools: vec![],
+        rights: Rights::default(),
+        budget: None,
+    }
+}
+
+/// `spec` resolved with `provider`, its resources rendered.
+pub fn resolved(spec: AgentSpec, provider: &Arc<dyn Provider>) -> ResolvedAgent {
+    let resources = provider.render(&spec).unwrap();
+    ResolvedAgent {
+        spec,
+        provider: provider.clone(),
+        resources,
+    }
+}
+
+/// Writes every resource of `agents` into `fs` (without recording ops) and returns the matching state.
+pub fn state_for(agents: &[ResolvedAgent], fs: &MemoryFs) -> State {
+    let mut state = State::empty();
+    for agent in agents {
+        let mut resources = indexmap::IndexMap::new();
+        for r in &agent.resources {
+            fs.set(&r.id, &r.content);
+            resources.insert(
+                r.id.clone(),
+                ResourceState {
+                    label: r.label.clone(),
+                    hash: hash_content(&r.content),
+                },
+            );
+        }
+        state.agents.insert(
+            agent.spec.name.clone(),
+            AgentState {
+                provider: agent.spec.provider.clone(),
+                rights: RightsState::from_rights(&agent.spec.rights),
+                resources,
+            },
+        );
+    }
+    state
+}
+
+/// `fake` and `fake2`, which renders only `mem2:/<agent>/role`.
+pub fn fakes() -> (Arc<dyn Provider>, Arc<dyn Provider>) {
+    let fake2 = fake().named("fake2").with_render(|a| {
+        vec![Resource {
+            id: format!("mem2:/{}/role", a.name),
+            label: "role".into(),
+            content: a.role.clone(),
+        }]
+    });
+    (fake().arc(), fake2.arc())
+}

@@ -1,0 +1,390 @@
+mod common;
+
+use common::{MemoryFs, ctx_for, fake, fakes, resolved, resolver, spec, state_for};
+use escadre_core::{
+    AgentAction, AgentChange, Level, Outside, ResourceAction, ResourceChange, RightsChange,
+    RightsState, Sign, State, compute_plan,
+};
+use escadre_provider::{BuiltinRight, Diagnostic, Right, SkillFile, SkillSpec};
+
+const SHELL: Right = Right::Builtin(BuiltinRight::Shell);
+
+fn setup(applied: &[escadre_core::ResolvedAgent]) -> (MemoryFs, State) {
+    let fs = MemoryFs::new();
+    let state = state_for(applied, &fs);
+    (fs, state)
+}
+
+#[test]
+fn creates_a_new_agent_with_its_rights() {
+    let (fake, fake2) = fakes();
+    let fs = MemoryFs::new();
+    let mut reviewer = spec("reviewer");
+    reviewer.rights.allow = vec![Right::Builtin(BuiltinRight::FilesRead)];
+    let out = compute_plan(
+        &[resolved(reviewer, &fake)],
+        &State::empty(),
+        &resolver([fake, fake2]),
+        &ctx_for(&fs),
+    );
+    assert_eq!(out.diagnostics, vec![]);
+    assert_eq!(
+        out.plan.changes,
+        vec![AgentChange {
+            agent: "reviewer".into(),
+            provider: "fake".into(),
+            action: AgentAction::Create,
+            after_create: false,
+            rights: vec![RightsChange {
+                sign: Sign::Plus,
+                level: Level::Allow,
+                right: "files.read".into()
+            }],
+            resources: vec![ResourceChange {
+                id: "mem:/reviewer/role".into(),
+                label: "role".into(),
+                action: ResourceAction::Create,
+                outside: None,
+                content: Some("Review.\n".into()),
+            }],
+            next_rights: Some(RightsState {
+                allow: vec!["files.read".into()],
+                ask: vec![],
+                deny: vec![]
+            }),
+        }]
+    );
+}
+
+#[test]
+fn plans_nothing_when_everything_matches() {
+    let (fake, fake2) = fakes();
+    let (fs, state) = setup(&[resolved(spec("reviewer"), &fake)]);
+    let out = compute_plan(
+        &[resolved(spec("reviewer"), &fake)],
+        &state,
+        &resolver([fake, fake2]),
+        &ctx_for(&fs),
+    );
+    assert_eq!((out.plan.changes, out.diagnostics), (vec![], vec![]));
+}
+
+#[test]
+fn updates_a_resource_whose_config_changed() {
+    let (fake, fake2) = fakes();
+    let (fs, state) = setup(&[resolved(spec("reviewer"), &fake)]);
+    let mut changed = spec("reviewer");
+    changed.role = "New.\n".into();
+    let out = compute_plan(
+        &[resolved(changed, &fake)],
+        &state,
+        &resolver([fake, fake2]),
+        &ctx_for(&fs),
+    );
+    let change = &out.plan.changes[0];
+    assert_eq!(change.action, AgentAction::Update);
+    assert_eq!(
+        change.resources,
+        vec![ResourceChange {
+            id: "mem:/reviewer/role".into(),
+            label: "role".into(),
+            action: ResourceAction::Update,
+            outside: None,
+            content: Some("New.\n".into()),
+        }]
+    );
+}
+
+#[test]
+fn marks_a_resource_edited_outside_escadre() {
+    let (fake, fake2) = fakes();
+    let (fs, state) = setup(&[resolved(spec("reviewer"), &fake)]);
+    fs.set("mem:/reviewer/role", "Hacked.\n");
+    let out = compute_plan(
+        &[resolved(spec("reviewer"), &fake)],
+        &state,
+        &resolver([fake, fake2]),
+        &ctx_for(&fs),
+    );
+    assert_eq!(
+        out.plan.changes[0].resources,
+        vec![ResourceChange {
+            id: "mem:/reviewer/role".into(),
+            label: "role".into(),
+            action: ResourceAction::Update,
+            outside: Some(Outside::Changed),
+            content: Some("Review.\n".into()),
+        }]
+    );
+}
+
+#[test]
+fn marks_a_resource_deleted_outside_escadre() {
+    let (fake, fake2) = fakes();
+    let (fs, state) = setup(&[resolved(spec("reviewer"), &fake)]);
+    fs.delete("mem:/reviewer/role");
+    let out = compute_plan(
+        &[resolved(spec("reviewer"), &fake)],
+        &state,
+        &resolver([fake, fake2]),
+        &ctx_for(&fs),
+    );
+    let resource = &out.plan.changes[0].resources[0];
+    assert_eq!(
+        (resource.action, resource.outside),
+        (ResourceAction::Update, Some(Outside::Deleted))
+    );
+}
+
+#[test]
+fn deletes_resources_that_are_no_longer_rendered() {
+    let (fake, fake2) = fakes();
+    let mut with_skill = spec("reviewer");
+    with_skill.skills = vec![SkillSpec {
+        name: "x".into(),
+        files: vec![SkillFile {
+            path: "SKILL.md".into(),
+            content: "x".into(),
+        }],
+    }];
+    let (fs, state) = setup(&[resolved(with_skill, &fake)]);
+    let out = compute_plan(
+        &[resolved(spec("reviewer"), &fake)],
+        &state,
+        &resolver([fake, fake2]),
+        &ctx_for(&fs),
+    );
+    assert_eq!(
+        out.plan.changes[0].resources,
+        vec![ResourceChange {
+            id: "mem:/reviewer/skills/x".into(),
+            label: "skills/x".into(),
+            action: ResourceAction::Delete,
+            outside: None,
+            content: None,
+        }]
+    );
+}
+
+#[test]
+fn shows_only_rights_that_changed() {
+    let (fake, fake2) = fakes();
+    let mut before = spec("reviewer");
+    before.rights.allow = vec![SHELL];
+    before.rights.deny = vec![Right::Builtin(BuiltinRight::WebFetch)];
+    let (fs, state) = setup(&[resolved(before, &fake)]);
+    let mut after = spec("reviewer");
+    after.rights.ask = vec![SHELL];
+    after.rights.deny = vec![Right::Builtin(BuiltinRight::WebFetch)];
+    let out = compute_plan(
+        &[resolved(after, &fake)],
+        &state,
+        &resolver([fake, fake2]),
+        &ctx_for(&fs),
+    );
+    let change = &out.plan.changes[0];
+    assert_eq!(change.action, AgentAction::Update);
+    assert_eq!(
+        change.rights,
+        vec![
+            RightsChange {
+                sign: Sign::Minus,
+                level: Level::Allow,
+                right: "shell".into()
+            },
+            RightsChange {
+                sign: Sign::Plus,
+                level: Level::Ask,
+                right: "shell".into()
+            },
+        ]
+    );
+    assert_eq!(change.resources, vec![]);
+}
+
+#[test]
+fn orders_rights_removals_before_additions_within_a_level() {
+    let (fake, fake2) = fakes();
+    let mut before = spec("reviewer");
+    before.rights.allow = vec![SHELL, Right::Builtin(BuiltinRight::WebFetch)];
+    let (fs, state) = setup(&[resolved(before, &fake)]);
+    let mut after = spec("reviewer");
+    after.rights.allow = vec![
+        Right::Builtin(BuiltinRight::WebSearch),
+        Right::Builtin(BuiltinRight::FilesRead),
+    ];
+    let out = compute_plan(
+        &[resolved(after, &fake)],
+        &state,
+        &resolver([fake, fake2]),
+        &ctx_for(&fs),
+    );
+    let rights: Vec<String> = out.plan.changes[0]
+        .rights
+        .iter()
+        .map(|r| {
+            format!(
+                "{} {}",
+                if r.sign == Sign::Plus { "+" } else { "-" },
+                r.right
+            )
+        })
+        .collect();
+    assert_eq!(
+        rights,
+        ["- shell", "- web.fetch", "+ web.search", "+ files.read"]
+    );
+}
+
+#[test]
+fn orders_creates_switches_then_destroys() {
+    let (fake, fake2) = fakes();
+    let (fs, state) = setup(&[
+        resolved(spec("b"), &fake),
+        resolved(spec("c"), &fake),
+        resolved(spec("d"), &fake),
+    ]);
+    let mut b = spec("b");
+    b.provider = "fake2".into();
+    let agents = [
+        resolved(spec("a"), &fake),
+        resolved(b, &fake2),
+        resolved(spec("d"), &fake),
+    ];
+    let out = compute_plan(&agents, &state, &resolver([fake, fake2]), &ctx_for(&fs));
+    let summary: Vec<(&str, &str, AgentAction, bool)> = out
+        .plan
+        .changes
+        .iter()
+        .map(|c| {
+            (
+                c.agent.as_str(),
+                c.provider.as_str(),
+                c.action,
+                c.after_create,
+            )
+        })
+        .collect();
+    assert_eq!(
+        summary,
+        [
+            ("a", "fake", AgentAction::Create, false),
+            ("b", "fake2", AgentAction::Create, false),
+            ("b", "fake", AgentAction::Destroy, true),
+            ("c", "fake", AgentAction::Destroy, false),
+        ]
+    );
+    assert_eq!(
+        out.plan.changes[3].resources,
+        vec![ResourceChange {
+            id: "mem:/c/role".into(),
+            label: "role".into(),
+            action: ResourceAction::Delete,
+            outside: None,
+            content: None,
+        }]
+    );
+}
+
+#[test]
+fn keeps_resources_both_providers_write_when_switching() {
+    let (fake, _) = fakes();
+    let same_ids = common::fake().named("fake3").arc();
+    let (fs, state) = setup(&[resolved(spec("reviewer"), &fake)]);
+    let mut switched = spec("reviewer");
+    switched.provider = "fake3".into();
+    let out = compute_plan(
+        &[resolved(switched, &same_ids)],
+        &state,
+        &resolver([fake, same_ids.clone()]),
+        &ctx_for(&fs),
+    );
+    assert_eq!(out.diagnostics, vec![]);
+    assert_eq!(
+        out.plan.changes[0].resources[0].action,
+        ResourceAction::Create
+    );
+    assert_eq!(out.plan.changes[1].resources, vec![]);
+}
+
+#[test]
+fn refuses_to_take_over_a_resource_it_doesnt_manage() {
+    let (fake, fake2) = fakes();
+    let fs = MemoryFs::new();
+    fs.set("mem:/reviewer/role", "Mine.\n");
+    let out = compute_plan(
+        &[resolved(spec("reviewer"), &fake)],
+        &State::empty(),
+        &resolver([fake, fake2]),
+        &ctx_for(&fs),
+    );
+    assert_eq!(out.plan.changes, vec![]);
+    assert_eq!(
+        out.diagnostics,
+        vec![
+            Diagnostic::error(
+                "resource/unmanaged",
+                "role already exists and isn't managed by Escadre"
+            )
+            .with_fix("remove it, or point reviewer at an empty workspace")
+            .with_agent("reviewer")
+            .with_path(vec!["agents".into(), "reviewer".into()])
+        ]
+    );
+}
+
+#[test]
+fn returns_inspect_warnings_with_the_plan() {
+    let warn = fake()
+        .with_inspect(|_| vec![Diagnostic::warning("fake/careful", "careful")])
+        .arc();
+    let fs = MemoryFs::new();
+    let out = compute_plan(
+        &[resolved(spec("reviewer"), &warn)],
+        &State::empty(),
+        &resolver([warn.clone()]),
+        &ctx_for(&fs),
+    );
+    assert_eq!(
+        out.diagnostics,
+        vec![Diagnostic::warning("fake/careful", "careful").with_agent("reviewer")]
+    );
+    assert_eq!(out.plan.changes.len(), 1);
+}
+
+#[test]
+fn reports_a_managed_agent_whose_provider_is_gone() {
+    let (fake, fake2) = fakes();
+    let (fs, mut state) = setup(&[resolved(spec("reviewer"), &fake)]);
+    state.agents["reviewer"].provider = "gone".into();
+    let out = compute_plan(&[], &state, &resolver([fake, fake2]), &ctx_for(&fs));
+    assert_eq!(out.plan.changes, vec![]);
+    assert_eq!(
+        out.diagnostics,
+        vec![
+            Diagnostic::error(
+                "provider/unavailable",
+                "provider \"gone\" isn't available for reviewer"
+            )
+            .with_fix("install escadre-provider-gone, or remove reviewer from .escadre/state.json")
+            .with_agent("reviewer")
+        ]
+    );
+}
+
+#[test]
+fn destroys_everything_with_no_agents() {
+    let (fake, fake2) = fakes();
+    let (fs, state) = setup(&[resolved(spec("a"), &fake), resolved(spec("b"), &fake)]);
+    let out = compute_plan(&[], &state, &resolver([fake, fake2]), &ctx_for(&fs));
+    let destroyed: Vec<(&str, AgentAction)> = out
+        .plan
+        .changes
+        .iter()
+        .map(|c| (c.agent.as_str(), c.action))
+        .collect();
+    assert_eq!(
+        destroyed,
+        [("a", AgentAction::Destroy), ("b", AgentAction::Destroy)]
+    );
+}

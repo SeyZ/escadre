@@ -7,6 +7,7 @@ mod fs;
 mod grammar;
 mod load;
 mod paths;
+mod plan;
 mod resolve;
 mod rights;
 mod schema;
@@ -18,6 +19,10 @@ pub use fs::LocalFs;
 pub use load::{
     LoadOutcome, LoadedConfig, RawAgent, RawConfig, RawRights, RawTool, config_not_found,
     find_config, load_config,
+};
+pub use plan::{
+    AgentAction, AgentChange, Level, Outside, Plan, PlanOutput, ResourceAction, ResourceChange,
+    RightsChange, Sign, compute_plan, diff_rights,
 };
 pub use resolve::{
     ProviderResolver, Resolution, ResolvedAgent, resolve_config, strip_front_matter,
