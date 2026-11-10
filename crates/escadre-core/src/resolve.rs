@@ -140,17 +140,15 @@ impl<'a> Resolver<'a> {
             );
             return false;
         }
-        if has_url {
-            if tool.args.is_some() || tool.env.is_some() {
-                self.push(
-                    Diagnostic::error(
-                        "tool/url-options",
-                        format!("tool \"{}\" uses a url, so it can't have args or env", name),
-                    ),
-                    path.to_vec(),
-                );
-                return false;
-            }
+        if has_url && (tool.args.is_some() || tool.env.is_some()) {
+            self.push(
+                Diagnostic::error(
+                    "tool/url-options",
+                    format!("tool \"{}\" uses a url, so it can't have args or env", name),
+                ),
+                path.to_vec(),
+            );
+            return false;
         }
         if has_command && tool.headers.is_some() {
             self.push(

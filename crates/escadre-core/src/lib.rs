@@ -3,15 +3,18 @@
 
 mod ansi;
 mod diagnostics;
+mod fs;
 mod grammar;
 mod load;
 mod paths;
 mod resolve;
 mod rights;
 mod schema;
+mod state;
 mod yaml;
 
 pub use diagnostics::{format_diagnostic, has_errors};
+pub use fs::LocalFs;
 pub use load::{
     LoadOutcome, LoadedConfig, RawAgent, RawConfig, RawRights, RawTool, config_not_found,
     find_config, load_config,
@@ -21,3 +24,6 @@ pub use resolve::{
 };
 pub use rights::{format_right, parse_right};
 pub use schema::config_json_schema;
+pub use state::{
+    AgentState, ResourceState, RightsState, State, hash_content, read_state, write_state,
+};
