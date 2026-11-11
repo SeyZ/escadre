@@ -11,10 +11,10 @@ use serde_json::{Value, json};
 use super::PROTOCOL;
 use super::wire::{
     AgentParams, ContentResult, DiagnosticsResult, FsRemoveParams, FsWriteParams, INVALID_PARAMS,
-    IdParams, InitializeResult, InspectParams, METHOD_NOT_FOUND, Message, PathParams,
+    IdParams, InitializeResult, InspectParams, METHOD_NOT_FOUND, Message, PathParams, RenderParams,
     ResourcesResult, RpcError, WriteParams, receive, send,
 };
-use crate::{Error, FileSystem, Provider, ProviderContext, Result};
+use crate::{Error, FileSystem, HostInfo, Provider, ProviderContext, Result};
 
 /// Serves `provider` on stdin and stdout until Escadre closes stdin. Call it from `main`.
 pub fn serve(provider: impl Provider) -> ExitCode {
@@ -113,9 +113,13 @@ fn dispatch(
             })
         }
         "render" => {
-            let p: AgentParams = parse(params)?;
+            let p: RenderParams = parse(params)?;
+            let host = HostInfo {
+                home: p.home,
+                env: p.env,
+            };
             to_value(ResourcesResult {
-                resources: provider.render(&p.agent)?,
+                resources: provider.render(&p.agent, &host)?,
             })
         }
         "inspect" => {

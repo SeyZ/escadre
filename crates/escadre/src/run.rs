@@ -10,7 +10,7 @@ use escadre_core::{
     State, apply_plan, compute_plan, config_not_found, detect_drift, find_config, has_errors,
     known_hosts, load_config, plan_columns, read_state, resolve_config, ssh_exit_args,
 };
-use escadre_provider::{Diagnostic, ProviderContext};
+use escadre_provider::{Diagnostic, HostInfo, ProviderContext};
 
 use crate::cli::{Cli, Command};
 use crate::color::color_enabled;
@@ -70,9 +70,13 @@ fn run(cli: &Cli, env: BTreeMap<String, String>, report: &Report) -> u8 {
                 .with_fix("set HOME, then rerun"),
         );
     };
-    let home = home.to_string_lossy().into_owned();
+    // This machine, as local agents render for it (M3 spec §1).
+    let host = HostInfo {
+        home: home.to_string_lossy().into_owned(),
+        env,
+    };
     let providers = Providers::new(std::env::var_os("PATH"));
-    let resolution = resolve_config(&config, &providers, &home);
+    let resolution = resolve_config(&config, &providers, &host);
     report.diagnostics(&resolution.diagnostics);
     if has_errors(&resolution.diagnostics) {
         return 1;
@@ -87,13 +91,13 @@ fn run(cli: &Cli, env: BTreeMap<String, String>, report: &Report) -> u8 {
         Err(error) => return report.fail(error.into_diagnostic("state/invalid")),
     };
     // One master connection per host for the whole run, closed before exiting (M2 spec §4).
-    let control_path = (env.get("ESCADRE_SSH_MULTIPLEX").map(String::as_str) != Some("0"))
+    let control_path = (host.env.get("ESCADRE_SSH_MULTIPLEX").map(String::as_str) != Some("0"))
         .then(|| format!("/tmp/escadre-{}-%C", std::process::id()));
     let ssh: Arc<dyn SshRunner> = Arc::new(SpawnSsh::default());
     let local = ProviderContext {
         fs: &LocalFs,
-        home,
-        env,
+        home: host.home,
+        env: host.env,
     };
     let hosts = HostPool::new(
         local,

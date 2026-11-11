@@ -1,12 +1,12 @@
 mod common;
 
-use common::{MemoryHosts, in_workspace, on_target, resolver, spec, target};
+use common::{MemoryHosts, fake, in_workspace, on_target, resolver, spec, target};
 use escadre_core::{
     AgentAction, AgentChange, AgentState, Outside, PlanOutput, ResolvedAgent, ResolvedTarget,
     ResourceAction, ResourceChange, ResourceState, RightsState, State, compute_plan, hash_content,
     parse_host,
 };
-use escadre_provider::Diagnostic;
+use escadre_provider::{Diagnostic, Resource};
 use indexmap::IndexMap;
 
 /// `ssh://<host>/mem:/home/<host>/agents/<agent>/role`, where `in_workspace` puts the role on a host.
@@ -760,4 +760,47 @@ fn tells_machines_apart_by_bare_host_and_recorded_port() {
         [ResourceAction::Create, ResourceAction::Delete]
     );
     assert!(replaces.is_empty());
+}
+
+#[test]
+fn renders_each_host_for_its_own_home_and_environment() {
+    let provider = fake()
+        .with_host_render(|a, host| {
+            let dir = host.env.get("FAKE_DIR").unwrap_or(&host.home);
+            vec![Resource {
+                id: format!("mem:{dir}/{}", a.name),
+                label: "role".into(),
+                content: a.role.clone(),
+            }]
+        })
+        .arc();
+    let hosts = MemoryHosts::new(&["ci-1.internal", "ci-2.internal"]).with_env(
+        "ci-2.internal",
+        "FAKE_DIR",
+        "/opt/fake",
+    );
+    let agent = on_target(
+        "reviewer",
+        target("ci", &["ci-1.internal", "ci-2.internal"]),
+        &provider,
+    );
+    let out = compute_plan(
+        &[agent],
+        &State::empty(),
+        &resolver([provider.clone()]),
+        &hosts,
+    );
+    assert_eq!(out.diagnostics, vec![]);
+    let ids: Vec<&str> = out.plan.changes[0]
+        .resources
+        .iter()
+        .map(|r| r.id.as_str())
+        .collect();
+    assert_eq!(
+        ids,
+        [
+            "ssh://ci-1.internal/mem:/home/ci-1.internal/reviewer",
+            "ssh://ci-2.internal/mem:/opt/fake/reviewer"
+        ]
+    );
 }

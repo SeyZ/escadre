@@ -1,10 +1,12 @@
 mod common;
 
-use common::{FakeProvider, config_path, fake, resolver, write_config, write_fixture};
+use std::collections::BTreeMap;
+
+use common::{FakeProvider, config_path, fake, resolver, test_host, write_config, write_fixture};
 use escadre_core::{Resolution, load_config, resolve_config};
 use escadre_provider::{
-    AgentSpec, Budget, BuiltinRight, Diagnostic, Location, Resource, Right, Rights, SkillFile,
-    SkillSpec, ToolSpec,
+    AgentSpec, Budget, BuiltinRight, Diagnostic, HostInfo, Location, Resource, Right, Rights,
+    SkillFile, SkillSpec, ToolSpec,
 };
 use indexmap::IndexMap;
 
@@ -32,7 +34,7 @@ fn resolve_with(
     let resolution = resolve_config(
         &loaded.config.unwrap(),
         &resolver([provider.arc()]),
-        "/home/test",
+        &test_host(),
     );
     (dir, resolution)
 }
@@ -174,7 +176,7 @@ fn resolves_paths_against_the_config_file_not_the_cwd() {
     let out = resolve_config(
         &loaded.config.unwrap(),
         &resolver([fake().arc()]),
-        "/home/test",
+        &test_host(),
     );
     assert_eq!(out.diagnostics, vec![]);
     assert_eq!(out.agents[0].spec.role, "Review.\n");
@@ -347,7 +349,7 @@ fn rejects_a_skill_file_that_isnt_text() {
     let out = resolve_config(
         &loaded.config.unwrap(),
         &resolver([fake().arc()]),
-        "/home/test",
+        &test_host(),
     );
     let found: Vec<(&str, &str)> = out
         .diagnostics
@@ -389,7 +391,7 @@ fn resolve_code_review(prepare: impl FnOnce(&std::path::Path)) -> (tempfile::Tem
     let out = resolve_config(
         &loaded.config.unwrap(),
         &resolver([fake().arc()]),
-        "/home/test",
+        &test_host(),
     );
     (dir, out)
 }
@@ -476,4 +478,31 @@ fn reports_an_unreadable_skill_file() {
         )]
     );
     assert!(out.agents.is_empty());
+}
+
+#[test]
+fn renders_local_agents_for_this_machine() {
+    let provider = fake().with_host_render(|a, host| {
+        vec![Resource {
+            id: format!("mem:{}/{}", host.home, a.name),
+            label: host.env.get("FAKE_DIR").cloned().unwrap_or_default(),
+            content: a.role.clone(),
+        }]
+    });
+    let dir = write_config(&agents(REVIEWER), FILES);
+    let loaded = load_config(&config_path(&dir), "escadre.yaml");
+    let host = HostInfo {
+        home: "/home/me".into(),
+        env: BTreeMap::from([("FAKE_DIR".to_string(), "/opt/fake".to_string())]),
+    };
+    let out = resolve_config(&loaded.config.unwrap(), &resolver([provider.arc()]), &host);
+    assert_eq!(out.diagnostics, vec![]);
+    assert_eq!(
+        out.agents[0].resources,
+        vec![Resource {
+            id: "mem:/home/me/reviewer".into(),
+            label: "/opt/fake".into(),
+            content: "Review pull requests.\n".into(),
+        }]
+    );
 }

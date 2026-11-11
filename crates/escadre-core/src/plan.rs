@@ -330,7 +330,7 @@ pub fn compute_plan(
             }
             let rendered: Vec<Resource> = match key {
                 None => agent.resources.clone(),
-                Some(_) => match agent.provider.render(&spec) {
+                Some(_) => match agent.provider.render(&spec, &ctx.host()) {
                     Ok(r) => r,
                     Err(error) => {
                         agent_diags.push(failed(error, name, key));

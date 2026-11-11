@@ -3,8 +3,8 @@ use std::path::Path;
 use std::sync::Arc;
 
 use escadre_provider::{
-    AgentSpec, Budget, Diagnostic, PathSegment, Provider, Resource, Result, Rights, SkillFile,
-    SkillSpec, ToolSpec,
+    AgentSpec, Budget, Diagnostic, HostInfo, PathSegment, Provider, Resource, Result, Rights,
+    SkillFile, SkillSpec, ToolSpec,
 };
 
 use crate::grammar::{RESERVED_TOOL_NAMES, is_name, malformed_variable, parse_budget};
@@ -25,8 +25,8 @@ pub struct ResolvedAgent {
     /// For an agent on a target, `workspace` is as written (`/...` or `~/...`) until plan time.
     pub spec: AgentSpec,
     pub provider: Arc<dyn Provider>,
-    /// `provider.render(&spec)` for a local agent; empty for an agent on a target, which is
-    /// rendered per host at plan time.
+    /// `provider.render(&spec, host)` for a local agent, with this machine's `host`; empty for an
+    /// agent on a target, which is rendered per host at plan time.
     pub resources: Vec<Resource>,
     /// The target the agent runs on; `None` for this machine.
     pub target: Option<ResolvedTarget>,
@@ -41,15 +41,19 @@ pub struct Resolution {
     pub diagnostics: Vec<Diagnostic>,
 }
 
+/// Checks the config and builds each agent's spec. `host` is this machine: `~/` expands against
+/// its home, and local agents render for it.
 pub fn resolve_config(
     config: &LoadedConfig,
     providers: &dyn ProviderResolver,
-    home: &str,
+    host: &HostInfo,
 ) -> Resolution {
+    let home = host.home.as_str();
     let mut resolver = Resolver {
         config,
         providers,
         home,
+        host,
         diagnostics: Vec::new(),
         valid_tools: HashSet::new(),
         targets: Vec::new(),
@@ -67,6 +71,7 @@ struct Resolver<'a> {
     config: &'a LoadedConfig,
     providers: &'a dyn ProviderResolver,
     home: &'a str,
+    host: &'a HostInfo,
     diagnostics: Vec<Diagnostic>,
     valid_tools: HashSet<String>,
     targets: Vec<ResolvedTarget>,
@@ -522,7 +527,7 @@ impl<'a> Resolver<'a> {
             });
         }
 
-        let resources = match provider.render(&spec) {
+        let resources = match provider.render(&spec, self.host) {
             Ok(r) => r,
             Err(e) => {
                 self.push(e.into_diagnostic("provider/failed"), path.to_vec());
