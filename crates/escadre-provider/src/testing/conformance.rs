@@ -154,6 +154,7 @@ mod tests {
         Impure,
         SameId,
         NoLabel,
+        NotOwned,
         Lossy,
         Appends,
         FailsSecondRemove,
@@ -184,6 +185,9 @@ mod tests {
                 _ => "sample/careful",
             };
             vec![Diagnostic::warning(code, "careful")]
+        }
+        fn owns(&self, _id: &str) -> bool {
+            self.flaw != Flaw::NotOwned
         }
         fn render(&self, agent: &AgentSpec, host: &HostInfo) -> Result<Vec<Resource>> {
             let n = self.renders.fetch_add(1, Ordering::SeqCst);
@@ -266,6 +270,7 @@ mod tests {
             (Flaw::Impure, "rule 1, render must be pure"),
             (Flaw::SameId, "rule 2, /w/A.md is rendered twice"),
             (Flaw::NoLabel, "rule 2, /w/B.md has no label"),
+            (Flaw::NotOwned, "rule 2, /w/A.md is not owned by sample"),
             (
                 Flaw::Lossy,
                 "rule 3, /w/A.md doesn't read back what was written",
