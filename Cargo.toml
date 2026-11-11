@@ -26,6 +26,7 @@ saphyr-parser = "0.3"
 sha2 = "0.11"
 strsim = "0.11"
 tempfile = "3"
+toml_edit = "0.25"
 assert_cmd = "2"
 clap = { version = "4.6", features = ["derive"] }
 predicates = "3"

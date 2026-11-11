@@ -9,7 +9,7 @@ use escadre_provider::{
 };
 
 const WS: &str = "/home/me/agents/reviewer";
-const TRUST_ID: &str = "file:/home/me/.codex/config.toml#escadre:reviewer";
+const TRUST_ID: &str = "file:/home/me/.codex/config.toml#projects:%2Fhome%2Fme%2Fagents%2Freviewer";
 const TRUST: &str = "[projects.\"/home/me/agents/reviewer\"]\ntrust_level = \"trusted\"\n";
 
 /// `reviewer`, allowed to run shell commands (Codex's default) and nothing else listed.
@@ -121,6 +121,37 @@ fn has_no_spend_limits() {
 }
 
 #[test]
+fn refuses_a_relative_codex_home() {
+    let ctx_rel = ProviderContext {
+        fs: &MemoryFs::new(),
+        home: "/home/me".into(),
+        env: vec![("CODEX_HOME".into(), "codex-home".into())]
+            .into_iter()
+            .collect(),
+    };
+    let ctx_abs = ProviderContext {
+        fs: &MemoryFs::new(),
+        home: "/home/me".into(),
+        env: vec![("CODEX_HOME".into(), "/opt/codex".into())]
+            .into_iter()
+            .collect(),
+    };
+    assert_eq!(
+        Codex.inspect(&base(), &ctx_rel),
+        Ok(vec![
+            Diagnostic::error(
+                "codex/relative-home",
+                "CODEX_HOME should be an absolute path (found codex-home)"
+            )
+            .with_fix("set CODEX_HOME to an absolute path, or unset it")
+            .with_agent("reviewer")
+            .with_path(vec!["agents".into(), "reviewer".into()])
+        ])
+    );
+    assert_eq!(Codex.inspect(&base(), &ctx_abs), Ok(vec![]));
+}
+
+#[test]
 fn renders_instructions_config_skills_and_trust() {
     let agent = AgentSpec {
         skills: vec![skill()],
@@ -174,14 +205,15 @@ fn trusts_the_workspace_in_codex_home() {
     assert_eq!(
         trust(&[("CODEX_HOME", "/opt/codex")]),
         (
-            "file:/opt/codex/config.toml#escadre:reviewer".to_string(),
+            "file:/opt/codex/config.toml#projects:%2Fhome%2Fme%2Fagents%2Freviewer".to_string(),
             "/opt/codex/config.toml (trust)".to_string()
         )
     );
     assert_eq!(
         trust(&[("CODEX_HOME", "/home/me/codex-home/")]),
         (
-            "file:/home/me/codex-home/config.toml#escadre:reviewer".to_string(),
+            "file:/home/me/codex-home/config.toml#projects:%2Fhome%2Fme%2Fagents%2Freviewer"
+                .to_string(),
             "~/codex-home/config.toml (trust)".to_string()
         )
     );
@@ -195,7 +227,19 @@ fn trusts_the_workspace_in_codex_home() {
 }
 
 #[test]
-fn adds_its_trust_block_to_your_config_and_takes_it_back() {
+fn normalizes_codex_home() {
+    let resources = Codex
+        .render(&base(), &host(&[("CODEX_HOME", "/opt//codex/.")]))
+        .unwrap();
+    let trust_id = &resources.last().unwrap().id;
+    assert_eq!(
+        trust_id,
+        "file:/opt/codex/config.toml#projects:%2Fhome%2Fme%2Fagents%2Freviewer"
+    );
+}
+
+#[test]
+fn adds_its_trust_table_to_your_config_and_takes_it_back() {
     let fs = MemoryFs::new();
     let config = "/home/me/.codex/config.toml";
     fs.set(config, "model = \"o3\"\n");
@@ -205,11 +249,13 @@ fn adds_its_trust_block_to_your_config_and_takes_it_back() {
         content: TRUST.into(),
     };
     Codex.write(&trust, &ctx(&fs)).unwrap();
-    assert_eq!(
-        fs.files()[config],
-        format!("model = \"o3\"\n\n# BEGIN escadre:reviewer\n{TRUST}# END escadre:reviewer\n")
-    );
+    let written = &fs.files()[config];
+    assert!(written.starts_with("model = \"o3\"\n"));
+    assert!(written.contains("[projects.\"/home/me/agents/reviewer\"]"));
+    assert!(written.contains("trust_level = \"trusted\""));
+
     assert_eq!(Codex.read(TRUST_ID, &ctx(&fs)), Ok(Some(TRUST.into())));
+
     Codex.remove(TRUST_ID, &ctx(&fs)).unwrap();
     Codex.remove(TRUST_ID, &ctx(&fs)).unwrap();
     assert_eq!(fs.files()[config], "model = \"o3\"\n");
@@ -226,18 +272,74 @@ fn adds_its_trust_block_to_your_config_and_takes_it_back() {
 }
 
 #[test]
-fn reports_a_trust_block_without_an_end_line() {
+fn preserves_your_config_with_comments_and_other_tables() {
     let fs = MemoryFs::new();
-    fs.set(
-        "/home/me/.codex/config.toml",
-        "# BEGIN escadre:reviewer\n[projects.\"/x\"]\n",
-    );
-    assert_eq!(
-        Codex.read(TRUST_ID, &ctx(&fs)),
-        Err(Error::Message(
-            "reviewer block in this file has no END line".into()
-        ))
-    );
+    let config = "/home/me/.codex/config.toml";
+    let user_config = r#"# My Codex config
+model = "o3"
+
+# Other project
+[projects."/other"]
+trust_level = "untrusted"
+
+[mcp_servers.github]
+command = "npx"
+"#;
+    fs.set(config, user_config);
+
+    let trust = Resource {
+        id: TRUST_ID.into(),
+        label: "~/.codex/config.toml (trust)".into(),
+        content: TRUST.into(),
+    };
+
+    Codex.write(&trust, &ctx(&fs)).unwrap();
+    let written = &fs.files()[config];
+
+    // Check that user content is preserved
+    assert!(written.contains("# My Codex config"));
+    assert!(written.contains("model = \"o3\""));
+    assert!(written.contains("[projects.\"/other\"]"));
+    assert!(written.contains("[mcp_servers.github]"));
+    assert!(written.contains("command = \"npx\""));
+    assert!(written.contains("[projects.\"/home/me/agents/reviewer\"]"));
+    assert!(written.contains("trust_level = \"trusted\""));
+
+    // Remove should restore original (minus our table)
+    Codex.remove(TRUST_ID, &ctx(&fs)).unwrap();
+    let after_remove = &fs.files()[config];
+    assert!(after_remove.contains("# My Codex config"));
+    assert!(after_remove.contains("[projects.\"/other\"]"));
+    assert!(!after_remove.contains("[projects.\"/home/me/agents/reviewer\"]"));
+}
+
+#[test]
+fn survives_codex_adding_tables_after_escadres() {
+    let fs = MemoryFs::new();
+    let config = "/home/me/.codex/config.toml";
+    fs.set(config, "model = \"o3\"\n");
+
+    let trust = Resource {
+        id: TRUST_ID.into(),
+        label: "~/.codex/config.toml (trust)".into(),
+        content: TRUST.into(),
+    };
+
+    Codex.write(&trust, &ctx(&fs)).unwrap();
+
+    // Simulate Codex adding another table (what would happen with toml_edit append)
+    let mut doc: toml_edit::DocumentMut = fs.files()[config].parse().unwrap();
+    let projects = doc["projects"].as_table_mut().unwrap();
+    let mut new_table = toml_edit::Table::new();
+    new_table.insert("trust_level", toml_edit::value("trusted"));
+    projects.insert("/other", toml_edit::Item::Table(new_table));
+    fs.set(config, &doc.to_string());
+
+    // Escadre rewrite should preserve the other table
+    Codex.write(&trust, &ctx(&fs)).unwrap();
+    let rewritten = &fs.files()[config];
+    assert!(rewritten.contains("[projects.\"/home/me/agents/reviewer\"]"));
+    assert!(rewritten.contains("[projects.\"/other\"]"));
 }
 
 /// Records what `remove` passes as `prune_up_to`.
@@ -265,7 +367,11 @@ impl FileSystem for RecordingFs {
 #[test]
 fn prunes_empty_directories_only_inside_the_workspace() {
     let fs = RecordingFs::default();
-    for ws in [WS, "/home/me/.codex/agents/x"] {
+    for ws in [
+        WS,
+        "/home/me/.codex/agents/x",
+        "/home/me/.agents/skills/bot",
+    ] {
         for label in [
             "AGENTS.md",
             ".codex/config.toml",
@@ -277,23 +383,87 @@ fn prunes_empty_directories_only_inside_the_workspace() {
         }
     }
     let removed = fs.removed.lock().unwrap().clone();
-    let expected: Vec<(String, Option<String>)> = [WS, "/home/me/.codex/agents/x"]
-        .iter()
-        .flat_map(|ws| {
-            [
-                (format!("{ws}/AGENTS.md"), None),
-                (format!("{ws}/.codex/config.toml"), Some(ws.to_string())),
-                (
-                    format!("{ws}/.agents/skills/code-review/scripts/run.sh"),
-                    Some(ws.to_string()),
-                ),
-            ]
-        })
-        .collect();
+    let expected: Vec<(String, Option<String>)> = [
+        WS,
+        "/home/me/.codex/agents/x",
+        "/home/me/.agents/skills/bot",
+    ]
+    .iter()
+    .flat_map(|ws| {
+        [
+            (format!("{ws}/AGENTS.md"), None),
+            (format!("{ws}/.codex/config.toml"), Some(ws.to_string())),
+            (
+                format!("{ws}/.agents/skills/code-review/scripts/run.sh"),
+                Some(ws.to_string()),
+            ),
+        ]
+    })
+    .collect();
     assert_eq!(removed, expected);
+}
+
+#[test]
+fn refuses_foreign_ids() {
+    for id in [
+        "file:/home/me/.ssh/id_ed25519",
+        "file:/home/me/CLAUDE.md",
+        "file:relative/x",
+        "file:/w/../../x/AGENTS.md",
+        "file:/home/me/.codex/config.toml#other:reviewer",
+        "file:/home/me/.codex/other.toml#projects:%2Fw",
+        "mem:/x",
+    ] {
+        assert_eq!(
+            Codex.read(id, &ctx(&MemoryFs::new())),
+            Err(Error::Message(format!("codex doesn't manage {id}")))
+        );
+        assert!(!Codex.owns(id));
+    }
+}
+
+#[test]
+fn owns_every_rendered_id() {
+    let with_skills = AgentSpec {
+        skills: vec![skill()],
+        ..base()
+    };
+    for agent in [&base(), &with_skills] {
+        for env in [vec![], vec![("CODEX_HOME", "/opt/codex")]] {
+            let resources = Codex.render(agent, &host(&env)).unwrap();
+            for resource in resources {
+                assert!(
+                    Codex.owns(&resource.id),
+                    "Codex should own rendered id: {}",
+                    resource.id
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn handles_workspace_paths_with_special_characters() {
+    let agent = AgentSpec {
+        workspace: Some("/home/me/agents/#test".into()),
+        ..base()
+    };
+    let resources = Codex.render(&agent, &host(&[])).unwrap();
+    let trust = resources.last().unwrap();
     assert_eq!(
-        Codex.read("mem:/x", &ctx(&fs)),
-        Err(Error::Message("codex doesn't manage mem:/x".into()))
+        trust.id,
+        "file:/home/me/.codex/config.toml#projects:%2Fhome%2Fme%2Fagents%2F%23test"
+    );
+    assert!(Codex.owns(&trust.id));
+
+    // Write and read should work
+    let fs = MemoryFs::new();
+    Codex.write(trust, &ctx(&fs)).unwrap();
+    assert_eq!(
+        Codex.read(&trust.id, &ctx(&fs)),
+        Ok(Some(
+            "[projects.\"/home/me/agents/#test\"]\ntrust_level = \"trusted\"\n".into()
+        ))
     );
 }
 
