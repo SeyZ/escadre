@@ -1,6 +1,7 @@
 //! The contract every Escadre provider implements.
 #![forbid(unsafe_code)]
 
+mod blocks;
 mod diagnostic;
 mod error;
 pub mod plugin;
@@ -9,6 +10,7 @@ mod spec;
 #[cfg(any(test, feature = "testing"))]
 pub mod testing;
 
+pub use blocks::{BlockSyntax, block_id, read_block, remove_block, split_block_id, write_block};
 pub use diagnostic::{Diagnostic, Location, PathSegment, Severity};
 pub use error::{Error, Result};
 pub use provider::{FileSystem, HostInfo, Provider, ProviderContext};
