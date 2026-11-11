@@ -1,7 +1,7 @@
 mod common;
 
-use common::{MemoryFs, ctx_for, fake, resolved, resolver, spec, state_for};
-use escadre_core::{DriftItem, DriftKind, detect_drift};
+use common::{MemoryFs, ctx_for, fake, fakes, resolved, resolver, spec, state_for};
+use escadre_core::{DriftItem, DriftKind, RetiringState, detect_drift};
 use escadre_provider::Diagnostic;
 
 #[test]
@@ -58,4 +58,22 @@ fn reports_agents_whose_provider_is_gone() {
             .with_agent("a")
         ]
     );
+}
+
+#[test]
+fn ignores_files_a_pending_switch_is_about_to_remove() {
+    let (fake, fake2) = fakes();
+    let fs = MemoryFs::new();
+    let mut next = spec("reviewer");
+    next.provider = "fake2".into();
+    let mut state = state_for(&[resolved(next, &fake2)], &fs);
+    let old = state_for(&[resolved(spec("reviewer"), &fake)], &fs).agents["reviewer"].clone();
+    state.agents["reviewer"].retiring = Some(RetiringState {
+        provider: old.provider,
+        target: None,
+        resources: old.resources,
+    });
+    fs.delete("mem:/reviewer/role");
+    let out = detect_drift(&state, &resolver([fake, fake2]), &ctx_for(&fs));
+    assert_eq!((out.diagnostics, out.items), (vec![], vec![]));
 }

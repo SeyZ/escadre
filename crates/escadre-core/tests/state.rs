@@ -54,6 +54,7 @@ fn round_trips_state_atomically() {
                 deny: vec![],
             },
             resources,
+            retiring: None,
         },
     );
     let state = State { version: 1, agents };
@@ -123,6 +124,7 @@ fn records_targets_and_hosts_and_reads_m1_state_unchanged() {
             target: Some("ci".into()),
             rights: RightsState::default(),
             resources,
+            retiring: None,
         },
     );
     let state = State { version: 1, agents };
@@ -191,6 +193,7 @@ fn records_how_a_host_was_reached() {
             target: Some("ci".into()),
             rights: RightsState::default(),
             resources,
+            retiring: None,
         },
     );
     let state = State { version: 1, agents };

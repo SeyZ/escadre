@@ -20,6 +20,52 @@ pub struct AgentState {
     pub rights: RightsState,
     /// Located resource ids (see `located_id`) → label and hash, in the order they were recorded.
     pub resources: IndexMap<String, ResourceState>,
+    /// The previous provider's record during a provider switch, kept until its
+    /// `destroy (after create)` has removed its last resource.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub retiring: Option<RetiringState>,
+}
+
+/// What a provider switch still has to remove.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RetiringState {
+    pub provider: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target: Option<String>,
+    pub resources: IndexMap<String, ResourceState>,
+}
+
+/// One record of an agent's resources: its own, or the one a switch is retiring.
+#[derive(Clone, Copy)]
+pub(crate) struct Record<'a> {
+    pub provider: &'a str,
+    pub target: Option<&'a str>,
+    pub resources: &'a IndexMap<String, ResourceState>,
+}
+
+impl AgentState {
+    /// The agent's own record, then the one it is retiring, if any.
+    pub(crate) fn records(&self) -> impl DoubleEndedIterator<Item = Record<'_>> {
+        let own = Record {
+            provider: &self.provider,
+            target: self.target.as_deref(),
+            resources: &self.resources,
+        };
+        let retiring = self.retiring.iter().map(|r| Record {
+            provider: &r.provider,
+            target: r.target.as_deref(),
+            resources: &r.resources,
+        });
+        std::iter::once(own).chain(retiring)
+    }
+
+    /// The resources of every record, the agent's own first.
+    pub(crate) fn all_resources_mut(
+        &mut self,
+    ) -> impl Iterator<Item = &mut IndexMap<String, ResourceState>> {
+        let retiring = self.retiring.as_mut().map(|r| &mut r.resources);
+        std::iter::once(&mut self.resources).chain(retiring)
+    }
 }
 
 /// Rights in their canonical string form.

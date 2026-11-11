@@ -12,7 +12,7 @@ use crate::hosts::{
 use crate::paths::resolve_path;
 use crate::resolve::{ProviderResolver, ResolvedAgent};
 use crate::rights::format_right;
-use crate::state::{AgentState, ResourceState, RightsState, State, hash_content};
+use crate::state::{AgentState, Record, ResourceState, RightsState, State, hash_content};
 use crate::targets::Host;
 
 // The plan types serialize to the `changes` of `--json` (M2 spec §6).
@@ -269,7 +269,9 @@ impl<'h> Desired<'h> {
 }
 
 /// Diffs the configured agents against state and what providers read back (M1 spec §8), on every
-/// placement: one agent on one host (M2 spec §5). Destroying everything is `compute_plan(&[], ..)`.
+/// placement: one agent on one host (M2 spec §5). A switch that stopped halfway resumes: its
+/// `retiring` record becomes the `destroy (after create)`. Destroying everything is
+/// `compute_plan(&[], ..)`.
 pub fn compute_plan(
     agents: &[ResolvedAgent],
     state: &State,
@@ -374,8 +376,8 @@ pub fn compute_plan(
     // Records no configured agent renders under their own key, though one renders their file under
     // another key for the same machine: kept, and replaced by the change that writes that file.
     let mut superseded: HashMap<Place, Vec<&str>> = HashMap::new();
-    for previous in state.agents.values() {
-        for (id, recorded) in &previous.resources {
+    for record in state.agents.values().flat_map(AgentState::records) {
+        for (id, recorded) in record.resources {
             if desired.ids.contains(id) {
                 continue;
             }
@@ -391,9 +393,18 @@ pub fn compute_plan(
         if let Some(diags) = agent_diagnostics.remove(name.as_str()) {
             diagnostics.extend(diags);
         }
+        let provider = agent.spec.provider.as_str();
         let target = agent.target.as_ref().map(|t| t.name.clone());
         let previous = state.agents.get(name);
-        let same_provider = previous.filter(|p| p.provider == agent.spec.provider);
+        if let Some(d) = previous.and_then(|p| switch_in_progress(name, p, provider)) {
+            diagnostics.push(d);
+            continue;
+        }
+        let records: Vec<Record> = previous.map(|p| p.records().collect()).unwrap_or_default();
+        // The record of the configured provider: the agent's own, or the retiring one when you
+        // switch back halfway through a switch.
+        let same_provider = records.iter().find(|r| r.provider == provider).copied();
+        let swapped = same_provider.is_some() && previous.is_some_and(|p| p.provider != provider);
         let next_rights = RightsState::from_rights(&agent.spec.rights);
         let mut resources = Vec::new();
         let mut replaces = Vec::new();
@@ -439,7 +450,7 @@ pub fn compute_plan(
                     }
                 };
                 let replaced = superseded.get(&rendered_place(placement.host, resource));
-                let recorded = same_provider.and_then(|p| p.resources.get(&id));
+                let recorded = same_provider.and_then(|r| r.resources.get(&id));
                 let (action, outside) = match (recorded, actual) {
                     (Some(recorded), Some(actual)) if actual == resource.content => {
                         let hash = hash_content(&actual);
@@ -497,8 +508,8 @@ pub fn compute_plan(
                 });
             }
         }
-        if let Some(previous) = same_provider {
-            for (id, recorded) in &previous.resources {
+        if let Some(record) = same_provider {
+            for (id, recorded) in record.resources {
                 if !desired.keeps(id, recorded) {
                     resources.push(deleted(id, recorded));
                 }
@@ -512,31 +523,32 @@ pub fn compute_plan(
             continue;
         }
 
-        let (action, rights) = match (previous, same_provider) {
-            (None, _) => (
-                AgentAction::Create,
-                diff_rights(&RightsState::default(), &next_rights),
-            ),
-            (Some(previous), None) => {
-                match destroy(name, previous, true, &desired, providers) {
-                    Ok(change) => after_create.push(change),
-                    Err(d) => {
-                        diagnostics.push(*d);
-                        continue;
-                    }
+        // The other record (the one being switched from, or still retiring) goes once this
+        // agent's files are written.
+        if let Some(old) = records.iter().find(|r| r.provider != provider) {
+            match destroy(name, *old, true, &desired, providers) {
+                Ok(change) => after_create.push(change),
+                Err(d) => {
+                    diagnostics.push(*d);
+                    continue;
                 }
-                (
-                    AgentAction::Create,
-                    diff_rights(&previous.rights, &next_rights),
-                )
             }
-            (Some(_), Some(previous)) => (
-                AgentAction::Update,
-                diff_rights(&previous.rights, &next_rights),
-            ),
+        }
+        let action = match same_provider {
+            Some(_) => AgentAction::Update,
+            None => AgentAction::Create,
         };
+        // A retiring record has no rights: they always diff against the agent's own.
+        let no_rights = RightsState::default();
+        let rights = diff_rights(previous.map_or(&no_rights, |p| &p.rights), &next_rights);
         let moved = previous.is_some_and(|p| p.target != target);
-        if action == AgentAction::Update && resources.is_empty() && rights.is_empty() && !moved {
+        // Switching back always shows, so apply swaps the records.
+        if action == AgentAction::Update
+            && resources.is_empty()
+            && rights.is_empty()
+            && !moved
+            && !swapped
+        {
             continue;
         }
         changes.push(AgentChange {
@@ -557,9 +569,12 @@ pub fn compute_plan(
         if agents.iter().any(|a| &a.spec.name == name) {
             continue;
         }
-        match destroy(name, previous, false, &desired, providers) {
-            Ok(change) => changes.push(change),
-            Err(d) => diagnostics.push(*d),
+        // A pending switch's old record goes first, so the agent's own record outlives it.
+        for record in previous.records().rev() {
+            match destroy(name, record, false, &desired, providers) {
+                Ok(change) => changes.push(change),
+                Err(d) => diagnostics.push(*d),
+            }
         }
     }
     dedupe_unreachable(&mut diagnostics);
@@ -632,25 +647,25 @@ fn deleted(id: &str, recorded: &ResourceState) -> ResourceChange {
     }
 }
 
-/// Deletes every resource `previous` recorded except the files `keep` still renders, through its
+/// Deletes every resource `record` holds except the files `keep` still renders, through its
 /// provider, which must still be available.
 fn destroy(
     name: &str,
-    previous: &AgentState,
+    record: Record,
     after_create: bool,
     keep: &Desired<'_>,
     providers: &dyn ProviderResolver,
 ) -> Result<AgentChange, Box<Diagnostic>> {
-    let provider = match providers.resolve(&previous.provider) {
+    let provider = match providers.resolve(record.provider) {
         Ok(Some(p)) => p,
-        Ok(None) => return Err(Box::new(unavailable(name, &previous.provider))),
+        Ok(None) => return Err(Box::new(unavailable(name, record.provider))),
         Err(error) => {
             return Err(Box::new(
                 error.into_diagnostic("provider/failed").with_agent(name),
             ));
         }
     };
-    let resources: Vec<ResourceChange> = previous
+    let resources: Vec<ResourceChange> = record
         .resources
         .iter()
         .filter(|(id, r)| !keep.keeps(id, r))
@@ -659,8 +674,8 @@ fn destroy(
     refuse_foreign(provider.as_ref(), name, &resources)?;
     Ok(AgentChange {
         agent: name.to_string(),
-        provider: previous.provider.clone(),
-        target: previous.target.clone(),
+        provider: record.provider.to_string(),
+        target: record.target.map(str::to_string),
         action: AgentAction::Destroy,
         after_create,
         rights: Vec::new(),
@@ -670,27 +685,50 @@ fn destroy(
     })
 }
 
-/// Ids the plan takes from the state entry that recorded them: every id of an entry it destroys (an
-/// agent no longer configured, or the previous provider of a switch), and the ids a kept entry's
-/// agent no longer renders. An agent that renders one of them creates it, rather than finding it
-/// unmanaged.
+/// `state/switch-in-progress` when `provider` is neither side of a switch `previous` hasn't finished.
+fn switch_in_progress(name: &str, previous: &AgentState, provider: &str) -> Option<Diagnostic> {
+    let retiring = previous.retiring.as_ref()?;
+    if provider == previous.provider || provider == retiring.provider {
+        return None;
+    }
+    let d = Diagnostic::error(
+        "state/switch-in-progress",
+        format!(
+            "{name} is still switching from {} to {}",
+            retiring.provider, previous.provider
+        ),
+    )
+    .with_fix(format!(
+        "set provider: {} (or {}) and apply to finish that switch first",
+        previous.provider, retiring.provider
+    ))
+    .with_agent(name)
+    .with_path(vec!["agents".into(), name.into(), "provider".into()]);
+    Some(d)
+}
+
+/// Ids the plan takes from the state record that holds them: every id of a record it destroys (an
+/// agent no longer configured, the previous provider of a switch, or a switch's retiring record),
+/// and the ids a kept record's agent no longer renders. An agent that renders one of them creates
+/// it, rather than finding it unmanaged.
 fn released<'a>(
     rendered_by: &HashMap<(&str, &str), Vec<String>>,
     state: &'a State,
 ) -> HashSet<&'a str> {
     let mut ids = HashSet::new();
     for (name, previous) in &state.agents {
-        let key = (name.as_str(), previous.provider.as_str());
-        let still_renders = rendered_by.get(&key);
-        let renders =
-            |id: &str| still_renders.is_some_and(|located| located.iter().any(|loc| loc == id));
-        ids.extend(
-            previous
-                .resources
-                .keys()
-                .map(String::as_str)
-                .filter(|id| !renders(id)),
-        );
+        for record in previous.records() {
+            let still_renders = rendered_by.get(&(name.as_str(), record.provider));
+            let renders =
+                |id: &str| still_renders.is_some_and(|located| located.iter().any(|loc| loc == id));
+            ids.extend(
+                record
+                    .resources
+                    .keys()
+                    .map(String::as_str)
+                    .filter(|id| !renders(id)),
+            );
+        }
     }
     ids
 }

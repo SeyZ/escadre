@@ -31,7 +31,8 @@ pub struct DriftOutput {
 }
 
 /// Every resource in state whose content no longer matches its hash, whatever the config says
-/// (M1 spec §10), each read on the host state records for it.
+/// (M1 spec §10), each read on the host state records for it. A pending switch's `retiring`
+/// record is left out: its files are about to be removed, not restored.
 pub fn detect_drift(
     state: &State,
     providers: &dyn ProviderResolver,

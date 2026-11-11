@@ -44,6 +44,7 @@ pub struct FakeProvider {
     inspect: Option<Hook<Vec<Diagnostic>>>,
     render: Option<RenderHook>,
     fail_write_for: Option<String>,
+    fail_remove_for: Option<String>,
 }
 
 /// Named `fake`. Renders `mem:/<agent>/role` (the role) and one `mem:/<agent>/skills/<skill>` per skill
@@ -55,6 +56,7 @@ pub fn fake() -> FakeProvider {
         inspect: None,
         render: None,
         fail_write_for: None,
+        fail_remove_for: None,
     }
 }
 
@@ -94,6 +96,11 @@ impl FakeProvider {
     /// `write` fails with "disk full" for ids under `mem:/<agent>/`.
     pub fn failing_writes_for(mut self, agent: &str) -> Self {
         self.fail_write_for = Some(agent.into());
+        self
+    }
+    /// `remove` fails with "can't remove" for ids under `mem:/<agent>/`.
+    pub fn failing_removes_for(mut self, agent: &str) -> Self {
+        self.fail_remove_for = Some(agent.into());
         self
     }
     pub fn arc(self) -> Arc<dyn Provider> {
@@ -141,6 +148,11 @@ impl Provider for FakeProvider {
         ctx.fs.write(&resource.id, &resource.content)
     }
     fn remove(&self, id: &str, ctx: &ProviderContext) -> Result<()> {
+        if let Some(agent) = &self.fail_remove_for {
+            if id.starts_with(&format!("mem:/{agent}/")) {
+                return Err(Error::Message("can't remove".into()));
+            }
+        }
         ctx.fs.remove(id, None)
     }
 }
@@ -232,6 +244,7 @@ pub fn state_for(agents: &[ResolvedAgent], fs: &MemoryFs) -> State {
                 target: None,
                 rights: RightsState::from_rights(&agent.spec.rights),
                 resources,
+                retiring: None,
             },
         );
     }

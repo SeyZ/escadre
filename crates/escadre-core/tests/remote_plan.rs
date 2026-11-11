@@ -41,6 +41,7 @@ fn applied(hosts: &MemoryHosts, agent: &str, target: &str, on: &[&str]) -> State
             target: Some(target.into()),
             rights: RightsState::default(),
             resources,
+            retiring: None,
         },
     );
     state
@@ -544,6 +545,7 @@ fn takes_over_a_file_another_key_for_the_same_machine_recorded() {
                     hash: hash_content("Review.\n"),
                 },
             },
+            retiring: None,
         },
     );
     let ci = ResolvedTarget {
@@ -610,6 +612,7 @@ fn refuses_to_delete_ids_the_provider_doesnt_manage_on_a_host() {
                     hash: hash_content("content\n"),
                 },
             },
+            retiring: None,
         },
     );
 
@@ -675,6 +678,7 @@ fn replan(
                     hash: hash_content("Review.\n"),
                 },
             },
+            retiring: None,
         },
     );
     let ci = ResolvedTarget {

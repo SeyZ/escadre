@@ -549,6 +549,7 @@ fn refuses_to_delete_ids_the_provider_doesnt_manage() {
                     hash: hash_content("content\n"),
                 },
             },
+            retiring: None,
         },
     );
 
@@ -619,6 +620,7 @@ fn refuses_to_delete_foreign_ids_during_update() {
                     hash: hash_content("content\n"),
                 },
             },
+            retiring: None,
         },
     );
 
