@@ -1,6 +1,12 @@
 [workspace]
 resolver = "3"
-members = ["crates/escadre-provider", "crates/escadre-core", "providers/claude-code", "crates/escadre"]
+members = [
+    "crates/escadre-provider",
+    "crates/escadre-core",
+    "providers/claude-code",
+    "providers/codex",
+    "crates/escadre",
+]
 
 [workspace.package]
 version = "0.1.0"

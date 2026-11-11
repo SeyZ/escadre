@@ -248,6 +248,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "escadre-codex"
+version = "0.1.0"
+dependencies = [
+ "escadre-provider",
+ "indexmap",
+]
+
+[[package]]
 name = "escadre-core"
 version = "0.1.0"
 dependencies = [
