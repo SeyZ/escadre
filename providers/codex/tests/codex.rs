@@ -9,7 +9,7 @@ use escadre_provider::{
 };
 
 const WS: &str = "/home/me/agents/reviewer";
-const TRUST_ID: &str = "file:/home/me/.codex/config.toml#projects:%2Fhome%2Fme%2Fagents%2Freviewer";
+const TRUST_ID: &str = "file:/home/me/.codex/config.toml#projects:/home/me/agents/reviewer";
 const TRUST: &str = "[projects.\"/home/me/agents/reviewer\"]\ntrust_level = \"trusted\"\n";
 
 /// `reviewer`, allowed to run shell commands (Codex's default) and nothing else listed.
@@ -205,15 +205,14 @@ fn trusts_the_workspace_in_codex_home() {
     assert_eq!(
         trust(&[("CODEX_HOME", "/opt/codex")]),
         (
-            "file:/opt/codex/config.toml#projects:%2Fhome%2Fme%2Fagents%2Freviewer".to_string(),
+            "file:/opt/codex/config.toml#projects:/home/me/agents/reviewer".to_string(),
             "/opt/codex/config.toml (trust)".to_string()
         )
     );
     assert_eq!(
         trust(&[("CODEX_HOME", "/home/me/codex-home/")]),
         (
-            "file:/home/me/codex-home/config.toml#projects:%2Fhome%2Fme%2Fagents%2Freviewer"
-                .to_string(),
+            "file:/home/me/codex-home/config.toml#projects:/home/me/agents/reviewer".to_string(),
             "~/codex-home/config.toml (trust)".to_string()
         )
     );
@@ -234,7 +233,7 @@ fn normalizes_codex_home() {
     let trust_id = &resources.last().unwrap().id;
     assert_eq!(
         trust_id,
-        "file:/opt/codex/config.toml#projects:%2Fhome%2Fme%2Fagents%2Freviewer"
+        "file:/opt/codex/config.toml#projects:/home/me/agents/reviewer"
     );
 }
 
@@ -411,7 +410,7 @@ fn refuses_foreign_ids() {
         "file:relative/x",
         "file:/w/../../x/AGENTS.md",
         "file:/home/me/.codex/config.toml#other:reviewer",
-        "file:/home/me/.codex/other.toml#projects:%2Fw",
+        "file:/home/me/.codex/other.toml#projects:/w",
         "mem:/x",
     ] {
         assert_eq!(
@@ -452,7 +451,7 @@ fn handles_workspace_paths_with_special_characters() {
     let trust = resources.last().unwrap();
     assert_eq!(
         trust.id,
-        "file:/home/me/.codex/config.toml#projects:%2Fhome%2Fme%2Fagents%2F%23test"
+        "file:/home/me/.codex/config.toml#projects:/home/me/agents/%23test"
     );
     assert!(Codex.owns(&trust.id));
 
@@ -482,4 +481,209 @@ fn passes_the_conformance_suite() {
             Case::new("codex home elsewhere", base()).on(host(&[("CODEX_HOME", "/opt/codex")])),
         ],
     );
+}
+
+#[test]
+fn preserves_config_bytes_exactly_on_write_then_remove() {
+    let fs = MemoryFs::new();
+    let config = "/home/me/.codex/config.toml";
+    let realistic_config = r#"# My Codex setup
+model = "o3"
+
+# My projects
+[projects."/other"]
+trust_level = "untrusted"
+
+[mcp_servers.github]
+command = "npx"
+args = ["-y", "@modelcontextprotocol/server-github"]
+"#;
+    fs.set(config, realistic_config);
+
+    let trust = Resource {
+        id: TRUST_ID.into(),
+        label: "~/.codex/config.toml (trust)".into(),
+        content: TRUST.into(),
+    };
+
+    Codex.write(&trust, &ctx(&fs)).unwrap();
+    Codex.remove(TRUST_ID, &ctx(&fs)).unwrap();
+
+    // Should match original exactly
+    assert_eq!(fs.files()[config], realistic_config);
+}
+
+#[test]
+fn preserves_crlf_line_endings() {
+    let fs = MemoryFs::new();
+    let config = "/home/me/.codex/config.toml";
+    let crlf_config =
+        "model = \"o3\"\r\n\r\n[projects.\"/other\"]\r\ntrust_level = \"untrusted\"\r\n";
+    fs.set(config, crlf_config);
+
+    let trust = Resource {
+        id: TRUST_ID.into(),
+        label: "~/.codex/config.toml (trust)".into(),
+        content: TRUST.into(),
+    };
+
+    Codex.write(&trust, &ctx(&fs)).unwrap();
+    let written = &fs.files()[config];
+    // Should still have CRLF
+    assert!(written.contains("\r\n"));
+    assert!(!written.contains("\n\n")); // No bare LF
+
+    Codex.remove(TRUST_ID, &ctx(&fs)).unwrap();
+    assert_eq!(fs.files()[config], crlf_config);
+}
+
+#[test]
+fn preserves_absence_of_final_newline() {
+    let fs = MemoryFs::new();
+    let config = "/home/me/.codex/config.toml";
+    let no_newline = "model = \"o3\"";
+    fs.set(config, no_newline);
+
+    let trust = Resource {
+        id: TRUST_ID.into(),
+        label: "~/.codex/config.toml (trust)".into(),
+        content: TRUST.into(),
+    };
+
+    Codex.write(&trust, &ctx(&fs)).unwrap();
+    let written = &fs.files()[config];
+    assert!(!written.ends_with('\n'), "should not add final newline");
+
+    Codex.remove(TRUST_ID, &ctx(&fs)).unwrap();
+    assert_eq!(fs.files()[config], no_newline);
+}
+
+#[test]
+fn removing_absent_table_is_a_noop() {
+    let fs = MemoryFs::new();
+    let config = "/home/me/.codex/config.toml";
+    let original = "model = \"o3\"\r\n\r\n[projects.\"/other\"]\r\ntrust_level = \"trusted\"\r\n";
+    fs.set(config, original);
+
+    // Remove a table that doesn't exist
+    Codex.remove(TRUST_ID, &ctx(&fs)).unwrap();
+
+    // Should be unchanged, including no filesystem ops
+    assert_eq!(fs.files()[config], original);
+    assert!(fs.ops().is_empty(), "should not write when nothing removed");
+}
+
+#[test]
+fn refuses_inline_projects_root() {
+    let fs = MemoryFs::new();
+    let config = "/home/me/.codex/config.toml";
+    fs.set(
+        config,
+        "projects = { \"/w\" = { trust_level = \"trusted\" } }\n",
+    );
+
+    let trust = Resource {
+        id: TRUST_ID.into(),
+        label: "~/.codex/config.toml (trust)".into(),
+        content: TRUST.into(),
+    };
+
+    assert_eq!(
+        Codex.write(&trust, &ctx(&fs)),
+        Err(Error::from(Diagnostic::error(
+            "codex/trust-inline",
+            "~/.codex/config.toml sets projects inline, so Escadre can't add its trust entry safely"
+        )
+        .with_fix("rewrite it with [projects.\"<W>\"] tables")))
+    );
+
+    assert_eq!(
+        Codex.read(TRUST_ID, &ctx(&fs)),
+        Err(Error::from(Diagnostic::error(
+            "codex/trust-inline",
+            "~/.codex/config.toml sets projects inline, so Escadre can't add its trust entry safely"
+        )
+        .with_fix("rewrite it with [projects.\"<W>\"] tables")))
+    );
+}
+
+#[test]
+fn refuses_inline_workspace_entry() {
+    let fs = MemoryFs::new();
+    let config = "/home/me/.codex/config.toml";
+    fs.set(
+        config,
+        "[projects]\n\"/home/me/agents/reviewer\" = { trust_level = \"trusted\" }\n",
+    );
+
+    let trust = Resource {
+        id: TRUST_ID.into(),
+        label: "~/.codex/config.toml (trust)".into(),
+        content: TRUST.into(),
+    };
+
+    assert_eq!(
+        Codex.write(&trust, &ctx(&fs)),
+        Err(Error::from(Diagnostic::error(
+            "codex/trust-inline",
+            "~/.codex/config.toml sets projects inline, so Escadre can't add its trust entry safely"
+        )
+        .with_fix("rewrite it with [projects.\"<W>\"] tables")))
+    );
+
+    // Read should also detect and error
+    assert_eq!(
+        Codex.read(TRUST_ID, &ctx(&fs)),
+        Err(Error::from(Diagnostic::error(
+            "codex/trust-inline",
+            "~/.codex/config.toml sets projects inline, so Escadre can't add its trust entry safely"
+        )
+        .with_fix("rewrite it with [projects.\"<W>\"] tables")))
+    );
+}
+
+#[test]
+fn handles_workspace_containing_hash_projects() {
+    // Workspace path containing "#projects:" should still work
+    let agent = AgentSpec {
+        workspace: Some("/home/me/agents/#projects:test".into()),
+        ..base()
+    };
+    let resources = Codex.render(&agent, &host(&[])).unwrap();
+    let trust = resources.last().unwrap();
+
+    // Should use the LAST # to split
+    assert_eq!(
+        trust.id,
+        "file:/home/me/.codex/config.toml#projects:/home/me/agents/%23projects%3Atest"
+    );
+    assert!(Codex.owns(&trust.id));
+
+    // Write and read should work
+    let fs = MemoryFs::new();
+    Codex.write(trust, &ctx(&fs)).unwrap();
+    assert_eq!(
+        Codex.read(&trust.id, &ctx(&fs)),
+        Ok(Some(
+            "[projects.\"/home/me/agents/#projects:test\"]\ntrust_level = \"trusted\"\n".into()
+        ))
+    );
+}
+
+#[test]
+fn refuses_non_canonical_encoding() {
+    // Lowercase hex should be refused
+    assert!(!Codex.owns("file:/home/me/.codex/config.toml#projects:/home/me/agents/%2ftest"));
+
+    // Raw `/` in encoded part is non-canonical if it should have been encoded
+    assert!(!Codex.owns("file:/home/me/.codex/config.toml#projects:/w#x"));
+
+    // But proper encoding should work
+    assert!(Codex.owns("file:/home/me/.codex/config.toml#projects:/home/me/agents/test"));
+}
+
+#[test]
+fn refuses_skill_file_without_path() {
+    // A skill directory without a file path should be refused
+    assert!(!Codex.owns("file:/home/me/agents/reviewer/.agents/skills/foo"));
 }

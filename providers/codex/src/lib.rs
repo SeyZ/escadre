@@ -165,24 +165,33 @@ fn parse_target(id: &str) -> Result<Target<'_>> {
         .strip_prefix("file:")
         .ok_or_else(|| Error::Message(format!("codex doesn't manage {id}")))?;
 
-    // Split at the LAST `#projects:` for table targets
-    if let Some(i) = path.rfind("#projects:") {
+    // Split at the LAST `#` for table targets
+    if let Some(i) = path.rfind('#') {
         let file_path = &path[..i];
-        let encoded_ws = &path[i + 10..]; // skip "#projects:"
-        if !file_path.ends_with("/config.toml") {
-            return Err(Error::Message(format!("codex doesn't manage {id}")));
+        let suffix = &path[i + 1..]; // after `#`
+
+        // Check if it's a projects table id
+        if let Some(encoded_ws) = suffix.strip_prefix("projects:") {
+            if !file_path.ends_with("/config.toml") {
+                return Err(Error::Message(format!("codex doesn't manage {id}")));
+            }
+            if !is_valid_path(file_path) {
+                return Err(Error::Message(format!("codex doesn't manage {id}")));
+            }
+            let workspace = percent_decode(encoded_ws)
+                .map_err(|_| Error::Message(format!("codex doesn't manage {id}")))?;
+            if !is_valid_path(&workspace) {
+                return Err(Error::Message(format!("codex doesn't manage {id}")));
+            }
+            // Verify encoding is canonical
+            if percent_encode(&workspace) != encoded_ws {
+                return Err(Error::Message(format!("codex doesn't manage {id}")));
+            }
+            return Ok(Target::Table {
+                path: file_path,
+                workspace,
+            });
         }
-        if !is_valid_path(file_path) {
-            return Err(Error::Message(format!("codex doesn't manage {id}")));
-        }
-        let workspace = percent_decode(encoded_ws)?;
-        if !is_valid_path(&workspace) {
-            return Err(Error::Message(format!("codex doesn't manage {id}")));
-        }
-        return Ok(Target::Table {
-            path: file_path,
-            workspace,
-        });
     }
 
     // Validate as absolute path with no empty, `.`, or `..` segments
@@ -238,10 +247,16 @@ fn is_valid_path(path: &str) -> bool {
 /// Checks if a skill path (after /.agents/skills/) is valid: <skill>/<path> with valid segments.
 fn is_valid_skill_path(tail: &str) -> bool {
     let mut parts = tail.split('/');
-    // Must have at least skill and one path component
-    if parts.next().is_none() {
+    // Must have at least skill name
+    if parts.next().filter(|s| !s.is_empty()).is_none() {
         return false;
     }
+    // Must have at least one path component after skill name
+    let has_path = parts.next().filter(|s| !s.is_empty()).is_some();
+    if !has_path {
+        return false;
+    }
+    // Validate remaining segments
     for segment in parts {
         if segment.is_empty() || segment == "." || segment == ".." {
             return false;
@@ -257,15 +272,37 @@ fn read_trust_table(text: Option<String>, workspace: &str) -> Result<Option<Stri
     };
     let doc = content
         .parse::<toml_edit::DocumentMut>()
-        .map_err(|e| Error::Message(format!("failed to parse config.toml: {e}")))?;
+        .map_err(|e| Error::Message(format!("~/.codex/config.toml: {e}")))?;
 
-    if let Some(projects) = doc.get("projects").and_then(|v| v.as_table()) {
-        if let Some(table) = projects.get(workspace).and_then(|v| v.as_table()) {
-            if table.get("trust_level").and_then(|v| v.as_str()) == Some("trusted") {
-                return Ok(Some(format!(
-                    "{}\ntrust_level = \"trusted\"\n",
-                    toml::header(&["projects", workspace])
-                )));
+    // Check if projects is inline (not a table)
+    if let Some(projects_item) = doc.get("projects") {
+        if !projects_item.is_table() {
+            return Err(Error::from(Diagnostic::error(
+                "codex/trust-inline",
+                "~/.codex/config.toml sets projects inline, so Escadre can't add its trust entry safely",
+            )
+            .with_fix("rewrite it with [projects.\"<W>\"] tables")));
+        }
+
+        if let Some(projects) = projects_item.as_table() {
+            if let Some(ws_item) = projects.get(workspace) {
+                // Check if workspace entry is inline
+                if !ws_item.is_table() {
+                    return Err(Error::from(Diagnostic::error(
+                        "codex/trust-inline",
+                        "~/.codex/config.toml sets projects inline, so Escadre can't add its trust entry safely",
+                    )
+                    .with_fix("rewrite it with [projects.\"<W>\"] tables")));
+                }
+
+                if let Some(table) = ws_item.as_table() {
+                    if table.get("trust_level").and_then(|v| v.as_str()) == Some("trusted") {
+                        return Ok(Some(format!(
+                            "{}\ntrust_level = \"trusted\"\n",
+                            toml::header(&["projects", workspace])
+                        )));
+                    }
+                }
             }
         }
     }
@@ -274,47 +311,138 @@ fn read_trust_table(text: Option<String>, workspace: &str) -> Result<Option<Stri
 
 /// Writes the trust table into a TOML config, preserving all other content.
 fn write_trust_table(text: Option<&str>, workspace: &str) -> Result<String> {
-    let mut doc = text
-        .unwrap_or("")
+    let original = text.unwrap_or("");
+    let mut doc = original
         .parse::<toml_edit::DocumentMut>()
-        .map_err(|e| Error::Message(format!("failed to parse config.toml: {e}")))?;
+        .map_err(|e| Error::Message(format!("~/.codex/config.toml: {e}")))?;
 
-    let projects = doc
-        .entry("projects")
-        .or_insert(toml_edit::table())
-        .as_table_mut()
-        .ok_or_else(|| Error::Message("projects is not a table".to_string()))?;
+    // Detect line ending style from original
+    let line_ending = if original.contains("\r\n") {
+        "\r\n"
+    } else {
+        "\n"
+    };
+    let has_final_newline = original.ends_with('\n') || original.ends_with("\r\n");
 
-    let workspace_table = projects
+    // Check if projects is inline (not a table)
+    if let Some(projects_item) = doc.get("projects") {
+        if !projects_item.is_table() {
+            return Err(Error::from(Diagnostic::error(
+                "codex/trust-inline",
+                "~/.codex/config.toml sets projects inline, so Escadre can't add its trust entry safely",
+            )
+            .with_fix("rewrite it with [projects.\"<W>\"] tables")));
+        }
+    }
+
+    let projects = doc.entry("projects").or_insert_with(|| {
+        let mut table = toml_edit::Table::new();
+        table.set_implicit(true);
+        toml_edit::Item::Table(table)
+    });
+
+    let projects_table = projects.as_table_mut().ok_or_else(|| {
+        Error::from(Diagnostic::error(
+            "codex/trust-inline",
+            "~/.codex/config.toml sets projects inline, so Escadre can't add its trust entry safely",
+        )
+        .with_fix("rewrite it with [projects.\"<W>\"] tables"))
+    })?;
+
+    // Check if workspace entry is inline
+    if let Some(ws_item) = projects_table.get(workspace) {
+        if !ws_item.is_table() {
+            return Err(Error::from(Diagnostic::error(
+                "codex/trust-inline",
+                "~/.codex/config.toml sets projects inline, so Escadre can't add its trust entry safely",
+            )
+            .with_fix("rewrite it with [projects.\"<W>\"] tables")));
+        }
+    }
+
+    let workspace_table = projects_table
         .entry(workspace)
-        .or_insert(toml_edit::table())
+        .or_insert_with(|| {
+            let mut table = toml_edit::Table::new();
+            table.set_implicit(true);
+            toml_edit::Item::Table(table)
+        })
         .as_table_mut()
-        .ok_or_else(|| Error::Message("workspace entry is not a table".to_string()))?;
+        .ok_or_else(|| {
+            Error::from(Diagnostic::error(
+                "codex/trust-inline",
+                "~/.codex/config.toml sets projects inline, so Escadre can't add its trust entry safely",
+            )
+            .with_fix("rewrite it with [projects.\"<W>\"] tables"))
+        })?;
 
     workspace_table.insert("trust_level", toml_edit::value("trusted"));
 
-    Ok(doc.to_string())
+    let mut result = doc.to_string();
+
+    // Restore original line ending style
+    if line_ending == "\r\n" {
+        result = result.replace('\n', "\r\n");
+    }
+
+    // Restore original final newline presence
+    if !has_final_newline && result.ends_with('\n') {
+        result.pop();
+        if result.ends_with('\r') {
+            result.pop();
+        }
+    } else if has_final_newline && !result.ends_with('\n') {
+        result.push_str(line_ending);
+    }
+
+    Ok(result)
 }
 
 /// Removes the trust table from a TOML config. Returns None if the file should be deleted.
 fn remove_trust_table(text: &str, workspace: &str) -> Result<Option<String>> {
     let mut doc = text
         .parse::<toml_edit::DocumentMut>()
-        .map_err(|e| Error::Message(format!("failed to parse config.toml: {e}")))?;
+        .map_err(|e| Error::Message(format!("~/.codex/config.toml: {e}")))?;
+
+    // Detect line ending style from original
+    let line_ending = if text.contains("\r\n") { "\r\n" } else { "\n" };
+    let has_final_newline = text.ends_with('\n') || text.ends_with("\r\n");
 
     let Some(projects) = doc.get_mut("projects").and_then(|v| v.as_table_mut()) else {
         // No projects table, return unchanged
         return Ok(Some(text.to_string()));
     };
 
+    // Check if the workspace entry exists
+    if !projects.contains_key(workspace) {
+        // Entry doesn't exist, return unchanged
+        return Ok(Some(text.to_string()));
+    }
+
     projects.remove(workspace);
 
-    // If projects table is now empty, remove it
-    if projects.is_empty() {
+    // If projects table is now empty and implicit, remove it
+    if projects.is_empty() && projects.is_implicit() {
         doc.remove("projects");
     }
 
-    let result = doc.to_string();
+    let mut result = doc.to_string();
+
+    // Restore original line ending style
+    if line_ending == "\r\n" {
+        result = result.replace('\n', "\r\n");
+    }
+
+    // Restore original final newline presence
+    if !has_final_newline && result.ends_with('\n') {
+        result.pop();
+        if result.ends_with('\r') {
+            result.pop();
+        }
+    } else if has_final_newline && !result.ends_with('\n') {
+        result.push_str(line_ending);
+    }
+
     // If only whitespace remains, signal file deletion
     if result.trim().is_empty() {
         Ok(None)
@@ -323,12 +451,12 @@ fn remove_trust_table(text: &str, workspace: &str) -> Result<Option<String>> {
     }
 }
 
-/// Percent-encodes a workspace path: `%`, `#`, and bytes outside `[A-Za-z0-9._~-]`.
+/// Percent-encodes a workspace path: bytes outside `[A-Za-z0-9._~/-]`.
 fn percent_encode(path: &str) -> String {
     let mut result = String::new();
     for byte in path.bytes() {
         match byte {
-            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'.' | b'_' | b'~' | b'-' => {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'.' | b'_' | b'~' | b'/' | b'-' => {
                 result.push(byte as char);
             }
             _ => {
@@ -339,27 +467,43 @@ fn percent_encode(path: &str) -> String {
     result
 }
 
-/// Decodes a percent-encoded workspace path.
+/// Decodes a percent-encoded workspace path. Returns Err for non-canonical encoding.
 fn percent_decode(encoded: &str) -> Result<String> {
     let mut result = Vec::new();
-    let mut chars = encoded.chars().peekable();
-    while let Some(c) = chars.next() {
-        if c == '%' {
-            let hex: String = chars.by_ref().take(2).collect();
-            if hex.len() != 2 {
-                return Err(Error::Message(format!(
-                    "invalid percent encoding in {encoded}"
-                )));
+    let mut i = 0;
+    let bytes = encoded.as_bytes();
+
+    while i < bytes.len() {
+        match bytes[i] {
+            b'%' => {
+                if i + 2 >= bytes.len() {
+                    return Err(Error::Message("invalid percent encoding".into()));
+                }
+                let hex = &bytes[i + 1..i + 3];
+                // Check for uppercase hex digits only
+                if !hex.iter().all(|&b| b.is_ascii_hexdigit()) {
+                    return Err(Error::Message("invalid percent encoding".into()));
+                }
+                if hex.iter().any(|&b| b.is_ascii_lowercase()) {
+                    return Err(Error::Message("invalid percent encoding".into()));
+                }
+                let hex_str = std::str::from_utf8(hex).unwrap(); // invariant: checked above
+                let byte = u8::from_str_radix(hex_str, 16).unwrap(); // invariant: valid hex checked
+                result.push(byte);
+                i += 3;
             }
-            let byte = u8::from_str_radix(&hex, 16)
-                .map_err(|_| Error::Message(format!("invalid percent encoding in {encoded}")))?;
-            result.push(byte);
-        } else {
-            result.push(c as u8);
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'.' | b'_' | b'~' | b'/' | b'-' => {
+                result.push(bytes[i]);
+                i += 1;
+            }
+            _ => {
+                // Raw non-allowed character
+                return Err(Error::Message("invalid percent encoding".into()));
+            }
         }
     }
-    String::from_utf8(result)
-        .map_err(|_| Error::Message(format!("invalid UTF-8 in decoded path from {encoded}")))
+
+    String::from_utf8(result).map_err(|_| Error::Message("invalid UTF-8 in decoded path".into()))
 }
 
 /// Normalizes a path by removing `//` and `/.` sequences.
