@@ -187,6 +187,7 @@ pub fn resolved(spec: AgentSpec, provider: &Arc<dyn Provider>) -> ResolvedAgent 
         spec,
         provider: provider.clone(),
         resources,
+        target: None,
     }
 }
 
@@ -201,6 +202,9 @@ pub fn state_for(agents: &[ResolvedAgent], fs: &MemoryFs) -> State {
                 r.id.clone(),
                 ResourceState {
                     label: r.label.clone(),
+                    host: None,
+                    user: None,
+                    port: None,
                     hash: hash_content(&r.content),
                 },
             );
@@ -209,6 +213,7 @@ pub fn state_for(agents: &[ResolvedAgent], fs: &MemoryFs) -> State {
             agent.spec.name.clone(),
             AgentState {
                 provider: agent.spec.provider.clone(),
+                target: None,
                 rights: RightsState::from_rights(&agent.spec.rights),
                 resources,
             },
@@ -249,5 +254,178 @@ pub fn spec_in(name: &str, workspace: &str, role: &str) -> AgentSpec {
         workspace: Some(workspace.into()),
         role: role.into(),
         ..spec(name)
+    }
+}
+
+use std::io::Write;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+use std::sync::Mutex;
+
+use escadre_core::{Hosts, ResolvedTarget, SshOutput, SshRunner};
+
+/// `Hosts` over one in-memory `fs`, so operations on every host show up in one `ops()` list. This
+/// machine is `ctx_for(&fs)`; each remote host `<key>` has home `/home/<key>` and an empty
+/// environment. `down.internal` is unreachable; any other host not given to `new` is unknown.
+pub struct MemoryHosts {
+    pub fs: MemoryFs,
+    hosts: Vec<String>,
+}
+
+impl MemoryHosts {
+    pub fn new(hosts: &[&str]) -> MemoryHosts {
+        MemoryHosts {
+            fs: MemoryFs::new(),
+            hosts: hosts.iter().map(|h| h.to_string()).collect(),
+        }
+    }
+}
+
+impl Hosts for MemoryHosts {
+    fn context(
+        &self,
+        host: Option<&str>,
+        _env_keys: &[&str],
+    ) -> escadre_provider::Result<ProviderContext<'_>> {
+        let Some(key) = host else {
+            return Ok(ctx_for(&self.fs));
+        };
+        if key == "down.internal" {
+            return Err(Diagnostic::error(
+                "ssh/unreachable",
+                "can't reach down.internal: ssh: connect to host down.internal port 22: Connection refused",
+            )
+            .with_fix("check that ssh down.internal works without a password prompt")
+            .with_host(key)
+            .into());
+        }
+        if !self.hosts.iter().any(|h| h == key) {
+            return Err(Error::Message(format!("{key} isn't a known host")));
+        }
+        Ok(ProviderContext {
+            fs: &self.fs,
+            home: format!("/home/{key}"),
+            env: BTreeMap::new(),
+        })
+    }
+}
+
+/// Target `name` with these bare hosts.
+pub fn target(name: &str, hosts: &[&str]) -> ResolvedTarget {
+    ResolvedTarget {
+        name: name.into(),
+        hosts: hosts
+            .iter()
+            .map(|h| escadre_core::Host::new(h, None, None, None))
+            .collect(),
+    }
+}
+
+/// `fake`, rendering one resource `mem:<workspace>/role` (label `role`) from the agent's workspace.
+pub fn in_workspace() -> Arc<dyn Provider> {
+    fake()
+        .with_render(|a| {
+            vec![Resource {
+                id: format!("mem:{}/role", a.workspace.clone().unwrap_or_default()),
+                label: "role".into(),
+                content: a.role.clone(),
+            }]
+        })
+        .arc()
+}
+
+/// `name` on `target`, workspace `~/agents/<name>`, for `provider`; resources render per host.
+pub fn on_target(
+    name: &str,
+    target: ResolvedTarget,
+    provider: &Arc<dyn Provider>,
+) -> ResolvedAgent {
+    let mut spec = spec(name);
+    spec.workspace = Some(format!("~/agents/{name}"));
+    ResolvedAgent {
+        spec,
+        provider: provider.clone(),
+        resources: Vec::new(),
+        target: Some(target),
+    }
+}
+
+/// `<root>/<host>/home`: a host's home for `FakeSsh`.
+pub fn home_of(root: &Path, host: &str) -> PathBuf {
+    root.join(host).join("home")
+}
+
+/// An `SshRunner` that drops the ssh options and runs the command with `sh -c` in the host's
+/// home (`home_of`), which is also its `HOME` (M2 spec §7). `down.internal` is unreachable.
+pub struct FakeSsh {
+    root: PathBuf,
+    env: Vec<(String, String, String)>,
+    calls: Mutex<Vec<Vec<String>>>,
+}
+
+impl FakeSsh {
+    pub fn new(root: &Path) -> FakeSsh {
+        FakeSsh {
+            root: root.to_path_buf(),
+            env: Vec::new(),
+            calls: Mutex::new(Vec::new()),
+        }
+    }
+
+    /// Sets `key` to `value` in `host`'s environment.
+    pub fn with_env(mut self, host: &str, key: &str, value: &str) -> FakeSsh {
+        self.env.push((host.into(), key.into(), value.into()));
+        self
+    }
+
+    /// The arguments of every invocation so far.
+    pub fn calls(&self) -> Vec<Vec<String>> {
+        self.calls.lock().unwrap().clone()
+    }
+}
+
+impl SshRunner for FakeSsh {
+    fn run(&self, args: &[String], input: Option<&str>) -> SshOutput {
+        self.calls.lock().unwrap().push(args.to_vec());
+        let dashes = args.iter().position(|a| a == "--").unwrap();
+        let host = &args[dashes + 1];
+        if host == "down.internal" {
+            return SshOutput {
+                code: 255,
+                stdout: String::new(),
+                stderr: "ssh: connect to host down.internal port 22: Connection refused\n".into(),
+            };
+        }
+        let home = home_of(&self.root, host);
+        std::fs::create_dir_all(&home).unwrap();
+        let mut child = Command::new("sh")
+            .arg("-c")
+            .arg(args.last().unwrap())
+            .current_dir(&home)
+            .env_clear()
+            .env("PATH", std::env::var_os("PATH").unwrap_or_default())
+            .env("HOME", &home)
+            .envs(
+                self.env
+                    .iter()
+                    .filter(|(h, _, _)| h == host)
+                    .map(|(_, k, v)| (k, v)),
+            )
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let mut stdin = child.stdin.take().unwrap();
+        stdin
+            .write_all(input.unwrap_or_default().as_bytes())
+            .unwrap();
+        drop(stdin);
+        let out = child.wait_with_output().unwrap();
+        SshOutput {
+            code: out.status.code().unwrap_or(255),
+            stdout: String::from_utf8(out.stdout).unwrap(),
+            stderr: String::from_utf8(out.stderr).unwrap(),
+        }
     }
 }

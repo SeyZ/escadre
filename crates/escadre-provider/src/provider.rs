@@ -23,6 +23,11 @@ pub struct ProviderContext<'a> {
 
 pub trait Provider: Send + Sync {
     fn name(&self) -> &str;
+    /// Environment variables this provider reads from `ctx.env`. On a remote host, `ctx.env`
+    /// holds only these, when they are set there.
+    fn env(&self) -> &[&str] {
+        &[]
+    }
     /// Static checks, no I/O.
     fn check(&self, agent: &AgentSpec) -> Vec<Diagnostic>;
     /// The files (or other resources) this agent needs. Pure for built-in providers.
@@ -30,6 +35,11 @@ pub trait Provider: Send + Sync {
     /// A read-only look at the host. Never writes, never runs the agent, never contacts a model.
     fn inspect(&self, _agent: &AgentSpec, _ctx: &ProviderContext) -> Result<Vec<Diagnostic>> {
         Ok(Vec::new())
+    }
+    /// Whether this provider could have written `id`, without any I/O. Escadre checks it before
+    /// deleting anything, so an id from a hand-edited state file never reaches `remove`.
+    fn owns(&self, _id: &str) -> bool {
+        true
     }
     fn read(&self, id: &str, ctx: &ProviderContext) -> Result<Option<String>>;
     fn write(&self, resource: &Resource, ctx: &ProviderContext) -> Result<()>;

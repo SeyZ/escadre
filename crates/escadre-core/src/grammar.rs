@@ -14,13 +14,33 @@ pub fn is_name(s: &str) -> bool {
 }
 
 /// `^[A-Z_][A-Z0-9_]*$`: the `NAME` in `${NAME}`.
-fn is_variable_name(s: &str) -> bool {
+pub fn is_variable_name(s: &str) -> bool {
     let bytes = s.as_bytes();
     !bytes.is_empty()
         && (bytes[0].is_ascii_uppercase() || bytes[0] == b'_')
         && bytes
             .iter()
             .all(|b| b.is_ascii_uppercase() || b.is_ascii_digit() || *b == b'_')
+}
+
+/// `^[a-z_][a-z0-9_.-]{0,31}$`: an SSH user name.
+pub fn is_user(s: &str) -> bool {
+    let bytes = s.as_bytes();
+    (1..=32).contains(&bytes.len())
+        && (bytes[0].is_ascii_lowercase() || bytes[0] == b'_')
+        && bytes
+            .iter()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b"_.-".contains(b))
+}
+
+/// `^[A-Za-z0-9][A-Za-z0-9.-]{0,252}$`: a host name or address, never an `ssh` option.
+pub fn is_host_name(s: &str) -> bool {
+    let bytes = s.as_bytes();
+    (1..=253).contains(&bytes.len())
+        && bytes[0].is_ascii_alphanumeric()
+        && bytes
+            .iter()
+            .all(|b| b.is_ascii_alphanumeric() || *b == b'.' || *b == b'-')
 }
 
 /// The first `${...}` in `value` whose inside isn't a valid name, e.g. `${github token}`.
@@ -95,5 +115,16 @@ mod tests {
         ] {
             assert_eq!(parse_budget(bad), None, "{bad}");
         }
+    }
+
+    #[test]
+    fn matches_users_and_host_names() {
+        assert!(is_user("deploy") && is_user("_svc.x-1") && is_user(&"u".repeat(32)));
+        assert!(!is_user("") && !is_user("Deploy") && !is_user("-x") && !is_user("1x"));
+        assert!(!is_user(&"u".repeat(33)) && !is_user("a b"));
+        assert!(is_host_name("ci-1.internal") && is_host_name("10.0.0.7") && is_host_name("A"));
+        assert!(!is_host_name("") && !is_host_name("-o") && !is_host_name(".x"));
+        assert!(!is_host_name("a_b") && !is_host_name("[::1]") && !is_host_name("a:b"));
+        assert!(is_host_name(&"h".repeat(253)) && !is_host_name(&"h".repeat(254)));
     }
 }

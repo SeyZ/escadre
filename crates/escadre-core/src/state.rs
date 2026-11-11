@@ -14,8 +14,11 @@ pub struct State {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AgentState {
     pub provider: String,
+    /// The target the agent was applied to; unset for this machine.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target: Option<String>,
     pub rights: RightsState,
-    /// Resource id → label and hash, in the order they were recorded.
+    /// Located resource ids (see `located_id`) → label and hash, in the order they were recorded.
     pub resources: IndexMap<String, ResourceState>,
 }
 
@@ -30,6 +33,16 @@ pub struct RightsState {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ResourceState {
     pub label: String,
+    /// The host key of a remote resource; unset for this machine.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub host: Option<String>,
+    /// The user and port the host was reached with when this was recorded (its entry's own, else
+    /// the target's), so it's still reached that way once no target lists it. Unset when neither
+    /// was set, and in state written before they were recorded.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub user: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub port: Option<u16>,
     pub hash: String,
 }
 

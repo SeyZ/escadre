@@ -69,18 +69,35 @@ Role, skills, tools, rights and channels move with the agent. If a provider can'
 
 ## Deploying to Machines
 
-Agents that run on a machine are deployed over SSH. Nothing gets installed on the host.
-
 ```yaml
 targets:
   ci:
-    hosts: [ci-1.internal, ci-2.internal]
+    hosts: [ci-1.internal, deploy@ci-2.internal:2222]
+    user: deploy
+    port: 22
+    identity: ~/.ssh/ci
 
 agents:
   reviewer:
     provider: claude-code
     on: ci
+    workspace: ~/agents/reviewer
+    role: ./roles/reviewer.md
 ```
+
+```
+$ npx escadre plan
+
+  + reviewer  claude-code  create  on ci
+
+  1 to create
+```
+
+`on: ci` deploys the agent to every host in `ci`. `user` and `port` apply to hosts that don't set their own, `identity` picks a private key on your machine, and `~/` in the workspace is the home directory on each host. Agents without `on` stay on this machine.
+
+Escadre connects with the `ssh` you already use, so your keys and `~/.ssh/config` apply. Nothing gets installed on the host: Escadre writes the agent's files and nothing else. Hosts need a POSIX shell as the login shell (sh, bash, zsh, dash; fish and csh are not supported). Escadre replaces each managed file when it writes it, so permissions you set on a managed file by hand are reset.
+
+If a host is gone for good, remove its resources from `.escadre/state.json`, since Escadre can't reach it to delete them.
 
 ## Channels
 
@@ -125,6 +142,14 @@ Official providers ship inside the `escadre` binary. Anyone can publish one: `pr
 | `escadre import` | Bring existing agents under management |
 | `escadre status` | List all agents across providers |
 | `escadre destroy` | Remove agents |
+
+Add `--json` to any command to get one JSON document on stdout instead of text:
+
+```bash
+npx escadre plan --json
+```
+
+With `--json`, Escadre never prompts, so `apply` and `destroy` need `--yes`. Exit codes stay the same: 0 on success, 1 on an error, 2 when `drift` finds changes.
 
 ## How It Works
 

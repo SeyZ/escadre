@@ -2,16 +2,17 @@ use escadre_provider::{Diagnostic, Severity};
 
 use crate::ansi::{cyan, dim, red, yellow};
 
-/// `  ✕ agent: message  file:line:col`, then `    → fix` on its own line, without a trailing newline.
+/// M1 spec §4 rendering, with M2's host prefix (`agent on host: `), without a trailing newline.
 pub fn format_diagnostic(d: &Diagnostic, color: bool) -> String {
     let symbol = match d.severity {
         Severity::Error => red(color, "✕"),
         Severity::Warning => yellow(color, "!"),
     };
     let mut out = format!("  {symbol} ");
-    if let Some(agent) = &d.agent {
-        out.push_str(agent);
-        out.push_str(": ");
+    match (&d.agent, &d.host) {
+        (Some(agent), Some(host)) => out.push_str(&format!("{agent} on {host}: ")),
+        (Some(who), None) | (None, Some(who)) => out.push_str(&format!("{who}: ")),
+        (None, None) => {}
     }
     out.push_str(&d.message);
     if let Some(at) = &d.location {

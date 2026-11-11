@@ -5,6 +5,7 @@ use indexmap::IndexMap;
 use serde::Deserialize;
 use serde_json::Value as Json;
 
+use crate::grammar::is_user;
 use crate::schema::{CONFIG, Shape};
 use crate::yaml::{self, Node, Pos, Value, YamlError};
 
@@ -12,8 +13,18 @@ use crate::yaml::{self, Node, Pos, Value, YamlError};
 pub struct RawConfig {
     pub version: Option<i64>,
     #[serde(default)]
+    pub targets: IndexMap<String, RawTarget>,
+    #[serde(default)]
     pub tools: IndexMap<String, RawTool>,
     pub agents: IndexMap<String, RawAgent>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Deserialize)]
+pub struct RawTarget {
+    pub hosts: Vec<String>,
+    pub user: Option<String>,
+    pub port: Option<i64>,
+    pub identity: Option<String>,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Deserialize)]
@@ -28,6 +39,8 @@ pub struct RawTool {
 #[derive(Clone, Debug, Default, PartialEq, Deserialize)]
 pub struct RawAgent {
     pub provider: String,
+    /// A target name or `local`; unset means `local`.
+    pub on: Option<String>,
     pub role: String,
     pub workspace: Option<String>,
     pub model: Option<String>,
@@ -261,6 +274,17 @@ fn check(
     };
     match (shape, &node.value) {
         (Shape::Int, Value::Int(_)) | (Shape::Str, Value::Str(_)) => {}
+        (Shape::User, Value::Str(user)) if !is_user(user) => out.push(
+            Diagnostic::error(
+                "config/invalid",
+                format!("\"{user}\" isn't a valid user name"),
+            )
+            .with_fix(
+                "start with a lowercase letter or _, then use lowercase letters, digits, _, . or -",
+            )
+            .with_path(path.clone()),
+        ),
+        (Shape::User, Value::Str(_)) => {}
         (Shape::Int, Value::Float(_)) => out.push(
             Diagnostic::error(
                 "config/invalid",
@@ -269,7 +293,7 @@ fn check(
             .with_path(path.clone()),
         ),
         (Shape::Int, _) => out.push(wrong("a number", path)),
-        (Shape::Str, _) => out.push(wrong("a string", path)),
+        (Shape::Str | Shape::User, _) => out.push(wrong("a string", path)),
         (Shape::List(item), Value::Seq(items)) => {
             for (i, child) in items.iter().enumerate() {
                 path.push(PathSegment::Index(i));

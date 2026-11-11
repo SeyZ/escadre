@@ -330,3 +330,121 @@ fn records_a_hand_edit_that_escadre_yaml_now_matches() {
         .stdout("\n  No drift. Everything matches the last apply.\n");
     assert_eq!(p.read("ws/CLAUDE.md"), edited);
 }
+
+#[test]
+fn refuses_to_delete_ids_the_provider_doesnt_manage() {
+    let p = project(REVIEWER);
+    p.escadre().args(["apply", "--yes"]).assert().code(0);
+
+    // Tamper with state to add a foreign id
+    let state: serde_json::Value = serde_json::from_str(&p.read(".escadre/state.json")).unwrap();
+    let unrelated_path = p.path("unrelated.txt");
+    std::fs::write(&unrelated_path, "content\n").unwrap();
+    let foreign_id = format!("file:{}", unrelated_path.to_string_lossy());
+
+    let mut state_obj = state.as_object().unwrap().clone();
+    let mut agents = state_obj["agents"].as_object().unwrap().clone();
+    let mut reviewer = agents["reviewer"].as_object().unwrap().clone();
+    let mut resources = reviewer["resources"].as_object().unwrap().clone();
+    resources.insert(
+        foreign_id.clone(),
+        serde_json::json!({
+            "label": "unrelated.txt",
+            "hash": "sha256-83d0567f0e8ee0afa7a289ee0991ece681a85e347ea88e71a0b8b10a75df5b90"
+        }),
+    );
+    reviewer.insert("resources".into(), serde_json::Value::Object(resources));
+    agents.insert("reviewer".into(), serde_json::Value::Object(reviewer));
+    state_obj.insert("agents".into(), serde_json::Value::Object(agents));
+
+    std::fs::write(
+        p.path(".escadre/state.json"),
+        serde_json::to_string_pretty(&serde_json::Value::Object(state_obj)).unwrap() + "\n",
+    )
+    .unwrap();
+
+    // Try to destroy with tampered state
+    p.escadre()
+        .args(["destroy", "--yes"])
+        .assert()
+        .code(1)
+        .stdout("")
+        .stderr(contains("claude-code doesn't manage"));
+
+    // Both files should still exist
+    assert!(p.path("ws/CLAUDE.md").exists());
+    assert!(unrelated_path.exists());
+}
+
+#[test]
+fn refuses_to_delete_foreign_ids_as_json() {
+    let p = project(REVIEWER);
+    p.escadre().args(["apply", "--yes"]).assert().code(0);
+
+    // Tamper with state to add a foreign id
+    let state: serde_json::Value = serde_json::from_str(&p.read(".escadre/state.json")).unwrap();
+    let unrelated_path = p.path("unrelated.txt");
+    std::fs::write(&unrelated_path, "content\n").unwrap();
+    let foreign_id = format!("file:{}", unrelated_path.to_string_lossy());
+
+    let mut state_obj = state.as_object().unwrap().clone();
+    let mut agents = state_obj["agents"].as_object().unwrap().clone();
+    let mut reviewer = agents["reviewer"].as_object().unwrap().clone();
+    let mut resources = reviewer["resources"].as_object().unwrap().clone();
+    resources.insert(
+        foreign_id.clone(),
+        serde_json::json!({
+            "label": "unrelated.txt",
+            "hash": "sha256-83d0567f0e8ee0afa7a289ee0991ece681a85e347ea88e71a0b8b10a75df5b90"
+        }),
+    );
+    reviewer.insert("resources".into(), serde_json::Value::Object(resources));
+    agents.insert("reviewer".into(), serde_json::Value::Object(reviewer));
+    state_obj.insert("agents".into(), serde_json::Value::Object(agents));
+
+    std::fs::write(
+        p.path(".escadre/state.json"),
+        serde_json::to_string_pretty(&serde_json::Value::Object(state_obj)).unwrap() + "\n",
+    )
+    .unwrap();
+
+    // Try to destroy as JSON
+    let output = p
+        .escadre()
+        .args(["destroy", "--yes", "--json"])
+        .assert()
+        .code(1)
+        .stderr("")
+        .get_output()
+        .stdout
+        .clone();
+
+    let json: serde_json::Value = serde_json::from_slice(&output).unwrap();
+    assert_eq!(json["ok"], false);
+    assert_eq!(json["diagnostics"][0]["code"], "provider/failed");
+    assert_eq!(json["diagnostics"][0]["agent"], "reviewer");
+    assert!(
+        json["diagnostics"][0]["message"]
+            .as_str()
+            .unwrap()
+            .contains("claude-code doesn't manage")
+    );
+
+    // Both files should still exist
+    assert!(p.path("ws/CLAUDE.md").exists());
+    assert!(unrelated_path.exists());
+}
+
+#[test]
+fn destroys_a_managed_file_that_isnt_text() {
+    let p = project(REVIEWER);
+    p.escadre().args(["apply", "--yes"]).assert().code(0);
+    std::fs::write(p.path("ws/CLAUDE.md"), [0xff, 0xfe, b'\n']).unwrap();
+    p.escadre()
+        .args(["destroy", "--yes"])
+        .assert()
+        .code(0)
+        .stderr("");
+    assert!(!p.path("ws/CLAUDE.md").exists());
+    assert!(!p.path("ws/.mcp.json").exists());
+}

@@ -124,7 +124,7 @@ fn flags_unknown_keys_and_suggests_the_closest_one() {
         ]
     );
     assert_eq!(
-        load(&format!("targets: {{}}\n{BASE}")).diagnostics[0].fix,
+        load(&format!("channels: {{}}\n{BASE}")).diagnostics[0].fix,
         None
     );
 }
@@ -216,9 +216,83 @@ fn exports_a_strict_json_schema() {
     assert_eq!(schema["additionalProperties"], false);
     assert_eq!(schema["required"], serde_json::json!(["agents"]));
     let keys: Vec<&String> = schema["properties"].as_object().unwrap().keys().collect();
-    assert_eq!(keys, ["version", "tools", "agents"]);
+    assert_eq!(keys, ["version", "targets", "tools", "agents"]);
     assert_eq!(
         schema["properties"]["agents"]["additionalProperties"]["additionalProperties"],
         false
     );
+}
+
+#[test]
+fn orders_targets_and_the_on_key_in_the_schema() {
+    let schema = config_json_schema();
+    let keys = |value: &serde_json::Value| -> Vec<String> {
+        value["properties"]
+            .as_object()
+            .unwrap()
+            .keys()
+            .cloned()
+            .collect()
+    };
+    assert_eq!(keys(&schema), ["version", "targets", "tools", "agents"]);
+    let target = &schema["properties"]["targets"]["additionalProperties"];
+    assert_eq!(keys(target), ["hosts", "user", "port", "identity"]);
+    assert_eq!(target["required"], serde_json::json!(["hosts"]));
+    assert_eq!(
+        target["properties"]["user"],
+        serde_json::json!({ "type": "string", "pattern": "^[a-z_][a-z0-9_.-]{0,31}$" })
+    );
+    let agent = &schema["properties"]["agents"]["additionalProperties"];
+    assert_eq!(keys(agent)[..3], ["provider", "on", "role"]);
+}
+
+#[test]
+fn suggests_target_keys_and_checks_target_types() {
+    let target = |body: &str| load(&format!("targets:\n  ci:\n{body}{BASE}")).diagnostics;
+    assert_eq!(
+        target("    hots: [x]\n"),
+        vec![
+            Diagnostic::error("config/unknown-key", "unknown key \"hots\"")
+                .with_fix("did you mean \"hosts\"?")
+                .with_path(vec!["targets".into(), "ci".into(), "hots".into()])
+                .with_location(at(3, 5)),
+            Diagnostic::error("config/missing-key", "targets.ci is missing \"hosts\"")
+                .with_path(vec!["targets".into(), "ci".into()])
+                .with_location(at(2, 3)),
+        ]
+    );
+    assert_eq!(
+        target("    hosts: [x]\n    user: Deploy\n"),
+        vec![
+            Diagnostic::error("config/invalid", "\"Deploy\" isn't a valid user name")
+                .with_fix("start with a lowercase letter or _, then use lowercase letters, digits, _, . or -")
+                .with_path(vec!["targets".into(), "ci".into(), "user".into()])
+                .with_location(at(4, 5))
+        ]
+    );
+    let messages = |source: &str| -> Vec<String> {
+        load(source)
+            .diagnostics
+            .into_iter()
+            .map(|d| d.message)
+            .collect()
+    };
+    assert_eq!(
+        messages(&format!(
+            "targets:\n  ci:\n    hosts: x\n    port: \"22\"\n{BASE}"
+        )),
+        [
+            "targets.ci.hosts should be a list",
+            "targets.ci.port should be a number"
+        ]
+    );
+    assert_eq!(
+        messages(&format!(
+            "targets:\n  ci:\n    hosts: [x]\n    port: 22.5\n{BASE}"
+        )),
+        ["targets.ci.port should be a whole number"]
+    );
+    let on = load(&format!("{BASE}    on: 3\n")).diagnostics;
+    assert_eq!(on[0].message, "agents.reviewer.on should be a string");
+    assert_eq!(on[0].agent.as_deref(), Some("reviewer"));
 }

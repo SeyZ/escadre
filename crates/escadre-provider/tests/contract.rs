@@ -65,6 +65,7 @@ fn a_provider_only_implements_the_required_methods() {
     };
     assert_eq!(provider.name(), "minimal");
     assert_eq!(provider.inspect(&agent(), &ctx), Ok(vec![]));
+    assert!(provider.owns("mem:/anything"));
 }
 
 #[test]
@@ -165,4 +166,29 @@ fn turns_errors_into_diagnostics() {
         Error::Message("disk full".into()).into_diagnostic("apply/failed"),
         Diagnostic::error("apply/failed", "disk full")
     );
+}
+
+#[test]
+fn adds_an_optional_host_to_diagnostics() {
+    let d = Diagnostic::error("ssh/failed", "command failed on ci-1.internal: boom")
+        .with_agent("reviewer")
+        .with_host("ci-1.internal");
+    assert_eq!(d.host.as_deref(), Some("ci-1.internal"));
+    assert_eq!(
+        serde_json::to_value(&d).unwrap(),
+        json!({
+            "severity": "error", "code": "ssh/failed", "message": "command failed on ci-1.internal: boom",
+            "agent": "reviewer", "host": "ci-1.internal"
+        })
+    );
+    let m1: Diagnostic =
+        serde_json::from_value(json!({ "severity": "warning", "code": "x/y", "message": "m" }))
+            .unwrap();
+    assert_eq!(m1, Diagnostic::warning("x/y", "m"));
+}
+
+#[test]
+fn providers_read_no_environment_unless_they_say_so() {
+    let provider: Box<dyn Provider> = Box::new(Minimal);
+    assert!(provider.env().is_empty());
 }

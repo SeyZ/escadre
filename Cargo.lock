@@ -233,6 +233,7 @@ dependencies = [
  "escadre-core",
  "escadre-provider",
  "predicates",
+ "serde",
  "serde_json",
  "tempfile",
 ]
@@ -250,6 +251,7 @@ dependencies = [
 name = "escadre-core"
 version = "0.1.0"
 dependencies = [
+ "escadre-claude-code",
  "escadre-provider",
  "indexmap",
  "saphyr-parser",

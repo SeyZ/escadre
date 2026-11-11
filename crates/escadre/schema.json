@@ -5,6 +5,34 @@
     "version": {
       "type": "integer"
     },
+    "targets": {
+      "type": "object",
+      "additionalProperties": {
+        "type": "object",
+        "properties": {
+          "hosts": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "user": {
+            "type": "string",
+            "pattern": "^[a-z_][a-z0-9_.-]{0,31}$"
+          },
+          "port": {
+            "type": "integer"
+          },
+          "identity": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "hosts"
+        ],
+        "additionalProperties": false
+      }
+    },
     "tools": {
       "type": "object",
       "additionalProperties": {
@@ -44,6 +72,9 @@
         "type": "object",
         "properties": {
           "provider": {
+            "type": "string"
+          },
+          "on": {
             "type": "string"
           },
           "role": {

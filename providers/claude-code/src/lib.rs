@@ -15,6 +15,10 @@ impl Provider for ClaudeCode {
         "claude-code"
     }
 
+    fn env(&self) -> &[&str] {
+        &["CLAUDE_CONFIG_DIR"]
+    }
+
     fn check(&self, agent: &AgentSpec) -> Vec<Diagnostic> {
         let name = agent.name.as_str();
         let mut found = Vec::new();
@@ -51,6 +55,10 @@ impl Provider for ClaudeCode {
 
     fn inspect(&self, agent: &AgentSpec, ctx: &ProviderContext) -> Result<Vec<Diagnostic>> {
         Ok(inspect::inspect(agent, ctx))
+    }
+
+    fn owns(&self, id: &str) -> bool {
+        target(id).is_ok()
     }
 
     fn read(&self, id: &str, ctx: &ProviderContext) -> Result<Option<String>> {

@@ -1,0 +1,201 @@
+//! Where resources live: this machine, or one host of a target (M2 spec §5).
+
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::sync::{Arc, Mutex};
+
+use escadre_provider::{Diagnostic, Error, ProviderContext, Result};
+
+use crate::ssh::{SshFs, SshRunner, ssh_context};
+use crate::state::State;
+use crate::targets::{Host, ResolvedTarget, parse_host};
+
+/// Gives each placement its `ProviderContext`.
+pub trait Hosts {
+    /// The context of `host` (a host key; `None` is this machine). On a remote host, `env` holds
+    /// only the `env_keys` that are set there.
+    fn context(&self, host: Option<&str>, env_keys: &[&str]) -> Result<ProviderContext<'_>>;
+
+    /// How the remote host `key` is reached, when this knows it.
+    fn host(&self, _key: &str) -> Option<&Host> {
+        None
+    }
+}
+
+/// A bare context is this machine only, as in M1.
+impl Hosts for ProviderContext<'_> {
+    fn context(&self, host: Option<&str>, _env_keys: &[&str]) -> Result<ProviderContext<'_>> {
+        match host {
+            None => Ok(ProviderContext {
+                fs: self.fs,
+                home: self.home.clone(),
+                env: self.env.clone(),
+            }),
+            Some(key) => Err(Error::Message(format!("{key} isn't a known host"))),
+        }
+    }
+}
+
+/// Each remote host's `$HOME` and declared environment, by host key and environment keys.
+type Contexts = HashMap<(String, Vec<String>), Result<(String, BTreeMap<String, String>)>>;
+
+/// This machine and every host a command may reach. Each remote context is created once (one
+/// `ssh` invocation per host and set of environment keys) and reused.
+pub struct HostPool<'a> {
+    local: ProviderContext<'a>,
+    remotes: Vec<SshFs>,
+    contexts: Mutex<Contexts>,
+}
+
+impl<'a> HostPool<'a> {
+    pub fn new(
+        local: ProviderContext<'a>,
+        hosts: Vec<Host>,
+        run: Arc<dyn SshRunner>,
+        control_path: Option<String>,
+    ) -> HostPool<'a> {
+        HostPool {
+            local,
+            remotes: hosts
+                .into_iter()
+                .map(|host| SshFs::new(host, run.clone(), control_path.clone()))
+                .collect(),
+            contexts: Mutex::new(HashMap::new()),
+        }
+    }
+
+    /// The hosts `ssh` ran for, in the order the pool knows them.
+    pub fn contacted(&self) -> Vec<&Host> {
+        self.remotes
+            .iter()
+            .filter(|fs| fs.contacted())
+            .map(SshFs::host)
+            .collect()
+    }
+
+    fn remote(&self, key: &str) -> Option<&SshFs> {
+        self.remotes.iter().find(|fs| fs.host().key == key)
+    }
+}
+
+impl Hosts for HostPool<'_> {
+    fn context(&self, host: Option<&str>, env_keys: &[&str]) -> Result<ProviderContext<'_>> {
+        let Some(key) = host else {
+            return self.local.context(None, env_keys);
+        };
+        let fs = self
+            .remote(key)
+            .ok_or_else(|| Error::Message(format!("{key} isn't a known host")))?;
+        let mut contexts = self
+            .contexts
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let cache_key = (
+            key.to_string(),
+            env_keys.iter().map(|k| k.to_string()).collect(),
+        );
+        let (home, env) = contexts
+            .entry(cache_key)
+            .or_insert_with(|| ssh_context(fs, env_keys).map(|ctx| (ctx.home, ctx.env)))
+            .clone()?;
+        Ok(ProviderContext { fs, home, env })
+    }
+
+    fn host(&self, key: &str) -> Option<&Host> {
+        self.remote(key).map(SshFs::host)
+    }
+}
+
+/// Every host a command may reach: the hosts of `targets` in config order, then the hosts state
+/// records that no target lists (`unlisted`). Those are reached with the user and port the first
+/// resource on them recorded, else their key alone, and never an identity, so `~/.ssh/config`
+/// still applies after a target is removed from the file.
+pub fn known_hosts(targets: &[ResolvedTarget], state: &State) -> Vec<Host> {
+    let mut hosts: Vec<Host> = Vec::new();
+    let recorded = state
+        .agents
+        .values()
+        .flat_map(|agent| agent.resources.values())
+        .filter_map(|resource| {
+            let host = parse_host(resource.host.as_deref()?).ok()?;
+            Some(Host {
+                unlisted: true,
+                ..host.with_defaults(resource.user.as_deref(), resource.port, None)
+            })
+        });
+    for host in targets
+        .iter()
+        .flat_map(|t| t.hosts.iter().cloned())
+        .chain(recorded)
+    {
+        if !hosts.iter().any(|h| h.key == host.key) {
+            hosts.push(host);
+        }
+    }
+    hosts
+}
+
+/// The state key of a resource: the provider id on this machine, `ssh://<host key>/<id>` on a host.
+pub fn located_id(host: Option<&str>, id: &str) -> String {
+    match host {
+        Some(key) => format!("ssh://{key}/{id}"),
+        None => id.to_string(),
+    }
+}
+
+/// The provider id inside a located id.
+pub fn provider_id<'a>(host: Option<&str>, located: &'a str) -> &'a str {
+    host.and_then(|key| {
+        located
+            .strip_prefix("ssh://")?
+            .strip_prefix(key)?
+            .strip_prefix('/')
+    })
+    .unwrap_or(located)
+}
+
+/// The machine `host` reaches, whatever user its key names: the bare host name and the port, 22
+/// unless set. `ci-1.internal` and `deploy@ci-1.internal` are one machine; `gateway:2201` and
+/// `gateway:2202` are two.
+pub(crate) fn machine(host: &Host) -> (String, u16) {
+    (host.host.clone(), host.port.unwrap_or(22))
+}
+
+/// Where a resource sits: its machine (`None` for this one) and its provider id.
+pub(crate) type Place = (Option<(String, u16)>, String);
+
+/// The machine a host key names on `port`, else the key's own port, else 22.
+pub(crate) fn key_machine(key: &str, port: Option<u16>) -> (String, u16) {
+    match parse_host(key) {
+        Ok(host) => (host.host, port.or(host.port).unwrap_or(22)),
+        // No target can list such a key, so no rendered resource shares its machine.
+        Err(_) => (key.to_string(), 22),
+    }
+}
+
+/// Where the resource `located`, on `host` (a host key), is reached now: the machine the key's
+/// connection reaches (from the key alone when `hosts` doesn't know it), and its provider id.
+pub(crate) fn reached_place(hosts: &dyn Hosts, host: Option<&str>, located: &str) -> Place {
+    let on = host.map(|key| {
+        hosts
+            .host(key)
+            .map_or_else(|| key_machine(key, None), machine)
+    });
+    (on, provider_id(host, located).to_string())
+}
+
+/// How output names a resource: `<host key>:<label>` on a remote host, the label on this machine.
+pub fn display_label(host: Option<&str>, label: &str) -> String {
+    match host {
+        Some(key) => format!("{key}:{label}"),
+        None => label.to_string(),
+    }
+}
+
+/// Keeps the first `ssh/unreachable` of each host: once a host is down, every later operation on
+/// it fails the same way.
+pub(crate) fn dedupe_unreachable(diagnostics: &mut Vec<Diagnostic>) {
+    let mut seen = HashSet::new();
+    diagnostics.retain(|d| {
+        d.code != "ssh/unreachable" || d.host.as_ref().is_none_or(|h| seen.insert(h.clone()))
+    });
+}
