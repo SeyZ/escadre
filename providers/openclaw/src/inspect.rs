@@ -179,6 +179,43 @@ impl File<'_> {
                 );
             }
         }
+        // Check bindings for $include when agent has channels.
+        if !kinds.is_empty()
+            && let Some(bindings) = self.doc.get("bindings")
+        {
+            match bindings {
+                Value::Object(obj) if obj.contains_key("$include") => {
+                    found.push(
+                        Diagnostic::error(
+                            "openclaw/include",
+                            format!(
+                                "{shown} uses $include in bindings, so Escadre can't see every agent, channel and binding"
+                            ),
+                        )
+                        .with_fix("move the included settings into openclaw.json"),
+                    );
+                }
+                Value::Array(arr) => {
+                    for binding in arr {
+                        if let Value::Object(obj) = binding
+                            && obj.contains_key("$include")
+                        {
+                            found.push(
+                                Diagnostic::error(
+                                    "openclaw/include",
+                                    format!(
+                                        "{shown} uses $include in bindings, so Escadre can't see every agent, channel and binding"
+                                    ),
+                                )
+                                .with_fix("move the included settings into openclaw.json"),
+                            );
+                            break;
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
 
         // Explicit ownership.
         let explicit = object(self.doc, &["agents"])

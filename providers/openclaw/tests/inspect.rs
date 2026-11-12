@@ -268,6 +268,47 @@ fn refuses_includes_on_the_way_to_its_keys() {
 }
 
 #[test]
+fn refuses_includes_in_bindings() {
+    let agent = listening(
+        vec![slack("support", "SLACK_BOT_TOKEN", "SLACK_APP_TOKEN")],
+        &[],
+    );
+    let fix = "move the included settings into openclaw.json";
+    // Object form: bindings is an object with $include.
+    assert_eq!(
+        only(
+            &inspect(&agent, &fixture("bindings-include-object.json")),
+            "openclaw/include"
+        ),
+        [(
+            "openclaw/include",
+            "~/.openclaw/openclaw.json uses $include in bindings, so Escadre can't see every agent, channel and binding",
+            fix
+        )]
+    );
+    // Array form: bindings array contains an element with $include.
+    assert_eq!(
+        only(
+            &inspect(&agent, &fixture("bindings-include-array.json")),
+            "openclaw/include"
+        ),
+        [(
+            "openclaw/include",
+            "~/.openclaw/openclaw.json uses $include in bindings, so Escadre can't see every agent, channel and binding",
+            fix
+        )]
+    );
+    // Not checked when agent has no channels.
+    assert!(
+        only(
+            &inspect(&quiet(), &fixture("bindings-include-object.json")),
+            "openclaw/include"
+        )
+        .is_empty()
+    );
+}
+
+#[test]
 fn needs_explicit_ownership_for_an_agent_with_channels() {
     let expected = [(
         "openclaw/needs-ownership",
