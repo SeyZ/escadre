@@ -253,6 +253,30 @@ impl SshFs {
                 .into(),
         )
     }
+
+    /// Writes a file atomically through a temp file, with optional mode 600 and directory 700.
+    fn replace(&self, path: &str, content: &str, private: bool) -> Result<()> {
+        let path = absolute(path)?;
+        let dir = match path.rsplit_once('/') {
+            Some(("", _)) | None => "/",
+            Some((dir, _)) => dir,
+        };
+        let p = shell_quote(path);
+        let temp = shell_quote(&format!("{path}.escadre-tmp"));
+        let error_msg = shell_quote(&format!("{path}: is a directory"));
+        let command = if private {
+            format!(
+                "if [ -d {p} ]; then echo {error_msg} >&2; exit 1; fi; umask 077 && mkdir -p {} && rm -f {temp} && (set -C && cat > {temp}) && mv -f {temp} {p} || {{ rm -f {temp}; exit 1; }}",
+                shell_quote(dir)
+            )
+        } else {
+            format!(
+                "if [ -d {p} ]; then echo {error_msg} >&2; exit 1; fi; mkdir -p {} && cat > {temp} && mv -f {temp} {p} || {{ rm -f {temp}; exit 1; }}",
+                shell_quote(dir)
+            )
+        };
+        self.exec(&command, Some(content), &[0]).map(|_| ())
+    }
 }
 
 fn absolute(path: &str) -> Result<&str> {
@@ -295,37 +319,13 @@ impl FileSystem for SshFs {
     }
 
     fn write(&self, path: &str, content: &str) -> Result<()> {
-        let path = absolute(path)?;
-        let dir = match path.rsplit_once('/') {
-            Some(("", _)) | None => "/",
-            Some((dir, _)) => dir,
-        };
-        let p = shell_quote(path);
-        let temp = shell_quote(&format!("{path}.escadre-tmp"));
-        let error_msg = shell_quote(&format!("{path}: is a directory"));
-        let command = format!(
-            "if [ -d {p} ]; then echo {error_msg} >&2; exit 1; fi; mkdir -p {} && cat > {temp} && mv -f {temp} {p} || {{ rm -f {temp}; exit 1; }}",
-            shell_quote(dir)
-        );
-        self.exec(&command, Some(content), &[0]).map(|_| ())
+        self.replace(path, content, false)
     }
 
     /// `umask 077` makes the file 600 and new directories 700; `set -C` makes the redirection
     /// fail if something (a planted symlink) appears at the temp path after the `rm`.
     fn write_private(&self, path: &str, content: &str) -> Result<()> {
-        let path = absolute(path)?;
-        let dir = match path.rsplit_once('/') {
-            Some(("", _)) | None => "/",
-            Some((dir, _)) => dir,
-        };
-        let p = shell_quote(path);
-        let temp = shell_quote(&format!("{path}.escadre-tmp"));
-        let error_msg = shell_quote(&format!("{path}: is a directory"));
-        let command = format!(
-            "if [ -d {p} ]; then echo {error_msg} >&2; exit 1; fi; umask 077 && mkdir -p {} && rm -f {temp} && (set -C && cat > {temp}) && mv -f {temp} {p} || {{ rm -f {temp}; exit 1; }}",
-            shell_quote(dir)
-        );
-        self.exec(&command, Some(content), &[0]).map(|_| ())
+        self.replace(path, content, true)
     }
 
     fn exists(&self, path: &str) -> Result<bool> {
@@ -340,9 +340,9 @@ impl FileSystem for SshFs {
 
     /// Names come back NUL-separated, hidden ones included, and are sorted here.
     fn list_dir(&self, path: &str) -> Result<Option<Vec<String>>> {
-        let p = shell_quote(absolute(path.trim_end_matches('/'))?);
+        let p = shell_quote(absolute(path)?);
         let command = format!(
-            r#"if [ -d {p} ]; then for f in {p}/* {p}/.[!.]* {p}/..?*; do [ -e "$f" ] || [ -L "$f" ] && printf '%s\0' "${{f##*/}}"; done; exit 0; else exit 44; fi"#
+            r#"if [ -d {p} ] && [ -r {p} ]; then for f in {p}/* {p}/.[!.]* {p}/..?*; do [ -e "$f" ] || [ -L "$f" ] && printf '%s\0' "${{f##*/}}"; done; exit 0; else exit 44; fi"#
         );
         let out = self.exec(&command, None, &[0, 44])?;
         if out.code == 44 {

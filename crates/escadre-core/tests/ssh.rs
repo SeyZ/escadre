@@ -467,6 +467,51 @@ fn never_writes_through_a_temp_file_that_appears_after_the_rm() {
 }
 
 #[test]
+fn refuses_to_write_private_over_a_directory() {
+    let (_root, home, fs) = remote();
+    let dir = home.join("dir");
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.to_str().unwrap();
+    let d = error_of(fs.write_private(path, "content"));
+    assert_eq!(d.code, "ssh/failed");
+    assert!(d.message.contains("is a directory"), "{}", d.message);
+    assert!(dir.is_dir());
+    assert!(
+        !dir.join(format!(
+            "{}.escadre-tmp",
+            dir.file_name().unwrap().to_str().unwrap()
+        ))
+        .exists()
+    );
+}
+
+#[test]
+fn leaves_no_temp_file_when_private_write_fails() {
+    let (_root, home, fs) = remote();
+    std::fs::create_dir_all(&home).unwrap();
+    std::fs::write(home.join("file"), "x").unwrap();
+    let path = home.join("file/nested.md");
+    let _ = fs.write_private(path.to_str().unwrap(), "content");
+    assert!(!home.join("file.escadre-tmp").exists());
+    assert!(!home.join("file/nested.md.escadre-tmp").exists());
+}
+
+#[test]
+fn verifies_private_write_creates_mode_600_files_and_700_directories() {
+    let root = TempDir::new().unwrap();
+    let home = home_of(root.path(), "ci-1.internal");
+    let run = Arc::new(FakeSsh::new(root.path()));
+    let fs = SshFs::new(ci1(), run, None);
+    std::fs::create_dir_all(&home).unwrap();
+    let nested = home.join("nested/deep/config.json");
+    let path = nested.to_string_lossy().into_owned();
+    fs.write_private(&path, "{}\n").unwrap();
+    assert_eq!(mode(&nested), 0o600);
+    assert_eq!(mode(&home.join("nested")), 0o700);
+    assert_eq!(mode(&home.join("nested/deep")), 0o700);
+}
+
+#[test]
 fn tells_whether_remote_paths_exist() {
     let (_root, home, fs) = remote();
     std::fs::create_dir_all(home.join("ws")).unwrap();
@@ -491,7 +536,7 @@ fn lists_remote_directories_hidden_entries_included() {
     std::os::unix::fs::symlink(home.join("gone"), home.join("link")).unwrap();
     let at = |p: &str| home.join(p).to_string_lossy().into_owned();
     assert_eq!(
-        fs.list_dir(&at("")),
+        fs.list_dir(&home.to_string_lossy()),
         Ok(Some(
             [
                 "..odd",
@@ -509,6 +554,20 @@ fn lists_remote_directories_hidden_entries_included() {
     assert_eq!(fs.list_dir(&at("empty")), Ok(Some(vec![])));
     assert_eq!(fs.list_dir(&at("a b")), Ok(None));
     assert_eq!(fs.list_dir(&at("missing")), Ok(None));
+}
+
+#[test]
+fn refuses_an_unreadable_directory() {
+    let (_root, home, fs) = remote();
+    let unreadable = home.join("unreadable");
+    std::fs::create_dir_all(&unreadable).unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&unreadable, std::fs::Permissions::from_mode(0o000)).unwrap();
+    }
+    let path = unreadable.to_string_lossy().into_owned();
+    assert_eq!(fs.list_dir(&path), Ok(None));
 }
 
 #[test]
