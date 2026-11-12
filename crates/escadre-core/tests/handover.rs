@@ -116,6 +116,7 @@ impl Fleet {
         let inputs = PlanInputs {
             values: self.values.clone(),
             refuse_handovers: refuse,
+            for_apply: true,
             config: Some(&config),
         };
         compute_plan_with(

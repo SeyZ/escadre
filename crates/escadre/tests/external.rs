@@ -190,6 +190,7 @@ while IFS= read -r line; do
       printf 'render request: %s\n' "$line" >&2
       r='{"resources":[{"id":"mem:/a/bot","label":"bot","content":"${SLACK_BOT_TOKEN} ${SLACK_APP_TOKEN}","channel":"support"}]}' ;;
     *'"method":"read"'*) r='{"content":null}' ;;
+    *'"method":"write"'*) r='{}' ;;
     *) printf '{"jsonrpc":"2.0","id":%s,"error":{"code":-32601,"message":"unknown method"}}\n' "$id"; continue ;;
   esac
   printf '{"jsonrpc":"2.0","id":%s,"result":%s}\n' "$id" "$r"
@@ -239,6 +240,13 @@ fn masks_what_a_plugin_writes_on_stderr() {
             .iter()
             .any(|d| d["message"].as_str().unwrap().contains(masked))
     );
+    // `apply` renders with the values, and the plugin echoes that request too.
+    let applied = run(&["apply", "--yes"]);
+    let stderr = String::from_utf8(applied.stderr).unwrap();
+    assert_eq!(applied.status.code(), Some(0));
+    let shown = format!("{}{stderr}", String::from_utf8(applied.stdout).unwrap());
+    assert!(!shown.contains("canary"), "apply shows a value");
+    assert_eq!(stderr.matches(masked).count(), 2, "{stderr}");
 }
 
 /// `script` as `escadre-provider-<name>` in a directory of its own, and a `PATH` holding it first.
@@ -360,11 +368,11 @@ fn masks_values_a_plugin_echoes_back_in_a_malformed_answer() {
             .iter()
             .any(|d| d["message"].as_str().unwrap().contains(echoed))
     };
-    // The value render, answered with the value.
-    let (code, stdout, stderr) = run(&["plan"]);
+    // The value render, which only `apply` makes, answered with the value.
+    let (code, stdout, stderr) = run(&["apply", "--yes"]);
     assert_eq!((code, stdout.as_str()), (Some(1), ""));
     assert!(stderr.contains(echoed), "{stderr}");
-    let (code, stdout, stderr) = run(&["plan", "--json"]);
+    let (code, stdout, stderr) = run(&["apply", "--yes", "--json"]);
     assert_eq!((code, stderr.as_str()), (Some(1), ""));
     assert!(in_document(&stdout), "{stdout}");
     // `drift` reading a file that holds the value, answered with its content.
@@ -468,4 +476,149 @@ fn never_applies_a_plan_a_provider_failed_to_finish() {
             "{failing}: state changed"
         );
     }
+}
+
+/// A plugin with Slack channels that says too much: it prints the token it finds in `token` when
+/// it starts and on every `remove`, and logs each `render` and `write` request to `log`.
+#[cfg(unix)]
+fn chatty_plugin(token: &std::path::Path, log: &std::path::Path) -> String {
+    format!(
+        r#"#!/bin/sh
+echo "boot: loaded token $(cat '{token}')" >&2
+while IFS= read -r line; do
+  id=$(printf '%s' "$line" | sed -n 's/^{{"jsonrpc":"2.0","id":\([0-9]*\),.*/\1/p')
+  case "$line" in
+    *'"method":"initialize"'*) r='{{"name":"chatty","protocol":1,"capabilities":{{"channels":{{"types":[{{"kind":"slack","listen":{{"level":"yes"}},"places":{{"level":"no"}},"users":{{"level":"no"}},"dmOnly":{{"level":"no"}}}}]}}}}}}' ;;
+    *'"method":"check"'*|*'"method":"inspect"'*) r='{{"diagnostics":[]}}' ;;
+    *'"method":"materializes"'*) r='{{"names":["SLACK_BOT_TOKEN","SLACK_APP_TOKEN"]}}' ;;
+    *'"method":"render"'*)
+      printf '%s\n' "$line" >> '{log}'
+      bot=$(printf '%s' "$line" | sed -n 's/.*"SLACK_BOT_TOKEN":"\([^"]*\)".*/\1/p')
+      r="{{\"resources\":[{{\"id\":\"mem:/a/bot\",\"label\":\"bot\",\"content\":\"$bot\",\"channel\":\"support\"}}]}}" ;;
+    *'"method":"write"'*) printf '%s\n' "$line" >> '{log}'; r='{{}}' ;;
+    *'"method":"remove"'*) echo "removing: $(cat '{token}')" >&2; r='{{}}' ;;
+    *'"method":"read"'*) r='{{"content":null}}' ;;
+    *) printf '{{"jsonrpc":"2.0","id":%s,"error":{{"code":-32601,"message":"unknown method"}}}}\n' "$id"; continue ;;
+  esac
+  printf '{{"jsonrpc":"2.0","id":%s,"result":%s}}\n' "$id" "$r"
+done
+"#,
+        token = token.display(),
+        log = log.display()
+    )
+}
+
+/// A project whose agent `a` listens on `chatty`, with that plugin on `PATH` and the file it
+/// reads its token from.
+#[cfg(unix)]
+struct Chatty {
+    p: Project,
+    log: std::path::PathBuf,
+    path: String,
+    _bin: TempDir,
+}
+
+#[cfg(unix)]
+impl Chatty {
+    const CONFIG: &str = "channels:\n  support:\n    type: slack\n    token: ${SLACK_BOT_TOKEN}\n    app_token: ${SLACK_APP_TOKEN}\nagents:\n  a:\n    provider: chatty\n    role: ./reviewer.md\n    listens: [support]\n";
+
+    fn new() -> Chatty {
+        let p = common::project_with(Chatty::CONFIG);
+        let token = p.path("plugin-token.txt");
+        std::fs::write(&token, "xoxb-canary-4f1d9c").unwrap();
+        let log = p.path("requests.log");
+        let (_bin, path) = sh_plugin("chatty", &chatty_plugin(&token, &log));
+        Chatty { p, log, path, _bin }
+    }
+
+    /// `escadre <args>` with both tokens set: exit code, stdout and stderr, which never show the
+    /// token.
+    fn run(&self, args: &[&str]) -> (Option<i32>, String, String) {
+        let out = self
+            .p
+            .escadre()
+            .env("PATH", &self.path)
+            .env("SLACK_BOT_TOKEN", "xoxb-canary-4f1d9c")
+            .env("SLACK_APP_TOKEN", "xapp-canary-77ab01")
+            .args(args)
+            .output()
+            .unwrap();
+        let (stdout, stderr) = (
+            String::from_utf8(out.stdout).unwrap(),
+            String::from_utf8(out.stderr).unwrap(),
+        );
+        assert!(
+            !format!("{stdout}{stderr}").contains("canary"),
+            "{args:?} shows a value"
+        );
+        (out.status.code(), stdout, stderr)
+    }
+}
+
+/// Whether `stdout`, a `--json` document, holds the `provider/stderr` warning `line`.
+fn warns(stdout: &str, line: &str) -> bool {
+    let document: serde_json::Value = serde_json::from_str(stdout).unwrap();
+    document["diagnostics"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|d| d["code"] == "provider/stderr" && d["message"] == line)
+}
+
+#[cfg(unix)]
+#[test]
+fn masks_what_a_plugin_prints_before_any_value_is_resolved() {
+    let c = Chatty::new();
+    let boot = "boot: loaded token ${SLACK_BOT_TOKEN}";
+    let removing = "removing: ${SLACK_BOT_TOKEN}";
+    // `plan` and `apply` start the plugin before they resolve a single value.
+    let (code, _, stderr) = c.run(&["plan"]);
+    assert_eq!(code, Some(0));
+    assert!(stderr.contains(boot), "{stderr}");
+    let (code, stdout, stderr) = c.run(&["plan", "--json"]);
+    assert_eq!((code, stderr.as_str()), (Some(0), ""));
+    assert!(warns(&stdout, boot), "{stdout}");
+    let (code, _, stderr) = c.run(&["apply", "--yes"]);
+    assert_eq!(code, Some(0));
+    assert!(stderr.contains(boot), "{stderr}");
+    // `destroy` resolves nothing, and once the channel is gone from escadre.yaml only state
+    // names the token.
+    let without =
+        "agents:\n  b:\n    provider: claude-code\n    workspace: ./b\n    role: ./reviewer.md\n";
+    std::fs::write(c.p.path("escadre.yaml"), without).unwrap();
+    let (code, _, stderr) = c.run(&["destroy", "--yes"]);
+    assert_eq!(code, Some(0));
+    assert!(stderr.contains(&format!("{boot}\n")), "{stderr}");
+    assert!(stderr.contains(&format!("{removing}\n")), "{stderr}");
+    std::fs::write(c.p.path("escadre.yaml"), Chatty::CONFIG).unwrap();
+    let (code, stdout, _) = c.run(&["apply", "--yes", "--json"]);
+    assert_eq!(code, Some(0));
+    assert!(warns(&stdout, boot), "{stdout}");
+    std::fs::write(c.p.path("escadre.yaml"), without).unwrap();
+    let (code, stdout, stderr) = c.run(&["destroy", "--yes", "--json"]);
+    assert_eq!((code, stderr.as_str()), (Some(0), ""));
+    assert!(warns(&stdout, boot) && warns(&stdout, removing), "{stdout}");
+}
+
+#[cfg(unix)]
+#[test]
+fn renders_values_only_to_apply_them() {
+    let c = Chatty::new();
+    assert_eq!(c.run(&["plan"]).0, Some(0));
+    let requests = std::fs::read_to_string(&c.log).unwrap();
+    assert!(
+        requests.contains(r#""vars":{"SLACK_APP_TOKEN":"${SLACK_APP_TOKEN}","SLACK_BOT_TOKEN":"${SLACK_BOT_TOKEN}"}"#),
+        "plan sent no placeholder render"
+    );
+    assert!(!requests.contains("canary"), "plan sent a value to render");
+    assert_eq!(c.run(&["apply", "--yes"]).0, Some(0));
+    let requests = std::fs::read_to_string(&c.log).unwrap();
+    let written = requests
+        .lines()
+        .find(|line| line.contains(r#""method":"write""#))
+        .expect("apply wrote nothing");
+    assert!(
+        written.contains(r#""content":"xoxb-canary-4f1d9c""#),
+        "apply didn't write the value"
+    );
 }

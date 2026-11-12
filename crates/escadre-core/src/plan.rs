@@ -283,6 +283,9 @@ pub struct PlanInputs<'a> {
     pub values: BTreeMap<String, String>,
     /// `apply` without `--handover`: every handover is an error.
     pub refuse_handovers: bool,
+    /// The plan is for `apply`: render with the values too, for the resources to write. A plan
+    /// only to show never does, so no value reaches a provider's `render` (M4 spec §2.3).
+    pub for_apply: bool,
     /// Locates the core's diagnostics, and `inspect`'s for agents that listen to channels.
     pub config: Option<&'a LoadedConfig>,
 }
@@ -293,6 +296,7 @@ impl fmt::Debug for PlanInputs<'_> {
         f.debug_struct("PlanInputs")
             .field("values", &names)
             .field("refuse_handovers", &self.refuse_handovers)
+            .field("for_apply", &self.for_apply)
             .field("config", &self.config.map(|c| c.display_path.as_str()))
             .finish()
     }
@@ -453,9 +457,10 @@ pub fn compute_plan(
 }
 
 /// `compute_plan` with secret values (M4 spec §6.3): resources holding materialized variables are
-/// compared through their placeholder render, and get their value render to write when every
-/// value they need is resolved. Handovers, restarts and `switch/model` go to
-/// `channel_diagnostics` (M4 spec §6.1, §6.5), located when `inputs.config` is given.
+/// compared through their placeholder render, and, for `apply` (`inputs.for_apply`), get their
+/// value render to write when every value they need is resolved. Handovers, restarts and
+/// `switch/model` go to `channel_diagnostics` (M4 spec §6.1, §6.5), located when `inputs.config`
+/// is given.
 pub fn compute_plan_with(
     agents: &[ResolvedAgent],
     state: &State,
@@ -493,9 +498,10 @@ pub fn compute_plan_with(
         let mut agent_renders = Vec::new();
         let mut blocked = false;
         // What inspect sees: the values that are resolved, placeholders elsewhere. The value
-        // render, which `apply` writes, needs every one (M4 spec §2.3).
+        // render, which `apply` writes, needs every one, and only `apply` makes it (M4 spec §2.3).
         let with_values = (!agent.materialized.is_empty()).then(|| agent.spec_with(&inputs.values));
-        let resolved = with_values.is_some()
+        let resolved = inputs.for_apply
+            && with_values.is_some()
             && agent
                 .materialized
                 .iter()

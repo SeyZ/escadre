@@ -9,7 +9,8 @@ use escadre_provider::{ChannelKind, ChannelSpec, Diagnostic, Location, PathSegme
 use indexmap::IndexMap;
 
 use crate::channels::secret_key;
-use crate::load::LoadedConfig;
+use crate::grammar::variables_in;
+use crate::load::{LoadedConfig, RawTool};
 use crate::plan::Plan;
 use crate::resolve::Resolution;
 use crate::state::State;
@@ -66,6 +67,63 @@ pub fn plan_texts(
         texts.extend(released.host.iter().cloned());
     }
     texts
+}
+
+/// What Escadre masks with before any provider starts, so whatever one prints is masked even
+/// before values are resolved, and in commands that resolve none (`validate`, `destroy`): the
+/// value of every variable `config` references (its channels' secrets, the `${NAME}`s of its
+/// tools) and every name `state` records (resources' `vars` and `bot`, tombstones' bots), where
+/// it's set and follows the rules. Nothing here is reported: resolution reports what it needs.
+pub fn known_values(
+    config: &LoadedConfig,
+    state: Option<&State>,
+    secrets: &Secrets,
+) -> BTreeMap<String, String> {
+    let raw = &config.raw;
+    let mut texts: Vec<&str> = Vec::new();
+    for channel in raw.channels.values() {
+        texts.push(&channel.token);
+        texts.extend(channel.app_token.as_deref());
+    }
+    texts.extend(raw.tools.values().flat_map(tool_texts));
+    let mut names: Vec<&str> = texts.into_iter().flat_map(variables_in).collect();
+    if let Some(state) = state {
+        for resource in state
+            .agents
+            .values()
+            .flat_map(|agent| agent.records())
+            .flat_map(|record| record.resources.values())
+        {
+            names.extend(resource.vars.iter().map(String::as_str));
+            names.extend(resource.bot.as_deref());
+        }
+        names.extend(state.released.iter().map(|r| r.bot.as_str()));
+    }
+    let mut known = BTreeMap::new();
+    for name in names {
+        if known.contains_key(name) {
+            continue;
+        }
+        if let Ok(Some(value)) = secrets.get(name)
+            && rule_errors(name, &value).is_empty()
+        {
+            known.insert(name.to_string(), value);
+        }
+    }
+    known
+}
+
+/// Every text of `tool` a `${NAME}` can sit in: its command, args, env values, url and headers.
+fn tool_texts(tool: &RawTool) -> impl Iterator<Item = &str> {
+    let env = tool.env.iter().flat_map(|env| env.values());
+    let headers = tool.headers.iter().flat_map(|headers| headers.values());
+    tool.command
+        .iter()
+        .chain(tool.args.iter().flatten())
+        .chain(env)
+        .chain(&tool.url)
+        .chain(headers)
+        .map(String::as_str)
 }
 
 /// What `.env` gave: its variables, or why it can't be read.
@@ -449,22 +507,7 @@ fn first_reference(name: &str, resolution: &Resolution, config: &LoadedConfig) -
         ];
     }
     let placeholder = format!("${{{name}}}");
-    let uses = |t: &crate::load::RawTool| {
-        let mut values = t
-            .command
-            .iter()
-            .chain(&t.url)
-            .chain(t.args.iter().flatten());
-        values.any(|v| v.contains(&placeholder))
-            || t.env
-                .iter()
-                .flatten()
-                .any(|(_, v)| v.contains(&placeholder))
-            || t.headers
-                .iter()
-                .flatten()
-                .any(|(_, v)| v.contains(&placeholder))
-    };
+    let uses = |t: &RawTool| tool_texts(t).any(|v| v.contains(&placeholder));
     match config.raw.tools.iter().find(|(_, t)| uses(t)) {
         Some((tool, _)) => vec!["tools".into(), tool.as_str().into()],
         None => Vec::new(),

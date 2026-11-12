@@ -1,6 +1,8 @@
+mod common;
+
 use std::path::{Path, PathBuf};
 
-use assert_cmd::Command;
+use common::Project;
 use predicates::str::contains;
 use tempfile::TempDir;
 
@@ -8,27 +10,22 @@ fn repo() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("../..")
 }
 
-fn escadre(home: &TempDir) -> Command {
-    let mut cmd = Command::new(env!("CARGO_BIN_EXE_escadre"));
-    cmd.env("HOME", home.path())
-        .env("NO_COLOR", "1")
-        .env_remove("CLAUDE_CONFIG_DIR")
-        .env_remove("CODEX_HOME");
-    cmd
-}
-
 #[test]
 fn keeps_the_example_valid() {
-    let home = TempDir::new().unwrap();
+    // Run from an empty directory with a fresh home and a cleared environment.
+    let p = Project {
+        dir: TempDir::new().unwrap(),
+        home: TempDir::new().unwrap(),
+    };
     let config = repo().join("examples/basic/escadre.yaml");
-    escadre(&home)
+    p.escadre()
         .arg("validate")
         .arg("--config")
         .arg(&config)
         .assert()
         .code(0)
         .stdout("\n  ✓ escadre.yaml is valid (1 agent)\n");
-    escadre(&home)
+    p.escadre()
         .arg("plan")
         .arg("--config")
         .arg(&config)
@@ -114,7 +111,11 @@ fn readme_output(readme: &str, marker: &str) -> String {
 #[test]
 fn keeps_the_readme_provider_switch_true() {
     let readme = std::fs::read_to_string(repo().join("README.md")).unwrap();
-    let (dir, home) = (TempDir::new().unwrap(), TempDir::new().unwrap());
+    let p = Project {
+        dir: TempDir::new().unwrap(),
+        home: TempDir::new().unwrap(),
+    };
+    let dir = &p.dir;
     let config = dir.path().join("escadre.yaml");
     std::fs::create_dir_all(dir.path().join("roles")).unwrap();
     std::fs::create_dir_all(dir.path().join("skills/code-review")).unwrap();
@@ -131,8 +132,8 @@ fn keeps_the_readme_provider_switch_true() {
     let yaml = readme_yaml(&readme, "## Getting Started");
     std::fs::write(&config, &yaml).unwrap();
     let run = |args: &[&str]| {
-        let mut cmd = escadre(&home);
-        cmd.current_dir(dir.path()).args(args);
+        let mut cmd = p.escadre();
+        cmd.args(args);
         cmd
     };
     run(&["apply", "--yes"]).assert().code(0).stderr("");

@@ -731,3 +731,22 @@ fn refuses_handovers_unless_apply_has_handover() {
     assert!(file.contains("\"agentId\": \"oncall\""), "{file}");
     assert!(!file.contains("\"agentId\": \"support\""), "{file}");
 }
+
+#[test]
+fn masks_the_strings_of_a_json_document_never_its_keys() {
+    let p = openclaw_project(SUPPORT);
+    let out = p
+        .escadre()
+        .env("SLACK_BOT_TOKEN", "severity")
+        .env("SLACK_APP_TOKEN", "xapp-canary-77ab01")
+        .args(["plan", "--json"])
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(0));
+    let document: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    let diagnostics = document["diagnostics"].as_array().unwrap();
+    assert!(!diagnostics.is_empty());
+    for d in diagnostics {
+        assert_eq!(d["severity"], "warning", "{d}");
+    }
+}

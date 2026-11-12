@@ -206,10 +206,24 @@ impl Report {
             document.diagnostics.append(&mut pending);
             document.ok = !has_errors(&document.diagnostics);
             // Strings, integers and booleans always serialize.
-            let json = serde_json::to_string_pretty(&document).unwrap_or_default();
-            stdout(&self.masker.apply(&format!("{json}\n")));
+            let mut value = serde_json::to_value(&document).unwrap_or_default();
+            mask_strings(&mut value, &self.masker);
+            let json = serde_json::to_string_pretty(&value).unwrap_or_default();
+            stdout(&format!("{json}\n"));
         }
         code
+    }
+}
+
+/// Masks every string in `value`, never a key, so a value can't rewrite the document's shape.
+fn mask_strings(value: &mut serde_json::Value, masker: &Masker) {
+    match value {
+        serde_json::Value::String(text) => *text = masker.apply(text),
+        serde_json::Value::Array(items) => items.iter_mut().for_each(|v| mask_strings(v, masker)),
+        serde_json::Value::Object(fields) => {
+            fields.values_mut().for_each(|v| mask_strings(v, masker))
+        }
+        _ => {}
     }
 }
 

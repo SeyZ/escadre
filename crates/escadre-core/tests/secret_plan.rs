@@ -41,12 +41,14 @@ fn resolved_with_role(
     (dir, out.agents)
 }
 
+/// A plan for `apply` with `pairs` resolved.
 fn values(pairs: &[(&str, &str)]) -> PlanInputs<'static> {
     PlanInputs {
         values: pairs
             .iter()
             .map(|(k, v)| (k.to_string(), v.to_string()))
             .collect(),
+        for_apply: true,
         ..PlanInputs::default()
     }
 }
@@ -545,7 +547,7 @@ fn never_shows_a_value_in_debug_output_or_json() {
     assert!(debug.contains(&format!("values: Some(<{} bytes>)", WRITTEN.len())));
     assert_eq!(
         format!("{inputs:?}"),
-        r#"PlanInputs { values: ["SLACK_APP_TOKEN", "SLACK_BOT_TOKEN"], refuse_handovers: false, config: None }"#
+        r#"PlanInputs { values: ["SLACK_APP_TOKEN", "SLACK_BOT_TOKEN"], refuse_handovers: false, for_apply: true, config: None }"#
     );
 }
 
@@ -773,4 +775,39 @@ fn checks_what_a_provider_marks_on_each_host() {
         ]
     );
     assert_eq!(out.plan.changes, vec![]);
+}
+
+#[test]
+fn never_renders_values_for_a_plan() {
+    // Whether each render got only placeholders.
+    let renders: Arc<Mutex<Vec<bool>>> = Arc::default();
+    let seen = renders.clone();
+    let provider = fake()
+        .with_capabilities(every_channel_feature())
+        .materializing()
+        .with_render(move |a| {
+            seen.lock()
+                .unwrap()
+                .push(a.vars.values().all(|v| v.is_placeholder()));
+            vec![Resource {
+                id: format!("mem:/{}/bot", a.name),
+                label: "bot".into(),
+                content: a.vars.values().map(|v| v.expose()).collect(),
+                channel: Some("support".into()),
+            }]
+        })
+        .arc();
+    let (_dir, agents) = resolved(CONFIG, provider.clone());
+    assert_eq!(*renders.lock().unwrap(), [true]);
+    let inputs = PlanInputs {
+        values: SET
+            .iter()
+            .map(|(k, v)| (k.to_string(), v.to_string()))
+            .collect(),
+        ..PlanInputs::default()
+    };
+    let fs = MemoryFs::new();
+    let plan = plan(&agents, &State::empty(), &provider, &fs, &inputs);
+    assert_eq!(*renders.lock().unwrap(), [true], "a plan rendered values");
+    assert_eq!(plan.changes[0].resources[0].values, None);
 }

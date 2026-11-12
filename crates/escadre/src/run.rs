@@ -9,8 +9,8 @@ use escadre_core::{
     DriftKind, HostPool, Hosts, LoadedConfig, LocalFs, PlanInputs, ProviderResolver, Resolution,
     Secrets, SpawnSsh, SshRunner, State, ValueMode, Values, apply_plan, compute_plan_with,
     config_not_found, core_order, detect_drift_with, find_config, has_errors, known_hosts,
-    load_config, plan_columns, plan_texts, read_state, resolve_config, resolve_values,
-    ssh_exit_args,
+    known_values, load_config, plan_columns, plan_texts, read_state, resolve_config,
+    resolve_values, ssh_exit_args,
 };
 use escadre_provider::{Diagnostic, HostInfo, ProviderContext};
 
@@ -85,6 +85,11 @@ fn run(cli: &Cli, env: BTreeMap<String, String>, report: &Report, masker: &Maske
         home: home.to_string_lossy().into_owned(),
         env,
     };
+    // Secret values come from this process's environment, then `.env` (M4 spec §2.1).
+    let secrets = Secrets::new(host.env.clone(), &config);
+    let state = read_state(&config.dir);
+    // Before any plugin starts, so whatever one prints is masked whatever the command.
+    masker.add(&known_values(&config, state.as_ref().ok(), &secrets));
     let providers = Providers::new(std::env::var_os("PATH"), report.plugin_stderr());
     let resolution = resolve_config(&config, &providers, &host);
     let checks = resolution.all_diagnostics();
@@ -102,7 +107,7 @@ fn run(cli: &Cli, env: BTreeMap<String, String>, report: &Report, masker: &Maske
         report.valid(&config.file_name(), names.collect());
         return 0;
     }
-    let state = match read_state(&config.dir) {
+    let state = match state {
         Ok(state) => state,
         Err(error) => {
             if later {
@@ -117,8 +122,6 @@ fn run(cli: &Cli, env: BTreeMap<String, String>, report: &Report, masker: &Maske
     // So a `SendEnv` line in your ssh config can't forward a value (M4 spec §2.4).
     let ssh: Arc<dyn SshRunner> =
         Arc::new(SpawnSsh::default().without_env(secret_names(&resolution, &state)));
-    // Secret values come from this process's environment, then `.env` (M4 spec §2.1).
-    let secrets = Secrets::new(host.env.clone(), &config);
     // Every variable set here, by name: `env_present` reports names only, values ignored.
     let present = std::env::vars_os()
         .filter_map(|(key, _)| key.into_string().ok())
@@ -243,6 +246,7 @@ impl Run<'_> {
         let inputs = PlanInputs {
             values: values.values.clone(),
             refuse_handovers: apply && !handover,
+            for_apply: apply,
             config: Some(config),
         };
         let out = compute_plan_with(agents, state, self.providers, self.hosts, &inputs);

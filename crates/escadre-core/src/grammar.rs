@@ -57,6 +57,21 @@ pub fn malformed_variable(value: &str) -> Option<&str> {
     None
 }
 
+/// The name in each well-formed `${NAME}` of `value`, in order.
+pub fn variables_in(value: &str) -> Vec<&str> {
+    let mut names = Vec::new();
+    let mut rest = value;
+    while let Some(start) = rest.find("${") {
+        let after = &rest[start + 2..];
+        let Some(end) = after.find('}') else { break };
+        if is_variable_name(&after[..end]) {
+            names.push(&after[..end]);
+        }
+        rest = &after[end + 1..];
+    }
+    names
+}
+
 /// `^\d+(\.\d{1,2})?usd/month$`, returning the amount.
 pub fn parse_budget(s: &str) -> Option<f64> {
     let amount = s.strip_suffix("usd/month")?;
@@ -97,6 +112,16 @@ mod tests {
         assert_eq!(malformed_variable("a ${OK} b ${1X}"), Some("${1X}"));
         assert_eq!(malformed_variable("${}"), Some("${}"));
         assert_eq!(malformed_variable("$HOME and ${UNCLOSED"), None);
+    }
+
+    #[test]
+    fn finds_the_variables_a_value_names() {
+        assert_eq!(
+            variables_in("Bearer ${DOCS_TOKEN} and ${_X1}"),
+            ["DOCS_TOKEN", "_X1"]
+        );
+        assert_eq!(variables_in("a ${bad name} b ${OK} ${UNCLOSED"), ["OK"]);
+        assert_eq!(variables_in("$HOME"), Vec::<&str>::new());
     }
 
     #[test]

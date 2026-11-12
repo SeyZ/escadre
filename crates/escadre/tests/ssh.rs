@@ -780,3 +780,43 @@ fn starts_ssh_without_the_variables_whose_values_it_handles() {
         assert!(!names.iter().any(|n| n == name), "ssh got {name}");
     }
 }
+
+#[test]
+fn starts_ssh_without_the_bots_tombstones_name() {
+    let f = Fleet::new(&openclaw_on_a_host("SLACK_APP_TOKEN"));
+    let config = f.home("ops-1.internal").join(".openclaw/openclaw.json");
+    std::fs::create_dir_all(config.parent().unwrap()).unwrap();
+    std::fs::write(
+        &config,
+        "{\n  \"agents\": {\n    \"ownership\": \"explicit\"\n  }\n}\n",
+    )
+    .unwrap();
+    let tokens = [
+        ("SLACK_BOT_TOKEN", "xoxb-canary-4f1d9c"),
+        ("SLACK_APP_TOKEN", "xapp-canary-77ab01"),
+    ];
+    let run = |args: &[&str]| {
+        f.escadre()
+            .envs(tokens)
+            .env("UNRELATED_SETTING", "1")
+            .args(args)
+            .assert()
+            .code(0);
+    };
+    run(&["apply", "--yes"]);
+    // The agent stops listening and the channel leaves escadre.yaml: only the tombstone of the
+    // released bot names SLACK_BOT_TOKEN now.
+    f.configure("targets:\n  ops:\n    hosts: [ops-1.internal]\nagents:\n  support:\n    provider: openclaw\n    on: ops\n    workspace: ~/agents/support\n    role: ./reviewer.md\n");
+    run(&["apply", "--yes"]);
+    let state: serde_json::Value =
+        serde_json::from_str(&f.project.read(".escadre/state.json")).unwrap();
+    assert_eq!(state["released"][0]["bot"], "SLACK_BOT_TOKEN");
+    std::fs::remove_file(f.root.path().join("env.log")).unwrap();
+    run(&["plan"]);
+    let names = f.ssh_env();
+    assert!(names.iter().any(|n| n == "UNRELATED_SETTING"), "{names:?}");
+    assert!(
+        !names.iter().any(|n| n == "SLACK_BOT_TOKEN"),
+        "ssh got SLACK_BOT_TOKEN"
+    );
+}
