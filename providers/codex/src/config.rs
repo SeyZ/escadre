@@ -34,8 +34,12 @@ pub fn render(agent: &AgentSpec) -> String {
         path: vec![path.into()],
         entries: vec![(key.into(), Value::Bool(value))],
     };
-    if sandbox.network {
-        tables.push(flag("sandbox_workspace_write", "network_access", true));
+    if sandbox.write {
+        tables.push(flag(
+            "sandbox_workspace_write",
+            "network_access",
+            sandbox.network,
+        ));
     }
     if sandbox.no_shell {
         tables.push(flag("features", "shell_tool", false));

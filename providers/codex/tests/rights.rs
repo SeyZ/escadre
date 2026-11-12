@@ -104,6 +104,31 @@ fn maps_each_built_in_right_to_codex_settings() {
 }
 
 #[test]
+fn pins_each_right_separately() {
+    let cases = [
+        (
+            agent(&["files.write"], &[], &["shell"]),
+            "approval_policy = \"on-request\"\napprovals_reviewer = \"user\"\nsandbox_mode = \"workspace-write\"\nweb_search = \"disabled\"\n\n[sandbox_workspace_write]\nnetwork_access = false\n\n[features]\nshell_tool = false\n",
+        ),
+        (
+            agent(&["shell"], &[], &["files.write"]),
+            "approval_policy = \"never\"\nsandbox_mode = \"read-only\"\nweb_search = \"disabled\"\n",
+        ),
+        (
+            agent(&["shell", "web.search"], &[], &[]),
+            "approval_policy = \"on-request\"\napprovals_reviewer = \"user\"\nsandbox_mode = \"read-only\"\nweb_search = \"live\"\n",
+        ),
+        (
+            agent(&["shell", "files.write"], &["web.fetch"], &[]),
+            "approval_policy = \"on-request\"\napprovals_reviewer = \"user\"\nsandbox_mode = \"workspace-write\"\nweb_search = \"disabled\"\n\n[sandbox_workspace_write]\nnetwork_access = false\n",
+        ),
+    ];
+    for (agent, expected) in cases {
+        assert_eq!(config(&agent), expected, "{:?}", agent.rights);
+    }
+}
+
+#[test]
 fn accepts_every_level_codex_can_enforce() {
     for agent in [
         agent(
@@ -229,5 +254,80 @@ fn warns_when_shell_isnt_listed() {
             .with_agent("reviewer")
             .with_path(at(""))
         ]
+    );
+}
+
+#[test]
+fn reports_errors_in_rights_order_then_the_warning() {
+    assert_eq!(
+        Codex.check(&agent(&["web.fetch"], &["web.search"], &["files.read"])),
+        vec![
+            error(
+                "codex/fetch-needs-write",
+                "codex can only allow web.fetch when files.write is allowed too",
+                "allow files.write, or move web.fetch to ask",
+                "allow"
+            ),
+            error(
+                "codex/cant-ask",
+                "codex can't ask before web.search",
+                "move web.search to allow or deny",
+                "ask"
+            ),
+            error(
+                "codex/cant-deny",
+                "codex can't deny files.read",
+                "remove files.read from deny",
+                "deny"
+            ),
+            Diagnostic::warning(
+                "codex/shell-unlisted",
+                "codex runs shell commands without asking, inside its sandbox"
+            )
+            .with_fix("add shell to allow or deny to make this explicit")
+            .with_agent("reviewer")
+            .with_path(at(""))
+        ]
+    );
+}
+
+#[test]
+fn denies_fetching_with_writes_asked_or_unlisted() {
+    for ask in [&[][..], &["files.write"][..]] {
+        assert_eq!(
+            Codex.check(&agent(&["shell"], ask, &["web.fetch"])),
+            vec![error(
+                "codex/fetch-deny-needs-write-deny",
+                "codex can only deny web.fetch when files.write is denied too",
+                "deny files.write, or move web.fetch to ask",
+                "deny"
+            )]
+        );
+    }
+}
+
+#[test]
+fn allows_fetching_with_writes_denied() {
+    assert_eq!(
+        Codex.check(&agent(&["shell", "web.fetch"], &[], &["files.write"])),
+        vec![error(
+            "codex/fetch-needs-write",
+            "codex can only allow web.fetch when files.write is allowed too",
+            "allow files.write, or move web.fetch to ask",
+            "allow"
+        )]
+    );
+}
+
+#[test]
+fn refuses_tool_wildcards_under_never() {
+    assert_eq!(
+        Codex.check(&agent(&["shell"], &["github.*"], &["files.write"])),
+        vec![error(
+            "codex/deny-write-with-ask",
+            "codex can't deny files.write while asking before github.*",
+            "move github.* to allow or deny",
+            "ask"
+        )]
     );
 }
