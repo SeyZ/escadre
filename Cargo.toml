@@ -5,6 +5,7 @@ members = [
     "crates/escadre-core",
     "providers/claude-code",
     "providers/codex",
+    "providers/openclaw",
     "crates/escadre",
 ]
 

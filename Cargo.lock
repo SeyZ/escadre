@@ -273,6 +273,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "escadre-openclaw"
+version = "0.1.0"
+dependencies = [
+ "escadre-provider",
+ "serde_json",
+]
+
+[[package]]
 name = "escadre-provider"
 version = "0.1.0"
 dependencies = [
