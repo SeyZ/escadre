@@ -9,8 +9,8 @@ use escadre_core::{ProviderResolver, is_name};
 use escadre_openclaw::OpenClaw;
 use escadre_provider::plugin::{ExternalProvider, StderrSink};
 use escadre_provider::{
-    AgentSpec, Capabilities, ChangeAction, Diagnostic, Error, HostInfo, Provider, ProviderContext,
-    Resource, Result,
+    AgentSpec, Capabilities, ChangeAction, ChannelTypeSupport, Diagnostic, Error, HostInfo,
+    Location, PathSegment, Provider, ProviderContext, Resource, Result, Support,
 };
 
 use crate::mask::Masker;
@@ -75,7 +75,13 @@ impl ProviderResolver for Providers<'_> {
                 let masker = self.masker.clone();
                 ExternalProvider::spawn(name, &program, self.path.as_deref(), self.stderr.clone())
                     .map(|plugin| Some(Arc::new(Masked { plugin, masker }) as Arc<dyn Provider>))
-                    .map_err(|error| masked_error(&self.masker, error))
+                    .map_err(|error| match error {
+                        // Escadre's own words about a program that never ran.
+                        Error::Message(message) if couldnt_start(&message, &program) => {
+                            Error::Message(message)
+                        }
+                        error => masked_error(&self.masker, error),
+                    })
             }
             None => Ok(None),
         };
@@ -84,15 +90,23 @@ impl ProviderResolver for Providers<'_> {
     }
 }
 
-/// A plugin whose words reach Escadre masked with every value it knows (M4 spec §2.4): its
-/// diagnostics, errors, gateway names, hints and fixes. Its ids, labels and contents are data,
-/// compared and checked like any provider's.
+/// Whether `message` is the one `ExternalProvider::spawn` gives when `program` can't be started.
+fn couldnt_start(message: &str, program: &Path) -> bool {
+    message.starts_with(&format!("can't start {}: ", program.display()))
+}
+
+/// A plugin whose words reach Escadre masked with every value it knows (M4 spec §2.4): every
+/// string it gives Escadre to print. Never its ids or contents, which Escadre uses.
 struct Masked {
     plugin: ExternalProvider,
     masker: Masker,
 }
 
 impl Masked {
+    fn words(&self, text: &str) -> String {
+        self.masker.apply_to_plugin_output(text)
+    }
+
     fn diagnostics(&self, found: Vec<Diagnostic>) -> Vec<Diagnostic> {
         found
             .into_iter()
@@ -105,15 +119,46 @@ impl Masked {
     }
 
     fn text(&self, result: Result<Option<String>>) -> Result<Option<String>> {
-        self.result(result)
-            .map(|text| text.map(|t| self.masker.apply_to_plugin_output(&t)))
+        self.result(result).map(|text| text.map(|t| self.words(&t)))
     }
 }
 
-fn masked_diagnostic(masker: &Masker, mut d: Diagnostic) -> Diagnostic {
-    d.message = masker.apply_to_plugin_output(&d.message);
-    d.fix = d.fix.map(|fix| masker.apply_to_plugin_output(&fix));
-    d
+/// `d` with every field Escadre prints masked. Taken apart field by field, so a new one can't be
+/// left out.
+fn masked_diagnostic(masker: &Masker, d: Diagnostic) -> Diagnostic {
+    let words = |text: String| masker.apply_to_plugin_output(&text);
+    let Diagnostic {
+        severity,
+        code,
+        message,
+        fix,
+        agent,
+        host,
+        path,
+        location,
+    } = d;
+    let path = path
+        .into_iter()
+        .map(|segment| match segment {
+            PathSegment::Key(key) => PathSegment::Key(words(key)),
+            PathSegment::Index(index) => PathSegment::Index(index),
+        })
+        .collect();
+    let location = location.map(|Location { file, line, col }| Location {
+        file: words(file),
+        line,
+        col,
+    });
+    Diagnostic {
+        severity,
+        code: words(code),
+        message: words(message),
+        fix: fix.map(words),
+        agent: agent.map(words),
+        host: host.map(words),
+        path,
+        location,
+    }
 }
 
 fn masked_error(masker: &Masker, error: Error) -> Error {
@@ -133,8 +178,16 @@ impl Provider for Masked {
     fn check(&self, agent: &AgentSpec) -> Vec<Diagnostic> {
         self.diagnostics(self.plugin.check(agent))
     }
+    /// Labels are printed; ids and contents are Escadre's to use, never masked.
     fn render(&self, agent: &AgentSpec, host: &HostInfo) -> Result<Vec<Resource>> {
-        self.result(self.plugin.render(agent, host))
+        let resources = self.result(self.plugin.render(agent, host))?;
+        Ok(resources
+            .into_iter()
+            .map(|resource| Resource {
+                label: self.words(&resource.label),
+                ..resource
+            })
+            .collect())
     }
     fn inspect(&self, agent: &AgentSpec, ctx: &ProviderContext) -> Result<Vec<Diagnostic>> {
         self.result(self.plugin.inspect(agent, ctx))
@@ -152,8 +205,25 @@ impl Provider for Masked {
     fn remove(&self, id: &str, ctx: &ProviderContext) -> Result<()> {
         self.result(self.plugin.remove(id, ctx))
     }
+    /// The noun phrase of each experimental feature is printed in its warning.
     fn capabilities(&self) -> Capabilities {
-        self.plugin.capabilities()
+        let mut capabilities = self.plugin.capabilities();
+        let types = capabilities.channels.iter_mut().flat_map(|c| &mut c.types);
+        for ChannelTypeSupport {
+            kind: _,
+            listen,
+            places,
+            users,
+            dm_only,
+        } in types
+        {
+            for support in [listen, places, users, dm_only] {
+                if let Support::Experimental { feature } = support {
+                    *feature = self.words(feature);
+                }
+            }
+        }
+        capabilities
     }
     fn materializes(&self, agent: &AgentSpec) -> Vec<String> {
         self.plugin.materializes(agent)
