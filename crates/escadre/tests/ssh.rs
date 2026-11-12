@@ -822,6 +822,35 @@ fn starts_ssh_without_the_bots_tombstones_name() {
 }
 
 #[test]
+fn starts_ssh_without_the_token_of_a_channel_nobody_listens_to() {
+    let f = Fleet::new(&openclaw_on_a_host("SLACK_APP_TOKEN").replace(
+        "agents:\n",
+        "  idle:\n    type: telegram\n    token: ${IDLE_BOT_TOKEN}\nagents:\n",
+    ));
+    let config = f.home("ops-1.internal").join(".openclaw/openclaw.json");
+    std::fs::create_dir_all(config.parent().unwrap()).unwrap();
+    std::fs::write(
+        &config,
+        "{\n  \"agents\": {\n    \"ownership\": \"explicit\"\n  }\n}\n",
+    )
+    .unwrap();
+    f.escadre()
+        .env("SLACK_BOT_TOKEN", "xoxb-canary-4f1d9c")
+        .env("SLACK_APP_TOKEN", "xapp-canary-77ab01")
+        .env("IDLE_BOT_TOKEN", "123456:idle-canary")
+        .env("UNRELATED_SETTING", "1")
+        .arg("plan")
+        .assert()
+        .code(0);
+    let names = f.ssh_env();
+    assert!(names.iter().any(|n| n == "UNRELATED_SETTING"), "{names:?}");
+    assert!(
+        !names.iter().any(|n| n == "IDLE_BOT_TOKEN"),
+        "ssh got IDLE_BOT_TOKEN"
+    );
+}
+
+#[test]
 fn reaches_no_host_without_the_fake_ssh() {
     // `Project` alone puts no fake `ssh` on `PATH`: the one it has refuses to run.
     let p = common::project_with(

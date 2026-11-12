@@ -5,7 +5,7 @@ use escadre_provider::{Diagnostic, Error, Provider, ProviderContext, Resource, R
 use indexmap::IndexMap;
 
 use crate::handover::file_of;
-use crate::hosts::{Hosts, Place, display_label, provider_id, reached_place};
+use crate::hosts::{Hosts, Place, display_label, provider_context, provider_id, reached_place};
 use crate::plan::{AgentAction, AgentChange, Plan, ResourceAction, ResourceChange, unavailable};
 use crate::resolve::ProviderResolver;
 use crate::state::{
@@ -166,16 +166,21 @@ fn recorded(resource: &ResourceChange, hosts: &dyn Hosts) -> ResourceState {
     }
 }
 
-/// Writes `resource` on its host: its value render when it holds values (`apply_plan` refused a
-/// plan without them), else its content.
-fn write(resource: &ResourceChange, provider: &dyn Provider, hosts: &dyn Hosts) -> Result<()> {
+/// Writes `resource`, of `change`, on its host: its value render when it holds values
+/// (`apply_plan` refused a plan without them), else its content.
+fn write(
+    change: &AgentChange,
+    resource: &ResourceChange,
+    provider: &dyn Provider,
+    hosts: &dyn Hosts,
+) -> Result<()> {
     let content = resource
         .values
         .as_ref()
         .or(resource.content.as_ref())
         .cloned()
         .unwrap_or_default();
-    let (ctx, id) = reach(resource, provider, hosts)?;
+    let (ctx, id) = reach(change, resource, provider, hosts)?;
     let to_write = Resource {
         id: id.to_string(),
         label: resource.label.clone(),
@@ -185,14 +190,15 @@ fn write(resource: &ResourceChange, provider: &dyn Provider, hosts: &dyn Hosts) 
     provider.write(&to_write, &ctx)
 }
 
-/// The context of the host `resource` lives on, and its id as the provider knows it.
+/// The context of the host `resource`, of `change`, lives on, and its id as the provider knows it.
 fn reach<'h, 'r>(
+    change: &AgentChange,
     resource: &'r ResourceChange,
     provider: &dyn Provider,
     hosts: &'h dyn Hosts,
 ) -> Result<(ProviderContext<'h>, &'r str)> {
     let host = resource.host.as_deref();
-    let ctx = hosts.context(host, &provider.env(), &provider.env_presence())?;
+    let ctx = provider_context(hosts, host, provider, &change.materialized)?;
     Ok((ctx, provider_id(host, &resource.id)))
 }
 
@@ -303,7 +309,7 @@ impl Run<'_> {
         provider: &dyn Provider,
     ) -> Result<()> {
         for resource in written(change, channel) {
-            write(resource, provider, self.hosts)?;
+            write(change, resource, provider, self.hosts)?;
             self.wrote.insert(reached_place(
                 self.hosts,
                 resource.host.as_deref(),
@@ -313,13 +319,19 @@ impl Run<'_> {
         Ok(())
     }
 
-    /// Removes `resource`, unless this apply wrote its file: that remove would undo the write.
-    fn remove(&self, resource: &ResourceChange, provider: &dyn Provider) -> Result<()> {
+    /// Removes `resource`, of `change`, unless this apply wrote its file: that remove would undo
+    /// the write.
+    fn remove(
+        &self,
+        change: &AgentChange,
+        resource: &ResourceChange,
+        provider: &dyn Provider,
+    ) -> Result<()> {
         let place = reached_place(self.hosts, resource.host.as_deref(), &resource.id);
         if self.wrote.contains(&place) {
             return Ok(());
         }
-        let (ctx, id) = reach(resource, provider, self.hosts)?;
+        let (ctx, id) = reach(change, resource, provider, self.hosts)?;
         provider.remove(id, &ctx)
     }
 
@@ -372,7 +384,7 @@ impl Run<'_> {
     /// saving. A remove `wrote` skips is forgotten too.
     fn remove_rest(&mut self, change: &AgentChange, provider: &dyn Provider) -> Result<()> {
         for resource in removed(change, false) {
-            self.remove(resource, provider)?;
+            self.remove(change, resource, provider)?;
             if let Some(record) = self.record(change) {
                 record.shift_remove(&resource.id);
             }
@@ -387,7 +399,7 @@ impl Run<'_> {
     /// (an agent's entry, its files), which phase 1 kept for after its bindings.
     fn release(&mut self, change: &AgentChange, provider: &dyn Provider) -> Result<()> {
         for resource in removed(change, true).rev() {
-            self.remove(resource, provider)?;
+            self.remove(change, resource, provider)?;
             let mut still_held = false;
             if let Some(record) = self.record(change) {
                 record.shift_remove(&resource.id);
@@ -453,7 +465,7 @@ impl Run<'_> {
     /// or the agent's own.
     fn destroy(&mut self, change: &AgentChange, provider: &dyn Provider) -> Result<()> {
         for resource in removed(change, false) {
-            self.remove(resource, provider)?;
+            self.remove(change, resource, provider)?;
         }
         if let Some(agent) = self.state.agents.get_mut(&change.agent) {
             if agent

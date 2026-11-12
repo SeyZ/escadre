@@ -124,18 +124,19 @@ fn run(cli: &Cli, env: BTreeMap<String, String>, report: &Report, masker: &Maske
     // One master connection per host for the whole run, closed before exiting (M2 spec §4).
     let control_path = (host.env.get("ESCADRE_SSH_MULTIPLEX").map(String::as_str) != Some("0"))
         .then(|| format!("/tmp/escadre-{}-%C", std::process::id()));
-    // What a host prints is masked with every value Escadre could have written there, found the
-    // first time a host's line is shown: `destroy` resolves none (M4 spec §2.4).
+    // Every variable whose value Escadre could have written on a host (M4 spec §2.4): `ssh` starts
+    // without them, so a `SendEnv` line in your ssh config can't forward one, and what a host
+    // prints is masked with their values, found the first time a host's line is shown (`destroy`
+    // resolves none).
     let names = written_names(&config, &resolution, state);
-    let found = secrets.clone();
-    masker.add_host_values_later(Box::new(move || values_of_names(&names, &found)));
     let shown = masker.clone();
-    // So a `SendEnv` line in your ssh config can't forward a value (M4 spec §2.4).
     let ssh: Arc<dyn SshRunner> = Arc::new(
         SpawnSsh::default()
-            .without_env(secret_names(&resolution, state))
+            .without_env(names.clone())
             .masking(Arc::new(move |line: &str| shown.apply_to_host_output(line))),
     );
+    let found = secrets.clone();
+    masker.add_host_values_later(Box::new(move || values_of_names(&names, &found)));
     // Every variable set here, by name: `env_present` reports names only, values ignored.
     let present = std::env::vars_os()
         .filter_map(|(key, _)| key.into_string().ok())
@@ -173,23 +174,6 @@ fn run(cli: &Cli, env: BTreeMap<String, String>, report: &Report, masker: &Maske
         }
     }
     code
-}
-
-/// Variables whose values `ssh` must never see in its environment: what the configured agents
-/// materialize, what state records on resources, and the bots its tombstones name.
-fn secret_names(resolution: &Resolution, state: &State) -> Vec<String> {
-    let mut names: Vec<String> = Vec::new();
-    let materialized = resolution
-        .agents
-        .iter()
-        .flat_map(|a| a.materialized.iter().cloned());
-    let released = state.released.iter().map(|r| r.bot.clone());
-    for name in materialized.chain(state.recorded_vars()).chain(released) {
-        if !names.contains(&name) {
-            names.push(name);
-        }
-    }
-    names
 }
 
 /// What a command after `validate` works with.

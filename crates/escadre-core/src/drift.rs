@@ -4,10 +4,10 @@ use escadre_provider::Diagnostic;
 use serde::Serialize;
 
 use crate::ansi::{dim, red, yellow};
-use crate::hosts::{Hosts, dedupe_unreachable, display_label, provider_id};
+use crate::hosts::{Hosts, dedupe_unreachable, display_label, provider_context, provider_id};
 use crate::plan::{seen, unavailable};
 use crate::resolve::ProviderResolver;
-use crate::state::{State, hash_content};
+use crate::state::{State, hash_content, recorded_vars};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "lowercase")]
@@ -73,6 +73,7 @@ pub fn detect_drift_with(
                 continue;
             }
         };
+        let materialized = recorded_vars(&recorded.resources);
         for (id, resource) in &recorded.resources {
             let host = resource.host.as_deref();
             let item = |kind, unset| DriftItem {
@@ -92,8 +93,7 @@ pub fn detect_drift_with(
                 items.push(item(DriftKind::Unchecked, unset));
                 continue;
             }
-            let read = hosts
-                .context(host, &provider.env(), &provider.env_presence())
+            let read = provider_context(hosts, host, provider.as_ref(), &materialized)
                 .and_then(|ctx| provider.read(provider_id(host, id), &ctx));
             let kind = match read {
                 Ok(None) => DriftKind::Deleted,

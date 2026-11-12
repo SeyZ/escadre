@@ -12,7 +12,8 @@ use common::{
 };
 use escadre_core::{
     AgentAction, Outside, Plan, PlanInputs, ResolvedAgent, ResourceAction, State, apply_plan,
-    compute_plan_with, hash_content, load_config, read_state, render_plan, resolve_config,
+    compute_plan_with, detect_drift_with, hash_content, load_config, read_state, render_plan,
+    resolve_config,
 };
 use escadre_provider::{
     AgentSpec, Capabilities, Diagnostic, Error, HostInfo, Provider, ProviderContext, Resource,
@@ -518,6 +519,113 @@ fn shows_inspect_the_values_it_has_and_hides_escadres_own_inputs() {
     );
     // Not every value is set: nothing to write yet.
     assert_eq!(out.plan.changes[0].resources[0].values, None);
+}
+
+/// `listener()`, reporting the `env_present` of each call that reaches a host.
+struct Sensing {
+    inner: Arc<dyn Provider>,
+    seen: Mutex<Vec<String>>,
+}
+
+impl Sensing {
+    fn note(&self, method: &str, ctx: &ProviderContext) {
+        self.seen
+            .lock()
+            .unwrap()
+            .push(format!("{method} {:?}", ctx.env_present));
+    }
+}
+
+impl Provider for Sensing {
+    fn name(&self) -> &str {
+        "fake"
+    }
+    fn capabilities(&self) -> Capabilities {
+        self.inner.capabilities()
+    }
+    fn env_presence(&self) -> Vec<String> {
+        vec!["SLACK_BOT_TOKEN".into(), "SLACK_SOCKET".into()]
+    }
+    fn materializes(&self, agent: &AgentSpec) -> Vec<String> {
+        self.inner.materializes(agent)
+    }
+    fn check(&self, agent: &AgentSpec) -> Vec<Diagnostic> {
+        self.inner.check(agent)
+    }
+    fn render(&self, agent: &AgentSpec, host: &HostInfo) -> Result<Vec<Resource>> {
+        self.inner.render(agent, host)
+    }
+    fn inspect(&self, _agent: &AgentSpec, ctx: &ProviderContext) -> Result<Vec<Diagnostic>> {
+        self.note("inspect", ctx);
+        Ok(Vec::new())
+    }
+    fn read(&self, id: &str, ctx: &ProviderContext) -> Result<Option<String>> {
+        self.note("read", ctx);
+        self.inner.read(id, ctx)
+    }
+    fn write(&self, resource: &Resource, ctx: &ProviderContext) -> Result<()> {
+        self.note("write", ctx);
+        self.inner.write(resource, ctx)
+    }
+    fn remove(&self, id: &str, ctx: &ProviderContext) -> Result<()> {
+        self.note("remove", ctx);
+        self.inner.remove(id, ctx)
+    }
+}
+
+#[test]
+fn shows_every_call_on_this_machine_the_same_names_present() {
+    let sensing = Arc::new(Sensing {
+        inner: listener().arc(),
+        seen: Mutex::new(Vec::new()),
+    });
+    let provider: Arc<dyn Provider> = sensing.clone();
+    let providers = resolver([provider.clone()]);
+    let (dir, agents) = resolved(CONFIG, provider);
+    let fs = MemoryFs::new();
+    // SLACK_BOT_TOKEN is set here for Escadre to resolve: not a setting of this machine.
+    let local = ProviderContext {
+        fs: &fs,
+        home: "/home/test".into(),
+        env: BTreeMap::from([("SLACK_BOT_TOKEN".to_string(), "xoxb-1-example".to_string())]),
+        env_present: BTreeSet::from(["SLACK_SOCKET".to_string()]),
+    };
+    let out = compute_plan_with(&agents, &State::empty(), &providers, &local, &values(SET));
+    let state = apply_plan(
+        &out.plan,
+        &State::empty(),
+        dir.path(),
+        &providers,
+        &local,
+        &mut |_| {},
+    )
+    .unwrap();
+    let drift = detect_drift_with(&state, &providers, &local, &values(SET).values);
+    assert_eq!(drift.items, vec![]);
+    let gone = compute_plan_with(&[], &state, &providers, &local, &PlanInputs::default());
+    apply_plan(
+        &gone.plan,
+        &state,
+        dir.path(),
+        &providers,
+        &local,
+        &mut |_| {},
+    )
+    .unwrap();
+    let seen = sensing.seen.lock().unwrap().clone();
+    let methods: BTreeSet<&str> = seen
+        .iter()
+        .filter_map(|s| s.split_once(' ').map(|(m, _)| m))
+        .collect();
+    assert_eq!(
+        methods,
+        BTreeSet::from(["inspect", "read", "write", "remove"])
+    );
+    let other: Vec<&String> = seen
+        .iter()
+        .filter(|s| !s.ends_with(r#" {"SLACK_SOCKET"}"#))
+        .collect();
+    assert_eq!(other, Vec::<&String>::new());
 }
 
 #[test]

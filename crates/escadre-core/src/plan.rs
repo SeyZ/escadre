@@ -13,15 +13,17 @@ use crate::handover::{
     Handover, Holder, Known, Wanted, file_of, gateway, handover_diagnostic, holders, known,
 };
 use crate::hosts::{
-    Hosts, Place, dedupe_unreachable, display_label, key_machine, located_id, machine, provider_id,
-    reached_place,
+    Hosts, Place, dedupe_unreachable, display_label, key_machine, located_id, machine,
+    provider_context, provider_id, reached_place,
 };
 use crate::load::LoadedConfig;
 use crate::paths::resolve_path;
 use crate::resolve::{ProviderResolver, ResolvedAgent, by_location, channel_marks};
 use crate::rights::format_right;
 use crate::secrets::value_char;
-use crate::state::{AgentState, Record, ResourceState, RightsState, State, hash_content};
+use crate::state::{
+    AgentState, Record, ResourceState, RightsState, State, hash_content, recorded_vars,
+};
 use crate::targets::Host;
 
 // The plan types serialize to the `changes` of `--json` (M2 spec §6).
@@ -211,6 +213,10 @@ pub struct AgentChange {
     /// same save that records the change, instead of removing the file. Never serialized.
     #[serde(skip)]
     pub replaces: Vec<String>,
+    /// The variables the agent materializes (for a destroy, those its record holds), which this
+    /// machine's `env_present` leaves out. Never serialized.
+    #[serde(skip)]
+    pub materialized: Vec<String>,
 }
 
 /// A resource that already holds the desired content but was recorded otherwise: with another
@@ -950,6 +956,7 @@ pub fn compute_plan_with(
             next_rights: Some(next_rights),
             next_listens: listens,
             replaces,
+            materialized: agent.materialized.clone(),
         });
     }
 
@@ -1343,19 +1350,13 @@ fn placements(agent: &ResolvedAgent) -> Vec<Option<&Host>> {
     }
 }
 
-/// The context of `agent` on `key`. Locally, the names it materializes are Escadre's own inputs,
-/// not this machine's settings, so `env_present` leaves them out (M4 spec §4.5).
+/// The context of `agent` on `key`.
 fn context<'h>(
     hosts: &'h dyn Hosts,
     agent: &ResolvedAgent,
     key: Option<&str>,
 ) -> escadre_provider::Result<ProviderContext<'h>> {
-    let mut ctx = hosts.context(key, &agent.provider.env(), &agent.provider.env_presence())?;
-    if key.is_none() {
-        ctx.env_present
-            .retain(|name| !agent.materialized.contains(name));
-    }
-    Ok(ctx)
+    provider_context(hosts, key, agent.provider.as_ref(), &agent.materialized)
 }
 
 /// `spec` on `key`: as resolved on this machine, `on_host` on a remote host whose home is `home`.
@@ -1523,6 +1524,7 @@ fn destroy(
         next_rights: None,
         next_listens: Vec::new(),
         replaces: Vec::new(),
+        materialized: recorded_vars(record.resources),
     })
 }
 

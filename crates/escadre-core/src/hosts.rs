@@ -3,7 +3,7 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::sync::{Arc, Mutex};
 
-use escadre_provider::{Diagnostic, Error, ProviderContext, Result};
+use escadre_provider::{Diagnostic, Error, Provider, ProviderContext, Result};
 
 use crate::ssh::{SshFs, SshRunner, ssh_context};
 use crate::state::State;
@@ -24,6 +24,23 @@ pub trait Hosts {
     fn host(&self, _key: &str) -> Option<&Host> {
         None
     }
+}
+
+/// The context `provider` works in on `host` (a host key; `None` is this machine) for an agent
+/// whose materialized variables are `materialized`. Locally those names are Escadre's own inputs,
+/// not this machine's settings, so `env_present` leaves them out (M4 spec §4.5). Plan, apply and
+/// drift all reach a host through here, so a provider sees one presence set in every call.
+pub(crate) fn provider_context<'h>(
+    hosts: &'h dyn Hosts,
+    host: Option<&str>,
+    provider: &dyn Provider,
+    materialized: &[String],
+) -> Result<ProviderContext<'h>> {
+    let mut ctx = hosts.context(host, &provider.env(), &provider.env_presence())?;
+    if host.is_none() {
+        ctx.env_present.retain(|name| !materialized.contains(name));
+    }
+    Ok(ctx)
 }
 
 /// A bare context is this machine only, as in M1. Its `env` holds this machine's variables and
@@ -63,7 +80,7 @@ type Found = (String, BTreeMap<String, String>, BTreeSet<String>);
 type Contexts = HashMap<(String, Vec<String>, Vec<String>), Result<Found>>;
 
 /// This machine and every host a command may reach. Each remote context is created once (one
-/// `ssh` invocation per host and set of environment keys) and reused.
+/// `ssh` invocation per host, set of environment keys and set of presence keys) and reused.
 pub struct HostPool<'a> {
     local: ProviderContext<'a>,
     remotes: Vec<SshFs>,
