@@ -652,7 +652,7 @@ fn hands_each_stderr_line_to_the_sink() {
         let lines = lines.clone();
         Arc::new(move |line: &str| lines.lock().unwrap().push(line.to_string()))
     };
-    let provider = ExternalProvider::spawn("noisy", &program, sink).unwrap();
+    let provider = ExternalProvider::spawn("noisy", &program, Some(dir.as_os_str()), sink).unwrap();
     drop(provider);
     assert_eq!(
         *lines.lock().unwrap(),
@@ -672,4 +672,106 @@ fn tempfile_dir() -> std::path::PathBuf {
     ));
     std::fs::create_dir_all(&dir).unwrap();
     dir
+}
+
+#[test]
+fn starts_plugins_with_only_path() {
+    let dir = tempfile_dir();
+    let program = dir.join("escadre-provider-envtest");
+    std::fs::write(
+        &program,
+        "#!/bin/sh\nprintf '%s %s %s\\n' \"${HOME-unset}\" \"${CARGO_MANIFEST_DIR-unset}\" \"${PATH:+path}\" >&2\nread line\nprintf '%s\\n' '{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"name\":\"envtest\",\"protocol\":1}}'\n",
+    )
+    .unwrap();
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    let lines = Arc::new(Mutex::new(Vec::new()));
+    let sink = {
+        let lines = lines.clone();
+        Arc::new(move |line: &str| lines.lock().unwrap().push(line.to_string()))
+    };
+    let path = Some(dir.as_os_str());
+    let provider = ExternalProvider::spawn("envtest", &program, path, sink).unwrap();
+    drop(provider);
+    assert_eq!(*lines.lock().unwrap(), ["unset unset path"]);
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+#[test]
+fn bounds_plugin_shutdown_time() {
+    let dir = tempfile_dir();
+    let program = dir.join("escadre-provider-sleeper");
+    std::fs::write(
+        &program,
+        "#!/bin/sh\nsleep 30 &\nread line\nprintf '%s\\n' '{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"name\":\"sleeper\",\"protocol\":1}}'\n",
+    )
+    .unwrap();
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    let sink = Arc::new(|_: &str| {});
+    let path = Some(dir.as_os_str());
+    let start = std::time::Instant::now();
+    let provider = ExternalProvider::spawn("sleeper", &program, path, sink.clone()).unwrap();
+    drop(provider);
+    assert!(
+        start.elapsed() < std::time::Duration::from_secs(3),
+        "drop took too long"
+    );
+
+    // Also test the error path.
+    let program2 = dir.join("escadre-provider-badname");
+    std::fs::write(
+        &program2,
+        "#!/bin/sh\nsleep 30 &\nread line\nprintf '%s\\n' '{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"name\":\"wrong\",\"protocol\":1}}'\n",
+    )
+    .unwrap();
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&program2, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    let start = std::time::Instant::now();
+    let _ = ExternalProvider::spawn("badname", &program2, path, sink);
+    assert!(
+        start.elapsed() < std::time::Duration::from_secs(3),
+        "error path took too long"
+    );
+
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+#[test]
+fn fails_render_after_materializes_error() {
+    let output = Shared::default();
+    // -32603 (invalid params) from materializes.
+    let input = script(&[
+        HELLO,
+        r#"{"jsonrpc":"2.0","id":2,"error":{"code":-32603,"message":"invalid params"}}"#,
+    ]);
+    let provider = ExternalProvider::connect("echo", input, Box::new(output.clone())).unwrap();
+    let spec = agent("test");
+    assert_eq!(provider.materializes(&spec), Vec::<String>::new());
+    let err = provider.render(&spec, &host()).unwrap_err();
+    assert!(
+        matches!(err, Error::Message(ref m) if m.contains("invalid params")),
+        "expected materializes error, got {err:?}"
+    );
+}
+
+#[test]
+fn fails_render_after_malformed_materializes_result() {
+    let output = Shared::default();
+    // Malformed result (names should be an array, not a string).
+    let input = script(&[HELLO, r#"{"jsonrpc":"2.0","id":2,"result":{"names":"X"}}"#]);
+    let provider = ExternalProvider::connect("echo", input, Box::new(output.clone())).unwrap();
+    let spec = agent("test");
+    assert_eq!(provider.materializes(&spec), Vec::<String>::new());
+    let err = provider.render(&spec, &host()).unwrap_err();
+    assert!(
+        matches!(err, Error::Message(ref m) if m.contains("invalid materializes result")),
+        "expected decode error, got {err:?}"
+    );
 }

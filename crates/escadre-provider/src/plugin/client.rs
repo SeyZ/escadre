@@ -1,8 +1,10 @@
 //! The Escadre side: a [`Provider`] backed by a plugin process.
 
+use std::collections::HashMap;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::path::Path;
 use std::process::{Child, Command, Stdio};
+use std::sync::mpsc::{Receiver, channel};
 use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
 use std::time::Duration;
@@ -13,11 +15,11 @@ use serde_json::{Value, json};
 
 use super::PROTOCOL;
 use super::wire::{
-    AgentNameParams, AgentParams, ContentResult, DiagnosticsResult, EntriesResult, ExistsResult,
-    FixResult, FsRemoveParams, FsWriteParams, HintParams, HintResult, INVALID_PARAMS, IdParams,
-    InitializeParams, InitializeResult, InspectParams, METHOD_NOT_FOUND, Message, NameResult,
-    NamesResult, PathParams, RenderParams, ResourcesResult, RpcError, UnmanagedFixParams,
-    WriteParams, receive, send,
+    AgentNameParams, AgentParams, ContentResult, DiagnosticsResult, FixResult, FsRemoveParams,
+    FsWriteParams, HintParams, HintResult, INVALID_PARAMS, IdParams, InitializeParams,
+    InitializeResult, InspectParams, METHOD_NOT_FOUND, Message, NameResult, NamesResult,
+    PathParams, RenderParams, ResourcesResult, RpcError, UnmanagedFixParams, WriteParams, receive,
+    send,
 };
 use crate::{
     AgentSpec, Capabilities, ChangeAction, Diagnostic, Error, FileSystem, HostInfo, Provider,
@@ -37,9 +39,13 @@ pub struct ExternalProvider {
     child: Option<Child>,
     /// Reads the plugin's stderr until it exits.
     stderr: Option<JoinHandle<()>>,
+    /// Signals when the stderr reader finishes.
+    stderr_done: Option<Mutex<Receiver<()>>>,
     capabilities: Capabilities,
     env: Vec<String>,
     env_presence: Vec<String>,
+    /// Errors from `materializes` that will fail the next `render` of that agent.
+    materialization_failures: Mutex<HashMap<String, Error>>,
 }
 
 struct Connection {
@@ -51,16 +57,23 @@ struct Connection {
 impl ExternalProvider {
     /// Starts `program`, sends `initialize`, and hands each line the plugin writes on stderr to
     /// `stderr`.
-    pub fn spawn(name: &str, program: &Path, stderr: StderrSink) -> Result<ExternalProvider> {
+    pub fn spawn(
+        name: &str,
+        program: &Path,
+        path: Option<&std::ffi::OsStr>,
+        stderr: StderrSink,
+    ) -> Result<ExternalProvider> {
         // The plugin process must NOT inherit Escadre's environment; it receives only PATH and
         // the declared variables through the protocol's env field.
-        let path = std::env::var_os("PATH").unwrap_or_default();
-        let mut child = Command::new(program)
-            .env_clear()
-            .env("PATH", path)
+        let mut cmd = Command::new(program);
+        cmd.env_clear()
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
+            .stderr(Stdio::piped());
+        if let Some(path) = path {
+            cmd.env("PATH", path);
+        }
+        let mut child = cmd
             .spawn()
             .map_err(|e| Error::Message(format!("can't start {}: {e}", program.display())))?;
         let (Some(stdin), Some(stdout), Some(errors)) =
@@ -71,17 +84,19 @@ impl ExternalProvider {
                 program.display()
             )));
         };
-        let reader = std::thread::spawn(move || forward_lines(errors, &*stderr));
+        let (done_tx, done_rx) = channel();
+        let reader = std::thread::spawn(move || forward_lines(errors, &*stderr, done_tx));
         match ExternalProvider::connect(name, Box::new(BufReader::new(stdout)), Box::new(stdin)) {
             Ok(mut provider) => {
                 provider.child = Some(child);
                 provider.stderr = Some(reader);
+                provider.stderr_done = Some(Mutex::new(done_rx));
                 Ok(provider)
             }
             Err(error) => {
                 let _ = child.kill();
                 let _ = child.wait();
-                let _ = reader.join();
+                wait_for_stderr(reader, done_rx);
                 Err(error)
             }
         }
@@ -103,9 +118,11 @@ impl ExternalProvider {
             }),
             child: None,
             stderr: None,
+            stderr_done: None,
             capabilities: Capabilities::default(),
             env: Vec::new(),
             env_presence: Vec::new(),
+            materialization_failures: Mutex::new(HashMap::new()),
         };
         let hello: InitializeResult =
             provider.call("initialize", InitializeParams { protocol: PROTOCOL }, None)?;
@@ -141,12 +158,7 @@ impl ExternalProvider {
         fs: Option<&dyn FileSystem>,
     ) -> Result<R> {
         let result = self.exchange(method, params, fs)?.map_err(Error::from)?;
-        serde_json::from_value(result).map_err(|e| {
-            Error::Message(format!(
-                "{} sent an invalid {method} result: {e}",
-                self.label
-            ))
-        })
+        self.decode(method, result)
     }
 
     /// A method added after protocol 1 was fixed: a plugin that doesn't know it answers
@@ -160,14 +172,18 @@ impl ExternalProvider {
             Err(error) if error.code == METHOD_NOT_FOUND => Ok(None),
             outcome => {
                 let result = outcome.map_err(Error::from)?;
-                serde_json::from_value(result).map(Some).map_err(|e| {
-                    Error::Message(format!(
-                        "{} sent an invalid {method} result: {e}",
-                        self.label
-                    ))
-                })
+                self.decode(method, result).map(Some)
             }
         }
+    }
+
+    fn decode<R: DeserializeOwned>(&self, method: &str, value: Value) -> Result<R> {
+        serde_json::from_value(value).map_err(|e| {
+            Error::Message(format!(
+                "{} sent an invalid {method} result: {e}",
+                self.label
+            ))
+        })
     }
 
     /// The plugin's answer to one request: its result, or its JSON-RPC error.
@@ -225,19 +241,33 @@ impl ExternalProvider {
     }
 }
 
-/// Hands each line of `input` to `sink`, until the plugin closes it.
-fn forward_lines(input: impl Read, sink: &(dyn Fn(&str) + Send + Sync)) {
+/// Hands each line of `input` to `sink`, until the plugin closes it. Signals `done` at EOF.
+fn forward_lines(
+    input: impl Read,
+    sink: &(dyn Fn(&str) + Send + Sync),
+    done: std::sync::mpsc::Sender<()>,
+) {
     let mut input = BufReader::new(input);
     let mut line = Vec::new();
     loop {
         line.clear();
         match input.read_until(b'\n', &mut line) {
-            Ok(0) | Err(_) => return,
+            Ok(0) | Err(_) => {
+                let _ = done.send(());
+                return;
+            }
             Ok(_) => {
                 let text = String::from_utf8_lossy(&line);
                 sink(text.trim_end_matches(['\n', '\r']));
             }
         }
+    }
+}
+
+/// Waits up to 500 ms for the stderr reader to finish, then detaches it.
+fn wait_for_stderr(reader: JoinHandle<()>, done: Receiver<()>) {
+    if done.recv_timeout(Duration::from_millis(500)).is_ok() {
+        let _ = reader.join();
     }
 }
 
@@ -279,15 +309,11 @@ fn answer_fs(
         }
         "fs/exists" => {
             let p: PathParams = parse(params)?;
-            Ok(json!(ExistsResult {
-                exists: fs.exists(&p.path)?
-            }))
+            Ok(json!({ "exists": fs.exists(&p.path)? }))
         }
         "fs/listDir" => {
             let p: PathParams = parse(params)?;
-            Ok(json!(EntriesResult {
-                entries: fs.list_dir(&p.path)?
-            }))
+            Ok(json!({ "entries": fs.list_dir(&p.path)? }))
         }
         other => Err(RpcError::new(
             METHOD_NOT_FOUND,
@@ -319,6 +345,15 @@ impl Provider for ExternalProvider {
     }
 
     fn render(&self, agent: &AgentSpec, host: &HostInfo) -> Result<Vec<Resource>> {
+        // Check for a `materializes` failure first.
+        if let Some(error) = self
+            .materialization_failures
+            .lock()
+            .unwrap()
+            .remove(&agent.name)
+        {
+            return Err(error);
+        }
         self.call::<ResourcesResult>(
             "render",
             RenderParams {
@@ -403,14 +438,22 @@ impl Provider for ExternalProvider {
         self.env_presence.clone()
     }
 
-    /// A plugin that fails to answer materializes nothing; its `render` then sees no values.
+    /// Only `-32601` (method not found) means the plugin doesn't support `materializes`. Any other
+    /// error is remembered and fails the next `render` of this agent.
     fn materializes(&self, agent: &AgentSpec) -> Vec<String> {
         let params = AgentParams {
             agent: agent.clone(),
         };
         match self.call_new::<NamesResult>("materializes", params) {
             Ok(Some(result)) => result.names,
-            _ => Vec::new(),
+            Ok(None) => Vec::new(),
+            Err(error) => {
+                self.materialization_failures
+                    .lock()
+                    .unwrap()
+                    .insert(agent.name.clone(), error);
+                Vec::new()
+            }
         }
     }
 
@@ -467,9 +510,9 @@ impl Drop for ExternalProvider {
                 let _ = child.wait();
             }
         }
-        // Every stderr line is handed on before Escadre moves on.
-        if let Some(reader) = self.stderr.take() {
-            let _ = reader.join();
+        // Wait for stderr with a bound, then detach if still running.
+        if let (Some(reader), Some(done)) = (self.stderr.take(), self.stderr_done.take()) {
+            wait_for_stderr(reader, done.into_inner().unwrap());
         }
     }
 }

@@ -49,8 +49,10 @@ impl ProviderResolver for Providers {
             return outcome.clone();
         }
         let outcome = match find_plugin(name, self.path.as_deref()) {
-            Some(program) => ExternalProvider::spawn(name, &program, self.stderr.clone())
-                .map(|p| Some(Arc::new(p) as Arc<dyn Provider>)),
+            Some(program) => {
+                ExternalProvider::spawn(name, &program, self.path.as_deref(), self.stderr.clone())
+                    .map(|p| Some(Arc::new(p) as Arc<dyn Provider>))
+            }
             None => Ok(None),
         };
         started.insert(name.to_string(), outcome.clone());
