@@ -381,7 +381,7 @@ impl Sweep {
 
     /// `escadre <args>`: exit code, stdout and stderr, which show no canary. With `--json`,
     /// stdout is one document and stderr is empty.
-    fn run(&self, args: &[&str]) -> (Option<i32>, String, String) {
+    fn run(&self, args: &[&str]) -> Outcome {
         let mut cmd = self.f.escadre();
         if !self.through_dotenv {
             cmd.envs(CANARIES.iter().copied());
@@ -414,6 +414,52 @@ impl Sweep {
         })
     }
 
+    /// `plan` and `drift` read the files that hold the values and find what apply wrote: `plan`
+    /// with every value set, `drift` with every resource checked.
+    fn match_the_last_apply(&self) {
+        let (code, stdout, stderr) = self.run(&["plan"]);
+        assert_eq!(code, Some(0));
+        assert_eq!(stdout, "\n  No changes. Your agents match escadre.yaml.\n");
+        assert!(!stderr.contains("isn't set"), "{stderr}");
+        let (code, stdout, _) = self.run(&["plan", "--json"]);
+        assert_eq!(code, Some(0));
+        let document: serde_json::Value = serde_json::from_str(&stdout).unwrap();
+        assert_eq!(document["changes"], serde_json::json!([]));
+        assert!(!stdout.contains("secret/unresolved"), "{stdout}");
+        let (code, stdout, _) = self.run(&["drift"]);
+        assert_eq!(
+            (code, stdout.as_str()),
+            (
+                Some(0),
+                "\n  No drift. Everything matches the last apply.\n"
+            )
+        );
+        let (code, stdout, _) = self.run(&["drift", "--json"]);
+        assert_eq!(code, Some(0));
+        let document: serde_json::Value = serde_json::from_str(&stdout).unwrap();
+        assert_eq!(document["drift"], serde_json::json!([]));
+    }
+
+    /// The file holds the values, mode 600, and state still holds none.
+    fn assert_values_written(&self) {
+        let written = self.written();
+        assert!(
+            std::fs::read_to_string(&written)
+                .unwrap()
+                .contains("xoxb-canary-4f1d9c")
+        );
+        assert_eq!(mode(&written), 0o600);
+        assert_no_canary("state.json", &self.f.project.read(".escadre/state.json"));
+    }
+
+    /// A destroy on `ops-1.internal` while it answers a write holding a token with its content:
+    /// destroy resolves no value, and the error still shows every token masked.
+    fn fail_to_destroy_on_an_echoing_host(&self) {
+        self.f.echo_writes("ops-1.internal");
+        assert_destroy_shows_every_token_masked(&|args| self.run(args));
+        self.f.stop_echoing("ops-1.internal");
+    }
+
     /// Moves the agent to `echo.internal`, which answers a write holding a token with its
     /// content: the error shows it masked. The last destroy left both bots' tombstones, so this
     /// apply hands them over.
@@ -440,13 +486,7 @@ impl Sweep {
         let (code, stdout, _) = self.run(&["apply", "--yes", "--handover", "--json"]);
         assert_eq!(code, Some(1));
         let document: serde_json::Value = serde_json::from_str(&stdout).unwrap();
-        let failed: Vec<&str> = document["diagnostics"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .filter(|d| d["severity"] == "error")
-            .map(|d| d["message"].as_str().unwrap())
-            .collect();
+        let failed = errors(&document);
         assert_eq!(failed.len(), 1, "{stdout}");
         assert!(
             failed[0].starts_with("command failed on echo.internal: {"),
@@ -472,9 +512,58 @@ impl Sweep {
     }
 }
 
+/// The messages of a `--json` document's errors.
+fn errors(document: &serde_json::Value) -> Vec<&str> {
+    document["diagnostics"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|d| d["severity"] == "error")
+        .map(|d| d["message"].as_str().unwrap())
+        .collect()
+}
+
+/// What a destroy's first write holds once masked: phase 2 removes the Telegram binding first,
+/// so every account is still in the file.
+const DESTROY_MASKED: [&str; 3] = [
+    "\"appToken\": \"${SLACK_APP_TOKEN}\",",
+    "\"botToken\": \"${SLACK_BOT_TOKEN}\"",
+    "\"botToken\": \"${ALERTS_BOT_TOKEN}\"",
+];
+
+/// A command's exit code, stdout and stderr.
+type Outcome = (Option<i32>, String, String);
+
+/// `run`'s destroy on `ops-1.internal`, which answers a write holding a token with its content,
+/// fails in text and `--json` with that content, every token masked.
+fn assert_destroy_shows_every_token_masked(run: &dyn Fn(&[&str]) -> Outcome) {
+    let (code, _, stderr) = run(&["destroy", "--yes"]);
+    assert_eq!(code, Some(1));
+    assert!(
+        stderr.contains("  ✕ support on ops-1.internal: command failed on ops-1.internal: {"),
+        "{stderr}"
+    );
+    for masked in DESTROY_MASKED {
+        assert!(stderr.contains(masked), "{stderr}");
+    }
+    let (code, stdout, _) = run(&["destroy", "--yes", "--json"]);
+    assert_eq!(code, Some(1));
+    let document: serde_json::Value = serde_json::from_str(&stdout).unwrap();
+    let failed = errors(&document);
+    assert_eq!(failed.len(), 1, "{stdout}");
+    assert!(
+        failed[0].starts_with("command failed on ops-1.internal: {"),
+        "{stdout}"
+    );
+    for masked in DESTROY_MASKED {
+        assert!(failed[0].contains(masked), "{stdout}");
+    }
+}
+
 /// §9's canary, from the environment then from `.env`, through `validate`, `plan`, `apply`,
-/// `drift` and `destroy`, then a handover `apply` refused and with `--handover`, each in text and
-/// `--json`, and for a host, a failing apply to `echo.internal`.
+/// `drift` and `destroy` (on `ops-1.internal`, a destroy whose failed write shows its content
+/// too), then handovers `apply` refuses, and makes with `--handover`, each in text and `--json`,
+/// and for a host, a failing apply to `echo.internal`.
 fn sweep(plugin: bool, remote: bool) {
     for through_dotenv in [false, true] {
         let s = Sweep::new(plugin, remote, through_dotenv);
@@ -487,22 +576,10 @@ fn sweep(plugin: bool, remote: bool) {
             assert_eq!(s.run(args).0, Some(0), "{args:?}");
         }
         assert_eq!(s.run(&["apply", "--yes"]).0, Some(0));
-        let written = s.written();
-        assert!(
-            std::fs::read_to_string(&written)
-                .unwrap()
-                .contains("xoxb-canary-4f1d9c")
-        );
-        assert_eq!(mode(&written), 0o600);
-        assert_no_canary("state.json", &s.f.project.read(".escadre/state.json"));
-        // Now `plan` and `drift` read files that hold the values.
-        for args in [
-            &["plan"][..],
-            &["plan", "--json"],
-            &["drift"],
-            &["drift", "--json"],
-        ] {
-            assert_eq!(s.run(args).0, Some(0), "{args:?}");
+        s.assert_values_written();
+        s.match_the_last_apply();
+        if remote && !plugin {
+            s.fail_to_destroy_on_an_echoing_host();
         }
         assert_eq!(s.run(&["destroy", "--yes"]).0, Some(0));
         // The destroy left both bots' tombstones: giving them to another agent is a handover.
@@ -511,6 +588,13 @@ fn sweep(plugin: bool, remote: bool) {
                 .replace("agents:\n  support:", "agents:\n  helpdesk:"),
         );
         assert_eq!(s.run(&["plan"]).0, Some(0));
+        let (code, stdout, _) = s.run(&["plan", "--json"]);
+        assert_eq!(code, Some(0));
+        let document: serde_json::Value = serde_json::from_str(&stdout).unwrap();
+        assert_eq!(
+            document["changes"][0]["listens"][0]["handover"]["agent"],
+            "support"
+        );
         let (code, _, stderr) = s.run(&["apply", "--yes"]);
         assert_eq!(code, Some(1));
         assert!(
@@ -521,15 +605,21 @@ fn sweep(plugin: bool, remote: bool) {
         assert_eq!(code, Some(1));
         let document: serde_json::Value = serde_json::from_str(&stdout).unwrap();
         assert_eq!(document["diagnostics"][0]["code"], "channel/handover");
+        let (code, stdout, _) = s.run(&["apply", "--yes", "--handover"]);
+        assert_eq!(code, Some(0));
+        assert!(stdout.ends_with("\n  Done. 1 created.\n"), "{stdout}");
+        s.assert_values_written();
+        assert_eq!(s.run(&["destroy", "--yes", "--json"]).0, Some(0));
+        // Once more, to another agent, with `--json`.
+        s.f.configure(
+            &s.config
+                .replace("agents:\n  support:", "agents:\n  oncall:"),
+        );
         assert_eq!(
             s.run(&["apply", "--yes", "--handover", "--json"]).0,
             Some(0)
         );
-        assert!(
-            std::fs::read_to_string(&written)
-                .unwrap()
-                .contains("xoxb-canary-4f1d9c")
-        );
+        s.assert_values_written();
         assert_eq!(s.run(&["destroy", "--yes", "--json"]).0, Some(0));
         if remote {
             s.fail_on_echo();
@@ -757,5 +847,120 @@ fn reports_a_broken_env_file_in_drifts_one_json_document() {
                 "location": { "file": ".env", "line": 2, "col": 17 }
             }]
         })
+    );
+}
+
+#[test]
+fn masks_what_a_host_echoes_with_each_env_line_that_parses() {
+    let f = example_on_a_host();
+    f.escadre()
+        .envs(CANARIES.iter().copied())
+        .args(["apply", "--yes"])
+        .assert()
+        .code(0);
+    // Only `.env` holds the values now, around a line that can't be read.
+    let lines: Vec<String> = CANARIES.iter().map(|(k, v)| format!("{k}={v}\n")).collect();
+    std::fs::write(
+        f.project.path(".env"),
+        format!("{}NOT A LINE\n{}", lines[0], lines[1..].concat()),
+    )
+    .unwrap();
+    f.echo_writes("ops-1.internal");
+    let destroy = |args: &[&str]| {
+        let out = f.escadre().args(args).output().unwrap();
+        let (stdout, stderr) = (
+            String::from_utf8(out.stdout).unwrap(),
+            String::from_utf8(out.stderr).unwrap(),
+        );
+        assert_no_canary(&format!("{args:?} stdout"), &stdout);
+        assert_no_canary(&format!("{args:?} stderr"), &stderr);
+        (out.status.code(), stdout, stderr)
+    };
+    assert_destroy_shows_every_token_masked(&destroy);
+}
+
+#[test]
+fn reads_no_env_file_for_what_a_host_prints_until_it_prints_something() {
+    let f = example_on_a_host();
+    f.escadre()
+        .envs(CANARIES.iter().copied())
+        .args(["apply", "--yes"])
+        .assert()
+        .code(0);
+    // Reading this `.env` would wait forever for a writer.
+    let made = std::process::Command::new("/usr/bin/mkfifo")
+        .arg(f.project.path(".env"))
+        .status()
+        .unwrap();
+    assert!(made.success());
+    let out = f
+        .escadre()
+        .args(["destroy", "--yes"])
+        .timeout(std::time::Duration::from_secs(20))
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(0));
+    assert!(
+        String::from_utf8(out.stdout)
+            .unwrap()
+            .ends_with("\n  Done. 1 destroyed.\n")
+    );
+}
+
+#[test]
+fn releases_the_bot_on_a_host_before_binding_it_to_its_new_agent() {
+    let on_ops = |config: String| {
+        format!(
+            "targets:\n  ops:\n    hosts: [ops-1.internal]\n{}",
+            config.replace(
+                "    provider: openclaw\n",
+                "    provider: openclaw\n    on: ops\n"
+            )
+        )
+    };
+    let f = Fleet::new(&on_ops(two_agents("support, alerts", "")));
+    std::fs::create_dir_all(f.project.path("roles")).unwrap();
+    std::fs::write(f.project.path("roles/support.md"), ROLE).unwrap();
+    let config = f.home("ops-1.internal").join(".openclaw/openclaw.json");
+    std::fs::create_dir_all(config.parent().unwrap()).unwrap();
+    std::fs::write(&config, BEFORE).unwrap();
+    let apply = |args: &[&str]| {
+        f.escadre()
+            .envs(VALUES.iter().copied())
+            .args(args)
+            .assert()
+            .code(0);
+    };
+    apply(&["apply", "--yes"]);
+    f.configure(&on_ops(two_agents("support", "alerts")));
+    f.record_writes("ops-1.internal");
+    apply(&["apply", "--yes", "--handover"]);
+    // Each `openclaw.json` the apply wrote: the agents its `alerts` bindings route to, and whether
+    // the `alerts` account is there. Released (binding, then account), then bound (account, then
+    // binding): never two agents.
+    let steps: Vec<(Vec<String>, bool)> = f
+        .writes("ops-1.internal")
+        .iter()
+        .map(|text| {
+            let file: serde_json::Value = serde_json::from_str(text).unwrap();
+            let bound = file["bindings"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .filter(|b| b["comment"] == "escadre:alerts")
+                .map(|b| b["agentId"].as_str().unwrap().to_string())
+                .collect();
+            let account = !file["channels"]["telegram"]["accounts"]["alerts"].is_null();
+            (bound, account)
+        })
+        .collect();
+    assert_eq!(
+        steps,
+        [
+            (vec![], true),
+            (vec![], false),
+            (vec![], true),
+            (vec!["oncall".to_string()], true)
+        ]
     );
 }

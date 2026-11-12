@@ -649,3 +649,58 @@ fn starts_ssh_without_the_variables_it_must_not_forward() {
     let out = SpawnSsh::new(&script).run(&args(&["x"]), None);
     assert_ne!(out.stdout, "unset");
 }
+
+/// Fails every command with `code` and a stderr line holding a value, shows that line masked,
+/// and counts the lines it was asked to show.
+struct Masking {
+    code: i32,
+    shown: std::sync::atomic::AtomicUsize,
+}
+
+impl Masking {
+    fn new(code: i32) -> Arc<Masking> {
+        Arc::new(Masking {
+            code,
+            shown: Default::default(),
+        })
+    }
+}
+
+impl SshRunner for Masking {
+    fn run(&self, _: &[String], _: Option<&str>) -> SshOutput {
+        SshOutput {
+            code: self.code,
+            stdout: String::new(),
+            stderr: "cat: wrote xoxb-test-shown-0001\n".into(),
+        }
+    }
+
+    fn show(&self, line: &str) -> String {
+        self.shown.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        line.replace("xoxb-test-shown-0001", "${SLACK_BOT_TOKEN}")
+    }
+}
+
+#[test]
+fn shows_what_a_host_wrote_on_stderr_only_as_its_runner_does() {
+    for (code, kind) in [(1, "ssh/failed"), (255, "ssh/unreachable")] {
+        let fs = SshFs::new(ci1(), Masking::new(code), None);
+        let d = error_of(fs.write("/a", "x"));
+        assert_eq!(d.code, kind);
+        assert!(
+            d.message
+                .ends_with("ci-1.internal: cat: wrote ${SLACK_BOT_TOKEN}"),
+            "{}",
+            d.message
+        );
+    }
+    // A command that answers as expected shows nothing, whatever it wrote on stderr.
+    let run = Masking::new(44);
+    let fs = SshFs::new(ci1(), run.clone(), None);
+    assert_eq!(fs.read("/a").unwrap(), None);
+    assert_eq!(run.shown.load(std::sync::atomic::Ordering::SeqCst), 0);
+    // `SpawnSsh` shows a line as it is, or through what it's given.
+    assert_eq!(SpawnSsh::default().show("xoxb-1"), "xoxb-1");
+    let masking = SpawnSsh::default().masking(Arc::new(|line: &str| line.replace("xoxb", "<x>")));
+    assert_eq!(masking.show("xoxb-1"), "<x>-1");
+}

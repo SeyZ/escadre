@@ -10,7 +10,7 @@ use escadre_core::{
     Secrets, SpawnSsh, SshRunner, State, ValueMode, Values, apply_plan, compute_plan_with,
     config_not_found, core_order, detect_drift_with, find_config, has_errors, known_hosts,
     known_values, load_config, plan_columns, plan_texts, read_state, resolve_config,
-    resolve_values, ssh_exit_args,
+    resolve_values, ssh_exit_args, values_of_names, written_names,
 };
 use escadre_provider::{Diagnostic, HostInfo, ProviderContext};
 
@@ -86,7 +86,7 @@ fn run(cli: &Cli, env: BTreeMap<String, String>, report: &Report, masker: &Maske
         env,
     };
     // Secret values come from this process's environment, then `.env` (M4 spec §2.1).
-    let secrets = Secrets::new(host.env.clone(), &config);
+    let secrets = Arc::new(Secrets::new(host.env.clone(), &config));
     let state = read_state(&config.dir);
     // Read when the first plugin starts, so whatever one prints is masked whatever the command.
     let known = || known_values(&config, state.as_ref().ok(), &secrets);
@@ -124,9 +124,18 @@ fn run(cli: &Cli, env: BTreeMap<String, String>, report: &Report, masker: &Maske
     // One master connection per host for the whole run, closed before exiting (M2 spec §4).
     let control_path = (host.env.get("ESCADRE_SSH_MULTIPLEX").map(String::as_str) != Some("0"))
         .then(|| format!("/tmp/escadre-{}-%C", std::process::id()));
+    // What a host prints is masked with every value Escadre could have written there, found the
+    // first time a host's line is shown: `destroy` resolves none (M4 spec §2.4).
+    let names = written_names(&config, &resolution, state);
+    let found = secrets.clone();
+    masker.add_host_values_later(Box::new(move || values_of_names(&names, &found)));
+    let shown = masker.clone();
     // So a `SendEnv` line in your ssh config can't forward a value (M4 spec §2.4).
-    let ssh: Arc<dyn SshRunner> =
-        Arc::new(SpawnSsh::default().without_env(secret_names(&resolution, state)));
+    let ssh: Arc<dyn SshRunner> = Arc::new(
+        SpawnSsh::default()
+            .without_env(secret_names(&resolution, state))
+            .masking(Arc::new(move |line: &str| shown.apply_to_host_output(line))),
+    );
     // Every variable set here, by name: `env_present` reports names only, values ignored.
     let present = std::env::vars_os()
         .filter_map(|(key, _)| key.into_string().ok())

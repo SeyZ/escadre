@@ -9,8 +9,35 @@ use tempfile::TempDir;
 pub const TOOLS: &str = "tools:\n  github:\n    command: npx\n    env:\n      GITHUB_PERSONAL_ACCESS_TOKEN: ${GITHUB_TOKEN}\n";
 pub const REVIEWER: &str = "    provider: claude-code\n    workspace: ./ws\n    role: ./reviewer.md\n    tools: [github]\n    rights:\n      allow: [files.read]\n";
 
-/// What `PATH` holds besides a test's own fakes: the system's tools, never an agent tool.
-pub const SYSTEM_PATH: &str = "/usr/bin:/bin";
+/// What `PATH` holds besides a test's own fakes: an `ssh` that refuses to run, then the system's
+/// tools, never an agent tool. So a test reaches hosts through `Fleet`'s fake `ssh` or not at all.
+pub fn system_path() -> String {
+    format!("{}:/usr/bin:/bin", no_ssh().display())
+}
+
+/// The directory of the `ssh` that refuses to run, made once per test binary under Cargo's
+/// temp dir for tests.
+fn no_ssh() -> &'static Path {
+    static DIR: std::sync::OnceLock<std::path::PathBuf> = std::sync::OnceLock::new();
+    DIR.get_or_init(|| {
+        let dir = Path::new(env!("CARGO_TARGET_TMPDIR")).join("no-ssh");
+        std::fs::create_dir_all(&dir).unwrap();
+        // Written aside, then renamed: test binaries running at once each see a whole script.
+        let aside = dir.join(format!("ssh.{}", std::process::id()));
+        std::fs::write(&aside, NO_SSH).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&aside, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        std::fs::rename(&aside, dir.join("ssh")).unwrap();
+        dir
+    })
+}
+
+/// What a test reaching a host without `Fleet` runs instead of the real `ssh`.
+const NO_SSH: &str =
+    "#!/bin/sh\necho 'ssh: tests reach hosts only through the fake ssh' >&2\nexit 255\n";
 
 /// A project dir and a separate, empty home.
 pub struct Project {
@@ -47,7 +74,7 @@ impl Project {
         let mut cmd = Command::new(env!("CARGO_BIN_EXE_escadre"));
         cmd.current_dir(cwd)
             .env_clear()
-            .env("PATH", SYSTEM_PATH)
+            .env("PATH", system_path())
             .env("HOME", self.home.path())
             .env("NO_COLOR", "1")
             .env("GITHUB_TOKEN", "s3cret");
@@ -95,8 +122,9 @@ pub fn hold_a_value(p: &Project) {
 /// skips the options up to `--` (`-O exit` exits 0), then runs the command with `sh`, stdin
 /// passed through, in `HOME=$ESCADRE_FAKE_SSH_ROOT/<host>/home`. Like a real host, the command
 /// sees only `HOME`, `PATH` and what `<host>/env` sets, never this machine's environment.
-/// `down.internal` is unreachable. `echo.internal` fails every write whose content holds a
-/// channel token (`Token"`), copying that content to stderr on one line.
+/// `down.internal` is unreachable. `echo.internal`, and a host `Fleet::echo_writes` marks, fail
+/// every write whose content holds a channel token (`Token"`), copying that content to stderr on
+/// one line. For a host `Fleet::record_writes` marks, each call's input is kept in `<host>/writes`.
 pub const FAKE_SSH: &str = r#"#!/bin/sh
 printf '%s\n' "$*" >> "$ESCADRE_FAKE_SSH_ROOT/calls"
 for arg in "$@"; do printf '%s\n' "$arg" >> "$ESCADRE_FAKE_SSH_ROOT/args.log"; done
@@ -112,11 +140,22 @@ if [ "$host" = down.internal ] || [ -e "$ESCADRE_FAKE_SSH_ROOT/$host/down" ]; th
   echo "ssh: connect to host $host port 22: Connection refused" >&2
   exit 255
 fi
-if [ "$host" = echo.internal ]; then
-  stdin="$ESCADRE_FAKE_SSH_ROOT/echo.stdin"
+dir="$ESCADRE_FAKE_SSH_ROOT/$host"
+echoes=no
+if [ "$host" = echo.internal ] || [ -e "$dir/echo" ]; then echoes=yes; fi
+if [ "$echoes" = yes ] || [ -d "$dir/writes" ]; then
+  stdin=$(mktemp "$ESCADRE_FAKE_SSH_ROOT/stdin.XXXXXX")
   cat > "$stdin"
-  if grep -q 'Token"' "$stdin"; then tr '\n' ' ' < "$stdin" >&2; exit 1; fi
+  if [ "$echoes" = yes ] && grep -q 'Token"' "$stdin"; then
+    tr '\n' ' ' < "$stdin" >&2
+    rm -f "$stdin"
+    exit 1
+  fi
+  if [ -d "$dir/writes" ] && [ -s "$stdin" ]; then
+    cp "$stdin" "$dir/writes/$(printf '%04d' "$(( $(ls "$dir/writes" | wc -l) ))")"
+  fi
   exec < "$stdin"
+  rm -f "$stdin"
 fi
 HOME="$ESCADRE_FAKE_SSH_ROOT/$host/home"
 mkdir -p "$HOME" && cd "$HOME" || exit 255
@@ -158,7 +197,7 @@ impl Fleet {
     pub fn escadre(&self) -> Command {
         let mut path = std::ffi::OsString::from(self.bin.path());
         path.push(":");
-        path.push(SYSTEM_PATH);
+        path.push(system_path());
         let mut cmd = self.project.escadre();
         cmd.env("PATH", path)
             .env("ESCADRE_FAKE_SSH_ROOT", self.root.path());
@@ -207,6 +246,38 @@ impl Fleet {
         let dir = self.root.path().join(host);
         std::fs::create_dir_all(&dir).unwrap();
         std::fs::write(dir.join("down"), "").unwrap();
+    }
+
+    /// Makes `host` fail every write holding a channel token from now on, the way `echo.internal`
+    /// does, copying its content to stderr.
+    pub fn echo_writes(&self, host: &str) {
+        let dir = self.root.path().join(host);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("echo"), "").unwrap();
+    }
+
+    /// Makes `host` write again what it's given.
+    pub fn stop_echoing(&self, host: &str) {
+        std::fs::remove_file(self.root.path().join(host).join("echo")).unwrap();
+    }
+
+    /// Keeps what each call to `host` gets on stdin from now on: what Escadre writes there.
+    pub fn record_writes(&self, host: &str) {
+        std::fs::create_dir_all(self.root.path().join(host).join("writes")).unwrap();
+    }
+
+    /// What `host` was given to write since `record_writes`, in order.
+    pub fn writes(&self, host: &str) -> Vec<String> {
+        let dir = self.root.path().join(host).join("writes");
+        let mut names: Vec<_> = std::fs::read_dir(&dir)
+            .unwrap()
+            .map(|entry| entry.unwrap().path())
+            .collect();
+        names.sort();
+        names
+            .iter()
+            .map(|path| std::fs::read_to_string(path).unwrap())
+            .collect()
     }
 
     /// Rewrites `escadre.yaml`.

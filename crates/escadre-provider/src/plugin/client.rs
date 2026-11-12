@@ -5,9 +5,9 @@ use std::io::{BufRead, BufReader, Read, Write};
 use std::path::Path;
 use std::process::{Child, Command, Stdio};
 use std::sync::mpsc::{Receiver, channel};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, PoisonError};
 use std::thread::JoinHandle;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use serde::Serialize;
 use serde::de::DeserializeOwned;
@@ -537,13 +537,17 @@ impl Drop for ExternalProvider {
             connection.output = Box::new(std::io::sink());
         }
         if let Some(child) = &mut self.child {
-            let exited = (0..200).any(|_| {
-                let done = matches!(child.try_wait(), Ok(Some(_)));
-                if !done {
-                    std::thread::sleep(Duration::from_millis(10));
+            // A deadline, not a count of sleeps: under load each sleep runs long.
+            let deadline = Instant::now() + Duration::from_secs(2);
+            let exited = loop {
+                if matches!(child.try_wait(), Ok(Some(_))) {
+                    break true;
                 }
-                done
-            });
+                if Instant::now() >= deadline {
+                    break false;
+                }
+                std::thread::sleep(Duration::from_millis(10));
+            };
             if !exited {
                 let _ = child.kill();
                 let _ = child.wait();
@@ -551,7 +555,10 @@ impl Drop for ExternalProvider {
         }
         // Wait for stderr with a bound, then detach if still running.
         if let (Some(reader), Some(done)) = (self.stderr.take(), self.stderr_done.take()) {
-            wait_for_stderr(reader, done.into_inner().unwrap());
+            wait_for_stderr(
+                reader,
+                done.into_inner().unwrap_or_else(PoisonError::into_inner),
+            );
         }
     }
 }

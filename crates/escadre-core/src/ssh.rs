@@ -24,6 +24,12 @@ pub struct SshOutput {
 /// Runs `ssh` with `args`, writing `input` (or nothing) to its stdin, then closing it.
 pub trait SshRunner: Send + Sync {
     fn run(&self, args: &[String], input: Option<&str>) -> SshOutput;
+
+    /// What an error shows of `line`, a line the host wrote on stderr: the line itself unless
+    /// the runner masks it. Asked only for a line an error is about to quote.
+    fn show(&self, line: &str) -> String {
+        line.to_string()
+    }
 }
 
 impl<F> SshRunner for F
@@ -35,10 +41,14 @@ where
     }
 }
 
+/// How a runner shows a line a host wrote on stderr.
+pub type ShowLine = Arc<dyn Fn(&str) -> String + Send + Sync>;
+
 /// The system `ssh`, found on `PATH`.
 pub struct SpawnSsh {
     program: OsString,
     hidden: Vec<String>,
+    show: Option<ShowLine>,
 }
 
 impl SpawnSsh {
@@ -47,6 +57,7 @@ impl SpawnSsh {
         SpawnSsh {
             program: program.into(),
             hidden: Vec::new(),
+            show: None,
         }
     }
 
@@ -54,6 +65,13 @@ impl SpawnSsh {
     /// config can't forward a secret value.
     pub fn without_env(mut self, names: Vec<String>) -> SpawnSsh {
         self.hidden = names;
+        self
+    }
+
+    /// Shows what a host wrote on stderr through `show`, so an error never quotes a secret value
+    /// a host echoes back (M4 spec §2.4).
+    pub fn masking(mut self, show: ShowLine) -> SpawnSsh {
+        self.show = Some(show);
         self
     }
 }
@@ -105,6 +123,13 @@ impl SshRunner for SpawnSsh {
                 stderr: String::from_utf8_lossy(&out.stderr).into_owned(),
             },
             Err(e) => failed(e),
+        }
+    }
+
+    fn show(&self, line: &str) -> String {
+        match &self.show {
+            Some(show) => show(line),
+            None => line.to_string(),
         }
     }
 }
@@ -235,7 +260,7 @@ impl SshFs {
             .find(|line| !line.is_empty())
             .map_or_else(
                 || format!("ssh exited with code {}", out.code),
-                str::to_string,
+                |line| self.run.show(line),
             );
         let key = &self.host.key;
         if out.code == 255 {

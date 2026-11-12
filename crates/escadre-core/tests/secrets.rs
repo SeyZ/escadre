@@ -4,10 +4,10 @@ mod common;
 
 use std::collections::BTreeMap;
 
-use common::{config_path, listener, resolver, test_host, write_config};
+use common::{config_path, fake, listener, resolver, test_host, write_config};
 use escadre_core::{
-    LoadedConfig, Resolution, Secrets, ValueMode, known_values, load_config, parse_dotenv,
-    resolve_config, resolve_values,
+    LoadedConfig, Resolution, Secrets, ValueMode, has_errors, known_values, load_config,
+    parse_dotenv, resolve_config, resolve_values, values_of_names, written_names,
 };
 use escadre_provider::{Diagnostic, Location};
 use tempfile::TempDir;
@@ -696,5 +696,81 @@ fn knows_every_value_the_config_or_state_names() {
         !known
             .iter()
             .any(|n| n.starts_with("OLD_") || n.starts_with("GONE_"))
+    );
+}
+
+#[test]
+fn names_every_variable_escadre_could_have_written_on_a_host() {
+    let dir = write_config(
+        "channels:\n  support:\n    type: slack\n    token: ${SLACK_BOT_TOKEN}\n    app_token: ${SLACK_APP_TOKEN}\n  spare:\n    type: telegram\n    token: ${SPARE_BOT_TOKEN}\ntools:\n  docs:\n    command: npx\n    env:\n      DOCS_API_KEY: ${DOCS_TOKEN}\n  made:\n    command: npx\n    env:\n      MADE_KEY: ${MADE_TOKEN}\nagents:\n  a:\n    provider: fake\n    role: ./role.md\n    listens: [support]\n    tools: [docs]\n  b:\n    provider: maker\n    role: ./role.md\n    tools: [made]\n",
+        &[
+            ("role.md", "Answer.\n"),
+            (".env", "SLACK_APP_TOKEN=xapp-1-from-env-file\nBROKEN\n"),
+        ],
+    );
+    let config = load_config(&config_path(&dir), "escadre.yaml")
+        .config
+        .unwrap();
+    let maker = fake().named("maker").with_materialized(&["MADE_TOKEN"]);
+    let resolution = resolve_config(
+        &config,
+        &resolver([listener().arc(), maker.arc()]),
+        &test_host(),
+    );
+    assert!(!has_errors(&resolution.all_diagnostics()));
+    let mut state = escadre_core::State::empty();
+    let mut agent = escadre_core::AgentState::default();
+    agent.resources.insert(
+        "x".into(),
+        escadre_core::ResourceState {
+            label: "x".into(),
+            channel: Some("old".into()),
+            bot: Some("OLD_BOT_TOKEN".into()),
+            vars: vec!["OLD_APP_TOKEN".into()],
+            hash: "sha256-0".into(),
+            ..Default::default()
+        },
+    );
+    state.agents.insert("old".into(), agent);
+    state.released.push(escadre_core::Released {
+        bot: "GONE_BOT_TOKEN".into(),
+        channel: "gone".into(),
+        agent: "gone".into(),
+        provider: "fake".into(),
+        target: None,
+        host: None,
+        files: vec![],
+    });
+    // Every channel's secrets, what a provider materializes, what state records; not DOCS_TOKEN,
+    // which only a tool names and no provider writes as a value.
+    let names = written_names(&config, &resolution, &state);
+    assert_eq!(
+        names,
+        [
+            "GONE_BOT_TOKEN",
+            "MADE_TOKEN",
+            "OLD_APP_TOKEN",
+            "OLD_BOT_TOKEN",
+            "SLACK_APP_TOKEN",
+            "SLACK_BOT_TOKEN",
+            "SPARE_BOT_TOKEN"
+        ]
+    );
+    // Their values: the environment's, else each one a line of `.env` that parses gives, that
+    // follows the rules.
+    let secrets = Secrets::new(
+        env(&[
+            ("SLACK_BOT_TOKEN", "xoxb-1-example"),
+            ("DOCS_TOKEN", "docs-token-0001"),
+            ("MADE_TOKEN", "x"),
+        ]),
+        &config,
+    );
+    assert_eq!(
+        values_of_names(&names, &secrets),
+        pairs(&[
+            ("SLACK_APP_TOKEN", "xapp-1-from-env-file"),
+            ("SLACK_BOT_TOKEN", "xoxb-1-example"),
+        ])
     );
 }

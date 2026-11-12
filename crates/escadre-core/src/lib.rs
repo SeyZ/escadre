@@ -51,9 +51,11 @@ pub use rights::{format_right, parse_right};
 pub use schema::config_json_schema;
 pub use secrets::{
     Secrets, ValueMode, Values, known_values, parse_dotenv, plan_texts, resolve_values,
+    values_of_names, written_names,
 };
 pub use ssh::{
-    SpawnSsh, SshFs, SshOutput, SshRunner, shell_quote, ssh_args, ssh_context, ssh_exit_args,
+    ShowLine, SpawnSsh, SshFs, SshOutput, SshRunner, shell_quote, ssh_args, ssh_context,
+    ssh_exit_args,
 };
 pub use state::{
     AgentState, Released, ResourceState, RetiringState, RightsState, State, hash_content,

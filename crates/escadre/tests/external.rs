@@ -257,7 +257,7 @@ fn sh_plugin(name: &str, script: &str) -> (TempDir, String) {
     let plugin = bin.path().join(format!("escadre-provider-{name}"));
     std::fs::write(&plugin, script).unwrap();
     std::fs::set_permissions(&plugin, std::fs::Permissions::from_mode(0o755)).unwrap();
-    let path = format!("{}:{}", bin.path().display(), common::SYSTEM_PATH);
+    let path = format!("{}:{}", bin.path().display(), common::system_path());
     (bin, path)
 }
 
@@ -969,7 +969,10 @@ fn says_which_plugin_cant_start_with_its_real_path() {
     std::fs::set_permissions(&plugin, std::fs::Permissions::from_mode(0o755)).unwrap();
     let out = p
         .escadre()
-        .env("PATH", format!("{}:{}", bin.display(), common::SYSTEM_PATH))
+        .env(
+            "PATH",
+            format!("{}:{}", bin.display(), common::system_path()),
+        )
         .arg("validate")
         .output()
         .unwrap();
@@ -1056,7 +1059,7 @@ fn masks_a_start_failure_a_plugin_makes_up() {
         .escadre()
         .env(
             "PATH",
-            format!("{}:{}", bin.path().display(), common::SYSTEM_PATH),
+            format!("{}:{}", bin.path().display(), common::system_path()),
         )
         .env("DOCS_TOKEN", LEAKED)
         .arg("validate")

@@ -820,3 +820,17 @@ fn starts_ssh_without_the_bots_tombstones_name() {
         "ssh got SLACK_BOT_TOKEN"
     );
 }
+
+#[test]
+fn reaches_no_host_without_the_fake_ssh() {
+    // `Project` alone puts no fake `ssh` on `PATH`: the one it has refuses to run.
+    let p = common::project_with(
+        "targets:\n  ops:\n    hosts: [ops-1.internal]\nagents:\n  reviewer:\n    provider: claude-code\n    on: ops\n    workspace: ~/ws\n    role: ./reviewer.md\n",
+    );
+    p.escadre()
+        .arg("plan")
+        .assert()
+        .code(1)
+        .stdout("")
+        .stderr("  ✕ reviewer on ops-1.internal: can't reach ops-1.internal: ssh: tests reach hosts only through the fake ssh\n    → check that ssh ops-1.internal works without a password prompt\n");
+}

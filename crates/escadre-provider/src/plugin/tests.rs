@@ -715,8 +715,9 @@ fn bounds_plugin_shutdown_time() {
     let start = std::time::Instant::now();
     let provider = ExternalProvider::spawn("sleeper", &program, path, sink.clone()).unwrap();
     drop(provider);
+    // Bounded well under the 30 s its child would hold stderr open, with room for a loaded machine.
     assert!(
-        start.elapsed() < std::time::Duration::from_secs(3),
+        start.elapsed() < std::time::Duration::from_secs(10),
         "drop took too long"
     );
 
@@ -734,7 +735,7 @@ fn bounds_plugin_shutdown_time() {
     let start = std::time::Instant::now();
     let _ = ExternalProvider::spawn("badname", &program2, path, sink);
     assert!(
-        start.elapsed() < std::time::Duration::from_secs(3),
+        start.elapsed() < std::time::Duration::from_secs(10),
         "error path took too long"
     );
 

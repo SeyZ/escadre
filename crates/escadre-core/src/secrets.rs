@@ -1,9 +1,9 @@
 //! Secret values (M4 spec §2): read from this process's environment, then `<config dir>/.env`,
 //! checked, and never stored or printed.
 
-use std::cell::OnceCell;
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
+use std::sync::OnceLock;
 
 use escadre_provider::{ChannelKind, ChannelSpec, Diagnostic, Location, PathSegment};
 use indexmap::IndexMap;
@@ -80,38 +80,73 @@ pub fn known_values(
     state: Option<&State>,
     secrets: &Secrets,
 ) -> Vec<(String, String)> {
-    let raw = &config.raw;
-    let mut texts: Vec<&str> = Vec::new();
-    for channel in raw.channels.values() {
-        texts.push(&channel.token);
-        texts.extend(channel.app_token.as_deref());
-    }
-    texts.extend(raw.tools.values().flat_map(tool_texts));
-    let mut names: Vec<&str> = texts.into_iter().flat_map(variables_in).collect();
+    let tools = config.raw.tools.values().flat_map(tool_texts);
+    let mut names: Vec<String> = channel_texts(config)
+        .chain(tools)
+        .flat_map(variables_in)
+        .map(str::to_string)
+        .collect();
     if let Some(state) = state {
-        for resource in state
-            .agents
-            .values()
-            .flat_map(|agent| agent.records())
-            .flat_map(|record| record.resources.values())
-        {
-            names.extend(resource.vars.iter().map(String::as_str));
-            names.extend(resource.bot.as_deref());
-        }
-        names.extend(state.released.iter().map(|r| r.bot.as_str()));
+        names.extend(recorded_names(state));
     }
     names.sort_unstable();
     names.dedup();
+    values_of_names(&names, secrets)
+}
+
+/// Every variable whose value Escadre may have written on a host, sorted: each channel's secrets,
+/// what each agent's provider materializes, and every name `state` records. Not the `${NAME}`s of
+/// tools a provider writes as they are: what a host prints of those is no secret Escadre holds.
+pub fn written_names(config: &LoadedConfig, resolution: &Resolution, state: &State) -> Vec<String> {
+    let mut names: Vec<String> = channel_texts(config)
+        .flat_map(variables_in)
+        .map(str::to_string)
+        .collect();
+    names.extend(
+        resolution
+            .agents
+            .iter()
+            .flat_map(|agent| agent.materialized.iter().cloned()),
+    );
+    names.extend(recorded_names(state));
+    names.sort_unstable();
+    names.dedup();
+    names
+}
+
+/// Each value `names` may have, for masking only: the environment's, else each one a line of
+/// `.env` that parses gives it, if it follows the rules, each pair once.
+pub fn values_of_names(names: &[String], secrets: &Secrets) -> Vec<(String, String)> {
     let mut known = Vec::new();
     for name in names {
         for value in secrets.every_value(name) {
-            let pair = (name.to_string(), value);
+            let pair = (name.clone(), value);
             if rule_errors(name, &pair.1).is_empty() && !known.contains(&pair) {
                 known.push(pair);
             }
         }
     }
     known
+}
+
+/// The texts of the config's channels a `${NAME}` can sit in: each one's token and app token.
+fn channel_texts(config: &LoadedConfig) -> impl Iterator<Item = &str> {
+    config.raw.channels.values().flat_map(|channel| {
+        std::iter::once(channel.token.as_str()).chain(channel.app_token.as_deref())
+    })
+}
+
+/// Every name `state` records: resources' `vars` and `bot` in every record, tombstones' bots.
+fn recorded_names(state: &State) -> impl Iterator<Item = String> + '_ {
+    let resources = state
+        .agents
+        .values()
+        .flat_map(|agent| agent.records())
+        .flat_map(|record| record.resources.values());
+    resources
+        .flat_map(|resource| resource.vars.iter().chain(resource.bot.as_ref()))
+        .chain(state.released.iter().map(|r| &r.bot))
+        .cloned()
 }
 
 /// Every text of `tool` a `${NAME}` can sit in: its command, args, env values, url and headers.
@@ -138,8 +173,8 @@ pub struct Secrets {
     /// How locations name the `.env` file, the way they name `escadre.yaml`.
     display: String,
     /// `.env`'s bytes: `None` when there's no such file, `Err` with why it can't be read.
-    file: OnceCell<Result<Option<Vec<u8>>, String>>,
-    read: OnceCell<Dotenv>,
+    file: OnceLock<Result<Option<Vec<u8>>, String>>,
+    read: OnceLock<Dotenv>,
 }
 
 impl Secrets {
@@ -160,8 +195,8 @@ impl Secrets {
             env,
             dotenv,
             display,
-            file: OnceCell::new(),
-            read: OnceCell::new(),
+            file: OnceLock::new(),
+            read: OnceLock::new(),
         }
     }
 
