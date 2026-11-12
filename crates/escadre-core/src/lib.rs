@@ -25,7 +25,7 @@ mod yaml;
 
 pub use apply::apply_plan;
 pub use diagnostics::{format_diagnostic, has_errors};
-pub use drift::{DriftItem, DriftKind, DriftOutput, detect_drift, render_drift};
+pub use drift::{DriftItem, DriftKind, DriftOutput, detect_drift, detect_drift_with, render_drift};
 pub use fs::LocalFs;
 pub use grammar::is_name;
 pub use handover::Handover;

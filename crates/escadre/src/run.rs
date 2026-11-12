@@ -6,9 +6,10 @@ use std::sync::Arc;
 
 use clap::Parser;
 use escadre_core::{
-    HostPool, Hosts, LoadedConfig, LocalFs, ProviderResolver, ResolvedAgent, SpawnSsh, SshRunner,
-    State, apply_plan, compute_plan, config_not_found, detect_drift, find_config, has_errors,
-    known_hosts, load_config, plan_columns, read_state, resolve_config, ssh_exit_args,
+    DriftKind, HostPool, Hosts, LoadedConfig, LocalFs, ProviderResolver, ResolvedAgent, Secrets,
+    SpawnSsh, SshRunner, State, Values, apply_plan, compute_plan, config_not_found,
+    detect_drift_with, find_config, has_errors, known_hosts, load_config, plan_columns, read_state,
+    resolve_config, ssh_exit_args,
 };
 use escadre_provider::{Diagnostic, HostInfo, ProviderContext};
 
@@ -98,6 +99,8 @@ fn run(cli: &Cli, env: BTreeMap<String, String>, report: &Report) -> u8 {
     let control_path = (host.env.get("ESCADRE_SSH_MULTIPLEX").map(String::as_str) != Some("0"))
         .then(|| format!("/tmp/escadre-{}-%C", std::process::id()));
     let ssh: Arc<dyn SshRunner> = Arc::new(SpawnSsh::default());
+    // Secret values come from this process's environment, then `.env` (M4 spec §2.1).
+    let secrets = Secrets::new(host.env.clone(), &config);
     // Every variable set here, by name: `env_present` reports names only, values ignored.
     let present = std::env::vars_os()
         .filter_map(|(key, _)| key.into_string().ok())
@@ -115,7 +118,7 @@ fn run(cli: &Cli, env: BTreeMap<String, String>, report: &Report) -> u8 {
         control_path.clone(),
     );
     let code = match cli.command {
-        Command::Drift => drift(&state, &providers, &hosts, report),
+        Command::Drift => drift(&state, &providers, &hosts, &secrets, report),
         Command::Destroy => change(cli, &config, &[], &state, &providers, &hosts, report),
         _ => change(
             cli,
@@ -135,19 +138,30 @@ fn run(cli: &Cli, env: BTreeMap<String, String>, report: &Report) -> u8 {
     code
 }
 
+/// `drift` (M1 spec §10), through the values of the variables state records (M4 spec §6.7).
 fn drift(
     state: &State,
     providers: &dyn ProviderResolver,
     hosts: &dyn Hosts,
+    secrets: &Secrets,
     report: &Report,
 ) -> u8 {
-    let out = detect_drift(state, providers, hosts);
+    let mut values = Values::default();
+    values.add_recorded(state, secrets);
+    // A broken `.env` stops here: the values it holds aren't unset, they're unknown.
+    report.diagnostics(&values.diagnostics);
+    if has_errors(&values.diagnostics) {
+        return 1;
+    }
+    let out = detect_drift_with(state, providers, hosts, &values.values);
     report.diagnostics(&out.diagnostics);
     if has_errors(&out.diagnostics) {
         return 1;
     }
     report.drift(&out.items);
-    if out.items.is_empty() { 0 } else { 2 }
+    // Only what changed exits 2; a resource left unchecked doesn't.
+    let changed = out.items.iter().any(|i| i.kind != DriftKind::Unchecked);
+    if changed { 2 } else { 0 }
 }
 
 /// `plan`, `apply` and `destroy` (M1 spec §8, §9, §11).

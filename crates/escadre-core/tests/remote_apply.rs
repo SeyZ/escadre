@@ -239,12 +239,14 @@ fn finds_drift_on_each_host() {
         out.items,
         [
             DriftItem {
+                unset: Vec::new(),
                 agent: "reviewer".into(),
                 host: Some("ci-1.internal".into()),
                 label: "role".into(),
                 kind: DriftKind::Deleted
             },
             DriftItem {
+                unset: Vec::new(),
                 agent: "reviewer".into(),
                 host: Some("ci-2.internal".into()),
                 label: "role".into(),

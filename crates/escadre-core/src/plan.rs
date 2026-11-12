@@ -646,7 +646,7 @@ pub fn compute_plan_with(
         let mut replaces = Vec::new();
         // Channel resources whose channel has another bot now: released, then created again.
         let mut rebound: HashSet<String> = HashSet::new();
-        let mut held: Vec<Held> = Vec::new();
+        let mut waiting: Vec<Held> = Vec::new();
         let mut blocked = false;
 
         let Some(placements_list) = placements_map.get(name.as_str()) else {
@@ -744,13 +744,7 @@ pub fn compute_plan_with(
                         }
                     }
                     (Some(recorded), Some(actual)) => {
-                        // A resource holding values compares masked back to its placeholders
-                        // (M4 spec §6.3).
-                        let seen: Cow<str> = if vars.is_empty() {
-                            Cow::Borrowed(&actual)
-                        } else {
-                            Cow::Owned(mask(&actual, &inputs.values))
-                        };
+                        let seen = seen(&actual, &vars, &inputs.values);
                         if seen == resource.content.as_str() {
                             let stale = refreshed(hash_content(&seen), recorded);
                             if resource.channel.is_none() {
@@ -823,7 +817,7 @@ pub fn compute_plan_with(
                 };
                 if let (Some(stale), Some(channel)) = (holds, &resource.channel) {
                     rebound.insert(id.clone());
-                    held.push(Held {
+                    waiting.push(Held {
                         id: id.clone(),
                         channel: channel.clone(),
                         stale,
@@ -855,10 +849,10 @@ pub fn compute_plan_with(
         // refreshed otherwise.
         let rebinding: HashSet<String> = resources
             .iter()
-            .filter(|r| rebound.contains(&r.id) && !held.iter().any(|h| h.id == r.id))
+            .filter(|r| rebound.contains(&r.id) && !waiting.iter().any(|h| h.id == r.id))
             .filter_map(|r| r.channel.clone())
             .collect();
-        for resource in held {
+        for resource in waiting {
             if rebinding.contains(&resource.channel) {
                 add_new(&mut replaces, resource.replaced.into_iter().flatten());
             } else {
@@ -1407,6 +1401,20 @@ fn value_render(
         )));
     }
     Ok(with.into_iter().map(|r| (r.id, r.content)).collect())
+}
+
+/// What a host's copy of a resource is compared as (M4 spec §6.3, §6.7): itself, or, when it
+/// holds the variables `vars`, its values masked back to their placeholders.
+pub(crate) fn seen<'a>(
+    actual: &'a str,
+    vars: &[String],
+    values: &BTreeMap<String, String>,
+) -> Cow<'a, str> {
+    if vars.is_empty() {
+        Cow::Borrowed(actual)
+    } else {
+        Cow::Owned(mask(actual, values))
+    }
 }
 
 /// Whether `actual` is `desired` with its placeholders (for `vars`) replaced by values: the

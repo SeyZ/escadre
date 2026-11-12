@@ -60,6 +60,33 @@ impl Project {
     }
 }
 
+/// The value `hold_a_value` puts in `ws/CLAUDE.md`, obviously fake.
+pub const HELD_VALUE: &str = "xoxb-test-drift-0001";
+
+/// Applies `reviewer`, then makes its `CLAUDE.md` hold `DRIFT_TEST_TOKEN`'s value the way apply
+/// leaves a file that holds one: the value on disk, the placeholder render's hash and the
+/// variable's name in state.
+pub fn hold_a_value(p: &Project) {
+    p.escadre().args(["apply", "--yes"]).assert().code(0);
+    let mut state: serde_json::Value =
+        serde_json::from_str(&p.read(".escadre/state.json")).unwrap();
+    let resources = state["agents"]["reviewer"]["resources"]
+        .as_object_mut()
+        .unwrap();
+    let claude = resources
+        .values_mut()
+        .find(|r| r["label"] == "CLAUDE.md")
+        .unwrap();
+    claude["vars"] = serde_json::json!(["DRIFT_TEST_TOKEN"]);
+    claude["hash"] = escadre_core::hash_content("token: ${DRIFT_TEST_TOKEN}\n").into();
+    std::fs::write(
+        p.path(".escadre/state.json"),
+        serde_json::to_string_pretty(&state).unwrap() + "\n",
+    )
+    .unwrap();
+    std::fs::write(p.path("ws/CLAUDE.md"), format!("token: {HELD_VALUE}\n")).unwrap();
+}
+
 /// The fake `ssh` of M2 spec §7. It logs each call to `$ESCADRE_FAKE_SSH_ROOT/calls`, skips the
 /// options up to `--` (`-O exit` exits 0), then runs the command with `sh`, stdin passed
 /// through, in `HOME=$ESCADRE_FAKE_SSH_ROOT/<host>/home`. Like a real host, the command sees only

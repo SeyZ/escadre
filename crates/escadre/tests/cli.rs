@@ -1,6 +1,6 @@
 mod common;
 
-use common::{REVIEWER, TOOLS, project};
+use common::{HELD_VALUE, REVIEWER, TOOLS, hold_a_value, project};
 use predicates::str::contains;
 
 #[test]
@@ -78,6 +78,63 @@ fn detects_and_repairs_a_hand_edit() {
         .assert()
         .code(0)
         .stdout("\n  No drift. Everything matches the last apply.\n");
+}
+
+#[test]
+fn checks_drift_through_the_values_state_names() {
+    let p = project(REVIEWER);
+    hold_a_value(&p);
+    let mut shown = String::new();
+    let mut drift = |value: Option<&str>| {
+        let mut cmd = p.escadre();
+        cmd.arg("drift");
+        match value {
+            Some(value) => cmd.env("DRIFT_TEST_TOKEN", value),
+            None => cmd.env_remove("DRIFT_TEST_TOKEN"),
+        };
+        let out = cmd.output().unwrap();
+        let (stdout, stderr) = (
+            String::from_utf8(out.stdout).unwrap(),
+            String::from_utf8(out.stderr).unwrap(),
+        );
+        shown.push_str(&stdout);
+        shown.push_str(&stderr);
+        (out.status.code(), stdout, stderr)
+    };
+    let unchecked = "\n  ? reviewer  CLAUDE.md  not checked, DRIFT_TEST_TOKEN isn't set\n\n  No drift in what Escadre could check. 1 resource wasn't checked.\n";
+    let none = "\n  No drift. Everything matches the last apply.\n";
+    // Unset: not checked, and that's no drift.
+    assert_eq!(drift(None), (Some(0), unchecked.into(), String::new()));
+    // From the environment, then from `.env`.
+    assert_eq!(
+        drift(Some(HELD_VALUE)),
+        (Some(0), none.into(), String::new())
+    );
+    std::fs::write(p.path(".env"), format!("DRIFT_TEST_TOKEN={HELD_VALUE}\n")).unwrap();
+    assert_eq!(drift(None), (Some(0), none.into(), String::new()));
+    // Another value than the file's is drift, without showing either.
+    assert_eq!(
+        drift(Some("xoxb-test-drift-0002")),
+        (
+            Some(2),
+            "\n  ~ reviewer  CLAUDE.md  changed outside Escadre\n\n  1 resource changed outside Escadre. Run escadre apply to restore it.\n".into(),
+            String::new()
+        )
+    );
+    // A broken `.env` is reported, never read as "isn't set".
+    std::fs::write(p.path(".env"), "DRIFT_TEST_TOKEN\n").unwrap();
+    assert_eq!(
+        drift(None),
+        (
+            Some(1),
+            String::new(),
+            "  ✕ .env line 1: expected NAME=value  .env:1:17\n".into()
+        )
+    );
+    assert!(
+        !shown.contains("xoxb-test-drift"),
+        "a value shows in {shown}"
+    );
 }
 
 #[test]

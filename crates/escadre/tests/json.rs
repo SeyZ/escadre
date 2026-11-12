@@ -1,6 +1,6 @@
 mod common;
 
-use common::{Fleet, REVIEWER, project};
+use common::{Fleet, REVIEWER, hold_a_value, project};
 use serde_json::{Value, json};
 
 /// `serde_json::to_string_pretty(value)` plus a newline: what `--json` prints.
@@ -185,6 +185,25 @@ fn reports_drift_as_json() {
             "ok": true,
             "diagnostics": [],
             "drift": [{ "agent": "reviewer", "host": "ci-2.internal", "label": "CLAUDE.md", "kind": "changed" }]
+        })));
+}
+
+#[test]
+fn reports_an_unchecked_resource_as_json() {
+    let p = project(REVIEWER);
+    hold_a_value(&p);
+    p.escadre()
+        .args(["drift", "--json"])
+        .env_remove("DRIFT_TEST_TOKEN")
+        .assert()
+        .code(0)
+        .stderr("")
+        .stdout(document(json!({
+            "version": 1,
+            "command": "drift",
+            "ok": true,
+            "diagnostics": [],
+            "drift": [{ "agent": "reviewer", "label": "CLAUDE.md", "kind": "unchecked", "unset": ["DRIFT_TEST_TOKEN"] }]
         })));
 }
 
