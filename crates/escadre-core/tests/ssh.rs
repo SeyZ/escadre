@@ -1,5 +1,6 @@
 mod common;
 
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use common::{FakeSsh, home_of};
@@ -486,7 +487,7 @@ fn refuses_to_write_private_over_a_directory() {
 }
 
 #[test]
-fn leaves_no_temp_file_when_private_write_fails() {
+fn leaves_no_temp_file_when_private_write_fails_at_mkdir() {
     let (_root, home, fs) = remote();
     std::fs::create_dir_all(&home).unwrap();
     std::fs::write(home.join("file"), "x").unwrap();
@@ -494,6 +495,68 @@ fn leaves_no_temp_file_when_private_write_fails() {
     let _ = fs.write_private(path.to_str().unwrap(), "content");
     assert!(!home.join("file.escadre-tmp").exists());
     assert!(!home.join("file/nested.md.escadre-tmp").exists());
+}
+
+#[test]
+fn cleans_up_temp_file_when_private_write_fails_after_cat() {
+    struct FailingRunner {
+        root: PathBuf,
+    }
+    impl FailingRunner {
+        fn new(root: &Path) -> Arc<Self> {
+            Arc::new(FailingRunner {
+                root: root.to_path_buf(),
+            })
+        }
+    }
+    impl SshRunner for FailingRunner {
+        fn run(&self, args: &[String], input: Option<&str>) -> SshOutput {
+            let command = args.last().unwrap();
+            // Inject failure after temp file is created: make mv fail
+            let modified = command.replace("mv -f ", "false && mv -f ");
+            let mut child = std::process::Command::new("sh")
+                .arg("-c")
+                .arg(&modified)
+                .current_dir(&self.root)
+                .env(
+                    "HOME",
+                    home_of(&self.root, "ci-1.internal").to_str().unwrap(),
+                )
+                .stdin(std::process::Stdio::piped())
+                .stdout(std::process::Stdio::piped())
+                .stderr(std::process::Stdio::piped())
+                .spawn()
+                .unwrap();
+            if let Some(content) = input {
+                use std::io::Write;
+                child
+                    .stdin
+                    .as_mut()
+                    .unwrap()
+                    .write_all(content.as_bytes())
+                    .unwrap();
+            }
+            drop(child.stdin.take());
+            let output = child.wait_with_output().unwrap();
+            SshOutput {
+                code: output.status.code().unwrap_or(1),
+                stdout: String::from_utf8_lossy(&output.stdout).into_owned(),
+                stderr: String::from_utf8_lossy(&output.stderr).into_owned(),
+            }
+        }
+    }
+    let root = TempDir::new().unwrap();
+    let home = home_of(root.path(), "ci-1.internal");
+    std::fs::create_dir_all(&home).unwrap();
+    let target = home.join("config.json");
+    std::fs::write(&target, "original").unwrap();
+    let run = FailingRunner::new(root.path());
+    let fs = SshFs::new(ci1(), run, None);
+    let path = target.to_string_lossy().into_owned();
+    let d = error_of(fs.write_private(&path, "secret"));
+    assert_eq!(d.code, "ssh/failed");
+    assert!(!std::path::Path::new(&format!("{}.escadre-tmp", path)).exists());
+    assert_eq!(std::fs::read_to_string(&target).unwrap(), "original");
 }
 
 #[test]
