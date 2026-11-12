@@ -4,6 +4,7 @@
 #![forbid(unsafe_code)]
 
 mod config;
+mod rights;
 mod toml;
 
 use escadre_provider::{
@@ -58,6 +59,7 @@ impl Provider for Codex {
                 .with_path(vec!["agents".into(), name.into(), "budget".into()]),
             );
         }
+        found.extend(rights::check(agent));
         found
     }
 

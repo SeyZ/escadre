@@ -3,6 +3,7 @@
 #[derive(Clone, Debug, PartialEq)]
 pub enum Value {
     Str(String),
+    Bool(bool),
 }
 
 pub fn str(text: &str) -> Value {
@@ -53,6 +54,7 @@ pub fn header<S: AsRef<str>>(path: &[S]) -> String {
 fn value(v: &Value) -> String {
     match v {
         Value::Str(text) => string(text),
+        Value::Bool(b) => b.to_string(),
     }
 }
 
@@ -120,10 +122,14 @@ mod tests {
                 path: vec!["projects".into(), "/w".into()],
                 entries: vec![entry("trust_level", str("trusted"))],
             },
+            Table {
+                path: vec!["features".into()],
+                entries: vec![entry("shell_tool", Value::Bool(false))],
+            },
         ];
         assert_eq!(
             document("Managed.", &[entry("model", str("o3"))], &tables),
-            "# Managed.\n\nmodel = \"o3\"\n\n[mcp_servers.github]\ncommand = \"npx\"\nurl = \"x\"\n\n[projects.\"/w\"]\ntrust_level = \"trusted\"\n"
+            "# Managed.\n\nmodel = \"o3\"\n\n[mcp_servers.github]\ncommand = \"npx\"\nurl = \"x\"\n\n[projects.\"/w\"]\ntrust_level = \"trusted\"\n\n[features]\nshell_tool = false\n"
         );
         assert_eq!(document("Managed.", &[], &[]), "# Managed.\n");
     }
