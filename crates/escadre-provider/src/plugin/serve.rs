@@ -166,19 +166,19 @@ fn dispatch(
         "gatewayName" => {
             let p: AgentNameParams = parse(params)?;
             to_value(NameResult {
-                name: provider.gateway_name(&p.agent),
+                name: provider.gateway_name(&p.agent)?,
             })
         }
         "gatewayHint" => {
             let p: HintParams = parse(params)?;
             to_value(HintResult {
-                hint: provider.gateway_hint(&p.agent, p.action),
+                hint: provider.gateway_hint(&p.agent, p.action)?,
             })
         }
         "unmanagedFix" => {
             let p: UnmanagedFixParams = parse(params)?;
             to_value(FixResult {
-                fix: provider.unmanaged_fix(&p.agent, &p.resource),
+                fix: provider.unmanaged_fix(&p.agent, &p.resource)?,
             })
         }
         other => Err(RpcError::new(

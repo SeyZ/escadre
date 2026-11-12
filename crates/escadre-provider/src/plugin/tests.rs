@@ -390,14 +390,14 @@ impl Provider for Gateway {
             .map(String::from)
             .collect()
     }
-    fn gateway_name(&self, agent: &str) -> Option<String> {
-        Some(format!("the gateway for {agent}"))
+    fn gateway_name(&self, agent: &str) -> Result<Option<String>> {
+        Ok(Some(format!("the gateway for {agent}")))
     }
-    fn gateway_hint(&self, _agent: &str, action: ChangeAction) -> Option<String> {
-        (action != ChangeAction::Destroy).then(|| "restart the gateway".to_string())
+    fn gateway_hint(&self, _agent: &str, action: ChangeAction) -> Result<Option<String>> {
+        Ok((action != ChangeAction::Destroy).then(|| "restart the gateway".to_string()))
     }
-    fn unmanaged_fix(&self, _agent: &AgentSpec, resource: &Resource) -> Option<String> {
-        Some(format!("remove {}", resource.label))
+    fn unmanaged_fix(&self, _agent: &AgentSpec, resource: &Resource) -> Result<Option<String>> {
+        Ok(Some(format!("remove {}", resource.label)))
     }
     fn check(&self, _agent: &AgentSpec) -> Vec<Diagnostic> {
         Vec::new()
@@ -496,16 +496,14 @@ fn asks_the_plugin_what_it_declares() {
     let spec = listening("support");
     assert_eq!(provider.materializes(&spec), ["ALERTS_BOT_TOKEN"]);
     assert_eq!(
-        provider.gateway_name("support").as_deref(),
-        Some("the gateway for support")
+        provider.gateway_name("support"),
+        Ok(Some("the gateway for support".into()))
     );
     assert_eq!(
-        provider
-            .gateway_hint("support", ChangeAction::Update)
-            .as_deref(),
-        Some("restart the gateway")
+        provider.gateway_hint("support", ChangeAction::Update),
+        Ok(Some("restart the gateway".into()))
     );
-    assert_eq!(provider.unmanaged_fix(&spec, &resource), None);
+    assert_eq!(provider.unmanaged_fix(&spec, &resource), Ok(None));
     assert_eq!(
         output.lines()[1..4],
         [
@@ -542,9 +540,9 @@ fn uses_the_defaults_with_a_plugin_that_predates_them() {
     assert_eq!(provider.capabilities(), Capabilities::default());
     assert!(provider.env().is_empty() && provider.env_presence().is_empty());
     assert!(provider.materializes(&agent("x")).is_empty());
-    assert_eq!(provider.gateway_name("a"), None);
-    assert_eq!(provider.gateway_hint("a", ChangeAction::Create), None);
-    assert_eq!(provider.unmanaged_fix(&agent("x"), &resource), None);
+    assert_eq!(provider.gateway_name("a"), Ok(None));
+    assert_eq!(provider.gateway_hint("a", ChangeAction::Create), Ok(None));
+    assert_eq!(provider.unmanaged_fix(&agent("x"), &resource), Ok(None));
 }
 
 #[test]
@@ -774,4 +772,121 @@ fn fails_render_after_malformed_materializes_result() {
         matches!(err, Error::Message(ref m) if m.contains("invalid materializes result")),
         "expected decode error, got {err:?}"
     );
+}
+
+#[test]
+fn fails_gateway_name_on_non_32601_error() {
+    let output = Shared::default();
+    // -32603 (invalid params) from gatewayName.
+    let input = script(&[
+        HELLO,
+        r#"{"jsonrpc":"2.0","id":2,"error":{"code":-32603,"message":"invalid params"}}"#,
+    ]);
+    let provider = ExternalProvider::connect("echo", input, Box::new(output.clone())).unwrap();
+    let err = provider.gateway_name("test").unwrap_err();
+    assert!(
+        is_failed(&err, "gatewayName"),
+        "expected gatewayName error, got {err:?}"
+    );
+}
+
+#[test]
+fn fails_gateway_name_on_malformed_result() {
+    let output = Shared::default();
+    // Malformed result (name should be a string or null, not an array).
+    let input = script(&[HELLO, r#"{"jsonrpc":"2.0","id":2,"result":{"name":["X"]}}"#]);
+    let provider = ExternalProvider::connect("echo", input, Box::new(output.clone())).unwrap();
+    let err = provider.gateway_name("test").unwrap_err();
+    assert!(
+        is_failed(&err, "gatewayName"),
+        "expected decode error, got {err:?}"
+    );
+}
+
+#[test]
+fn fails_gateway_hint_on_non_32601_error() {
+    let output = Shared::default();
+    // -32603 (invalid params) from gatewayHint.
+    let input = script(&[
+        HELLO,
+        r#"{"jsonrpc":"2.0","id":2,"error":{"code":-32603,"message":"invalid params"}}"#,
+    ]);
+    let provider = ExternalProvider::connect("echo", input, Box::new(output.clone())).unwrap();
+    let err = provider
+        .gateway_hint("test", ChangeAction::Create)
+        .unwrap_err();
+    assert!(
+        is_failed(&err, "gatewayHint"),
+        "expected gatewayHint error, got {err:?}"
+    );
+}
+
+#[test]
+fn fails_gateway_hint_on_malformed_result() {
+    let output = Shared::default();
+    // Malformed result (hint should be a string or null, not an array).
+    let input = script(&[HELLO, r#"{"jsonrpc":"2.0","id":2,"result":{"hint":["X"]}}"#]);
+    let provider = ExternalProvider::connect("echo", input, Box::new(output.clone())).unwrap();
+    let err = provider
+        .gateway_hint("test", ChangeAction::Create)
+        .unwrap_err();
+    assert!(
+        is_failed(&err, "gatewayHint"),
+        "expected decode error, got {err:?}"
+    );
+}
+
+#[test]
+fn fails_unmanaged_fix_on_non_32601_error() {
+    let output = Shared::default();
+    // -32603 (invalid params) from unmanagedFix.
+    let input = script(&[
+        HELLO,
+        r#"{"jsonrpc":"2.0","id":2,"error":{"code":-32603,"message":"invalid params"}}"#,
+    ]);
+    let provider = ExternalProvider::connect("echo", input, Box::new(output.clone())).unwrap();
+    let resource = Resource {
+        id: "/w/AGENT.md".into(),
+        label: "AGENT.md".into(),
+        content: String::new(),
+        channel: None,
+    };
+    let err = provider
+        .unmanaged_fix(&agent("test"), &resource)
+        .unwrap_err();
+    assert!(
+        is_failed(&err, "unmanagedFix"),
+        "expected unmanagedFix error, got {err:?}"
+    );
+}
+
+#[test]
+fn fails_unmanaged_fix_on_malformed_result() {
+    let output = Shared::default();
+    // Malformed result (fix should be a string or null, not an array).
+    let input = script(&[HELLO, r#"{"jsonrpc":"2.0","id":2,"result":{"fix":["X"]}}"#]);
+    let provider = ExternalProvider::connect("echo", input, Box::new(output.clone())).unwrap();
+    let resource = Resource {
+        id: "/w/AGENT.md".into(),
+        label: "AGENT.md".into(),
+        content: String::new(),
+        channel: None,
+    };
+    let err = provider
+        .unmanaged_fix(&agent("test"), &resource)
+        .unwrap_err();
+    assert!(
+        is_failed(&err, "unmanagedFix"),
+        "expected decode error, got {err:?}"
+    );
+}
+
+/// A `provider/failed` diagnostic that names the plugin and the method and echoes nothing.
+fn is_failed(err: &Error, method: &str) -> bool {
+    matches!(err, Error::Diagnostic(d)
+        if d.code == "provider/failed"
+            && d.message.contains("escadre-provider-echo")
+            && d.message.contains(method)
+            && !d.message.contains("invalid params")
+            && !d.message.contains('X'))
 }

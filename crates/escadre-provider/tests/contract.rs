@@ -394,9 +394,12 @@ fn providers_have_no_channels_secrets_or_gateway_unless_they_say_so() {
     assert_eq!(provider.capabilities(), Capabilities::default());
     assert!(provider.materializes(&agent()).is_empty());
     assert!(provider.env_presence().is_empty());
-    assert_eq!(provider.gateway_name("support"), None);
-    assert_eq!(provider.gateway_hint("support", ChangeAction::Create), None);
-    assert_eq!(provider.unmanaged_fix(&agent(), &resource), None);
+    assert_eq!(provider.gateway_name("support"), Ok(None));
+    assert_eq!(
+        provider.gateway_hint("support", ChangeAction::Create),
+        Ok(None)
+    );
+    assert_eq!(provider.unmanaged_fix(&agent(), &resource), Ok(None));
 }
 
 #[test]

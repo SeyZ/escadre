@@ -177,6 +177,24 @@ impl ExternalProvider {
         }
     }
 
+    /// `call_new` for the optional methods whose answer decorates output (`gatewayName`,
+    /// `gatewayHint`, `unmanagedFix`): any failure but "method not found" stops the plan. The
+    /// diagnostic names the plugin and the method and never echoes what the plugin sent.
+    fn optional<R: DeserializeOwned>(
+        &self,
+        method: &str,
+        params: impl Serialize,
+    ) -> Result<Option<R>> {
+        self.call_new(method, params).map_err(|_| {
+            Diagnostic::error(
+                "provider/failed",
+                format!("{} failed on {method}", self.label),
+            )
+            .with_fix("update the provider or report the problem to its author")
+            .into()
+        })
+    }
+
     fn decode<R: DeserializeOwned>(&self, method: &str, value: Value) -> Result<R> {
         serde_json::from_value(value).map_err(|e| {
             Error::Message(format!(
@@ -457,36 +475,36 @@ impl Provider for ExternalProvider {
         }
     }
 
-    fn gateway_name(&self, agent: &str) -> Option<String> {
+    fn gateway_name(&self, agent: &str) -> Result<Option<String>> {
         let params = AgentNameParams {
             agent: agent.into(),
         };
-        self.call_new::<NameResult>("gatewayName", params)
-            .ok()
-            .flatten()
-            .and_then(|r| r.name)
+        match self.optional::<NameResult>("gatewayName", params)? {
+            Some(result) => Ok(result.name),
+            None => Ok(None),
+        }
     }
 
-    fn gateway_hint(&self, agent: &str, action: ChangeAction) -> Option<String> {
+    fn gateway_hint(&self, agent: &str, action: ChangeAction) -> Result<Option<String>> {
         let params = HintParams {
             agent: agent.into(),
             action,
         };
-        self.call_new::<HintResult>("gatewayHint", params)
-            .ok()
-            .flatten()
-            .and_then(|r| r.hint)
+        match self.optional::<HintResult>("gatewayHint", params)? {
+            Some(result) => Ok(result.hint),
+            None => Ok(None),
+        }
     }
 
-    fn unmanaged_fix(&self, agent: &AgentSpec, resource: &Resource) -> Option<String> {
+    fn unmanaged_fix(&self, agent: &AgentSpec, resource: &Resource) -> Result<Option<String>> {
         let params = UnmanagedFixParams {
             agent: agent.clone(),
             resource: resource.clone(),
         };
-        self.call_new::<FixResult>("unmanagedFix", params)
-            .ok()
-            .flatten()
-            .and_then(|r| r.fix)
+        match self.optional::<FixResult>("unmanagedFix", params)? {
+            Some(result) => Ok(result.fix),
+            None => Ok(None),
+        }
     }
 }
 

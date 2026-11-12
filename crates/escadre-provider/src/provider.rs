@@ -104,16 +104,18 @@ pub trait Provider: Send + Sync {
         Vec::new()
     }
     /// How to name what serves the agent's channels, e.g. `the OpenClaw gateway`. `None`:
-    /// `the <provider> gateway for <agent>`.
-    fn gateway_name(&self, _agent: &str) -> Option<String> {
-        None
+    /// `the <provider> gateway for <agent>`. An error stops the plan before anything is written.
+    fn gateway_name(&self, _agent: &str) -> Result<Option<String>> {
+        Ok(None)
     }
-    /// One line printed after an applied change of an agent with channels.
-    fn gateway_hint(&self, _agent: &str, _action: ChangeAction) -> Option<String> {
-        None
+    /// One line printed after an applied change of an agent with channels. An error stops the plan
+    /// before anything is written.
+    fn gateway_hint(&self, _agent: &str, _action: ChangeAction) -> Result<Option<String>> {
+        Ok(None)
     }
-    /// The fix of `resource/unmanaged` for this resource; `None` keeps M1's.
-    fn unmanaged_fix(&self, _agent: &AgentSpec, _resource: &Resource) -> Option<String> {
-        None
+    /// The fix of `resource/unmanaged` for this resource; `None` keeps M1's. An error stops the
+    /// plan before anything is written.
+    fn unmanaged_fix(&self, _agent: &AgentSpec, _resource: &Resource) -> Result<Option<String>> {
+        Ok(None)
     }
 }
