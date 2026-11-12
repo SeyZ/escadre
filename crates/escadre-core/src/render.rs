@@ -1,4 +1,4 @@
-use crate::ansi::{dim, green, red, yellow};
+use crate::ansi::{cyan, dim, green, red, yellow};
 use crate::hosts::display_label;
 use crate::plan::{AgentAction, AgentChange, Outside, Plan, ResourceAction, Sign};
 
@@ -171,6 +171,12 @@ pub fn render_apply_line(change: &AgentChange, columns: &Columns, color: bool) -
         on_target(change, color),
         aw = columns.agent,
     )
+}
+
+/// `      → <hint>` (cyan, like a fix), printed after the `✓` line of an agent with channels
+/// (M4 spec §6.6), without a newline.
+pub fn render_hint(hint: &str, color: bool) -> String {
+    format!("      {}", cyan(color, &format!("→ {hint}")))
 }
 
 /// `\n  Done. 1 created, 1 updated, 1 destroyed.\n`, non-zero parts only.

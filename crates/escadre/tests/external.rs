@@ -140,7 +140,7 @@ fn still_names_unknown_providers() {
         .arg("validate")
         .assert()
         .code(1)
-        .stderr("  ✕ a: unknown provider \"nope\"  escadre.yaml:3:5\n    → available providers: claude-code, codex\n");
+        .stderr("  ✕ a: unknown provider \"nope\"  escadre.yaml:3:5\n    → available providers: claude-code, codex, openclaw\n");
 }
 
 #[test]
@@ -157,7 +157,7 @@ fn rejects_names_longer_than_63_characters() {
         .arg("validate")
         .assert()
         .code(1)
-        .stderr(format!("  ✕ a: unknown provider \"{long}\"  escadre.yaml:3:5\n    → available providers: claude-code, codex\n"));
+        .stderr(format!("  ✕ a: unknown provider \"{long}\"  escadre.yaml:3:5\n    → available providers: claude-code, codex, openclaw\n"));
 }
 
 #[test]
@@ -174,5 +174,298 @@ fn ignores_relative_path_entries() {
         .arg("validate")
         .assert()
         .code(1)
-        .stderr("  ✕ a: unknown provider \"fake\"  escadre.yaml:3:5\n    → available providers: claude-code, codex\n");
+        .stderr("  ✕ a: unknown provider \"fake\"  escadre.yaml:3:5\n    → available providers: claude-code, codex, openclaw\n");
+}
+
+/// A community provider with Slack channels, in `sh`: it materializes both Slack secrets and
+/// writes every `render` request it gets to stderr, values included.
+const NOISY: &str = r#"#!/bin/sh
+while IFS= read -r line; do
+  id=$(printf '%s' "$line" | sed -n 's/^{"jsonrpc":"2.0","id":\([0-9]*\),.*/\1/p')
+  case "$line" in
+    *'"method":"initialize"'*) r='{"name":"noisy","protocol":1,"capabilities":{"channels":{"types":[{"kind":"slack","listen":{"level":"yes"},"places":{"level":"no"},"users":{"level":"no"},"dmOnly":{"level":"no"}}]}}}' ;;
+    *'"method":"check"'*|*'"method":"inspect"'*) r='{"diagnostics":[]}' ;;
+    *'"method":"materializes"'*) r='{"names":["SLACK_BOT_TOKEN","SLACK_APP_TOKEN"]}' ;;
+    *'"method":"render"'*)
+      printf 'render request: %s\n' "$line" >&2
+      r='{"resources":[{"id":"mem:/a/bot","label":"bot","content":"${SLACK_BOT_TOKEN} ${SLACK_APP_TOKEN}","channel":"support"}]}' ;;
+    *'"method":"read"'*) r='{"content":null}' ;;
+    *) printf '{"jsonrpc":"2.0","id":%s,"error":{"code":-32601,"message":"unknown method"}}\n' "$id"; continue ;;
+  esac
+  printf '{"jsonrpc":"2.0","id":%s,"result":%s}\n' "$id" "$r"
+done
+"#;
+
+#[cfg(unix)]
+#[test]
+fn masks_what_a_plugin_writes_on_stderr() {
+    let p = common::project_with(
+        "channels:\n  support:\n    type: slack\n    token: ${SLACK_BOT_TOKEN}\n    app_token: ${SLACK_APP_TOKEN}\nagents:\n  a:\n    provider: noisy\n    role: ./reviewer.md\n    listens: [support]\n",
+    );
+    let (_bin, path) = sh_plugin("noisy", NOISY);
+    let run = |args: &[&str]| {
+        let mut cmd = p.escadre();
+        cmd.env("PATH", &path)
+            .env("SLACK_BOT_TOKEN", "xoxb-canary-4f1d9c")
+            .env("SLACK_APP_TOKEN", "xapp-canary-77ab01")
+            .args(args);
+        cmd.output().unwrap()
+    };
+    let masked =
+        r#""vars":{"SLACK_APP_TOKEN":"${SLACK_APP_TOKEN}","SLACK_BOT_TOKEN":"${SLACK_BOT_TOKEN}"}"#;
+    let text = run(&["plan"]);
+    let (stdout, stderr) = (
+        String::from_utf8(text.stdout).unwrap(),
+        String::from_utf8(text.stderr).unwrap(),
+    );
+    assert_eq!(text.status.code(), Some(0), "{stderr}");
+    assert!(stderr.contains(masked), "{stderr}");
+    assert!(!format!("{stdout}{stderr}").contains("canary"));
+    let json = run(&["plan", "--json"]);
+    assert_eq!(String::from_utf8(json.stderr).unwrap(), "");
+    let stdout = String::from_utf8(json.stdout).unwrap();
+    assert!(!stdout.contains("canary"), "{stdout}");
+    let document: serde_json::Value = serde_json::from_str(&stdout).unwrap();
+    let lines: Vec<&serde_json::Value> = document["diagnostics"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|d| d["code"] == "provider/stderr")
+        .collect();
+    assert!(!lines.is_empty());
+    assert!(lines.iter().all(|d| d["severity"] == "warning"));
+    assert!(
+        lines
+            .iter()
+            .any(|d| d["message"].as_str().unwrap().contains(masked))
+    );
+}
+
+/// `script` as `escadre-provider-<name>` in a directory of its own, and a `PATH` holding it first.
+#[cfg(unix)]
+fn sh_plugin(name: &str, script: &str) -> (TempDir, String) {
+    use std::os::unix::fs::PermissionsExt;
+    let bin = TempDir::new().unwrap();
+    let plugin = bin.path().join(format!("escadre-provider-{name}"));
+    std::fs::write(&plugin, script).unwrap();
+    std::fs::set_permissions(&plugin, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let path = format!("{}:{}", bin.path().display(), common::SYSTEM_PATH);
+    (bin, path)
+}
+
+/// A plugin that writes more to stderr than a pipe holds before it reads its first request, and
+/// one last line once its stdin closes.
+const BURST: &str = r#"#!/bin/sh
+i=0
+while [ "$i" -lt 4000 ]; do echo "starting up, step $i" >&2; i=$((i+1)); done
+while IFS= read -r line; do
+  id=$(printf '%s' "$line" | sed -n 's/^{"jsonrpc":"2.0","id":\([0-9]*\),.*/\1/p')
+  case "$line" in
+    *'"method":"initialize"'*) r='{"name":"burst","protocol":1}' ;;
+    *'"method":"check"'*|*'"method":"inspect"'*) r='{"diagnostics":[]}' ;;
+    *'"method":"render"'*) r='{"resources":[{"id":"mem:/a/file","label":"file","content":"x"}]}' ;;
+    *'"method":"read"'*) r='{"content":null}' ;;
+    *) printf '{"jsonrpc":"2.0","id":%s,"error":{"code":-32601,"message":"unknown method"}}\n' "$id"; continue ;;
+  esac
+  printf '{"jsonrpc":"2.0","id":%s,"result":%s}\n' "$id" "$r"
+done
+echo "burst stopped" >&2
+"#;
+
+#[cfg(unix)]
+#[test]
+fn reads_every_plugin_stderr_line_into_one_json_document() {
+    let p = common::project_with("agents:\n  a:\n    provider: burst\n    role: ./reviewer.md\n");
+    let (_bin, path) = sh_plugin("burst", BURST);
+    let out = p
+        .escadre()
+        .env("PATH", path)
+        .args(["plan", "--json"])
+        .timeout(std::time::Duration::from_secs(60))
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(0));
+    assert_eq!(String::from_utf8(out.stderr).unwrap(), "");
+    let document: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    let lines: Vec<&str> = document["diagnostics"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|d| {
+            assert_eq!(
+                (&d["code"], &d["severity"]),
+                (&"provider/stderr".into(), &"warning".into())
+            );
+            d["message"].as_str().unwrap()
+        })
+        .collect();
+    assert_eq!(lines.len(), 4001);
+    assert_eq!(lines[3999], "starting up, step 3999");
+    // Written while the plugin stopped, after the command's work: the document waits for it.
+    assert_eq!(lines[4000], "burst stopped");
+    assert_eq!(document["changes"][0]["agent"], "a");
+}
+
+/// A plugin with Slack channels that echoes what it shouldn't: its value render answers with the
+/// bot token where the result belongs, and `read` answers with the file's content the same way.
+const ECHOING: &str = r#"#!/bin/sh
+while IFS= read -r line; do
+  id=$(printf '%s' "$line" | sed -n 's/^{"jsonrpc":"2.0","id":\([0-9]*\),.*/\1/p')
+  case "$line" in
+    *'"method":"initialize"'*) r='{"name":"echoing","protocol":1,"capabilities":{"channels":{"types":[{"kind":"slack","listen":{"level":"yes"},"places":{"level":"no"},"users":{"level":"no"},"dmOnly":{"level":"no"}}]}}}' ;;
+    *'"method":"check"'*|*'"method":"inspect"'*) r='{"diagnostics":[]}' ;;
+    *'"method":"materializes"'*) r='{"names":["SLACK_BOT_TOKEN","SLACK_APP_TOKEN"]}' ;;
+    *'"method":"render"'*'"SLACK_BOT_TOKEN":"${'*) r='{"resources":[{"id":"mem:/a/bot","label":"bot","content":"${SLACK_BOT_TOKEN} ${SLACK_APP_TOKEN}","channel":"support"}]}' ;;
+    *'"method":"render"'*) r="\"$(printf '%s' "$line" | sed -n 's/.*"SLACK_BOT_TOKEN":"\([^"]*\)".*/\1/p')\"" ;;
+    *'"method":"read"'*'"id":"file:'*) r="\"$(cat "$(printf '%s' "$line" | sed -n 's/.*"id":"file:\([^"]*\)".*/\1/p')")\"" ;;
+    *'"method":"read"'*) r='{"content":null}' ;;
+    *) printf '{"jsonrpc":"2.0","id":%s,"error":{"code":-32601,"message":"unknown method"}}\n' "$id"; continue ;;
+  esac
+  printf '{"jsonrpc":"2.0","id":%s,"result":%s}\n' "$id" "$r"
+done
+"#;
+
+#[cfg(unix)]
+#[test]
+fn masks_values_a_plugin_echoes_back_in_a_malformed_answer() {
+    let p = common::project_with(
+        "channels:\n  support:\n    type: slack\n    token: ${SLACK_BOT_TOKEN}\n    app_token: ${SLACK_APP_TOKEN}\nagents:\n  a:\n    provider: echoing\n    role: ./reviewer.md\n    listens: [support]\n",
+    );
+    let (_bin, path) = sh_plugin("echoing", ECHOING);
+    let run = |args: &[&str]| {
+        let out = p
+            .escadre()
+            .env("PATH", &path)
+            .env("SLACK_BOT_TOKEN", "xoxb-canary-4f1d9c")
+            .env("SLACK_APP_TOKEN", "xapp-canary-77ab01")
+            .args(args)
+            .output()
+            .unwrap();
+        let (stdout, stderr) = (
+            String::from_utf8(out.stdout).unwrap(),
+            String::from_utf8(out.stderr).unwrap(),
+        );
+        assert!(
+            !format!("{stdout}{stderr}").contains("canary"),
+            "{stdout}{stderr}"
+        );
+        (out.status.code(), stdout, stderr)
+    };
+    let echoed = r#"invalid type: string "${SLACK_BOT_TOKEN}""#;
+    let in_document = |stdout: &str| {
+        let document: serde_json::Value = serde_json::from_str(stdout).unwrap();
+        document["diagnostics"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|d| d["message"].as_str().unwrap().contains(echoed))
+    };
+    // The value render, answered with the value.
+    let (code, stdout, stderr) = run(&["plan"]);
+    assert_eq!((code, stdout.as_str()), (Some(1), ""));
+    assert!(stderr.contains(echoed), "{stderr}");
+    let (code, stdout, stderr) = run(&["plan", "--json"]);
+    assert_eq!((code, stderr.as_str()), (Some(1), ""));
+    assert!(in_document(&stdout), "{stdout}");
+    // `drift` reading a file that holds the value, answered with its content.
+    let file = p.path("bot.txt");
+    std::fs::write(&file, "xoxb-canary-4f1d9c").unwrap();
+    let state = serde_json::json!({
+        "version": 1,
+        "agents": { "a": {
+            "provider": "echoing",
+            "rights": { "allow": [], "ask": [], "deny": [] },
+            "listens": ["support"],
+            "resources": { format!("file:{}", file.display()): {
+                "label": "bot",
+                "channel": "support",
+                "bot": "SLACK_BOT_TOKEN",
+                "vars": ["SLACK_BOT_TOKEN"],
+                "hash": "sha256-0"
+            } }
+        } }
+    });
+    std::fs::create_dir_all(p.path(".escadre")).unwrap();
+    std::fs::write(p.path(".escadre/state.json"), state.to_string()).unwrap();
+    let (code, stdout, stderr) = run(&["drift"]);
+    assert_eq!((code, stdout.as_str()), (Some(1), ""));
+    assert!(stderr.contains(echoed), "{stderr}");
+    let (code, stdout, stderr) = run(&["drift", "--json"]);
+    assert_eq!((code, stderr.as_str()), (Some(1), ""));
+    assert!(in_document(&stdout), "{stdout}");
+}
+
+/// A plugin with Slack channels that writes nothing but a log line, and fails on `failing`.
+fn gateway_plugin(failing: &str, read: &str, log: &std::path::Path) -> String {
+    format!(
+        r#"#!/bin/sh
+while IFS= read -r line; do
+  id=$(printf '%s' "$line" | sed -n 's/^{{"jsonrpc":"2.0","id":\([0-9]*\),.*/\1/p')
+  case "$line" in
+    *'"method":"{failing}"'*) printf '{{"jsonrpc":"2.0","id":%s,"error":{{"code":-32000,"message":"broken"}}}}\n' "$id"; continue ;;
+    *'"method":"initialize"'*) r='{{"name":"gw","protocol":1,"capabilities":{{"channels":{{"types":[{{"kind":"slack","listen":{{"level":"yes"}},"places":{{"level":"no"}},"users":{{"level":"no"}},"dmOnly":{{"level":"no"}}}}]}}}}}}' ;;
+    *'"method":"check"'*|*'"method":"inspect"'*) r='{{"diagnostics":[]}}' ;;
+    *'"method":"materializes"'*) r='{{"names":[]}}' ;;
+    *'"method":"render"'*) r='{{"resources":[{{"id":"mem:/a/bot","label":"bot","content":"settings","channel":"support"}}]}}' ;;
+    *'"method":"read"'*) r='{{"content":{read}}}' ;;
+    *'"method":"write"'*) echo wrote >> '{log}'; r='{{}}' ;;
+    *) printf '{{"jsonrpc":"2.0","id":%s,"error":{{"code":-32601,"message":"unknown method"}}}}\n' "$id"; continue ;;
+  esac
+  printf '{{"jsonrpc":"2.0","id":%s,"result":%s}}\n' "$id" "$r"
+done
+"#,
+        log = log.display()
+    )
+}
+
+#[cfg(unix)]
+#[test]
+fn never_applies_a_plan_a_provider_failed_to_finish() {
+    // `b` alone would apply: the failure on `a` must stop the whole run.
+    let config = "channels:\n  support:\n    type: slack\n    token: ${SLACK_BOT_TOKEN}\n    app_token: ${SLACK_APP_TOKEN}\nagents:\n  a:\n    provider: gw\n    workspace: ./a\n    role: ./reviewer.md\n    listens: [support]\n  b:\n    provider: claude-code\n    workspace: ./b\n    role: ./reviewer.md\n";
+    // A bot state says `old` holds, so binding it to `a` is a handover that names old's gateway.
+    let held = serde_json::json!({
+        "version": 1,
+        "agents": { "old": {
+            "provider": "gw",
+            "rights": { "allow": [], "ask": [], "deny": [] },
+            "listens": ["support"],
+            "resources": { "mem:/old/bot": {
+                "label": "bot",
+                "channel": "support",
+                "bot": "SLACK_BOT_TOKEN",
+                "hash": "sha256-0"
+            } }
+        } }
+    });
+    for (failing, read, state) in [
+        ("gatewayHint", "null", None),
+        ("unmanagedFix", "\"yours\"", None),
+        ("gatewayName", "null", Some(&held)),
+    ] {
+        let p = common::project_with(config);
+        let log = p.path("writes.log");
+        let (_bin, path) = sh_plugin("gw", &gateway_plugin(failing, read, &log));
+        if let Some(state) = state {
+            std::fs::create_dir_all(p.path(".escadre")).unwrap();
+            std::fs::write(p.path(".escadre/state.json"), state.to_string()).unwrap();
+        }
+        let before = std::fs::read_to_string(p.path(".escadre/state.json")).ok();
+        p.escadre()
+            .env("PATH", &path)
+            .args(["apply", "--yes"])
+            .assert()
+            .code(1)
+            .stdout("")
+            .stderr(contains(format!(
+                "escadre-provider-gw failed on {failing}\n"
+            )));
+        assert!(!log.exists(), "{failing}: the plugin wrote");
+        assert!(!p.path("b").exists(), "{failing}: b was applied");
+        assert_eq!(
+            std::fs::read_to_string(p.path(".escadre/state.json")).ok(),
+            before,
+            "{failing}: state changed"
+        );
+    }
 }

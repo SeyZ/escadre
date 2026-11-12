@@ -6,6 +6,7 @@ use std::sync::{Arc, Mutex};
 use escadre_claude_code::ClaudeCode;
 use escadre_codex::Codex;
 use escadre_core::{ProviderResolver, is_name};
+use escadre_openclaw::OpenClaw;
 use escadre_provider::plugin::{ExternalProvider, StderrSink};
 use escadre_provider::{Provider, Result};
 
@@ -24,7 +25,7 @@ pub struct Providers {
 impl Providers {
     pub fn new(path: Option<OsString>, stderr: StderrSink) -> Self {
         Providers {
-            builtins: vec![Arc::new(ClaudeCode), Arc::new(Codex)],
+            builtins: vec![Arc::new(ClaudeCode), Arc::new(Codex), Arc::new(OpenClaw)],
             path,
             started: Mutex::new(HashMap::new()),
             stderr,

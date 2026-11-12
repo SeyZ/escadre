@@ -9,6 +9,9 @@ use tempfile::TempDir;
 pub const TOOLS: &str = "tools:\n  github:\n    command: npx\n    env:\n      GITHUB_PERSONAL_ACCESS_TOKEN: ${GITHUB_TOKEN}\n";
 pub const REVIEWER: &str = "    provider: claude-code\n    workspace: ./ws\n    role: ./reviewer.md\n    tools: [github]\n    rights:\n      allow: [files.read]\n";
 
+/// What `PATH` holds besides a test's own fakes: the system's tools, never an agent tool.
+pub const SYSTEM_PATH: &str = "/usr/bin:/bin";
+
 /// A project dir and a separate, empty home.
 pub struct Project {
     pub dir: TempDir,
@@ -37,17 +40,17 @@ impl Project {
         self.escadre_in(self.dir.path())
     }
 
-    /// `escadre` run in `cwd`, with the project's home, no color and a secret in the environment.
+    /// `escadre` run in `cwd` with only `PATH`, the project's home, no color and a secret in its
+    /// environment: no provider home (`CLAUDE_CONFIG_DIR`, `CODEX_HOME`, `OPENCLAW_*`), no value
+    /// a test resolves unless the test sets it, and no agent tool on `PATH`.
     pub fn escadre_in(&self, cwd: &Path) -> Command {
         let mut cmd = Command::new(env!("CARGO_BIN_EXE_escadre"));
         cmd.current_dir(cwd)
+            .env_clear()
+            .env("PATH", SYSTEM_PATH)
             .env("HOME", self.home.path())
             .env("NO_COLOR", "1")
-            .env("GITHUB_TOKEN", "s3cret")
-            .env_remove("CLAUDE_CONFIG_DIR")
-            .env_remove("CODEX_HOME")
-            .env_remove("FORCE_COLOR")
-            .env_remove("CI");
+            .env("GITHUB_TOKEN", "s3cret");
         cmd
     }
 
@@ -87,13 +90,15 @@ pub fn hold_a_value(p: &Project) {
     std::fs::write(p.path("ws/CLAUDE.md"), format!("token: {HELD_VALUE}\n")).unwrap();
 }
 
-/// The fake `ssh` of M2 spec §7. It logs each call to `$ESCADRE_FAKE_SSH_ROOT/calls`, skips the
-/// options up to `--` (`-O exit` exits 0), then runs the command with `sh`, stdin passed
-/// through, in `HOME=$ESCADRE_FAKE_SSH_ROOT/<host>/home`. Like a real host, the command sees only
-/// `HOME`, `PATH` and what `<host>/env` sets, never this machine's environment.
-/// `down.internal` is unreachable.
+/// The fake `ssh` of M2 spec §7. It logs each call to `$ESCADRE_FAKE_SSH_ROOT/calls` and the
+/// names of the variables it was started with to `env.log`, skips the options up to `--`
+/// (`-O exit` exits 0), then runs the command with `sh`, stdin passed through, in
+/// `HOME=$ESCADRE_FAKE_SSH_ROOT/<host>/home`. Like a real host, the command sees only `HOME`,
+/// `PATH` and what `<host>/env` sets, never this machine's environment. `down.internal` is
+/// unreachable.
 pub const FAKE_SSH: &str = r#"#!/bin/sh
 printf '%s\n' "$*" >> "$ESCADRE_FAKE_SSH_ROOT/calls"
+env | sed -n 's/^\([A-Za-z_][A-Za-z0-9_]*\)=.*/\1/p' >> "$ESCADRE_FAKE_SSH_ROOT/env.log"
 while [ "$#" -gt 0 ] && [ "$1" != "--" ]; do
   if [ "$1" = "-O" ]; then exit 0; fi
   shift
@@ -140,11 +145,10 @@ impl Fleet {
     pub fn escadre(&self) -> Command {
         let mut path = std::ffi::OsString::from(self.bin.path());
         path.push(":");
-        path.push(std::env::var_os("PATH").unwrap_or_default());
+        path.push(SYSTEM_PATH);
         let mut cmd = self.project.escadre();
         cmd.env("PATH", path)
-            .env("ESCADRE_FAKE_SSH_ROOT", self.root.path())
-            .env_remove("ESCADRE_SSH_MULTIPLEX");
+            .env("ESCADRE_FAKE_SSH_ROOT", self.root.path());
         cmd
     }
 
@@ -161,6 +165,15 @@ impl Fleet {
     /// Every `ssh` call so far, one line of arguments each.
     pub fn calls(&self) -> Vec<String> {
         std::fs::read_to_string(self.root.path().join("calls"))
+            .unwrap_or_default()
+            .lines()
+            .map(str::to_string)
+            .collect()
+    }
+
+    /// The names of the variables each `ssh` call so far was started with, one per line.
+    pub fn ssh_env(&self) -> Vec<String> {
+        std::fs::read_to_string(self.root.path().join("env.log"))
             .unwrap_or_default()
             .lines()
             .map(str::to_string)

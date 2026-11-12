@@ -3,6 +3,7 @@
 
 mod cli;
 mod color;
+mod mask;
 mod paths;
 mod prompt;
 mod providers;

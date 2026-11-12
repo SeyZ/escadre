@@ -40,14 +40,16 @@ pub use plan::{
     compute_plan_with, diff_rights,
 };
 pub use render::{
-    Columns, plan_columns, render_apply_line, render_apply_summary, render_plan, render_valid,
+    Columns, plan_columns, render_apply_line, render_apply_summary, render_hint, render_plan,
+    render_valid,
 };
 pub use resolve::{
-    ProviderResolver, Resolution, ResolvedAgent, by_location, resolve_config, strip_front_matter,
+    ProviderResolver, Resolution, ResolvedAgent, by_location, core_order, resolve_config,
+    strip_front_matter,
 };
 pub use rights::{format_right, parse_right};
 pub use schema::config_json_schema;
-pub use secrets::{Secrets, ValueMode, Values, parse_dotenv, resolve_values};
+pub use secrets::{Secrets, ValueMode, Values, parse_dotenv, plan_texts, resolve_values};
 pub use ssh::{
     SpawnSsh, SshFs, SshOutput, SshRunner, shell_quote, ssh_args, ssh_context, ssh_exit_args,
 };

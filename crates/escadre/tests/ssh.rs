@@ -733,3 +733,50 @@ fn keeps_the_files_when_the_entry_changes_after_a_port_change_and_a_role_edit() 
         .code(0)
         .stdout("\n  No drift. Everything matches the last apply.\n");
 }
+
+/// An `openclaw` agent on `ops` listening to a Slack channel whose app token variable is
+/// `app`, so the provider materializes both of its tokens.
+fn openclaw_on_a_host(app: &str) -> String {
+    format!(
+        "targets:\n  ops:\n    hosts: [ops-1.internal]\nchannels:\n  support:\n    type: slack\n    token: ${{SLACK_BOT_TOKEN}}\n    app_token: ${{{app}}}\nagents:\n  support:\n    provider: openclaw\n    on: ops\n    workspace: ~/agents/support\n    role: ./reviewer.md\n    listens: [support]\n"
+    )
+}
+
+#[test]
+fn starts_ssh_without_the_variables_whose_values_it_handles() {
+    let f = Fleet::new(&openclaw_on_a_host("SLACK_APP_TOKEN"));
+    let config = f.home("ops-1.internal").join(".openclaw/openclaw.json");
+    std::fs::create_dir_all(config.parent().unwrap()).unwrap();
+    std::fs::write(
+        &config,
+        "{\n  \"agents\": {\n    \"ownership\": \"explicit\"\n  }\n}\n",
+    )
+    .unwrap();
+    let values = [
+        ("SLACK_BOT_TOKEN", "xoxb-canary-4f1d9c"),
+        ("SLACK_APP_TOKEN", "xapp-canary-77ab01"),
+        ("SUPPORT_APP_TOKEN", "xapp-canary-support-1"),
+    ];
+    let run = |args: &[&str], set: &[(&str, &str)]| {
+        f.escadre()
+            .envs(set.iter().copied())
+            .env("UNRELATED_SETTING", "1")
+            .args(args)
+            .assert()
+            .code(0);
+    };
+    run(&["apply", "--yes"], &values[..2]);
+    assert!(
+        std::fs::read_to_string(&config)
+            .unwrap()
+            .contains("xoxb-canary-4f1d9c")
+    );
+    // Renamed: state alone still records SLACK_APP_TOKEN, and plan resolves it to read the host.
+    f.configure(&openclaw_on_a_host("SUPPORT_APP_TOKEN"));
+    run(&["plan"], &values);
+    let names = f.ssh_env();
+    assert!(names.iter().any(|n| n == "UNRELATED_SETTING"), "{names:?}");
+    for (name, _) in values {
+        assert!(!names.iter().any(|n| n == name), "ssh got {name}");
+    }
+}

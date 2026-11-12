@@ -8,7 +8,7 @@ use common::{
     FakeProvider, config_path, every_channel_feature, fake, listener, resolver, test_host,
     write_config,
 };
-use escadre_core::{Resolution, by_location, load_config, resolve_config};
+use escadre_core::{Resolution, by_location, core_order, load_config, resolve_config};
 use escadre_provider::{
     Capabilities, ChannelKind, ChannelSpec, ChannelSupport, ChannelTypeSupport, Diagnostic,
     Provider, Resource, Secret, Support,
@@ -496,4 +496,40 @@ fn shows_channel_checks_first_in_file_order() {
         .map(|d| d.code.clone())
         .collect();
     assert_eq!(codes, ["channel/literal-secret", "channel/undefined"]);
+}
+
+#[test]
+fn shows_the_config_files_diagnostics_by_place_then_envs_then_unlocated_ones() {
+    let at = |code: &str, file: &str, line: usize, col: usize| {
+        Diagnostic::warning(code, code).with_location(escadre_provider::Location {
+            file: file.into(),
+            line,
+            col,
+        })
+    };
+    let found = vec![
+        Diagnostic::warning("unlocated/first", "x"),
+        at("env/late", ".env", 1, 1),
+        at("config/later", "escadre.yaml", 9, 5),
+        Diagnostic::warning("unlocated/second", "x"),
+        at("env/early", ".env", 1, 1),
+        at("config/earlier", "escadre.yaml", 4, 5),
+        at("config/same-line", "escadre.yaml", 4, 7),
+    ];
+    let codes: Vec<String> = core_order(found, "escadre.yaml")
+        .into_iter()
+        .map(|d| d.code)
+        .collect();
+    assert_eq!(
+        codes,
+        [
+            "config/earlier",
+            "config/same-line",
+            "config/later",
+            "env/late",
+            "env/early",
+            "unlocated/first",
+            "unlocated/second"
+        ]
+    );
 }

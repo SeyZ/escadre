@@ -72,6 +72,17 @@ impl Resolution {
     }
 }
 
+/// The core's channel and secret diagnostics in the order `plan` and `apply` show them (M4 spec
+/// §3): those in `config_file` by line and column, then those in other files (`.env`), then
+/// unlocated ones, each group keeping emission order.
+pub fn core_order(mut diagnostics: Vec<Diagnostic>, config_file: &str) -> Vec<Diagnostic> {
+    diagnostics.sort_by_key(|d| match &d.location {
+        Some(at) => (u8::from(at.file != config_file), at.line, at.col),
+        None => (2, 0, 0),
+    });
+    diagnostics
+}
+
 /// Sorted by line, then column, unlocated ones last, each group keeping emission order.
 pub fn by_location(mut diagnostics: Vec<Diagnostic>) -> Vec<Diagnostic> {
     diagnostics.sort_by_key(|d| match &d.location {

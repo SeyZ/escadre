@@ -30,7 +30,11 @@ pub enum Command {
     /// Preview changes
     Plan,
     /// Apply changes
-    Apply,
+    Apply {
+        /// hand bots to their new agents (stop the old gateways first)
+        #[arg(long)]
+        handover: bool,
+    },
     /// Show changes made outside Escadre
     Drift,
     /// Remove agents
@@ -42,7 +46,7 @@ impl Command {
         match self {
             Command::Validate => "validate",
             Command::Plan => "plan",
-            Command::Apply => "apply",
+            Command::Apply { .. } => "apply",
             Command::Drift => "drift",
             Command::Destroy => "destroy",
         }

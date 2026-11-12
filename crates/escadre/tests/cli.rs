@@ -1,6 +1,6 @@
 mod common;
 
-use common::{HELD_VALUE, REVIEWER, TOOLS, hold_a_value, project};
+use common::{HELD_VALUE, REVIEWER, TOOLS, hold_a_value, project, project_with};
 use predicates::str::contains;
 
 #[test]
@@ -231,7 +231,9 @@ fn names_unknown_providers() {
         .assert()
         .code(1)
         .stderr(contains("unknown provider \"nope\""))
-        .stderr(contains("→ available providers: claude-code, codex\n"));
+        .stderr(contains(
+            "→ available providers: claude-code, codex, openclaw\n",
+        ));
 }
 
 #[test]
@@ -538,4 +540,194 @@ fn suggests_quoting_a_provider_that_starts_with_an_at_sign() {
         .code(1)
         .stdout("")
         .stderr("  ✕ unexpected character: `@'  escadre.yaml:8:15\n    → quote it: provider: \"@escadre/codex\"\n");
+}
+
+#[test]
+fn lets_only_apply_hand_bots_over() {
+    let p = project(REVIEWER);
+    p.escadre()
+        .args(["apply", "--help"])
+        .assert()
+        .code(0)
+        .stdout(contains(
+            "      --handover       hand bots to their new agents (stop the old gateways first)\n",
+        ));
+    p.escadre()
+        .args(["plan", "--handover"])
+        .assert()
+        .code(1)
+        .stderr(contains("unexpected argument '--handover'"));
+}
+
+#[test]
+fn refuses_channels_on_providers_that_have_none() {
+    for provider in ["claude-code", "codex"] {
+        let p = project_with(&format!(
+            "channels:\n  support:\n    type: slack\n    token: ${{SLACK_BOT_TOKEN}}\n    app_token: ${{SLACK_APP_TOKEN}}\nagents:\n  reviewer:\n    provider: {provider}\n    workspace: ./ws\n    role: ./reviewer.md\n    listens: [support]\n"
+        ));
+        p.escadre()
+            .arg("validate")
+            .assert()
+            .code(1)
+            .stdout("")
+            .stderr(format!(
+                "  ✕ reviewer: {provider} agents can't listen to channels  escadre.yaml:11:5\n    → remove listens, or move reviewer to a provider with channels: openclaw\n"
+            ));
+    }
+}
+
+#[test]
+fn names_the_rule_a_value_state_records_breaks_in_drift() {
+    let p = project(REVIEWER);
+    hold_a_value(&p);
+    let drift = |value: &str| {
+        let out = p
+            .escadre()
+            .arg("drift")
+            .env("DRIFT_TEST_TOKEN", value)
+            .output()
+            .unwrap();
+        (
+            out.status.code(),
+            String::from_utf8(out.stdout).unwrap(),
+            String::from_utf8(out.stderr).unwrap(),
+        )
+    };
+    let short = "  ✕ reviewer: DRIFT_TEST_TOKEN is shorter than 8 characters\n    → use the token your service issued\n";
+    let charset = "  ✕ reviewer: DRIFT_TEST_TOKEN has characters other than letters, digits and _ . : , @ / + = -\n    → use the token your service issued\n";
+    assert_eq!(drift("xoxb-1"), (Some(1), String::new(), short.into()));
+    assert_eq!(
+        drift("xoxb test drift"),
+        (Some(1), String::new(), charset.into())
+    );
+    assert_eq!(
+        drift("xo b"),
+        (Some(1), String::new(), format!("{short}{charset}"))
+    );
+}
+
+#[test]
+fn resolves_the_values_state_records_without_asking_for_them() {
+    let p = project(REVIEWER);
+    hold_a_value(&p);
+    // Masked with like the others, so it mustn't appear in what plan prints: here a label.
+    p.escadre()
+        .arg("plan")
+        .env("DRIFT_TEST_TOKEN", "CLAUDE.md")
+        .assert()
+        .code(1)
+        .stdout("")
+        .stderr("  ✕ reviewer: the value of DRIFT_TEST_TOKEN also appears in escadre.yaml or in what Escadre writes\n    → use the token your service issued\n");
+    // Unset, it's neither unresolved nor missing: no agent in escadre.yaml materializes it.
+    p.escadre().arg("plan").assert().code(0).stderr("");
+    p.escadre()
+        .args(["apply", "--yes"])
+        .assert()
+        .code(0)
+        .stderr("");
+}
+
+/// An `openclaw` agent `support` listening to a Slack channel.
+const SUPPORT: &str = "channels:\n  support:\n    type: slack\n    token: ${SLACK_BOT_TOKEN}\n    app_token: ${SLACK_APP_TOKEN}\nagents:\n  support:\n    provider: openclaw\n    workspace: ~/agents/support\n    role: ./reviewer.md\n    listens: [support]\n";
+const TOKENS: [(&str, &str); 2] = [
+    ("SLACK_BOT_TOKEN", "xoxb-canary-4f1d9c"),
+    ("SLACK_APP_TOKEN", "xapp-canary-77ab01"),
+];
+
+/// A project whose home has an `openclaw.json` that lets Escadre add agents.
+fn openclaw_project(config: &str) -> common::Project {
+    let p = project_with(config);
+    let dir = p.home.path().join(".openclaw");
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(
+        dir.join("openclaw.json"),
+        "{\n  \"agents\": {\n    \"ownership\": \"explicit\"\n  }\n}\n",
+    )
+    .unwrap();
+    p
+}
+
+/// Runs `escadre <args>` with the Slack tokens set; `(exit code, stdout, stderr)`, which never
+/// show a token.
+fn with_tokens(p: &common::Project, args: &[&str]) -> (Option<i32>, String, String) {
+    let out = p.escadre().envs(TOKENS).args(args).output().unwrap();
+    let (stdout, stderr) = (
+        String::from_utf8(out.stdout).unwrap(),
+        String::from_utf8(out.stderr).unwrap(),
+    );
+    assert!(
+        !format!("{stdout}{stderr}").contains("canary"),
+        "{stdout}{stderr}"
+    );
+    (out.status.code(), stdout, stderr)
+}
+
+#[test]
+fn writes_the_values_and_prints_each_gateway_hint() {
+    let p = openclaw_project(SUPPORT);
+    let (code, stdout, stderr) = with_tokens(&p, &["apply", "--yes"]);
+    assert_eq!(code, Some(0), "{stderr}");
+    assert!(
+        stdout.ends_with("\n  ✓ support  openclaw  created\n      → restart the OpenClaw gateway so it loads the changes\n\n  Done. 1 created.\n"),
+        "{stdout}"
+    );
+    let file = std::fs::read_to_string(p.home.path().join(".openclaw/openclaw.json")).unwrap();
+    assert!(
+        file.contains("\"botToken\": \"xoxb-canary-4f1d9c\""),
+        "{file}"
+    );
+    assert!(!p.read(".escadre/state.json").contains("canary"));
+    let (code, stdout, _) = with_tokens(&p, &["destroy", "--yes", "--json"]);
+    assert_eq!(code, Some(0));
+    let document: serde_json::Value = serde_json::from_str(&stdout).unwrap();
+    assert_eq!(
+        document["applied"],
+        serde_json::json!([{
+            "agent": "support",
+            "provider": "openclaw",
+            "action": "destroy",
+            "hint": "restart the OpenClaw gateway so it loads the changes"
+        }])
+    );
+}
+
+#[test]
+fn refuses_handovers_unless_apply_has_handover() {
+    let config = |support: &str, oncall: &str| {
+        SUPPORT.replace("listens: [support]\n", &format!("listens: [{support}]\n  oncall:\n    provider: openclaw\n    workspace: ~/agents/oncall\n    role: ./reviewer.md\n    listens: [{oncall}]\n"))
+    };
+    let p = openclaw_project(&config("support", ""));
+    assert_eq!(with_tokens(&p, &["apply", "--yes"]).0, Some(0));
+    std::fs::write(p.path("escadre.yaml"), config("", "support")).unwrap();
+    let held = "the bot behind support (SLACK_BOT_TOKEN) is held by support on openclaw  escadre.yaml:2:3\n    → stop the OpenClaw gateway, then run escadre apply --handover\n";
+    let (code, _, stderr) = with_tokens(&p, &["plan"]);
+    assert_eq!(code, Some(0));
+    assert!(stderr.starts_with(&format!("  ! {held}")), "{stderr}");
+    let openclaw = p.home.path().join(".openclaw/openclaw.json");
+    let (file, state) = (
+        std::fs::read_to_string(&openclaw).unwrap(),
+        p.read(".escadre/state.json"),
+    );
+    for args in [&["apply", "--yes"][..], &["apply", "--yes", "--json"]] {
+        let (code, stdout, stderr) = with_tokens(&p, args);
+        assert_eq!(code, Some(1));
+        if args.contains(&"--json") {
+            assert!(
+                stdout.contains("\"code\": \"channel/handover\""),
+                "{stdout}"
+            );
+        } else {
+            assert_eq!(stdout, "");
+            assert!(stderr.starts_with(&format!("  ✕ {held}")), "{stderr}");
+        }
+        assert_eq!(std::fs::read_to_string(&openclaw).unwrap(), file);
+        assert_eq!(p.read(".escadre/state.json"), state);
+    }
+    let (code, stdout, stderr) = with_tokens(&p, &["apply", "--yes", "--handover"]);
+    assert_eq!(code, Some(0), "{stderr}");
+    assert!(stderr.starts_with(&format!("  ! {held}")), "{stderr}");
+    assert!(stdout.ends_with("\n\n  Done. 2 updated.\n"), "{stdout}");
+    let file = std::fs::read_to_string(&openclaw).unwrap();
+    assert!(file.contains("\"agentId\": \"oncall\""), "{file}");
+    assert!(!file.contains("\"agentId\": \"support\""), "{file}");
 }

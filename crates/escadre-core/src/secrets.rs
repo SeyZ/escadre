@@ -10,8 +10,63 @@ use indexmap::IndexMap;
 
 use crate::channels::secret_key;
 use crate::load::LoadedConfig;
+use crate::plan::Plan;
 use crate::resolve::Resolution;
 use crate::state::State;
+
+/// What a plan prints or writes besides values (M4 spec §2.1): the config's path, every name in
+/// the config, each local agent's placeholder render with its ids and labels, each planned
+/// resource's id, label, host and placeholder render, and state's names, providers, targets, ids,
+/// labels and hosts, tombstones included. `secret/collides` looks for values here.
+pub fn plan_texts(
+    config: &LoadedConfig,
+    resolution: &Resolution,
+    plan: &Plan,
+    state: &State,
+) -> Vec<String> {
+    let mut texts = vec![config.display_path.clone()];
+    let raw = &config.raw;
+    texts.extend(raw.agents.keys().cloned());
+    texts.extend(raw.agents.values().map(|a| a.provider.clone()));
+    texts.extend(raw.channels.keys().cloned());
+    texts.extend(raw.tools.keys().cloned());
+    for (name, target) in &raw.targets {
+        texts.push(name.clone());
+        texts.extend(target.hosts.iter().cloned());
+    }
+    for resource in resolution.agents.iter().flat_map(|a| &a.resources) {
+        texts.extend([
+            resource.id.clone(),
+            resource.label.clone(),
+            resource.content.clone(),
+        ]);
+    }
+    for change in &plan.changes {
+        texts.extend([change.agent.clone(), change.provider.clone()]);
+        for resource in &change.resources {
+            texts.extend([resource.id.clone(), resource.label.clone()]);
+            texts.extend(resource.host.iter().cloned());
+            texts.extend(resource.content.iter().cloned());
+        }
+    }
+    for (name, agent) in &state.agents {
+        texts.push(name.clone());
+        for record in agent.records() {
+            texts.push(record.provider.to_string());
+            texts.extend(record.target.map(str::to_string));
+            for (id, resource) in record.resources {
+                texts.extend([id.clone(), resource.label.clone()]);
+                texts.extend(resource.host.iter().cloned());
+            }
+        }
+    }
+    for released in &state.released {
+        texts.extend([released.agent.clone(), released.provider.clone()]);
+        texts.extend(released.target.iter().cloned());
+        texts.extend(released.host.iter().cloned());
+    }
+    texts
+}
 
 /// What `.env` gave: its variables, or why it can't be read.
 type Dotenv = Result<IndexMap<String, String>, Vec<Diagnostic>>;
@@ -307,35 +362,51 @@ impl Values {
         }
     }
 
-    /// `d` for variable `name`: at its first reference, for its first materializing agent.
+    /// `d` for variable `name`: at its first reference, for its first materializing agent. A
+    /// name only state records has no reference in the config, only the agent recording it.
     fn about(&self, name: &str, d: Diagnostic, config: &LoadedConfig) -> Diagnostic {
         let (path, agent) = self.references.get(name).cloned().unwrap_or_default();
-        let mut d = d.with_location(config.locate(&path)).with_path(path);
+        let mut d = if path.is_empty() {
+            d
+        } else {
+            d.with_location(config.locate(&path)).with_path(path)
+        };
         d.agent = agent;
         d
     }
 
     /// Also resolves the variables state records on resources, quietly: masking a host's copy
-    /// then uses the values it was written with. A value that breaks the rules isn't used. Only a
-    /// broken `.env` is reported, unless it already was.
-    pub fn add_recorded(&mut self, state: &State, secrets: &Secrets) {
-        let recorded = state
-            .agents
-            .values()
-            .flat_map(|agent| agent.records())
-            .flat_map(|record| record.resources.values())
-            .flat_map(|resource| resource.vars.iter());
-        for name in recorded {
-            if self.values.contains_key(name) || self.unset.contains(name) {
-                continue;
-            }
-            match self.lookup(name, secrets) {
-                Some(value) if value.chars().count() >= 8 && value.chars().all(value_char) => {
-                    self.values.insert(name.clone(), value);
+    /// then uses the values it was written with. Only a broken `.env` is reported, unless it
+    /// already was. A value that breaks a rule isn't used; the errors saying why are returned,
+    /// each for the first agent (state order) recording the variable, for `drift` to show.
+    pub fn add_recorded(&mut self, state: &State, secrets: &Secrets) -> Vec<Diagnostic> {
+        let mut broken = Vec::new();
+        for (agent, recorded) in &state.agents {
+            let names = recorded
+                .records()
+                .flat_map(|record| record.resources.values())
+                .flat_map(|resource| resource.vars.iter());
+            for name in names {
+                if self.values.contains_key(name) || self.unset.contains(name) {
+                    continue;
                 }
-                _ => self.unset.push(name.clone()),
+                self.references
+                    .entry(name.clone())
+                    .or_insert_with(|| (Vec::new(), Some(agent.clone())));
+                let Some(value) = self.lookup(name, secrets) else {
+                    self.unset.push(name.clone());
+                    continue;
+                };
+                let errors = rule_errors(name, &value);
+                if errors.is_empty() {
+                    self.values.insert(name.clone(), value);
+                } else {
+                    broken.extend(errors.into_iter().map(|d| d.with_agent(agent)));
+                    self.unset.push(name.clone());
+                }
             }
         }
+        broken
     }
 
     /// `secret/collides` for every value found in `texts`: the placeholder renders, names, ids,
@@ -441,28 +512,13 @@ pub fn resolve_values(
             out.unset.push(name.to_string());
             continue;
         };
-        let mut valid = true;
-        if value.chars().count() < 8 {
-            let d = Diagnostic::error(
-                "secret/too-short",
-                format!("{name} is shorter than 8 characters"),
-            )
-            .with_fix("use the token your service issued");
-            out.diagnostics.push(out.about(name, d, config));
-            valid = false;
-        }
-        if !value.chars().all(value_char) {
-            let d = Diagnostic::error(
-                "secret/charset",
-                format!("{name} has characters other than letters, digits and _ . : , @ / + = -"),
-            )
-            .with_fix("use the token your service issued");
-            out.diagnostics.push(out.about(name, d, config));
-            valid = false;
-        }
-        if valid {
+        let errors = rule_errors(name, &value);
+        if errors.is_empty() {
             out.values.insert(name.to_string(), value);
         } else {
+            for d in errors {
+                out.diagnostics.push(out.about(name, d, config));
+            }
             out.unset.push(name.to_string());
         }
     }
@@ -471,6 +527,31 @@ pub fn resolve_values(
     let shared = shared_values(&resolution.channels, &out.values, config);
     out.diagnostics.extend(shared);
     out
+}
+
+/// The rules `value` breaks (M4 spec §2.1), each its own unlocated error: `secret/too-short`,
+/// then `secret/charset`. Neither says anything of the value but that.
+fn rule_errors(name: &str, value: &str) -> Vec<Diagnostic> {
+    let mut found = Vec::new();
+    if value.chars().count() < 8 {
+        found.push(
+            Diagnostic::error(
+                "secret/too-short",
+                format!("{name} is shorter than 8 characters"),
+            )
+            .with_fix("use the token your service issued"),
+        );
+    }
+    if !value.chars().all(value_char) {
+        found.push(
+            Diagnostic::error(
+                "secret/charset",
+                format!("{name} has characters other than letters, digits and _ . : , @ / + = -"),
+            )
+            .with_fix("use the token your service issued"),
+        );
+    }
+    found
 }
 
 /// `secret/format` for a resolved token that doesn't look like its kind.

@@ -129,6 +129,25 @@ pub struct ResourceState {
 }
 
 impl State {
+    /// The materialized variables resources hold, by name, each once, in state order (a pending
+    /// switch's included).
+    pub fn recorded_vars(&self) -> Vec<String> {
+        let mut names: Vec<String> = Vec::new();
+        for resource in self
+            .agents
+            .values()
+            .flat_map(AgentState::records)
+            .flat_map(|record| record.resources.values())
+        {
+            for name in &resource.vars {
+                if !names.contains(name) {
+                    names.push(name.clone());
+                }
+            }
+        }
+        names
+    }
+
     pub fn empty() -> State {
         State {
             version: 1,

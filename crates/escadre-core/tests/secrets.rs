@@ -542,7 +542,7 @@ fn also_resolves_the_variables_state_records() {
     });
     state.agents.insert("support".into(), agent);
     let before = out.diagnostics.clone();
-    out.add_recorded(&state, &secrets);
+    let broken = out.add_recorded(&state, &secrets);
     assert_eq!(
         out.values,
         env(&[
@@ -560,6 +560,16 @@ fn also_resolves_the_variables_state_records() {
         ]
     );
     assert_eq!(out.diagnostics, before, "quietly");
+    // Why a set value isn't used, for `drift` to say instead of "isn't set".
+    assert_eq!(
+        broken,
+        [Diagnostic::error(
+            "secret/too-short",
+            "SHORT_TOKEN is shorter than 8 characters"
+        )
+        .with_fix("use the token your service issued")
+        .with_agent("support")]
+    );
 }
 
 #[test]
