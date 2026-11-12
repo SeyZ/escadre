@@ -24,6 +24,14 @@ writeFileSync(
   join(codex, "escadre.yaml"),
   'agents:\n  reviewer:\n    provider: "@escadre/codex"\n    workspace: ./ws\n    role: ./reviewer.md\n    rights:\n      allow: [files.read]\n      deny: [shell]\n',
 );
+// An openclaw agent listening to a channel, so the installed binary proves it ships the openclaw provider.
+const openclaw = join(temp, "openclaw");
+mkdirSync(openclaw);
+writeFileSync(join(openclaw, "support.md"), "Answer support questions.\n");
+writeFileSync(
+  join(openclaw, "escadre.yaml"),
+  "channels:\n  alerts:\n    type: telegram\n    token: ${ALERTS_BOT_TOKEN}\nagents:\n  support:\n    provider: openclaw\n    workspace: ./ws\n    role: ./support.md\n    listens: [alerts]\n",
+);
 
 function fail(message) {
   console.error(`package test failed: ${message}`);
@@ -53,9 +61,13 @@ function check(label, binary, extraEnv = {}) {
   const env = { ...process.env, HOME: home, NO_COLOR: "1", ...extraEnv };
   delete env.CLAUDE_CONFIG_DIR;
   delete env.CODEX_HOME;
+  delete env.OPENCLAW_CONFIG_PATH;
+  delete env.OPENCLAW_STATE_DIR;
+  delete env.OPENCLAW_PROFILE;
   expect(`${label} --version`, run(binary, ["--version"], { env }), 0, `escadre ${launcher.version}\n`);
   expect(`${label} validate`, run(binary, ["validate", "--config", example], { env }), 0, "\n  ✓ escadre.yaml is valid (1 agent)\n");
   expect(`${label} validate (codex)`, run(binary, ["validate", "--config", join(codex, "escadre.yaml")], { env }), 0, "\n  ✓ escadre.yaml is valid (1 agent)\n");
+  expect(`${label} validate (openclaw)`, run(binary, ["validate", "--config", join(openclaw, "escadre.yaml")], { env }), 0, "\n  ✓ escadre.yaml is valid (1 agent)\n");
   expect(`${label} validate (missing config)`, run(binary, ["validate", "--config", join(temp, "missing.yaml")], { env }), 1);
 }
 

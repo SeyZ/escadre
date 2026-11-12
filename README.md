@@ -112,22 +112,44 @@ If a host is gone for good, remove its resources from `.escadre/state.json`, sin
 
 ## Channels
 
-Declare where work comes from once, then attach it to any agent. Channels follow the agent when it changes provider.
+Declare where work comes from once, then attach it to an agent. A channel is one bot, and only one agent can listen to it, so a message never gets two answers.
 
 ```yaml
 channels:
   support:
     type: slack
-    channel: "#support"
     token: ${SLACK_BOT_TOKEN}
+    app_token: ${SLACK_APP_TOKEN}
+  alerts:
+    type: telegram
+    token: ${ALERTS_BOT_TOKEN}
 
 agents:
   support:
-    provider: hermes
-    listens: [support]
+    provider: openclaw
+    workspace: ~/agents/support
+    role: ./roles/support.md
+    listens: [support, alerts]
 ```
 
-Secrets are read from your environment and `.env` files. They're never written to your repo or to Escadre's state.
+Add `channel`, `chats` or `users` to narrow where the agent answers and who it answers. If a provider can't enforce one of them, `plan` fails and tells you.
+
+When a bot moves to another agent, provider or machine, Escadre takes it off the old agent before it gives it to the new one. A running gateway doesn't notice, so stop the old one first, then confirm:
+
+```bash
+npx escadre apply --handover
+```
+
+### Secrets
+
+Tokens are always variables. Escadre reads them from your environment, then from a `.env` file next to `escadre.yaml`:
+
+```bash
+SLACK_BOT_TOKEN=xoxb-...
+SLACK_APP_TOKEN=xapp-...
+```
+
+Add `.env` to your `.gitignore`. `plan` works without them, so reviews don't need your production tokens; `apply` needs them. Values never reach your repo, Escadre's state or its output, and errors name the variable or the `.env` line, never the value. When a provider keeps tokens in plaintext on the machine, `plan` tells you.
 
 ## Providers
 
@@ -135,9 +157,17 @@ Secrets are read from your environment and `.env` files. They're never written t
 |---|---|---|
 | Claude Code | `@escadre/claude-code` | Available |
 | Codex | `@escadre/codex` | Available |
-| OpenClaw | `@escadre/openclaw` | Planned |
+| OpenClaw | `@escadre/openclaw` | Available |
 | Hermes Agent | `@escadre/hermes` | Planned |
 | Claude Managed Agents | `@escadre/claude-managed-agents` | Planned |
+
+OpenClaw agents live in your existing `openclaw.json`. Escadre adds each agent's entry, its channel accounts and their bindings, keeps the rest of the file (rewritten as plain JSON, as OpenClaw does), and tells you when to restart the gateway. Agents that listen to channels need every channel routed through a binding:
+
+```json
+{ "agents": { "ownership": "explicit" } }
+```
+
+Channels you set up yourself in that file then need a binding too, or they stop reaching your agents. When Escadre removes its last agent entry, account or binding, it also removes the list or object it leaves empty, even one you added yourself.
 
 Official providers ship inside the `escadre` binary. You can name one by its package too, as in `provider: "@escadre/codex"` (keep the quotes, YAML reserves a leading `@`). Anyone can publish one: `provider: acme` runs `escadre-provider-acme` from your `PATH`. A guide is coming.
 

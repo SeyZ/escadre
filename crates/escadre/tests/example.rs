@@ -164,3 +164,32 @@ fn keeps_the_readme_provider_switch_true() {
     assert!(readme.contains("| Codex | `@escadre/codex` | Available |"));
     assert!(readme.contains("provider: \"@escadre/codex\""));
 }
+
+#[test]
+fn keeps_the_readme_channels_example_valid() {
+    let readme = std::fs::read_to_string(repo().join("README.md")).unwrap();
+    let p = Project {
+        dir: TempDir::new().unwrap(),
+        home: TempDir::new().unwrap(),
+    };
+    std::fs::create_dir_all(p.path("roles")).unwrap();
+    std::fs::write(p.path("roles/support.md"), "Answer.\n").unwrap();
+    let config = p.path("escadre.yaml");
+    std::fs::write(&config, readme_yaml(&readme, "## Channels")).unwrap();
+    p.escadre()
+        .arg("validate")
+        .arg("--config")
+        .arg(&config)
+        .assert()
+        .code(0)
+        .stderr("")
+        .stdout("\n  ✓ escadre.yaml is valid (1 agent)\n");
+    assert!(readme.contains("```bash\nnpx escadre apply --handover\n```"));
+    assert!(readme.contains("| OpenClaw | `@escadre/openclaw` | Available |"));
+    assert!(readme.contains("```json\n{ \"agents\": { \"ownership\": \"explicit\" } }\n```"));
+    assert!(readme.contains("\n### Secrets\n"));
+    assert!(
+        !readme.contains('\u{2014}'),
+        "the README never uses em dashes"
+    );
+}
