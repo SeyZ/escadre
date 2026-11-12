@@ -6,7 +6,7 @@ use std::io::{BufRead, Write};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-use crate::{AgentSpec, Diagnostic, Error, Resource, Result};
+use crate::{AgentSpec, Capabilities, ChangeAction, Diagnostic, Error, Resource, Result};
 
 /// A JSON-RPC 2.0 request (has `method`) or response (has `result` or `error`).
 #[derive(Debug, Default, Serialize, Deserialize)]
@@ -131,10 +131,18 @@ pub(crate) struct InitializeParams {
     pub protocol: u64,
 }
 
+/// M4 adds what the provider declares; each part is omitted when it's the default.
 #[derive(Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub(crate) struct InitializeResult {
     pub name: String,
     pub protocol: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub capabilities: Option<Capabilities>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub env: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub env_presence: Vec<String>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -152,25 +160,35 @@ pub(crate) struct RenderParams {
     pub env: Env,
 }
 
+/// `envPresent` (M4) is omitted when empty, so M3-era plugins see the same requests.
 #[derive(Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub(crate) struct InspectParams {
     pub agent: AgentSpec,
     pub home: String,
     pub env: Env,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub env_present: Vec<String>,
 }
 
 #[derive(Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub(crate) struct IdParams {
     pub id: String,
     pub home: String,
     pub env: Env,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub env_present: Vec<String>,
 }
 
 #[derive(Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub(crate) struct WriteParams {
     pub resource: Resource,
     pub home: String,
     pub env: Env,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub env_present: Vec<String>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -206,4 +224,51 @@ pub(crate) struct FsRemoveParams {
     pub path: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub prune_up_to: Option<String>,
+}
+
+#[derive(Serialize, Deserialize)]
+pub(crate) struct NamesResult {
+    pub names: Vec<String>,
+}
+
+#[derive(Serialize, Deserialize)]
+pub(crate) struct AgentNameParams {
+    pub agent: String,
+}
+
+#[derive(Serialize, Deserialize)]
+pub(crate) struct NameResult {
+    pub name: Option<String>,
+}
+
+#[derive(Serialize, Deserialize)]
+pub(crate) struct HintParams {
+    pub agent: String,
+    pub action: ChangeAction,
+}
+
+#[derive(Serialize, Deserialize)]
+pub(crate) struct HintResult {
+    pub hint: Option<String>,
+}
+
+#[derive(Serialize, Deserialize)]
+pub(crate) struct UnmanagedFixParams {
+    pub agent: AgentSpec,
+    pub resource: Resource,
+}
+
+#[derive(Serialize, Deserialize)]
+pub(crate) struct FixResult {
+    pub fix: Option<String>,
+}
+
+#[derive(Serialize, Deserialize)]
+pub(crate) struct ExistsResult {
+    pub exists: bool,
+}
+
+#[derive(Serialize, Deserialize)]
+pub(crate) struct EntriesResult {
+    pub entries: Option<Vec<String>>,
 }

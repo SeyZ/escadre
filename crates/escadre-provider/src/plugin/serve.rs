@@ -10,11 +10,13 @@ use serde_json::{Value, json};
 
 use super::PROTOCOL;
 use super::wire::{
-    AgentParams, ContentResult, DiagnosticsResult, FsRemoveParams, FsWriteParams, INVALID_PARAMS,
-    IdParams, InitializeResult, InspectParams, METHOD_NOT_FOUND, Message, PathParams, RenderParams,
-    ResourcesResult, RpcError, WriteParams, receive, send,
+    AgentNameParams, AgentParams, ContentResult, DiagnosticsResult, EntriesResult, ExistsResult,
+    FixResult, FsRemoveParams, FsWriteParams, HintParams, HintResult, INVALID_PARAMS, IdParams,
+    InitializeResult, InspectParams, METHOD_NOT_FOUND, Message, NameResult, NamesResult,
+    PathParams, RenderParams, ResourcesResult, RpcError, UnmanagedFixParams, WriteParams, receive,
+    send,
 };
-use crate::{Error, FileSystem, HostInfo, Provider, ProviderContext, Result};
+use crate::{Capabilities, Error, FileSystem, HostInfo, Provider, ProviderContext, Result};
 
 /// Serves `provider` on stdin and stdout until Escadre closes stdin. Call it from `main`.
 pub fn serve(provider: impl Provider) -> ExitCode {
@@ -100,17 +102,23 @@ fn dispatch(
     params: Value,
 ) -> std::result::Result<Value, RpcError> {
     let fs = RemoteFs { link };
-    let ctx = |home: String, env| ProviderContext {
-        env_present: Default::default(),
+    let ctx = |home: String, env, env_present: Vec<String>| ProviderContext {
         fs: &fs,
         home,
         env,
+        env_present: env_present.into_iter().collect(),
     };
     match method {
-        "initialize" => to_value(InitializeResult {
-            name: provider.name().to_string(),
-            protocol: PROTOCOL,
-        }),
+        "initialize" => {
+            let capabilities = provider.capabilities();
+            to_value(InitializeResult {
+                name: provider.name().to_string(),
+                protocol: PROTOCOL,
+                capabilities: (capabilities != Capabilities::default()).then_some(capabilities),
+                env: provider.env(),
+                env_presence: provider.env_presence(),
+            })
+        }
         "check" => {
             let p: AgentParams = parse(params)?;
             to_value(DiagnosticsResult {
@@ -130,24 +138,48 @@ fn dispatch(
         "inspect" => {
             let p: InspectParams = parse(params)?;
             to_value(DiagnosticsResult {
-                diagnostics: provider.inspect(&p.agent, &ctx(p.home, p.env))?,
+                diagnostics: provider.inspect(&p.agent, &ctx(p.home, p.env, p.env_present))?,
             })
         }
         "read" => {
             let p: IdParams = parse(params)?;
             to_value(ContentResult {
-                content: provider.read(&p.id, &ctx(p.home, p.env))?,
+                content: provider.read(&p.id, &ctx(p.home, p.env, p.env_present))?,
             })
         }
         "write" => {
             let p: WriteParams = parse(params)?;
-            provider.write(&p.resource, &ctx(p.home, p.env))?;
+            provider.write(&p.resource, &ctx(p.home, p.env, p.env_present))?;
             Ok(json!({}))
         }
         "remove" => {
             let p: IdParams = parse(params)?;
-            provider.remove(&p.id, &ctx(p.home, p.env))?;
+            provider.remove(&p.id, &ctx(p.home, p.env, p.env_present))?;
             Ok(json!({}))
+        }
+        "materializes" => {
+            let p: AgentParams = parse(params)?;
+            to_value(NamesResult {
+                names: provider.materializes(&p.agent),
+            })
+        }
+        "gatewayName" => {
+            let p: AgentNameParams = parse(params)?;
+            to_value(NameResult {
+                name: provider.gateway_name(&p.agent),
+            })
+        }
+        "gatewayHint" => {
+            let p: HintParams = parse(params)?;
+            to_value(HintResult {
+                hint: provider.gateway_hint(&p.agent, p.action),
+            })
+        }
+        "unmanagedFix" => {
+            let p: UnmanagedFixParams = parse(params)?;
+            to_value(FixResult {
+                fix: provider.unmanaged_fix(&p.agent, &p.resource),
+            })
         }
         other => Err(RpcError::new(
             METHOD_NOT_FOUND,
@@ -207,5 +239,30 @@ impl FileSystem for RemoteFs<'_, '_> {
             },
         )
         .map(drop)
+    }
+
+    fn write_private(&self, path: &str, content: &str) -> Result<()> {
+        self.call(
+            "fs/writePrivate",
+            FsWriteParams {
+                path: path.into(),
+                content: content.into(),
+            },
+        )
+        .map(drop)
+    }
+
+    fn exists(&self, path: &str) -> Result<bool> {
+        let result: ExistsResult =
+            serde_json::from_value(self.call("fs/exists", PathParams { path: path.into() })?)
+                .map_err(|e| Error::Message(e.to_string()))?;
+        Ok(result.exists)
+    }
+
+    fn list_dir(&self, path: &str) -> Result<Option<Vec<String>>> {
+        let result: EntriesResult =
+            serde_json::from_value(self.call("fs/listDir", PathParams { path: path.into() })?)
+                .map_err(|e| Error::Message(e.to_string()))?;
+        Ok(result.entries)
     }
 }

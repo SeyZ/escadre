@@ -6,7 +6,7 @@ use std::sync::{Arc, Mutex};
 use escadre_claude_code::ClaudeCode;
 use escadre_codex::Codex;
 use escadre_core::{ProviderResolver, is_name};
-use escadre_provider::plugin::ExternalProvider;
+use escadre_provider::plugin::{ExternalProvider, StderrSink};
 use escadre_provider::{Provider, Result};
 
 /// What resolving a name gave, kept so each plugin starts at most once.
@@ -17,14 +17,17 @@ pub struct Providers {
     builtins: Vec<Arc<dyn Provider>>,
     path: Option<OsString>,
     started: Mutex<HashMap<String, Outcome>>,
+    /// Where plugins' stderr lines go.
+    stderr: StderrSink,
 }
 
 impl Providers {
-    pub fn new(path: Option<OsString>) -> Self {
+    pub fn new(path: Option<OsString>, stderr: StderrSink) -> Self {
         Providers {
             builtins: vec![Arc::new(ClaudeCode), Arc::new(Codex)],
             path,
             started: Mutex::new(HashMap::new()),
+            stderr,
         }
     }
 }
@@ -46,7 +49,7 @@ impl ProviderResolver for Providers {
             return outcome.clone();
         }
         let outcome = match find_plugin(name, self.path.as_deref()) {
-            Some(program) => ExternalProvider::spawn(name, &program)
+            Some(program) => ExternalProvider::spawn(name, &program, self.stderr.clone())
                 .map(|p| Some(Arc::new(p) as Arc<dyn Provider>)),
             None => Ok(None),
         };

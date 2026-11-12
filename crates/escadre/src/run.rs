@@ -75,7 +75,10 @@ fn run(cli: &Cli, env: BTreeMap<String, String>, report: &Report) -> u8 {
         home: home.to_string_lossy().into_owned(),
         env,
     };
-    let providers = Providers::new(std::env::var_os("PATH"));
+    let providers = Providers::new(
+        std::env::var_os("PATH"),
+        Arc::new(|line: &str| eprintln!("{line}")),
+    );
     let resolution = resolve_config(&config, &providers, &host);
     report.diagnostics(&resolution.diagnostics);
     if has_errors(&resolution.diagnostics) {
