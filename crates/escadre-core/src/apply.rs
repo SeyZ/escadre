@@ -377,12 +377,13 @@ impl Run<'_> {
     fn release(&mut self, change: &AgentChange, provider: &dyn Provider) -> Result<()> {
         for resource in removed(change, true).rev() {
             self.remove(resource, provider)?;
-            let still_held = self.record(change).is_some_and(|record| {
+            let mut still_held = false;
+            if let Some(record) = self.record(change) {
                 record.shift_remove(&resource.id);
-                record
+                still_held = record
                     .values()
-                    .any(|r| r.bot.is_some() && r.bot == resource.bot)
-            });
+                    .any(|r| r.bot.is_some() && r.bot == resource.bot);
+            }
             if !still_held && let Some(tombstone) = self.tombstone(change, resource) {
                 self.state.released.retain(|r| r.bot != tombstone.bot);
                 self.state.released.push(tombstone);

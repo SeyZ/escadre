@@ -427,6 +427,18 @@ impl<'h> Desired<'h> {
     }
 }
 
+/// A recorded channel resource the host already holds as the config wants it. It is planned as a
+/// create that stays only if its channel is rebound, since a bot change rebinds the whole channel
+/// and no binding may outlive its account (DECISIONS 45); otherwise its record is refreshed.
+struct Held<'a> {
+    id: String,
+    channel: String,
+    /// Its record as the config describes it, when the record says something else.
+    stale: Option<StaleHash>,
+    /// The records its write replaces (another key for the same machine).
+    replaced: Option<&'a Vec<&'a str>>,
+}
+
 /// Diffs the configured agents against state and what providers read back (M1 spec §8), on every
 /// placement: one agent on one host (M2 spec §5). A switch that stopped halfway resumes: its
 /// `retiring` record becomes the `destroy (after create)`. Destroying everything is
@@ -634,6 +646,7 @@ pub fn compute_plan_with(
         let mut replaces = Vec::new();
         // Channel resources whose channel has another bot now: released, then created again.
         let mut rebound: HashSet<String> = HashSet::new();
+        let mut held: Vec<Held> = Vec::new();
         let mut blocked = false;
 
         let Some(placements_list) = placements_map.get(name.as_str()) else {
@@ -697,28 +710,38 @@ pub fn compute_plan_with(
                         .find(|spec| spec.name() == c)
                         .map(|spec| spec.bot().to_string())
                 });
-                // The record of a resource that holds `hash`, as this render describes it.
-                let refreshed = |hash: String| StaleHash {
-                    agent: name.clone(),
-                    id: id.clone(),
-                    hash,
-                    channel: resource.channel.clone(),
-                    bot: bot.clone(),
-                    vars: vars.clone(),
+                // The record of a resource that holds `hash`, as this render describes it, when
+                // `recorded` says something else.
+                let refreshed = |hash: String, recorded: &ResourceState| {
+                    let stale = StaleHash {
+                        agent: name.clone(),
+                        id: id.clone(),
+                        hash,
+                        channel: resource.channel.clone(),
+                        bot: bot.clone(),
+                        vars: vars.clone(),
+                    };
+                    (!stale.is_recorded(recorded)).then_some(stale)
                 };
                 let mut not_checked = Vec::new();
+                // Set for a channel resource the host already holds as the config wants it: the
+                // refreshed record, if it differs. It waits on the rest of its channel (`Held`).
+                let mut holds = None;
                 let (action, outside) = match (recorded, actual) {
                     // Without one of its values, only the placeholder render's hash is known.
                     (Some(recorded), Some(_)) if !unset.is_empty() => {
                         if hash_content(&resource.content) == recorded.hash {
-                            let stale = refreshed(recorded.hash.clone());
-                            if !stale.is_recorded(recorded) {
-                                stale_hashes.push(stale);
+                            let stale = refreshed(recorded.hash.clone(), recorded);
+                            if resource.channel.is_none() {
+                                stale_hashes.extend(stale);
+                                continue;
                             }
-                            continue;
+                            holds = Some(stale);
+                            (ResourceAction::Create, None)
+                        } else {
+                            not_checked = unset;
+                            (ResourceAction::Update, Some(Outside::Unchecked))
                         }
-                        not_checked = unset;
-                        (ResourceAction::Update, Some(Outside::Unchecked))
                     }
                     (Some(recorded), Some(actual)) => {
                         // A resource holding values compares masked back to its placeholders
@@ -729,22 +752,25 @@ pub fn compute_plan_with(
                             Cow::Owned(mask(&actual, &inputs.values))
                         };
                         if seen == resource.content.as_str() {
-                            let stale = refreshed(hash_content(&seen));
-                            if !stale.is_recorded(recorded) {
-                                stale_hashes.push(stale);
+                            let stale = refreshed(hash_content(&seen), recorded);
+                            if resource.channel.is_none() {
+                                stale_hashes.extend(stale);
+                                continue;
                             }
-                            continue;
-                        }
-                        let outside = if !vars.is_empty()
-                            && matches_pattern(&actual, &resource.content, &vars)
-                        {
-                            Some(Outside::Secret)
-                        } else if hash_content(&seen) != recorded.hash {
-                            Some(Outside::Changed)
+                            holds = Some(stale);
+                            (ResourceAction::Create, None)
                         } else {
-                            None
-                        };
-                        (ResourceAction::Update, outside)
+                            let outside = if !vars.is_empty()
+                                && matches_pattern(&actual, &resource.content, &vars)
+                            {
+                                Some(Outside::Secret)
+                            } else if hash_content(&seen) != recorded.hash {
+                                Some(Outside::Changed)
+                            } else {
+                                None
+                            };
+                            (ResourceAction::Update, outside)
+                        }
                     }
                     (Some(_), None) => (ResourceAction::Update, Some(Outside::Deleted)),
                     (None, None) => (ResourceAction::Create, None),
@@ -783,9 +809,9 @@ pub fn compute_plan_with(
                     }
                 };
                 // Its channel has another bot now, and the host doesn't hold it already (a
-                // variable renamed, its value kept, was refreshed above). Updating it in place
-                // would leave the old bot bound here while another agent binds it, so the old
-                // bot is released first, then the new one is bound.
+                // variable renamed, its value kept, is held above). Updating it in place would
+                // leave the old bot bound here while another agent binds it, so the old bot is
+                // released first, then the new one is bound.
                 let (action, outside) = if recorded.is_some_and(|r| {
                     r.channel.is_some() && resource.channel.is_some() && r.bot != bot
                 }) {
@@ -795,12 +821,16 @@ pub fn compute_plan_with(
                 } else {
                     (action, outside)
                 };
-                if let Some(ids) = replaced {
-                    for id in ids {
-                        if !replaces.iter().any(|r| r == id) {
-                            replaces.push(id.to_string());
-                        }
-                    }
+                if let (Some(stale), Some(channel)) = (holds, &resource.channel) {
+                    rebound.insert(id.clone());
+                    held.push(Held {
+                        id: id.clone(),
+                        channel: channel.clone(),
+                        stale,
+                        replaced,
+                    });
+                } else if let Some(ids) = replaced {
+                    add_new(&mut replaces, ids);
                 }
                 resources.push(ResourceChange {
                     id,
@@ -819,6 +849,22 @@ pub fn compute_plan_with(
                     bot,
                     vars,
                 });
+            }
+        }
+        // A held resource goes with the rest of its channel when that is rebound, and is only
+        // refreshed otherwise.
+        let rebinding: HashSet<String> = resources
+            .iter()
+            .filter(|r| rebound.contains(&r.id) && !held.iter().any(|h| h.id == r.id))
+            .filter_map(|r| r.channel.clone())
+            .collect();
+        for resource in held {
+            if rebinding.contains(&resource.channel) {
+                add_new(&mut replaces, resource.replaced.into_iter().flatten());
+            } else {
+                rebound.remove(&resource.id);
+                resources.retain(|r| r.id != resource.id);
+                stale_hashes.extend(resource.stale);
             }
         }
         if let Some(record) = same_provider {
@@ -1038,6 +1084,15 @@ pub fn compute_plan_with(
         },
         channel_diagnostics: by_location(channel_diagnostics),
         diagnostics,
+    }
+}
+
+/// Appends each of `ids` that `into` doesn't hold yet.
+fn add_new<'a>(into: &mut Vec<String>, ids: impl IntoIterator<Item = &'a &'a str>) {
+    for id in ids {
+        if !into.iter().any(|r| r == id) {
+            into.push(id.to_string());
+        }
     }
 }
 

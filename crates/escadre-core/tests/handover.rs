@@ -3,6 +3,7 @@
 
 mod common;
 
+use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use common::{
@@ -75,6 +76,8 @@ pub struct Fleet {
     pub hosts: MemoryHosts,
     pub state: State,
     pub providers: Vec<Arc<dyn Provider>>,
+    /// The values every plan resolves: `VALUES`, unless a test changes them.
+    pub values: BTreeMap<String, String>,
 }
 
 pub const VALUES: &[(&str, &str)] = &[
@@ -91,6 +94,10 @@ impl Fleet {
             hosts,
             state: State::empty(),
             providers: vec![bots("bots").arc(), bots("relay").arc(), fake().arc()],
+            values: VALUES
+                .iter()
+                .map(|(k, v)| (k.to_string(), v.to_string()))
+                .collect(),
         }
     }
 
@@ -101,16 +108,13 @@ impl Fleet {
             .unwrap()
     }
 
-    /// Plans `yaml` with every value set; `refuse` is `apply` without `--handover`.
+    /// Plans `yaml` with the fleet's values; `refuse` is `apply` without `--handover`.
     pub fn plan(&self, yaml: &str, refuse: bool) -> PlanOutput {
         let config = self.configure(yaml);
         let resolution = resolve_config(&config, &resolver(self.providers.clone()), &test_host());
         assert_eq!(resolution.all_diagnostics(), vec![]);
         let inputs = PlanInputs {
-            values: VALUES
-                .iter()
-                .map(|(k, v)| (k.to_string(), v.to_string()))
-                .collect(),
+            values: self.values.clone(),
             refuse_handovers: refuse,
             config: Some(&config),
         };
@@ -123,8 +127,8 @@ impl Fleet {
         )
     }
 
-    /// Plans and applies `yaml`, which must have no errors.
-    pub fn apply(&mut self, yaml: &str) -> PlanOutput {
+    /// Plans `yaml` as `apply --handover` does, and checks it has no errors.
+    pub fn applicable(&self, yaml: &str) -> PlanOutput {
         let out = self.plan(yaml, false);
         let errors: Vec<&Diagnostic> = out
             .diagnostics
@@ -133,6 +137,12 @@ impl Fleet {
             .filter(|d| d.is_error())
             .collect();
         assert!(errors.is_empty(), "{errors:?}");
+        out
+    }
+
+    /// Plans and applies `yaml`, which must have no errors.
+    pub fn apply(&mut self, yaml: &str) -> PlanOutput {
+        let out = self.applicable(yaml);
         self.state = apply_plan(
             &out.plan,
             &self.state,
@@ -1157,10 +1167,10 @@ impl Fleet {
         }
     }
 
-    /// Applies `yaml`, which must fail, with every value set and handovers acknowledged, keeps
-    /// what the failed run saved, and returns the error.
+    /// Applies `yaml`, whose plan must have no errors and whose apply must fail, keeps what the
+    /// failed run saved, and returns the error.
     fn fail(&mut self, yaml: &str) -> Diagnostic {
-        let out = self.plan(yaml, false);
+        let out = self.applicable(yaml);
         let error = apply_plan(
             &out.plan,
             &self.state,
@@ -1405,9 +1415,9 @@ fn leaves_a_tombstone_for_every_release_and_asks_again_to_rebind() {
     }
 }
 
-/// A channel provider laid out like OpenClaw: per channel, an account that holds its secrets
-/// (`mem:~/links#/accounts/<channel>`) and a binding that holds none
-/// (`mem:~/links#/bindings/<channel>`), in that order.
+/// A channel provider laid out like OpenClaw: per channel, an account that holds its secret
+/// values (`mem:~/links#/accounts/<channel>`), then bindings that hold none: one per user it
+/// lists (`mem:~/links#/bindings/<channel>/<user>`), else one (`mem:~/links#/bindings/<channel>`).
 fn links() -> FakeProvider {
     fake()
         .named("links")
@@ -1426,7 +1436,7 @@ fn links() -> FakeProvider {
                 let mut account = String::new();
                 for var in channel.secret_vars() {
                     let value = agent.vars.get(var).map_or("", |v| v.expose());
-                    account.push_str(&format!("{var}={value}\n"));
+                    account.push_str(&format!("secret={value}\n"));
                 }
                 resources.push(Resource {
                     id: format!("{file}#/accounts/{name}"),
@@ -1434,35 +1444,174 @@ fn links() -> FakeProvider {
                     content: account,
                     channel: Some(name.to_string()),
                 });
-                resources.push(Resource {
-                    id: format!("{file}#/bindings/{name}"),
-                    label: format!("links (bindings: {name})"),
-                    content: format!("agent={}\n", agent.name),
-                    channel: Some(name.to_string()),
-                });
+                let users = channel.users();
+                let bindings = if users.is_empty() {
+                    vec![name.to_string()]
+                } else {
+                    users.iter().map(|user| format!("{name}/{user}")).collect()
+                };
+                for binding in bindings {
+                    resources.push(Resource {
+                        id: format!("{file}#/bindings/{binding}"),
+                        label: format!("links (bindings: {binding})"),
+                        content: format!("agent={}\n", agent.name),
+                        channel: Some(name.to_string()),
+                    });
+                }
             }
             resources
         })
 }
 
-#[test]
-fn records_the_new_bot_of_a_binding_without_secrets_before_releasing_the_old_one() {
+/// The bindings on disk whose account is missing.
+fn orphaned_bindings(fleet: &Fleet) -> Vec<String> {
+    let files = fleet.hosts.fs.files();
+    files
+        .keys()
+        .filter(|path| {
+            path.split_once("#/bindings/")
+                .is_some_and(|(file, binding)| {
+                    let channel = binding.split('/').next().unwrap_or(binding);
+                    !files.contains_key(&format!("{file}#/accounts/{channel}"))
+                })
+        })
+        .cloned()
+        .collect()
+}
+
+/// `support` on `links`, listening to `alerts`, then the same with `alerts` moved to another bot.
+fn links_fleet() -> Fleet {
     let mut fleet = Fleet::new(MemoryHosts::new(&[]));
     fleet.providers.push(links().arc());
     fleet.apply(&format!(
         "{CHANNELS}agents:\n{}",
         agent("support", "links", "alerts")
     ));
-    let swapped = format!("{SWAPPED}agents:\n{}", agent("support", "links", "alerts"));
+    fleet
+}
+
+const LINKS_SWAPPED: &str =
+    "  support:\n    provider: links\n    role: ./role.md\n    listens: [alerts]\n";
+
+#[test]
+fn rebinds_a_whole_channel_when_its_bot_changes() {
+    let swapped = format!("{SWAPPED}agents:\n{LINKS_SWAPPED}");
+    // Stopped right after phase 2, the file holds neither the account nor its binding.
+    let mut fleet = links_fleet();
+    fleet
+        .hosts
+        .fs
+        .fail_on("mem:/home/test/links#/accounts/alerts", "write");
+    fleet.fail(&swapped);
+    assert_eq!(orphaned_bindings(&fleet), Vec::<String>::new());
+    // The binding holds no token, but it goes with its account: released, then bound again.
+    let mut fleet = links_fleet();
     let out = fleet.plan(&swapped, false);
-    // The account holds the token: released, then bound again. The binding holds none, so it's
-    // already what the config wants: only its record learns the new bot.
     assert_eq!(
         bots_of(&out, "support"),
         [
             "+ mem:/home/test/links#/accounts/alerts PAGER_BOT_TOKEN",
-            "- mem:/home/test/links#/accounts/alerts ALERTS_BOT_TOKEN"
+            "+ mem:/home/test/links#/bindings/alerts PAGER_BOT_TOKEN",
+            "- mem:/home/test/links#/accounts/alerts ALERTS_BOT_TOKEN",
+            "- mem:/home/test/links#/bindings/alerts ALERTS_BOT_TOKEN"
         ]
+    );
+    assert_eq!(out.plan.stale_hashes, vec![]);
+    // Phase 2 removes the binding before its account; phase 3 writes the account first.
+    let before = fleet.hosts.fs.ops().len();
+    fleet.apply(&swapped);
+    let ops = fleet.hosts.fs.ops()[before..].to_vec();
+    assert_eq!(
+        ops,
+        [
+            "remove mem:/home/test/links#/bindings/alerts",
+            "remove mem:/home/test/links#/accounts/alerts",
+            "write mem:/home/test/links#/accounts/alerts",
+            "write mem:/home/test/links#/bindings/alerts"
+        ]
+    );
+    let old_bot = Released {
+        provider: "links".into(),
+        files: vec!["mem:/home/test/links".into()],
+        ..released_by_support("ALERTS_BOT_TOKEN", "alerts")
+    };
+    assert_eq!(fleet.state.released, vec![old_bot.clone()]);
+    // So giving the old bot to another agent is a handover.
+    let rebind = format!(
+        "{SWAPPED}agents:\n{LINKS_SWAPPED}{}",
+        agent("oncall", "links", "pager")
+    );
+    let refused = fleet.plan(&rebind, true);
+    assert_eq!(
+        shown(&refused.channel_diagnostics),
+        [
+            "channel/handover | the bot behind pager (ALERTS_BOT_TOKEN) is held by support on links, removed earlier | stop the links gateway for support, then run escadre apply --handover | 9:3"
+        ]
+    );
+    // Stopped right before each step, no binding is left without its account, and the next
+    // apply finishes the job.
+    for op in &ops {
+        let mut fleet = links_fleet();
+        let (kind, path) = op.split_once(' ').unwrap();
+        fleet.hosts.fs.fail_on(path, kind);
+        assert_eq!(fleet.fail(&swapped).message, format!("can't {op}"));
+        assert_eq!(
+            orphaned_bindings(&fleet),
+            Vec::<String>::new(),
+            "failed at {op}"
+        );
+        fleet.recover(MemoryHosts::new(&[]));
+        fleet.apply(&swapped);
+        assert_eq!(
+            bound_to(&fleet, PAGER),
+            ["mem:/home/test/links#/accounts/alerts"],
+            "failed at {op}"
+        );
+        assert!(
+            fleet
+                .hosts
+                .fs
+                .files()
+                .contains_key("mem:/home/test/links#/bindings/alerts"),
+            "failed at {op}"
+        );
+        assert_eq!(
+            fleet.state.released,
+            vec![old_bot.clone()],
+            "failed at {op}"
+        );
+        assert_eq!(
+            text(&fleet.plan(&swapped, true)),
+            "\n  No changes. Your agents match escadre.yaml.\n",
+            "failed at {op}"
+        );
+    }
+}
+
+#[test]
+fn records_a_renamed_bot_before_releasing_what_its_channel_dropped() {
+    // alerts lists two users, so support has one binding per user.
+    let alerts = |token: &str, users: &str| {
+        let channels = CHANNELS.replace(
+            "    token: ${ALERTS_BOT_TOKEN}\n",
+            &format!("    token: ${{{token}}}\n    users: [{users}]\n"),
+        );
+        format!("{channels}agents:\n{LINKS_SWAPPED}")
+    };
+    let mut fleet = Fleet::new(MemoryHosts::new(&[]));
+    fleet.providers.push(links().arc());
+    fleet.apply(&alerts("ALERTS_BOT_TOKEN", "111111111, 222222222"));
+    // The bot's variable renamed with its value kept, and one user dropped.
+    fleet.values.remove("ALERTS_BOT_TOKEN");
+    fleet
+        .values
+        .insert("RENAMED_BOT_TOKEN".into(), ALERTS.into());
+    let renamed = alerts("RENAMED_BOT_TOKEN", "111111111");
+    let out = fleet.plan(&renamed, false);
+    // What stays already holds what the config wants: its records only learn the new name.
+    assert_eq!(
+        bots_of(&out, "support"),
+        ["- mem:/home/test/links#/bindings/alerts/222222222 ALERTS_BOT_TOKEN"]
     );
     let refreshed: Vec<(&str, Option<&str>)> = out
         .plan
@@ -1472,12 +1621,20 @@ fn records_the_new_bot_of_a_binding_without_secrets_before_releasing_the_old_one
         .collect();
     assert_eq!(
         refreshed,
-        [(
-            "mem:/home/test/links#/bindings/alerts",
-            Some("PAGER_BOT_TOKEN")
-        )]
+        [
+            (
+                "mem:/home/test/links#/accounts/alerts",
+                Some("RENAMED_BOT_TOKEN")
+            ),
+            (
+                "mem:/home/test/links#/bindings/alerts/111111111",
+                Some("RENAMED_BOT_TOKEN")
+            )
+        ]
     );
-    fleet.apply(&swapped);
+    // Refreshed before phase 2, the record no longer holds the old name once the dropped binding
+    // goes, so that name gets its tombstone.
+    fleet.apply(&renamed);
     assert_eq!(
         fleet.state.released,
         vec![Released {
@@ -1486,18 +1643,18 @@ fn records_the_new_bot_of_a_binding_without_secrets_before_releasing_the_old_one
             ..released_by_support("ALERTS_BOT_TOKEN", "alerts")
         }]
     );
-    // So giving the old bot to another agent is a handover.
-    let rebind = format!(
-        "{SWAPPED}agents:\n{}{}",
-        agent("support", "links", "alerts"),
-        agent("oncall", "links", "pager")
-    );
-    let refused = fleet.plan(&rebind, true);
+    let held: Vec<Option<&str>> = fleet.state.agents["support"]
+        .resources
+        .values()
+        .map(|r| r.bot.as_deref())
+        .collect();
     assert_eq!(
-        shown(&refused.channel_diagnostics),
-        [
-            "channel/handover | the bot behind pager (ALERTS_BOT_TOKEN) is held by support on links, removed earlier | stop the links gateway for support, then run escadre apply --handover | 9:3"
-        ]
+        held,
+        [None, Some("RENAMED_BOT_TOKEN"), Some("RENAMED_BOT_TOKEN")]
+    );
+    assert_eq!(
+        bound_to_alerts(&fleet),
+        ["mem:/home/test/links#/accounts/alerts"]
     );
 }
 

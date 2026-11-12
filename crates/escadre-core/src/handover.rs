@@ -137,9 +137,11 @@ pub(crate) fn holders(state: &State) -> (HashMap<String, Holder>, Vec<Diagnostic
     (found, problems)
 }
 
-/// The bot's tombstone, else its holder in state. Both only exist when an apply failed after it
-/// released the bot and recorded the new holder, but before it wrote the binding: the tombstone
-/// wins, so the next apply asks for `--handover` again.
+/// The bot's tombstone, else its holder in state. Both only exist when an apply failed in phase 3
+/// after it released the bot and recorded the new holder: before it wrote that holder's binding,
+/// or after it wrote it but before a later write of the same change. The tombstone wins either
+/// way, so the next apply asks for `--handover` again, even when the binding is already on disk:
+/// the safe side, and that apply drops the tombstone.
 pub(crate) fn known(bot: &str, holders: &HashMap<String, Holder>, state: &State) -> Option<Known> {
     if let Some(tombstone) = state.released.iter().find(|r| r.bot == bot) {
         let mut files = tombstone.files.clone();
