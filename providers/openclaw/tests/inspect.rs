@@ -537,6 +537,22 @@ fn warns_about_accounts_whose_tokens_it_cant_compare() {
 }
 
 #[test]
+fn warns_about_an_account_whose_token_sits_behind_an_include() {
+    let agent = listening(vec![telegram("alerts", "ALERTS_BOT_TOKEN")], &VALUES);
+    let config = "{\n  \"agents\": { \"ownership\": \"explicit\" },\n  \"channels\": {\n    \"telegram\": {\n      \"accounts\": {\n        \"ops\": { \"$include\": \"./ops.json5\" }\n      }\n    }\n  }\n}\n";
+    let found = inspect(&agent, config);
+    assert_eq!(
+        only(&found, "openclaw/unchecked-account"),
+        [(
+            "openclaw/unchecked-account",
+            "channels.telegram.accounts.ops in ~/.openclaw/openclaw.json keeps its token where Escadre can't compare it",
+            "make sure it isn't the bot behind channels.alerts"
+        )]
+    );
+    assert_eq!(only(&found, "openclaw/include"), []);
+}
+
+#[test]
 fn warns_that_apply_drops_your_comments() {
     let mut text = fixture("explicit.json");
     text.insert_str(0, "// mine\n");

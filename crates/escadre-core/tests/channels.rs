@@ -292,6 +292,96 @@ fn needs_users_on_telegram_when_the_provider_needs_them() {
 }
 
 #[test]
+fn refuses_a_type_a_provider_says_it_listens_to_with_another_level() {
+    // `listen` is `Yes` or `Experimental`; anything else can't listen.
+    let odd = fake()
+        .named("odd")
+        .with_capabilities(Capabilities {
+            channels: Some(ChannelSupport {
+                types: vec![
+                    ChannelTypeSupport {
+                        listen: Support::No,
+                        ..caps(ChannelKind::Slack, Support::Yes, Support::Yes, Support::Yes)
+                    },
+                    ChannelTypeSupport {
+                        listen: Support::Required,
+                        ..caps(
+                            ChannelKind::Telegram,
+                            Support::Yes,
+                            Support::Yes,
+                            Support::Yes,
+                        )
+                    },
+                ],
+            }),
+        })
+        .arc();
+    // `Required` on places or `dm_only` is `Yes`.
+    let lenient = fake()
+        .named("lenient")
+        .with_capabilities(Capabilities {
+            channels: Some(ChannelSupport {
+                types: vec![caps(
+                    ChannelKind::Telegram,
+                    Support::Required,
+                    Support::Yes,
+                    Support::Required,
+                )],
+            }),
+        })
+        .arc();
+    let out = resolve(
+        &format!(
+            "channels:\n{SUPPORT}{ALERTS}  ops:\n    type: telegram\n    token: ${{OPS_BOT_TOKEN}}\n    chats: [-1001234567890]\n  dms:\n    type: telegram\n    token: ${{DMS_BOT_TOKEN}}\n    dm_only: true\nagents:\n{}{}",
+            agent("support", "odd", "support, alerts"),
+            agent("oncall", "lenient", "ops, dms"),
+        ),
+        vec![odd, lenient],
+    );
+    assert_eq!(
+        shown(&out.channel_diagnostics),
+        [
+            "odd/channel-type | support | odd can't listen to slack channels | remove support from listens, or move support to a provider that can | 21:15",
+            "odd/channel-type | support | odd can't listen to telegram channels | remove alerts from listens, or move support to a provider that can | 21:24",
+        ]
+    );
+    let names: Vec<&str> = out.agents.iter().map(|a| a.spec.name.as_str()).collect();
+    assert_eq!(names, ["oncall"]);
+}
+
+#[test]
+fn drops_an_agent_whose_channel_has_errors() {
+    // `broken` has a bad user ID; `again` reuses support's bot variable.
+    let out = resolve(
+        &format!(
+            "channels:
+{SUPPORT}{ALERTS}  broken:
+    type: telegram
+    token: ${{BROKEN_BOT_TOKEN}}
+    users: [\"@bob\"]
+  again:
+    type: slack
+    token: ${{SLACK_BOT_TOKEN}}
+    app_token: ${{AGAIN_APP_TOKEN}}
+agents:
+{}{}{}",
+            agent("support", "chatty", "support"),
+            agent("oncall", "chatty", "alerts, broken"),
+            agent("helper", "chatty", "again"),
+        ),
+        vec![listener().named("chatty").arc()],
+    );
+    let codes: Vec<&str> = out
+        .channel_diagnostics
+        .iter()
+        .map(|d| d.code.as_str())
+        .collect();
+    assert_eq!(codes, ["channel/bad-id", "channel/shared-token"]);
+    let names: Vec<&str> = out.agents.iter().map(|a| a.spec.name.as_str()).collect();
+    assert_eq!(names, ["support"]);
+}
+
+#[test]
 fn warns_once_per_agent_and_key_about_experimental_support() {
     let trying = fake()
         .named("trying")

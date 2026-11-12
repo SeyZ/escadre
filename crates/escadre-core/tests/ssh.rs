@@ -434,6 +434,8 @@ fn writes_private_files_with_umask_077_and_noclobber() {
     std::fs::create_dir_all(&home).unwrap();
     std::fs::write(home.join(".openclaw.leftover"), "").unwrap();
     fs.write_private(&path, "{}\n").unwrap();
+    // A file whose name only starts like the directory's stays.
+    assert!(home.join(".openclaw.leftover").exists());
     assert_eq!(std::fs::read_to_string(&config).unwrap(), "{}\n");
     assert_eq!(mode(&config), 0o600);
     assert_eq!(mode(&home.join(".openclaw")), 0o700);

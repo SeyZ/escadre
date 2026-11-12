@@ -115,7 +115,9 @@ impl ChannelSpec {
     }
 }
 
-/// How well a provider enforces one channel feature.
+/// How well a provider enforces one channel feature. `Required` means something for `users`
+/// only: on places or `dm_only` it's `Yes`. Listening is `Yes` or `Experimental`: a type declared
+/// with any other `listen` can't be listened to.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "level", rename_all = "lowercase")]
 pub enum Support {
@@ -133,7 +135,7 @@ pub enum Support {
 #[serde(rename_all = "camelCase")]
 pub struct ChannelTypeSupport {
     pub kind: ChannelKind,
-    /// `Yes` or `Experimental`: listening to this type at all.
+    /// `Yes` or `Experimental`: listening to this type at all. Any other level can't listen.
     pub listen: Support,
     /// Slack `channel`, Telegram `chats`.
     pub places: Support,

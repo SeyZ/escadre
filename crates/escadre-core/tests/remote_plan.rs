@@ -783,6 +783,7 @@ fn tells_machines_apart_by_bare_host_and_recorded_port() {
 #[test]
 fn renders_each_host_for_its_own_home_and_environment() {
     let provider = fake()
+        .reading(&["FAKE_DIR"])
         .with_host_render(|a, host| {
             let dir = host.env.get("FAKE_DIR").unwrap_or(&host.home);
             vec![Resource {

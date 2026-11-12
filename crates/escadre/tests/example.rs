@@ -193,3 +193,23 @@ fn keeps_the_readme_channels_example_valid() {
         "the README never uses em dashes"
     );
 }
+
+#[test]
+fn keeps_the_readme_budget_example_true() {
+    // The README's channels example with a budget, which openclaw can't keep.
+    let readme = std::fs::read_to_string(repo().join("README.md")).unwrap();
+    let p = Project {
+        dir: TempDir::new().unwrap(),
+        home: TempDir::new().unwrap(),
+    };
+    std::fs::create_dir_all(p.path("roles")).unwrap();
+    std::fs::write(p.path("roles/support.md"), "Answer.\n").unwrap();
+    let yaml = readme_yaml(&readme, "## Channels") + "    budget: 50usd/month\n";
+    std::fs::write(p.path("escadre.yaml"), yaml).unwrap();
+    p.escadre()
+        .arg("plan")
+        .assert()
+        .code(1)
+        .stdout("")
+        .stderr(readme_output(&readme, "Nothing is dropped silently."));
+}

@@ -192,7 +192,8 @@ fn check_channels(agent: &AgentSpec, resources: &[Resource]) -> Result<(), Strin
     Ok(())
 }
 
-/// 9. No value shows up in an id or a label. 10. Masking the value render gives the placeholder render.
+/// Rule 9: no value shows up in an id or a label. Rule 10: masking the value render gives the
+/// placeholder render, with the same resources, labels and channel marks.
 fn check_values(
     agent: &AgentSpec,
     resources: &[Resource],
@@ -215,6 +216,12 @@ fn check_values(
         return Err("rule 10, the value render has other ids than the placeholder render".into());
     }
     for (resource, placeholder) in resources.iter().zip(placeholders) {
+        if resource.label != placeholder.label || resource.channel != placeholder.channel {
+            return Err(format!(
+                "rule 10, {} has another label or channel mark in the placeholder render",
+                resource.id
+            ));
+        }
         if mask(&resource.content, &values) != placeholder.content {
             return Err(format!(
                 "rule 10, mask of {} isn't its placeholder render",
@@ -249,6 +256,9 @@ mod tests {
         ExtraVariable,
         ValueInId,
         Transforms,
+        OtherIds,
+        OtherLabel,
+        OtherMark,
     }
 
     /// Renders `/w/A.md` (the role), `/w/B.md` (the host's home) and `/w/<channel>.txt` (its bot
@@ -290,12 +300,19 @@ mod tests {
             let mut role = agent.role.clone();
             let mut channels = Vec::new();
             for channel in &agent.channels {
-                let token = agent
-                    .vars
-                    .get(channel.bot())
-                    .map(|s| s.expose().to_string())
-                    .unwrap_or_default();
+                let secret = agent.vars.get(channel.bot());
+                let token = secret.map(|s| s.expose().to_string()).unwrap_or_default();
+                // The placeholder render, for the flaws that make it differ.
+                let placeholders = secret.is_some_and(Secret::is_placeholder);
                 let (id, content, mark) = match self.flaw {
+                    Flaw::OtherIds if placeholders => (
+                        format!("/w/{}.tmpl", channel.name()),
+                        token,
+                        Some(channel.name()),
+                    ),
+                    Flaw::OtherMark if placeholders => {
+                        (format!("/w/{}.txt", channel.name()), token, None)
+                    }
                     Flaw::ValueInId => (format!("/w/{token}.txt"), token, Some(channel.name())),
                     Flaw::Transforms => (
                         format!("/w/{}.txt", channel.name()),
@@ -314,9 +331,13 @@ mod tests {
                         Some(channel.name()),
                     ),
                 };
+                let label = match self.flaw {
+                    Flaw::OtherLabel if placeholders => format!("{} (pending)", channel.name()),
+                    _ => id.trim_start_matches("/w/").to_string(),
+                };
                 channels.push(Resource {
                     id: id.clone(),
-                    label: id.trim_start_matches("/w/").to_string(),
+                    label,
                     content,
                     channel: mark.map(str::to_string),
                 });
@@ -471,6 +492,18 @@ mod tests {
             (
                 Flaw::Transforms,
                 "rule 10, mask of /w/alerts.txt isn't its placeholder render",
+            ),
+            (
+                Flaw::OtherIds,
+                "rule 10, the value render has other ids than the placeholder render",
+            ),
+            (
+                Flaw::OtherLabel,
+                "rule 10, /w/alerts.txt has another label or channel mark in the placeholder render",
+            ),
+            (
+                Flaw::OtherMark,
+                "rule 10, /w/alerts.txt has another label or channel mark in the placeholder render",
             ),
         ];
         for (flaw, what) in channel_failures {

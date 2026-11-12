@@ -459,12 +459,13 @@ impl MemoryHosts {
     }
 }
 
-/// Like a real host, a remote `env_present` holds the presence keys its environment sets.
+/// Like a real host, a remote `env` holds only the `env_keys` its environment sets, and
+/// `env_present` the presence keys it sets.
 impl Hosts for MemoryHosts {
     fn context(
         &self,
         host: Option<&str>,
-        _env_keys: &[String],
+        env_keys: &[String],
         presence_keys: &[String],
     ) -> escadre_provider::Result<ProviderContext<'_>> {
         let Some(key) = host else {
@@ -496,7 +497,10 @@ impl Hosts for MemoryHosts {
                 .filter(|k| env.contains_key(*k))
                 .cloned()
                 .collect(),
-            env,
+            env: env
+                .into_iter()
+                .filter(|(k, _)| env_keys.contains(k))
+                .collect(),
         })
     }
 }

@@ -307,7 +307,7 @@ impl<'a> Resolver<'a> {
             );
             return false;
         }
-        self.check_tool_transport(name, tool, &path) && self.check_tool_variables(name, tool, &path)
+        self.check_tool_transport(name, tool, &path) && self.check_tool_variables(name, tool)
     }
 
     /// Checks one target; `None` when it has an error.
@@ -477,7 +477,7 @@ impl<'a> Resolver<'a> {
         true
     }
 
-    fn check_tool_variables(&mut self, name: &str, tool: &RawTool, _path: &[PathSegment]) -> bool {
+    fn check_tool_variables(&mut self, name: &str, tool: &RawTool) -> bool {
         let mut check = |value: &str, path: Vec<PathSegment>| -> bool {
             if let Some(bad) = malformed_variable(value) {
                 self.push(

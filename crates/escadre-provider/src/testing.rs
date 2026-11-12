@@ -80,8 +80,13 @@ impl MemoryFs {
         self.lock().dirs.insert(path.to_string());
     }
 
-    /// Makes every later `op` on `path` fail: `"write"` (both kinds) or `"remove"`.
+    /// Makes every later `op` on `path` fail: `"write"` (both kinds) or `"remove"`. Panics on any
+    /// other `op`, so a typo can't make a test pass without failing anything.
     pub fn fail_on(&self, path: &str, op: &str) {
+        assert!(
+            matches!(op, "write" | "remove"),
+            "fail_on takes \"write\" or \"remove\", not {op:?}"
+        );
         self.lock()
             .failures
             .push((path.to_string(), op.to_string()));
@@ -250,5 +255,11 @@ mod tests {
         fs.write("/a", "z").unwrap();
         assert_eq!(fs.read("/a").unwrap(), Some("z".into()));
         assert_eq!(fs.ops(), ["write /a"]);
+    }
+
+    #[test]
+    #[should_panic(expected = "fail_on takes \"write\" or \"remove\", not \"wirte\"")]
+    fn refuses_an_operation_it_cant_fail() {
+        MemoryFs::new().fail_on("/a", "wirte");
     }
 }

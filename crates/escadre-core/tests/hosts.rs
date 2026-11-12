@@ -118,6 +118,29 @@ fn creates_each_remote_context_once() {
 }
 
 #[test]
+fn asks_each_host_which_presence_keys_it_sets_once_per_set_of_keys() {
+    let (fs, root) = (MemoryFs::new(), TempDir::new().unwrap());
+    let run = Arc::new(FakeSsh::new(root.path()).with_env("ci-1.internal", "SLACK_SOCKET", "1"));
+    let hosts = pool(&fs, run.clone(), &["ci-1.internal"]);
+    let keys = ["SLACK_SOCKET".to_string(), "UNSET".to_string()];
+    for _ in 0..2 {
+        let ctx = hosts.context(Some("ci-1.internal"), &[], &keys).unwrap();
+        assert_eq!(
+            ctx.env_present.into_iter().collect::<Vec<_>>(),
+            ["SLACK_SOCKET"]
+        );
+        assert_eq!(ctx.env, BTreeMap::new(), "a name, never its value");
+    }
+    assert_eq!(run.calls().len(), 1);
+    // Other presence keys are another question for the host.
+    let other = hosts
+        .context(Some("ci-1.internal"), &[], &["UNSET".to_string()])
+        .unwrap();
+    assert!(other.env_present.is_empty());
+    assert_eq!(run.calls().len(), 2);
+}
+
+#[test]
 fn remembers_an_unreachable_host() {
     let (fs, root) = (MemoryFs::new(), TempDir::new().unwrap());
     let run = Arc::new(FakeSsh::new(root.path()));

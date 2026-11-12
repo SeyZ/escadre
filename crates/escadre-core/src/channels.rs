@@ -360,7 +360,11 @@ pub(crate) fn capability_diagnostics(
     for (i, channel) in listens {
         let c = channel.name();
         let kind = channel.kind();
-        let Some(types) = support.get(kind) else {
+        // Listening is `Yes` or `Experimental`; any other level can't listen, failing closed.
+        let Some(types) = support
+            .get(kind)
+            .filter(|t| matches!(t.listen, Support::Yes | Support::Experimental { .. }))
+        else {
             found.push(
                 Diagnostic::error(
                     format!("{p}/channel-type"),
