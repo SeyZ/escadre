@@ -406,6 +406,36 @@ fn refuses_one_bot_behind_two_variables() {
 }
 
 #[test]
+fn refuses_one_value_for_a_channels_token_and_app_token() {
+    let (_dir, config, resolution) = project(None);
+    let secrets = Secrets::new(
+        env(&[
+            ("SLACK_BOT_TOKEN", "xoxb-1-example"),
+            ("SLACK_APP_TOKEN", "xoxb-1-example"),
+            ("ALERTS_BOT_TOKEN", "123456:example-token"),
+        ]),
+        &config,
+    );
+    let out = resolve_values(&resolution, &config, &secrets, ValueMode::Plan);
+    let shared: Vec<&Diagnostic> = out
+        .diagnostics
+        .iter()
+        .filter(|d| d.code == "channel/shared-token")
+        .collect();
+    assert_eq!(
+        shared,
+        [&Diagnostic::error(
+            "channel/shared-token",
+            "channels.support uses one token twice (SLACK_BOT_TOKEN and SLACK_APP_TOKEN have the same value)"
+        )
+        .with_fix("set token to the bot token (xoxb-…) and app_token to the app-level token (xapp-…)")
+        .with_path(vec!["channels".into(), "support".into(), "app_token".into()])
+        .with_location(at(5, 5))]
+    );
+    assert!(has_errors(&out.diagnostics));
+}
+
+#[test]
 fn reports_shared_variables_by_name_or_value_once() {
     // When the same variable name is used, Task 9's shared_variables catches it and drops
     // the channel (and fails its listener), so the by-value check never sees it.

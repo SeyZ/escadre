@@ -734,7 +734,9 @@ fn telegram_token(value: &str) -> bool {
             .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
 }
 
-/// `channel/shared-token` when two channels' secrets hold the same value under different names.
+/// `channel/shared-token` when two of the channels' secrets hold the same value under different
+/// names: in two channels, or as one Slack channel's token and app token. Masking can't tell such
+/// names apart, so the host's copy would never match its placeholder render (DECISIONS 55).
 fn shared_values(
     channels: &[ChannelSpec],
     values: &BTreeMap<String, String>,
@@ -742,36 +744,45 @@ fn shared_values(
 ) -> Vec<Diagnostic> {
     let mut found = Vec::new();
     for (i, later) in channels.iter().enumerate() {
-        for name in later.secret_vars() {
-            let Some(value) = values.get(name) else {
+        let names = later.secret_vars();
+        for (j, name) in names.iter().enumerate() {
+            let Some(value) = values.get(*name) else {
                 continue;
             };
-            let earlier = channels[..i].iter().find_map(|c| {
-                c.secret_vars()
-                    .into_iter()
-                    .find(|n| values.get(*n) == Some(value))
-                    .map(|n| (c, n))
-            });
-            if let Some((first, other)) = earlier {
-                let path: Vec<PathSegment> = vec![
-                    "channels".into(),
-                    later.name().into(),
-                    secret_key(later, name).into(),
-                ];
-                found.push(
-                    Diagnostic::error(
-                        "channel/shared-token",
-                        format!(
-                            "channels {} and {} use the same bot ({other} and {name} have the same value)",
-                            first.name(),
-                            later.name()
-                        ),
-                    )
-                    .with_fix("give each channel its own bot")
-                    .with_location(config.locate(&path))
-                    .with_path(path),
-                );
-            }
+            let same = |n: &&str| values.get(*n) == Some(value);
+            let d = if let Some(other) = names[..j].iter().copied().find(same) {
+                Diagnostic::error(
+                    "channel/shared-token",
+                    format!(
+                        "channels.{} uses one token twice ({other} and {name} have the same value)",
+                        later.name()
+                    ),
+                )
+                .with_fix(
+                    "set token to the bot token (xoxb-…) and app_token to the app-level token (xapp-…)",
+                )
+            } else if let Some((first, other)) = channels[..i]
+                .iter()
+                .find_map(|c| c.secret_vars().into_iter().find(same).map(|n| (c, n)))
+            {
+                Diagnostic::error(
+                    "channel/shared-token",
+                    format!(
+                        "channels {} and {} use the same bot ({other} and {name} have the same value)",
+                        first.name(),
+                        later.name()
+                    ),
+                )
+                .with_fix("give each channel its own bot")
+            } else {
+                continue;
+            };
+            let path: Vec<PathSegment> = vec![
+                "channels".into(),
+                later.name().into(),
+                secret_key(later, name).into(),
+            ];
+            found.push(d.with_location(config.locate(&path)).with_path(path));
         }
     }
     found

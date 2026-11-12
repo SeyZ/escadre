@@ -1131,3 +1131,30 @@ fn asks_for_a_handover_to_revert_a_move_that_failed_on_the_new_host() {
             .contains("\"comment\": \"escadre:s1\"")
     );
 }
+
+#[test]
+fn refuses_one_value_for_a_slack_channels_two_tokens_before_writing_anything() {
+    let p = openclaw_project(&CONFIG.replace("support, alerts", "support"));
+    let run = |args: &[&str]| {
+        p.escadre()
+            .env("SLACK_BOT_TOKEN", "xoxb-1-example")
+            .env("SLACK_APP_TOKEN", "xoxb-1-example")
+            .args(args)
+            .output()
+            .unwrap()
+    };
+    let refused = "  ✕ channels.support uses one token twice (SLACK_BOT_TOKEN and SLACK_APP_TOKEN have the same value)  escadre.yaml:5:5\n    → set token to the bot token (xoxb-…) and app_token to the app-level token (xapp-…)\n";
+    // Masked to one name, the file would never match its placeholder render: refused instead.
+    for args in [&["plan"][..], &["apply", "--yes"]] {
+        let out = run(args);
+        assert_eq!(out.status.code(), Some(1), "{args:?}");
+        assert_eq!(String::from_utf8(out.stdout).unwrap(), "", "{args:?}");
+        let stderr = String::from_utf8(out.stderr).unwrap();
+        assert!(stderr.contains(refused), "{args:?}: {stderr}");
+    }
+    assert_eq!(
+        std::fs::read_to_string(p.home.path().join(".openclaw/openclaw.json")).unwrap(),
+        BEFORE
+    );
+    assert!(!p.path(".escadre/state.json").exists());
+}
