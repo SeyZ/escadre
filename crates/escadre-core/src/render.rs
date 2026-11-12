@@ -80,6 +80,26 @@ pub fn render_plan(plan: &Plan, color: bool, config_name: &str) -> String {
                 right.right
             ));
         }
+        for listens in &change.listens {
+            let symbol = match listens.sign {
+                Sign::Plus => '+',
+                Sign::Minus => '-',
+                Sign::Tilde => '~',
+            };
+            let note = listens
+                .handover
+                .as_ref()
+                .map(|h| {
+                    let from = format!("(handover from {})", h.holder());
+                    format!("  {}", dim(color, &from))
+                })
+                .unwrap_or_default();
+            out.push_str(&format!(
+                "      {} listens  {}{note}\n",
+                sign(color, symbol),
+                listens.channel
+            ));
+        }
         if change.action == AgentAction::Update {
             for resource in &change.resources {
                 let symbol = match resource.action {

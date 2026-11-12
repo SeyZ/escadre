@@ -4,17 +4,21 @@ use std::fmt;
 use std::path::Path;
 
 use escadre_provider::{
-    AgentSpec, Diagnostic, Error, HostInfo, Provider, ProviderContext, Resource, Rights, Secret,
-    mask,
+    AgentSpec, ChangeAction, Diagnostic, Error, HostInfo, PathSegment, Provider, ProviderContext,
+    Resource, Rights, Secret, mask,
 };
 use serde::Serialize;
 
+use crate::handover::{
+    Handover, Holder, Known, Wanted, file_of, gateway, handover_diagnostic, holders, known,
+};
 use crate::hosts::{
     Hosts, Place, dedupe_unreachable, display_label, key_machine, located_id, machine, provider_id,
     reached_place,
 };
+use crate::load::LoadedConfig;
 use crate::paths::resolve_path;
-use crate::resolve::{ProviderResolver, ResolvedAgent, channel_marks};
+use crate::resolve::{ProviderResolver, ResolvedAgent, by_location, channel_marks};
 use crate::rights::format_right;
 use crate::secrets::value_char;
 use crate::state::{AgentState, Record, ResourceState, RightsState, State, hash_content};
@@ -58,6 +62,19 @@ pub enum Sign {
     Plus,
     #[serde(rename = "-")]
     Minus,
+    /// A handover of a channel the agent already listened to under that name.
+    #[serde(rename = "~")]
+    Tilde,
+}
+
+/// One `listens` line of a create or update (M4 spec §6.5). Names only.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct ListensChange {
+    pub sign: Sign,
+    pub channel: String,
+    /// Who held the bot, when the channel changes hands.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub handover: Option<Handover>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
@@ -176,7 +193,13 @@ pub struct AgentChange {
     /// A destroy of the previous provider's resources, run after the new provider's create.
     pub after_create: bool,
     pub rights: Vec<RightsChange>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub listens: Vec<ListensChange>,
     pub resources: Vec<ResourceChange>,
+    /// The line `apply` prints after this change, from the provider's `gateway_hint`, with
+    /// `on <host>: ` in front for a remote placement. Never serialized.
+    #[serde(skip)]
+    pub hint: Option<String>,
     /// The rights to record, for `Create` and `Update`. Never serialized.
     #[serde(skip)]
     pub next_rights: Option<RightsState>,
@@ -246,22 +269,31 @@ impl Plan {
 
 pub struct PlanOutput {
     pub plan: Plan,
+    /// The core's channel diagnostics (`channel/handover`, `channel/restart`, `switch/model`,
+    /// `state/channel-held-twice`), by location. An error means the plan must not be applied.
+    pub channel_diagnostics: Vec<Diagnostic>,
     /// `inspect` warnings and any errors; an error means the plan must not be applied.
     pub diagnostics: Vec<Diagnostic>,
 }
 
 /// What a plan knows beyond agents and state. `Debug` shows names only.
 #[derive(Clone, Default)]
-pub struct PlanInputs {
+pub struct PlanInputs<'a> {
     /// Resolved secret values, by name. A materialized name missing here is unset.
     pub values: BTreeMap<String, String>,
+    /// `apply` without `--handover`: every handover is an error.
+    pub refuse_handovers: bool,
+    /// Locates the core's diagnostics, and `inspect`'s for agents that listen to channels.
+    pub config: Option<&'a LoadedConfig>,
 }
 
-impl fmt::Debug for PlanInputs {
+impl fmt::Debug for PlanInputs<'_> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         let names: Vec<&String> = self.values.keys().collect();
         f.debug_struct("PlanInputs")
             .field("values", &names)
+            .field("refuse_handovers", &self.refuse_handovers)
+            .field("config", &self.config.map(|c| c.display_path.as_str()))
             .finish()
     }
 }
@@ -318,6 +350,8 @@ fn recorded_place(located: &str, recorded: &ResourceState) -> Place {
 struct Desired<'h> {
     ids: HashSet<String>,
     places: HashSet<Place>,
+    /// The agents rendering each place, with their provider.
+    renderers: HashMap<Place, Vec<(String, String)>>,
     hosts: &'h dyn Hosts,
 }
 
@@ -326,14 +360,26 @@ impl<'h> Desired<'h> {
         Desired {
             ids: HashSet::new(),
             places: HashSet::new(),
+            renderers: HashMap::new(),
             hosts,
         }
     }
 
-    /// Records `resource`, rendered on `host`, and returns its located id.
-    fn insert(&mut self, host: Option<&Host>, resource: &Resource) -> String {
+    /// Records `resource`, rendered for `agent` on `provider` on `host`, and returns its located id.
+    fn insert(
+        &mut self,
+        agent: &str,
+        provider: &str,
+        host: Option<&Host>,
+        resource: &Resource,
+    ) -> String {
         let id = located_id(host.map(|h| h.key.as_str()), &resource.id);
-        self.places.insert(rendered_place(host, resource));
+        let place = rendered_place(host, resource);
+        self.renderers
+            .entry(place.clone())
+            .or_default()
+            .push((agent.to_string(), provider.to_string()));
+        self.places.insert(place);
         self.ids.insert(id.clone());
         id
     }
@@ -358,6 +404,27 @@ impl<'h> Desired<'h> {
     fn keeps(&self, located: &str, recorded: &ResourceState) -> bool {
         self.ids.contains(located) || !self.rendered_places_of(located, recorded).is_empty()
     }
+
+    /// Whether the record of `agent` on `provider` keeps what it recorded at `located`. A file
+    /// is kept when any configured agent renders it (`keeps`), but a channel resource only when
+    /// that agent still renders it on that provider: a bot changing hands is always released by
+    /// its holder before anyone binds it (M4 spec §6.4), even into the same key.
+    fn kept_by(
+        &self,
+        agent: &str,
+        provider: &str,
+        located: &str,
+        recorded: &ResourceState,
+    ) -> bool {
+        if recorded.channel.is_none() {
+            return self.keeps(located, recorded);
+        }
+        self.rendered_places_of(located, recorded)
+            .iter()
+            .filter_map(|place| self.renderers.get(place))
+            .flatten()
+            .any(|(a, p)| a == agent && p == provider)
+    }
 }
 
 /// Diffs the configured agents against state and what providers read back (M1 spec §8), on every
@@ -375,7 +442,8 @@ pub fn compute_plan(
 
 /// `compute_plan` with secret values (M4 spec §6.3): resources holding materialized variables are
 /// compared through their placeholder render, and get their value render to write when every
-/// value they need is resolved.
+/// value they need is resolved. Handovers, restarts and `switch/model` go to
+/// `channel_diagnostics` (M4 spec §6.1, §6.5), located when `inputs.config` is given.
 pub fn compute_plan_with(
     agents: &[ResolvedAgent],
     state: &State,
@@ -440,6 +508,14 @@ pub fn compute_plan_with(
                     if let Some(key) = key {
                         d.host.get_or_insert_with(|| key.to_string());
                     }
+                    // Located for agents that listen to channels; M1 to M3's stay unlocated.
+                    if let Some(config) = inputs.config
+                        && !agent.spec.channels.is_empty()
+                        && d.location.is_none()
+                        && !d.path.is_empty()
+                    {
+                        d.location = Some(config.locate(&d.path));
+                    }
                     d
                 })),
                 Err(error) => agent_diags.push(failed(error, name, key)),
@@ -475,7 +551,7 @@ pub fn compute_plan_with(
                 HashMap::new()
             };
             for resource in &rendered {
-                let id = desired.insert(host, resource);
+                let id = desired.insert(name, provider, host, resource);
                 if key.is_some() {
                     let owner = owners.entry(id.clone()).or_insert(name);
                     if *owner != name {
@@ -524,6 +600,10 @@ pub fn compute_plan_with(
         }
     }
     let mut diagnostics = Vec::new();
+    // Who state says holds each bot; two records holding one is an error of its own.
+    let (held, mut channel_diagnostics) = holders(state);
+    // Who the config gives each bot to, one entry per listening agent's placement and channel.
+    let mut wanted: Vec<Wanted> = Vec::new();
 
     for agent in agents {
         let name = &agent.spec.name;
@@ -536,6 +616,9 @@ pub fn compute_plan_with(
         if let Some(d) = previous.and_then(|p| switch_in_progress(name, p, provider)) {
             diagnostics.push(d);
             continue;
+        }
+        if let Some(d) = previous.and_then(|p| switch_model(&agent.spec, &p.provider, providers)) {
+            channel_diagnostics.push(d);
         }
         let records: Vec<Record> = previous.map(|p| p.records().collect()).unwrap_or_default();
         // The record of the configured provider: the agent's own, or the retiring one when you
@@ -721,7 +804,7 @@ pub fn compute_plan_with(
         }
         if let Some(record) = same_provider {
             for (id, recorded) in record.resources {
-                if !desired.keeps(id, recorded) {
+                if !desired.kept_by(name, provider, id, recorded) {
                     resources.push(deleted(id, recorded));
                 }
             }
@@ -745,6 +828,21 @@ pub fn compute_plan_with(
                 }
             }
         }
+        for placement in placements_list {
+            for channel in &agent.spec.channels {
+                wanted.push(Wanted {
+                    holder: Holder {
+                        agent: name.clone(),
+                        provider: provider.to_string(),
+                        target: target.clone(),
+                        host: placement.host.map(|h| h.key.clone()),
+                        channel: channel.name().to_string(),
+                        files: files_of(&placement.rendered, channel.name()),
+                    },
+                    bot: channel.bot().to_string(),
+                });
+            }
+        }
         let action = match same_provider {
             Some(_) => AgentAction::Update,
             None => AgentAction::Create,
@@ -753,12 +851,21 @@ pub fn compute_plan_with(
         let no_rights = RightsState::default();
         let rights = diff_rights(previous.map_or(&no_rights, |p| &p.rights), &next_rights);
         let moved = previous.is_some_and(|p| p.target != target);
+        let listens: Vec<String> = agent
+            .spec
+            .channels
+            .iter()
+            .map(|c| c.name().to_string())
+            .collect();
+        // Reordering `listens` alone is no change.
+        let relistened = previous.is_some_and(|p| !same_members(&p.listens, &listens));
         // Switching back always shows, so apply swaps the records.
         if action == AgentAction::Update
             && resources.is_empty()
             && rights.is_empty()
             && !moved
             && !swapped
+            && !relistened
         {
             continue;
         }
@@ -769,14 +876,11 @@ pub fn compute_plan_with(
             action,
             after_create: false,
             rights,
+            listens: Vec::new(),
             resources,
+            hint: None,
             next_rights: Some(next_rights),
-            next_listens: agent
-                .spec
-                .channels
-                .iter()
-                .map(|c| c.name().to_string())
-                .collect(),
+            next_listens: listens,
             replaces,
         });
     }
@@ -794,14 +898,297 @@ pub fn compute_plan_with(
             }
         }
     }
+
+    // Handovers, `listens` lines, restart warnings and hints, now that every change is known. A
+    // provider that fails to name its gateway or give its hint stops the plan for that agent.
+    let mut stopped: HashSet<String> = HashSet::new();
+    let mut handovers: Vec<(Wanted, Known)> = Vec::new();
+    for wanted in wanted {
+        let Some(found) = known(&wanted.bot, &held, state) else {
+            continue;
+        };
+        if found.holder == wanted.holder {
+            continue;
+        }
+        match handover_diagnostic(
+            &wanted.holder.channel,
+            &wanted.bot,
+            &found,
+            providers,
+            inputs.refuse_handovers,
+        ) {
+            Ok(d) => channel_diagnostics.push(d),
+            Err(error) => {
+                diagnostics.push(failed(error, &found.holder.agent, None));
+                stopped.insert(found.holder.agent.clone());
+            }
+        }
+        handovers.push((wanted, found));
+    }
+    // Both sides of every handover: its warning already says which gateway to stop.
+    let sides: Vec<&Holder> = handovers
+        .iter()
+        .flat_map(|(wanted, found)| [&wanted.holder, &found.holder])
+        .collect();
+    for change in &mut changes {
+        if stopped.contains(&change.agent) {
+            continue;
+        }
+        if change.next_rights.is_some() {
+            let was = state
+                .agents
+                .get(&change.agent)
+                .map_or(&[][..], |p| p.listens.as_slice());
+            change.listens = listens_lines(change, was, &handovers);
+        }
+        let restarted = restarts(change, state, providers, &sides, inputs.config);
+        let hinted = restarted.and_then(|found| {
+            let hint = hint(change, agents, state, providers)?;
+            Ok((found, hint))
+        });
+        match hinted {
+            Ok((found, hint)) => {
+                channel_diagnostics.extend(found);
+                change.hint = hint;
+            }
+            Err(error) => {
+                diagnostics.push(failed(error, &change.agent, None));
+                stopped.insert(change.agent.clone());
+            }
+        }
+    }
+    // A handover goes ahead on both sides or on neither, so no bot is left with two holders.
+    loop {
+        let before = stopped.len();
+        for (wanted, found) in &handovers {
+            let pair = [&wanted.holder.agent, &found.holder.agent];
+            if pair.iter().any(|agent| stopped.contains(*agent)) {
+                stopped.extend(pair.map(String::clone));
+            }
+        }
+        if stopped.len() == before {
+            break;
+        }
+    }
+    changes.retain(|c| !stopped.contains(&c.agent));
+    if let Some(config) = inputs.config {
+        for d in &mut channel_diagnostics {
+            if d.location.is_none() && !d.path.is_empty() {
+                d.location = Some(config.locate(&d.path));
+            }
+        }
+    }
     dedupe_unreachable(&mut diagnostics);
     PlanOutput {
         plan: Plan {
             changes,
             stale_hashes,
         },
+        channel_diagnostics: by_location(channel_diagnostics),
         diagnostics,
     }
+}
+
+/// The files `rendered` puts `channel`'s resources in: their ids without the fragment, sorted.
+fn files_of(rendered: &[Resource], channel: &str) -> Vec<String> {
+    let mut files: Vec<String> = rendered
+        .iter()
+        .filter(|r| r.channel.as_deref() == Some(channel))
+        .map(|r| file_of(&r.id).to_string())
+        .collect();
+    files.sort();
+    files.dedup();
+    files
+}
+
+/// Whether `a` and `b` hold the same channels, in any order.
+fn same_members(a: &[String], b: &[String]) -> bool {
+    let (mut a, mut b) = (a.to_vec(), b.to_vec());
+    a.sort();
+    b.sort();
+    a == b
+}
+
+/// The `listens` lines of a create or update (M4 spec §6.5), against what the agent listened to
+/// (`was`): `-` for each channel it stops listening to (state order), then, in config order, `+`
+/// for each new one and `~` for one it keeps that changes hands. A switch's create diffs against
+/// the old record, like rights.
+fn listens_lines(
+    change: &AgentChange,
+    was: &[String],
+    handovers: &[(Wanted, Known)],
+) -> Vec<ListensChange> {
+    let mut lines: Vec<ListensChange> = was
+        .iter()
+        .filter(|c| !change.next_listens.contains(c))
+        .map(|c| ListensChange {
+            sign: Sign::Minus,
+            channel: c.clone(),
+            handover: None,
+        })
+        .collect();
+    for channel in &change.next_listens {
+        let handover = handovers
+            .iter()
+            .find(|(wanted, _)| {
+                let holder = &wanted.holder;
+                holder.agent == change.agent
+                    && holder.provider == change.provider
+                    && &holder.channel == channel
+            })
+            .map(|(_, found)| Handover::from(found));
+        let sign = match (was.contains(channel), &handover) {
+            (false, _) => Sign::Plus,
+            (true, Some(_)) => Sign::Tilde,
+            (true, None) => continue,
+        };
+        lines.push(ListensChange {
+            sign,
+            channel: channel.clone(),
+            handover,
+        });
+    }
+    lines
+}
+
+/// `switch/model` when `spec` moves from `old` to another provider with `model` set and either
+/// provider declares channels: model ids differ between them. Switches between providers without
+/// channels say nothing, as in M3.
+fn switch_model(
+    spec: &AgentSpec,
+    old: &str,
+    providers: &dyn ProviderResolver,
+) -> Option<Diagnostic> {
+    let model = spec.model.as_ref()?;
+    if old == spec.provider {
+        return None;
+    }
+    // A provider that can't be resolved is reported where its records are planned.
+    let channels = |name: &str| {
+        providers
+            .resolve(name)
+            .ok()
+            .flatten()
+            .is_some_and(|p| p.capabilities().channels.is_some())
+    };
+    if !channels(old) && !channels(&spec.provider) {
+        return None;
+    }
+    let name = spec.name.as_str();
+    Some(
+        Diagnostic::warning(
+            "switch/model",
+            format!(
+                "check that {model} is a model {} knows: model ids differ between providers",
+                spec.provider
+            ),
+        )
+        .with_fix("change model if it isn't")
+        .with_agent(name)
+        .with_path(vec!["agents".into(), name.into(), "model".into()]),
+    )
+}
+
+/// `channel/restart` for each channel whose resources `change` updates, or removes without a
+/// handover (`sides` holds both sides of every handover): a running gateway keeps what it loaded
+/// (M4 spec §3). Once per channel; no agent, since the message names it.
+fn restarts(
+    change: &AgentChange,
+    state: &State,
+    providers: &dyn ProviderResolver,
+    sides: &[&Holder],
+    config: Option<&LoadedConfig>,
+) -> escadre_provider::Result<Vec<Diagnostic>> {
+    let record = state
+        .agents
+        .get(&change.agent)
+        .and_then(|a| a.records().find(|r| r.provider == change.provider));
+    let agent = &change.agent;
+    let removed = |id: &String| {
+        change
+            .resources
+            .iter()
+            .any(|r| &r.id == id && r.action == ResourceAction::Delete)
+    };
+    let mut found = Vec::new();
+    let mut seen: Vec<&str> = Vec::new();
+    for resource in &change.resources {
+        let Some(channel) = resource.channel.as_deref() else {
+            continue;
+        };
+        if resource.action == ResourceAction::Create || seen.contains(&channel) {
+            continue;
+        }
+        seen.push(channel);
+        let handed = sides
+            .iter()
+            .any(|h| &h.agent == agent && h.provider == change.provider && h.channel == channel);
+        if handed {
+            continue;
+        }
+        // Released: the change removes every resource of that channel its record holds.
+        let released = record.is_none_or(|r| {
+            r.resources
+                .iter()
+                .filter(|(_, recorded)| recorded.channel.as_deref() == Some(channel))
+                .all(|(id, _)| removed(id))
+        });
+        let message = if released {
+            format!("{agent}'s gateway keeps answering on {channel} until it restarts")
+        } else {
+            format!("{agent}'s gateway keeps the old settings of {channel} until it restarts")
+        };
+        let restart = gateway(providers, &change.provider, agent, resource.host.as_deref())?;
+        let declared = config.is_some_and(|c| c.raw.channels.contains_key(channel));
+        let path: Vec<PathSegment> = if declared {
+            vec!["channels".into(), channel.into()]
+        } else {
+            vec!["agents".into(), agent.as_str().into()]
+        };
+        found.push(
+            Diagnostic::warning("channel/restart", message)
+                .with_fix(format!("restart {restart} right after apply"))
+                .with_path(path),
+        );
+    }
+    Ok(found)
+}
+
+/// The provider's `gateway_hint` for a change whose agent has channels before or after it (its
+/// record, its retiring record, or its config), `on <host>: ` in front when remote (M4 spec §6.6).
+fn hint(
+    change: &AgentChange,
+    agents: &[ResolvedAgent],
+    state: &State,
+    providers: &dyn ProviderResolver,
+) -> escadre_provider::Result<Option<String>> {
+    let configured = agents
+        .iter()
+        .any(|a| a.spec.name == change.agent && !a.spec.channels.is_empty());
+    let recorded = state.agents.get(&change.agent).is_some_and(|a| {
+        !a.listens.is_empty()
+            || a.records()
+                .any(|r| r.resources.values().any(|rs| rs.channel.is_some()))
+    });
+    if !configured && !recorded {
+        return Ok(None);
+    }
+    let Some(provider) = providers.resolve(&change.provider)? else {
+        return Ok(None);
+    };
+    let action = match change.action {
+        AgentAction::Create => ChangeAction::Create,
+        AgentAction::Update => ChangeAction::Update,
+        AgentAction::Destroy => ChangeAction::Destroy,
+    };
+    let Some(text) = provider.gateway_hint(&change.agent, action)? else {
+        return Ok(None);
+    };
+    let host = change.resources.iter().find_map(|r| r.host.as_deref());
+    Ok(Some(match host {
+        Some(host) => format!("on {host}: {text}"),
+        None => text,
+    }))
 }
 
 /// `provider/failed` for `agent`, on `host` unless the error names its own.
@@ -933,8 +1320,8 @@ fn matches_pattern(actual: &str, desired: &str, vars: &[String]) -> bool {
 
 /// `pieces` with a value between each two, as one anchored match. Tracks every offset where the
 /// next value may start instead of backtracking: a value never crosses a byte that isn't a value
-/// character, so each offset is tried once per piece, and the work is bounded by the text's
-/// length times the number of pieces.
+/// character, so each offset is scanned once per piece, and comparing that piece there costs up
+/// to the piece's length. The work is bounded by the text's length times the pieces' total length.
 fn matches_pieces(actual: &[u8], pieces: &[&str]) -> bool {
     let Some((first, rest)) = pieces.split_first() else {
         return actual.is_empty();
@@ -991,7 +1378,7 @@ fn destroy(
     let resources: Vec<ResourceChange> = record
         .resources
         .iter()
-        .filter(|(id, r)| !keep.keeps(id, r))
+        .filter(|(id, r)| !keep.kept_by(name, record.provider, id, r))
         .map(|(id, r)| deleted(id, r))
         .collect();
     refuse_foreign(provider.as_ref(), name, &resources)?;
@@ -1002,7 +1389,9 @@ fn destroy(
         action: AgentAction::Destroy,
         after_create,
         rights: Vec::new(),
+        listens: Vec::new(),
         resources,
+        hint: None,
         next_rights: None,
         next_listens: Vec::new(),
         replaces: Vec::new(),

@@ -29,8 +29,8 @@ use std::sync::Arc;
 
 use escadre_core::ProviderResolver;
 use escadre_provider::{
-    AgentSpec, Capabilities, ChannelKind, ChannelSupport, ChannelTypeSupport, Diagnostic, Error,
-    FileSystem, HostInfo, Provider, ProviderContext, Resource, Result, Support,
+    AgentSpec, Capabilities, ChangeAction, ChannelKind, ChannelSupport, ChannelTypeSupport,
+    Diagnostic, Error, FileSystem, HostInfo, Provider, ProviderContext, Resource, Result, Support,
 };
 
 pub use escadre_provider::testing::MemoryFs;
@@ -50,6 +50,10 @@ pub struct FakeProvider {
     capabilities: Capabilities,
     materializes: bool,
     materialized: Option<Vec<String>>,
+    unmanaged_fix: Option<String>,
+    gateway_name: Option<String>,
+    gateway_hint: Option<String>,
+    failing: Option<String>,
 }
 
 /// Named `fake`. Renders `mem:/<agent>/role` (the role) and one `mem:/<agent>/skills/<skill>` per skill
@@ -66,6 +70,10 @@ pub fn fake() -> FakeProvider {
         capabilities: Capabilities::default(),
         materializes: false,
         materialized: None,
+        unmanaged_fix: None,
+        gateway_name: None,
+        gateway_hint: None,
+        failing: None,
     }
 }
 
@@ -106,6 +114,27 @@ impl FakeProvider {
     /// Materializes every channel secret, in `listens` order.
     pub fn materializing(mut self) -> Self {
         self.materializes = true;
+        self
+    }
+    /// The fix of `resource/unmanaged` for any of its resources.
+    pub fn with_unmanaged_fix(mut self, fix: &str) -> Self {
+        self.unmanaged_fix = Some(fix.into());
+        self
+    }
+    /// What serves its agents' channels, for every agent.
+    pub fn with_gateway_name(mut self, name: &str) -> Self {
+        self.gateway_name = Some(name.into());
+        self
+    }
+    /// The hint `apply` prints after each of its changes.
+    pub fn with_gateway_hint(mut self, hint: &str) -> Self {
+        self.gateway_hint = Some(hint.into());
+        self
+    }
+    /// `gateway_name` or `gateway_hint`, whichever `method` names, fails with "the gateway is
+    /// gone".
+    pub fn failing(mut self, method: &str) -> Self {
+        self.failing = Some(method.into());
         self
     }
     /// Materializes exactly these names, whatever the agent references.
@@ -170,6 +199,21 @@ impl Provider for FakeProvider {
     }
     fn capabilities(&self) -> Capabilities {
         self.capabilities.clone()
+    }
+    fn unmanaged_fix(&self, _agent: &AgentSpec, _resource: &Resource) -> Result<Option<String>> {
+        Ok(self.unmanaged_fix.clone())
+    }
+    fn gateway_name(&self, _agent: &str) -> Result<Option<String>> {
+        if self.failing.as_deref() == Some("gateway_name") {
+            return Err(Error::Message("the gateway is gone".into()));
+        }
+        Ok(self.gateway_name.clone())
+    }
+    fn gateway_hint(&self, _agent: &str, _action: ChangeAction) -> Result<Option<String>> {
+        if self.failing.as_deref() == Some("gateway_hint") {
+            return Err(Error::Message("the gateway is gone".into()));
+        }
+        Ok(self.gateway_hint.clone())
     }
     fn materializes(&self, agent: &AgentSpec) -> Vec<String> {
         if let Some(names) = &self.materialized {

@@ -8,6 +8,7 @@ mod diagnostics;
 mod drift;
 mod fs;
 mod grammar;
+mod handover;
 mod hosts;
 mod load;
 mod paths;
@@ -27,15 +28,16 @@ pub use diagnostics::{format_diagnostic, has_errors};
 pub use drift::{DriftItem, DriftKind, DriftOutput, detect_drift, render_drift};
 pub use fs::LocalFs;
 pub use grammar::is_name;
+pub use handover::Handover;
 pub use hosts::{HostPool, Hosts, display_label, known_hosts, located_id, provider_id};
 pub use load::{
     LoadOutcome, LoadedConfig, RawAgent, RawChannel, RawConfig, RawId, RawRights, RawTarget,
     RawTool, config_not_found, find_config, load_config,
 };
 pub use plan::{
-    AgentAction, AgentChange, Level, Outside, Plan, PlanInputs, PlanOutput, ResourceAction,
-    ResourceChange, RightsChange, Sign, StaleHash, Summary, compute_plan, compute_plan_with,
-    diff_rights,
+    AgentAction, AgentChange, Level, ListensChange, Outside, Plan, PlanInputs, PlanOutput,
+    ResourceAction, ResourceChange, RightsChange, Sign, StaleHash, Summary, compute_plan,
+    compute_plan_with, diff_rights,
 };
 pub use render::{
     Columns, plan_columns, render_apply_line, render_apply_summary, render_plan, render_valid,

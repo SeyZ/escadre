@@ -161,8 +161,11 @@ fn change(
     report: &Report,
 ) -> u8 {
     let out = compute_plan(agents, state, providers, hosts);
-    report.diagnostics(&out.diagnostics);
-    if has_errors(&out.diagnostics) {
+    // The core's channel diagnostics come first (M4 spec §3).
+    let mut found = out.channel_diagnostics.clone();
+    found.extend(out.diagnostics.iter().cloned());
+    report.diagnostics(&found);
+    if has_errors(&found) {
         return 1;
     }
     report.plan(&out.plan, &config.file_name());

@@ -41,12 +41,13 @@ fn resolved_with_role(
     (dir, out.agents)
 }
 
-fn values(pairs: &[(&str, &str)]) -> PlanInputs {
+fn values(pairs: &[(&str, &str)]) -> PlanInputs<'static> {
     PlanInputs {
         values: pairs
             .iter()
             .map(|(k, v)| (k.to_string(), v.to_string()))
             .collect(),
+        ..PlanInputs::default()
     }
 }
 
@@ -544,7 +545,7 @@ fn never_shows_a_value_in_debug_output_or_json() {
     assert!(debug.contains(&format!("values: Some(<{} bytes>)", WRITTEN.len())));
     assert_eq!(
         format!("{inputs:?}"),
-        r#"PlanInputs { values: ["SLACK_APP_TOKEN", "SLACK_BOT_TOKEN"] }"#
+        r#"PlanInputs { values: ["SLACK_APP_TOKEN", "SLACK_BOT_TOKEN"], refuse_handovers: false, config: None }"#
     );
 }
 

@@ -1,0 +1,213 @@
+//! Bots, holders and handovers (M4 spec §6.1): who state says serves each bot, who the config
+//! gives it to, and what a plan says about the difference.
+
+use std::collections::HashMap;
+
+use escadre_provider::{Diagnostic, PathSegment, Result};
+use serde::Serialize;
+
+use crate::hosts::provider_id;
+use crate::resolve::ProviderResolver;
+use crate::state::State;
+
+/// Who serves a bot: an agent's record on one host, its channel and the files its channel
+/// resources live in (their ids without the fragment, sorted).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct Holder {
+    pub agent: String,
+    pub provider: String,
+    pub target: Option<String>,
+    pub host: Option<String>,
+    pub channel: String,
+    pub files: Vec<String>,
+}
+
+/// Where the config gives a bot: the placement of the agent listening to its channel,
+/// described like a holder from that placement's render.
+pub(crate) struct Wanted {
+    pub holder: Holder,
+    pub bot: String,
+}
+
+/// A bot's holder in state, or its tombstone.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct Known {
+    pub holder: Holder,
+    /// A tombstone: an earlier apply released the bot.
+    pub released: bool,
+}
+
+/// What `--json` says about a handover: who held the bot. Names only.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct Handover {
+    pub agent: String,
+    pub provider: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub target: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub host: Option<String>,
+    pub released: bool,
+}
+
+impl From<&Known> for Handover {
+    fn from(known: &Known) -> Handover {
+        Handover {
+            agent: known.holder.agent.clone(),
+            provider: known.holder.provider.clone(),
+            target: known.holder.target.clone(),
+            host: known.holder.host.clone(),
+            released: known.released,
+        }
+    }
+}
+
+impl Handover {
+    /// `support on openclaw`, then ` at <host>` when remote and `, removed earlier` for a tombstone.
+    pub fn holder(&self) -> String {
+        let mut out = format!("{} on {}", self.agent, self.provider);
+        if let Some(host) = &self.host {
+            out.push_str(&format!(" at {host}"));
+        }
+        if self.released {
+            out.push_str(", removed earlier");
+        }
+        out
+    }
+}
+
+/// `file:/a/openclaw.json` for `file:/a/openclaw.json#/bindings/...`: the fragment is everything
+/// after the last `#`.
+pub(crate) fn file_of(id: &str) -> &str {
+    id.rsplit_once('#').map_or(id, |(file, _)| file)
+}
+
+/// The holder of each bot in state, and `state/channel-held-twice` when two records hold one.
+pub(crate) fn holders(state: &State) -> (HashMap<String, Holder>, Vec<Diagnostic>) {
+    let mut found: HashMap<String, Holder> = HashMap::new();
+    let mut problems = Vec::new();
+    for (agent, recorded) in &state.agents {
+        for record in recorded.records() {
+            // This record's bots, in state order.
+            let mut bots: Vec<(String, Holder)> = Vec::new();
+            for (id, resource) in record.resources {
+                let (Some(bot), Some(channel)) = (&resource.bot, &resource.channel) else {
+                    continue;
+                };
+                let file = file_of(provider_id(resource.host.as_deref(), id)).to_string();
+                match bots.iter_mut().find(|(b, _)| b == bot) {
+                    Some((_, holder)) => {
+                        if !holder.files.contains(&file) {
+                            holder.files.push(file);
+                        }
+                    }
+                    None => bots.push((
+                        bot.clone(),
+                        Holder {
+                            agent: agent.clone(),
+                            provider: record.provider.to_string(),
+                            target: record.target.map(str::to_string),
+                            host: resource.host.clone(),
+                            channel: channel.clone(),
+                            files: vec![file],
+                        },
+                    )),
+                }
+            }
+            for (bot, mut holder) in bots {
+                holder.files.sort();
+                if let Some(other) = found.get(&bot) {
+                    problems.push(
+                        Diagnostic::error(
+                            "state/channel-held-twice",
+                            format!(
+                                ".escadre/state.json says {} and {} both hold {bot}",
+                                other.agent, holder.agent
+                            ),
+                        )
+                        .with_fix(
+                            "remove the stale agent from .escadre/state.json, then plan again",
+                        ),
+                    );
+                    continue;
+                }
+                found.insert(bot, holder);
+            }
+        }
+    }
+    (found, problems)
+}
+
+/// The bot's holder in state, else its tombstone.
+pub(crate) fn known(bot: &str, holders: &HashMap<String, Holder>, state: &State) -> Option<Known> {
+    if let Some(holder) = holders.get(bot) {
+        return Some(Known {
+            holder: holder.clone(),
+            released: false,
+        });
+    }
+    let tombstone = state.released.iter().find(|r| r.bot == bot)?;
+    let mut files = tombstone.files.clone();
+    files.sort();
+    Some(Known {
+        holder: Holder {
+            agent: tombstone.agent.clone(),
+            provider: tombstone.provider.clone(),
+            target: tombstone.target.clone(),
+            host: tombstone.host.clone(),
+            channel: tombstone.channel.clone(),
+            files,
+        },
+        released: true,
+    })
+}
+
+/// What serves `agent`'s channels on `provider`: its `gateway_name` (`the OpenClaw gateway`),
+/// else `the <provider> gateway for <agent>`, then ` on <host>` when remote. A provider that
+/// isn't available gets the default; one that fails stops the plan.
+pub(crate) fn gateway(
+    providers: &dyn ProviderResolver,
+    provider: &str,
+    agent: &str,
+    host: Option<&str>,
+) -> Result<String> {
+    let named = match providers.resolve(provider)? {
+        Some(found) => found.gateway_name(agent)?,
+        None => None,
+    };
+    let mut out = named.unwrap_or_else(|| format!("the {provider} gateway for {agent}"));
+    if let Some(host) = host {
+        out.push_str(&format!(" on {host}"));
+    }
+    Ok(out)
+}
+
+/// `channel/handover` for `channel`, whose bot `known` holds: a warning in `plan`, an error in
+/// `apply` without `--handover` (`refuse`). No agent: the message names the holder.
+pub(crate) fn handover_diagnostic(
+    channel: &str,
+    bot: &str,
+    known: &Known,
+    providers: &dyn ProviderResolver,
+    refuse: bool,
+) -> Result<Diagnostic> {
+    let holder = &known.holder;
+    let message = format!(
+        "the bot behind {channel} ({bot}) is held by {}",
+        Handover::from(known).holder()
+    );
+    let stop = gateway(
+        providers,
+        &holder.provider,
+        &holder.agent,
+        holder.host.as_deref(),
+    )?;
+    let d = if refuse {
+        Diagnostic::error("channel/handover", message)
+    } else {
+        Diagnostic::warning("channel/handover", message)
+    };
+    Ok(
+        d.with_fix(format!("stop {stop}, then run escadre apply --handover"))
+            .with_path(vec![PathSegment::from("channels"), channel.into()]),
+    )
+}
