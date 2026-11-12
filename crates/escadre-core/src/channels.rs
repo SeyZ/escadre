@@ -1,6 +1,8 @@
 //! Channel checks that need neither state nor values (M4 spec §1, §3): the channel's own keys,
 //! what agents listen to, and what the agent's provider says it can enforce.
 
+use std::collections::HashSet;
+
 use escadre_provider::{Capabilities, ChannelKind, ChannelSpec, Diagnostic, PathSegment, Support};
 
 use crate::grammar::{is_variable_name, malformed_variable};
@@ -40,11 +42,11 @@ fn secret_variable(
             .with_path(path),
         ));
     }
-    if let Some(variable) = malformed_variable(value) {
+    if malformed_variable(value).is_some() {
         return Err(Box::new(
             Diagnostic::error(
                 "channel/bad-variable",
-                format!("malformed variable \"{variable}\" in channels.{channel}.{key}"),
+                format!("malformed variable in channels.{channel}.{key}"),
             )
             .with_fix("use ${NAME} with uppercase letters, digits and underscores")
             .with_path(path),
@@ -250,27 +252,59 @@ pub(crate) fn secret_key(channel: &ChannelSpec, variable: &str) -> &'static str 
 }
 
 /// `channel/shared-token` for every channel using a variable an earlier one uses, at the key
-/// that reuses it. No agent: the message names both channels.
+/// that reuses it. Also checks if a Slack channel uses the same variable for token and app_token.
+/// No agent: the message names both channels (or the same channel twice).
 pub(crate) fn shared_variables(channels: &[&ChannelSpec]) -> Vec<Diagnostic> {
     let mut found = Vec::new();
+    let mut seen_paths: HashSet<(String, String)> = HashSet::new();
+
+    // First check if any Slack channel uses the same variable for token and app_token
+    for channel in channels {
+        if let ChannelSpec::Slack {
+            name,
+            token,
+            app_token,
+            ..
+        } = channel
+            && token == app_token
+        {
+            let path_key = (name.clone(), "app_token".to_string());
+            if seen_paths.insert(path_key) {
+                found.push(
+                    Diagnostic::error(
+                        "channel/shared-token",
+                        format!("channels {name} and {name} both use ${{{token}}}"),
+                    )
+                    .with_fix("give each channel its own bot")
+                    .with_path(at(name, &["app_token".into()])),
+                );
+            }
+        }
+    }
+
+    // Then check for variables shared between channels
     for (i, later) in channels.iter().enumerate() {
         for variable in later.secret_vars() {
             if let Some(earlier) = channels[..i]
                 .iter()
                 .find(|c| c.secret_vars().contains(&variable))
             {
-                found.push(
-                    Diagnostic::error(
-                        "channel/shared-token",
-                        format!(
-                            "channels {} and {} both use ${{{variable}}}",
-                            earlier.name(),
-                            later.name()
-                        ),
-                    )
-                    .with_fix("give each channel its own bot")
-                    .with_path(at(later.name(), &[secret_key(later, variable).into()])),
-                );
+                let key = secret_key(later, variable);
+                let path_key = (later.name().to_string(), key.to_string());
+                if seen_paths.insert(path_key) {
+                    found.push(
+                        Diagnostic::error(
+                            "channel/shared-token",
+                            format!(
+                                "channels {} and {} both use ${{{variable}}}",
+                                earlier.name(),
+                                later.name()
+                            ),
+                        )
+                        .with_fix("give each channel its own bot")
+                        .with_path(at(later.name(), &[key.into()])),
+                    );
+                }
             }
         }
     }

@@ -72,13 +72,25 @@ fn checks_channel_names_and_that_secrets_are_variables() {
         [
             "name/channel | - | channel name \"My Channel\" should use lowercase letters, digits and dashes | - | 2:3",
             "channel/literal-secret | - | channels.support.token should be a variable, so the token stays out of your repo | use token: ${SLACK_BOT_TOKEN} and set its value in your environment or .env | 7:5",
-            "channel/bad-variable | - | malformed variable \"${slack token}\" in channels.support.app_token | use ${NAME} with uppercase letters, digits and underscores | 8:5",
+            "channel/bad-variable | - | malformed variable in channels.support.app_token | use ${NAME} with uppercase letters, digits and underscores | 8:5",
             "channel/bad-variable | - | channels.alerts.token should hold ${ALERTS_BOT_TOKEN} and nothing else | remove the text around it, and keep the token in your environment or .env | 11:5",
             "channel/bad-variable | - | channels.help.token should hold ${SLACK_BOT_TOKEN} and nothing else | remove the text around it, and keep the token in your environment or .env | 14:5",
             "channel/literal-secret | - | channels.help.app_token should be a variable, so the token stays out of your repo | use app_token: ${SLACK_APP_TOKEN} and set its value in your environment or .env | 15:5",
             "channel/literal-secret | - | channels.ops.token should be a variable, so the token stays out of your repo | use token: ${TELEGRAM_BOT_TOKEN} and set its value in your environment or .env | 18:5",
         ]
     );
+}
+
+#[test]
+fn never_echoes_malformed_variable_content() {
+    let secret = "xoxb-123-456-secret";
+    let diagnostics = channels_only(&format!(
+        "  support:\n    type: slack\n    token: ${{{secret}}}\n    app_token: ${{SLACK_APP_TOKEN}}\n"
+    ));
+    assert_eq!(diagnostics.len(), 1);
+    assert!(diagnostics[0].contains("malformed variable in channels.support.token"));
+    // The secret must not appear anywhere in the diagnostic
+    assert!(!diagnostics[0].contains(secret));
 }
 
 #[test]
@@ -110,6 +122,18 @@ fn gives_each_bot_to_one_channel() {
         [
             "channel/shared-token | - | channels support and help both use ${SLACK_BOT_TOKEN} | give each channel its own bot | 9:5",
             "channel/shared-token | - | channels support and ops both use ${SLACK_APP_TOKEN} | give each channel its own bot | 12:5",
+        ]
+    );
+}
+
+#[test]
+fn refuses_the_same_variable_for_token_and_app_token() {
+    assert_eq!(
+        channels_only(
+            "  support:\n    type: slack\n    token: ${SLACK_BOT_TOKEN}\n    app_token: ${SLACK_BOT_TOKEN}\n"
+        ),
+        [
+            "channel/shared-token | - | channels support and support both use ${SLACK_BOT_TOKEN} | give each channel its own bot | 5:5"
         ]
     );
 }
@@ -303,6 +327,44 @@ fn warns_once_per_agent_and_key_about_experimental_support() {
         ]
     );
     assert_eq!(out.agents.len(), 1, "warnings don't stop the agent");
+}
+
+#[test]
+fn uses_a_channel_listed_twice_once_and_reports_capability_diagnostics_once() {
+    let picky = fake()
+        .named("picky")
+        .with_capabilities(Capabilities {
+            channels: Some(ChannelSupport {
+                types: vec![caps(
+                    ChannelKind::Telegram,
+                    Support::Experimental {
+                        feature: "chat limits".into(),
+                    },
+                    Support::Yes,
+                    Support::Yes,
+                )],
+            }),
+        })
+        .arc();
+    let out = resolve(
+        &format!(
+            "channels:\n  ops:\n    type: telegram\n    token: ${{OPS_BOT_TOKEN}}\n    chats: [-1001234567890]\nagents:\n{}",
+            agent("oncall", "picky", "ops, ops, ops")
+        ),
+        vec![picky],
+    );
+    // The experimental warning appears once, not three times
+    assert_eq!(
+        shown(&out.channel_diagnostics),
+        [
+            "picky/experimental | oncall | picky support for chat limits is experimental | test it after apply, or remove chats from channels.ops | 5:5",
+            "channel/listed-twice | oncall | oncall lists channel \"ops\" twice | - | 10:20",
+            "channel/listed-twice | oncall | oncall lists channel \"ops\" twice | - | 10:25",
+        ]
+    );
+    assert_eq!(out.agents.len(), 1);
+    // The channel appears once in the agent's spec
+    assert_eq!(out.agents[0].spec.channels.len(), 1);
 }
 
 #[test]

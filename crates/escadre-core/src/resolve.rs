@@ -218,10 +218,16 @@ impl<'a> Resolver<'a> {
                     )
                     .with_fix("add it under channels:")
                 } else if seen.contains(&channel.as_str()) {
-                    Diagnostic::error(
-                        "channel/listed-twice",
-                        format!("{agent} lists channel \"{channel}\" twice"),
-                    )
+                    // Like tools, it's used once; report but don't block the agent.
+                    found.push(
+                        Diagnostic::error(
+                            "channel/listed-twice",
+                            format!("{agent} lists channel \"{channel}\" twice"),
+                        )
+                        .with_agent(agent)
+                        .with_path(path),
+                    );
+                    continue;
                 } else if let Some(earlier) = first.get(channel.as_str()) {
                     seen.push(channel);
                     Diagnostic::error(
@@ -622,11 +628,21 @@ impl<'a> Resolver<'a> {
             self.push(d, at(&["workspace".into()]));
         }
         // The channels it listens to, in `listens` order, and what its provider can't do with them.
+        // Like tools, a channel listed twice is used once.
+        let mut seen_channels: HashSet<String> = HashSet::new();
         let listens: Vec<(usize, ChannelSpec)> = raw
             .listens
             .iter()
             .enumerate()
-            .filter_map(|(i, c)| self.channels.get(c).map(|spec| (i, spec.clone())))
+            .filter_map(|(i, c)| {
+                self.channels.get(c).and_then(|spec| {
+                    if seen_channels.insert(c.clone()) {
+                        Some((i, spec.clone()))
+                    } else {
+                        None
+                    }
+                })
+            })
             .collect();
         let refs: Vec<(usize, &ChannelSpec)> = listens.iter().map(|(i, c)| (*i, c)).collect();
         let found = capability_diagnostics(
