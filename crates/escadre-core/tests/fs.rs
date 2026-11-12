@@ -118,3 +118,62 @@ fn lists_a_directory_sorted_by_bytes() {
     assert_eq!(LocalFs.list_dir(&path(&dir, "home/a")), Ok(None));
     assert_eq!(LocalFs.list_dir(&path(&dir, "nowhere")), Ok(None));
 }
+
+#[test]
+fn refuses_to_write_over_a_directory() {
+    let dir = write_fixture(&[("home/.openclaw/old", "")]);
+    let target = path(&dir, "home/.openclaw");
+    assert_eq!(
+        LocalFs.write(&target, "oops"),
+        Err(escadre_provider::Error::Message(format!(
+            "{target} is a directory"
+        )))
+    );
+    assert!(dir.path().join("home/.openclaw/old").exists());
+}
+
+#[test]
+fn refuses_to_write_privately_over_a_directory() {
+    let dir = write_fixture(&[("home/.openclaw/old", "")]);
+    let target = path(&dir, "home/.openclaw");
+    assert_eq!(
+        LocalFs.write_private(&target, "oops"),
+        Err(escadre_provider::Error::Message(format!(
+            "{target} is a directory"
+        )))
+    );
+    assert!(dir.path().join("home/.openclaw/old").exists());
+    assert!(!dir.path().join("home/.openclaw.escadre-tmp").exists());
+}
+
+#[test]
+fn removes_temp_file_when_private_write_fails() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = write_fixture(&[]);
+    let parent = dir.path().join("readonly");
+    std::fs::create_dir(&parent).unwrap();
+    let target = parent.join("file");
+    let target_str = target.to_string_lossy().into_owned();
+    // Write successfully first to create the temp file pattern
+    LocalFs.write_private(&target_str, "first write\n").unwrap();
+    // Make parent read-only to force rename to fail
+    std::fs::set_permissions(&parent, std::fs::Permissions::from_mode(0o500)).unwrap();
+    // This should fail and clean up the temp file
+    assert!(
+        LocalFs
+            .write_private(&target_str, "second write\n")
+            .is_err()
+    );
+    // Temp file should not exist
+    assert!(!parent.join("file.escadre-tmp").exists());
+    // Restore permissions for cleanup
+    std::fs::set_permissions(&parent, std::fs::Permissions::from_mode(0o700)).unwrap();
+}
+
+#[test]
+fn exists_returns_false_when_a_path_component_is_a_file() {
+    let dir = write_fixture(&[("a", "file content")]);
+    assert_eq!(LocalFs.exists(&path(&dir, "a")), Ok(true));
+    assert_eq!(LocalFs.exists(&path(&dir, "a/b")), Ok(false));
+    assert_eq!(LocalFs.exists(&path(&dir, "a/b/c")), Ok(false));
+}

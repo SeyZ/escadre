@@ -19,6 +19,9 @@ impl FileSystem for LocalFs {
 
     fn write(&self, path: &str, content: &str) -> Result<()> {
         let failed = |e: std::io::Error| Error::Message(format!("can't write {path}: {e}"));
+        if std::fs::metadata(path).is_ok_and(|m| m.is_dir()) {
+            return Err(Error::Message(format!("{path} is a directory")));
+        }
         if let Some(parent) = Path::new(path).parent() {
             std::fs::create_dir_all(parent).map_err(failed)?;
         }
@@ -41,6 +44,9 @@ impl FileSystem for LocalFs {
     /// renamed over `path`.
     fn write_private(&self, path: &str, content: &str) -> Result<()> {
         let failed = |e: std::io::Error| Error::Message(format!("can't write {path}: {e}"));
+        if std::fs::metadata(path).is_ok_and(|m| m.is_dir()) {
+            return Err(Error::Message(format!("{path} is a directory")));
+        }
         if let Some(parent) = Path::new(path).parent() {
             DirBuilder::new()
                 .recursive(true)
@@ -60,15 +66,31 @@ impl FileSystem for LocalFs {
             .mode(0o600)
             .open(&temp)
             .map_err(failed)?;
-        file.write_all(content.as_bytes()).map_err(failed)?;
+        let cleanup = || {
+            let _ = std::fs::remove_file(&temp);
+        };
+        if let Err(e) = file.write_all(content.as_bytes()) {
+            cleanup();
+            return Err(failed(e));
+        }
+        if let Err(e) = file.sync_all() {
+            cleanup();
+            return Err(failed(e));
+        }
         drop(file);
-        std::fs::rename(&temp, path).map_err(failed)
+        if let Err(e) = std::fs::rename(&temp, path) {
+            cleanup();
+            return Err(failed(e));
+        }
+        Ok(())
     }
 
     fn exists(&self, path: &str) -> Result<bool> {
         match std::fs::symlink_metadata(path) {
             Ok(_) => Ok(true),
-            Err(e) if e.kind() == ErrorKind::NotFound => Ok(false),
+            Err(e) if matches!(e.kind(), ErrorKind::NotFound | ErrorKind::NotADirectory) => {
+                Ok(false)
+            }
             Err(e) => Err(Error::Message(format!("can't check {path}: {e}"))),
         }
     }
