@@ -1,0 +1,14 @@
+// OpenClaw config, edited by hand.
+{
+  gateway: {
+    port: 18789, // the default
+  },
+  agents: {
+    ownership: 'explicit',
+    entries: {
+      main: {
+        workspace: "/home/me/openclaw-main",
+      },
+    },
+  },
+}

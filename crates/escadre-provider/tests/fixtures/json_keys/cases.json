@@ -1,0 +1,56 @@
+[
+  {
+    "name": "entry",
+    "input": "openclaw.json5",
+    "op": "write",
+    "at": "/agents/entries/support",
+    "value": { "contextInjection": "always", "model": "anthropic/claude-opus-4-6", "workspace": "/home/me/agents/support" }
+  },
+  {
+    "name": "account",
+    "input": "openclaw.json5",
+    "op": "write",
+    "at": "/channels/slack/accounts/support",
+    "value": { "appToken": "xapp-1-example", "botToken": "xoxb-1-example" }
+  },
+  {
+    "name": "binding",
+    "input": "bindings.json5",
+    "op": "write",
+    "at": "/bindings/[comment=escadre:support]",
+    "value": { "agentId": "support", "comment": "escadre:support", "match": { "accountId": "support", "channel": "slack" } }
+  },
+  {
+    "name": "rebinding",
+    "input": "accounts.json5",
+    "op": "write",
+    "at": "/bindings/[comment=escadre:support]",
+    "value": { "agentId": "oncall", "comment": "escadre:support", "match": { "accountId": "support", "channel": "slack" } }
+  },
+  {
+    "name": "unbinding",
+    "input": "accounts.json5",
+    "op": "remove",
+    "at": "/bindings/[comment=escadre:support]"
+  },
+  {
+    "name": "release",
+    "input": "accounts.json5",
+    "op": "remove",
+    "at": "/channels/slack/accounts/support"
+  },
+  {
+    "name": "numbers",
+    "input": "numbers.json5",
+    "op": "write",
+    "at": "/agents/entries/support",
+    "value": { "workspace": "/home/me/agents/support" }
+  },
+  {
+    "name": "integer-keys",
+    "input": "integer-keys.json5",
+    "op": "write",
+    "at": "/agents/entries/support",
+    "value": { "workspace": "/home/me/agents/support" }
+  }
+]

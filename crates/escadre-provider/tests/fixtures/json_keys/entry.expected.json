@@ -1,0 +1,18 @@
+{
+  "gateway": {
+    "port": 18789
+  },
+  "agents": {
+    "ownership": "explicit",
+    "entries": {
+      "main": {
+        "workspace": "/home/me/openclaw-main"
+      },
+      "support": {
+        "contextInjection": "always",
+        "model": "anthropic/claude-opus-4-6",
+        "workspace": "/home/me/agents/support"
+      }
+    }
+  }
+}

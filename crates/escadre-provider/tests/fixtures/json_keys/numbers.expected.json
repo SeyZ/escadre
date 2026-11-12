@@ -1,0 +1,15 @@
+{
+  "ratio": 1,
+  "limit": 1000,
+  "big": 9007199254740992,
+  "port": 18789,
+  "hex": 255,
+  "half": 0.5,
+  "agents": {
+    "entries": {
+      "support": {
+        "workspace": "/home/me/agents/support"
+      }
+    }
+  }
+}

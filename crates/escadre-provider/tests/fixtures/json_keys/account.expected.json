@@ -1,0 +1,23 @@
+{
+  "gateway": {
+    "port": 18789
+  },
+  "agents": {
+    "ownership": "explicit",
+    "entries": {
+      "main": {
+        "workspace": "/home/me/openclaw-main"
+      }
+    }
+  },
+  "channels": {
+    "slack": {
+      "accounts": {
+        "support": {
+          "appToken": "xapp-1-example",
+          "botToken": "xoxb-1-example"
+        }
+      }
+    }
+  }
+}

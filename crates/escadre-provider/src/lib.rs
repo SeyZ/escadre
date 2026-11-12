@@ -5,6 +5,7 @@ mod blocks;
 mod channels;
 mod diagnostic;
 mod error;
+pub mod kit;
 pub mod plugin;
 mod provider;
 mod secret;

@@ -1,0 +1,20 @@
+{
+  "groups": {
+    "123456789": {
+      "requireMention": false
+    },
+    "team": {
+      "requireMention": true
+    },
+    "-1001234567890": {
+      "requireMention": true
+    }
+  },
+  "agents": {
+    "entries": {
+      "support": {
+        "workspace": "/home/me/agents/support"
+      }
+    }
+  }
+}

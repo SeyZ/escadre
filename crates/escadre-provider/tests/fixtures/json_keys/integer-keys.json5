@@ -1,0 +1,7 @@
+{
+  "groups": {
+    "team": { "requireMention": true },
+    "123456789": { "requireMention": false },
+    "-1001234567890": { "requireMention": true },
+  },
+}

@@ -1,0 +1,14 @@
+{
+  "gateway": { "port": 0x4965 },
+  "channels": {
+    "slack": {
+      "accounts": {
+        "support": { "appToken": "xapp-1-example", "botToken": "xoxb-1-example" },
+      },
+    },
+    "telegram": { "accounts": { "ops": { "tokenFile": "/home/me/ops.token" } } },
+  },
+  "bindings": [
+    { "agentId": "support", "comment": "escadre:support", "match": { "accountId": "support", "channel": "slack" } },
+  ],
+}
