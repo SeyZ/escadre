@@ -169,13 +169,13 @@ fn check_case(provider: &dyn Provider, case: &Case) -> Result<(), String> {
 /// 7. Every `channel` mark names a channel of the agent, and every channel has a marked resource.
 fn check_channels(agent: &AgentSpec, resources: &[Resource]) -> Result<(), String> {
     for resource in resources {
-        if let Some(channel) = &resource.channel {
-            if !agent.channels.iter().any(|c| c.name() == channel) {
-                return Err(format!(
-                    "rule 7, {} is marked with channel {channel}, which the agent doesn't listen to",
-                    resource.id
-                ));
-            }
+        if let Some(channel) = &resource.channel
+            && !agent.channels.iter().any(|c| c.name() == channel)
+        {
+            return Err(format!(
+                "rule 7, {} is marked with channel {channel}, which the agent doesn't listen to",
+                resource.id
+            ));
         }
     }
     for channel in &agent.channels {

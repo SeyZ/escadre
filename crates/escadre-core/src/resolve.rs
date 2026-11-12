@@ -83,10 +83,11 @@ impl<'a> Resolver<'a> {
     fn push(&mut self, d: Diagnostic, at: Vec<PathSegment>) {
         let location = self.config.locate(&at);
         let mut d = d.with_location(location);
-        if let [PathSegment::Key(first), PathSegment::Key(agent), ..] = at.as_slice() {
-            if first == "agents" && d.agent.is_none() {
-                d.agent = Some(agent.clone());
-            }
+        if let [PathSegment::Key(first), PathSegment::Key(agent), ..] = at.as_slice()
+            && first == "agents"
+            && d.agent.is_none()
+        {
+            d.agent = Some(agent.clone());
         }
         d.path = at;
         self.diagnostics.push(d);
@@ -238,14 +239,14 @@ impl<'a> Resolver<'a> {
         if bad_target_port {
             self.push(bad_port(), at(&["port".into()]));
         }
-        if let (Some(written), Some(path)) = (&raw.identity, &identity) {
-            if !Path::new(path).is_file() {
-                let d = Diagnostic::error(
-                    "target/identity-not-found",
-                    format!("identity file not found: {written}"),
-                );
-                self.push(d, at(&["identity".into()]));
-            }
+        if let (Some(written), Some(path)) = (&raw.identity, &identity)
+            && !Path::new(path).is_file()
+        {
+            let d = Diagnostic::error(
+                "target/identity-not-found",
+                format!("identity file not found: {written}"),
+            );
+            self.push(d, at(&["identity".into()]));
         }
         (self.diagnostics.len() == errors_before).then(|| ResolvedTarget {
             name: name.to_string(),
@@ -455,18 +456,18 @@ impl<'a> Resolver<'a> {
             self.resolve_rights(name, &raw.rights, &raw.tools, path, &mut agent_diagnostics);
         let budget = self.resolve_budget(&raw.budget, path, &mut agent_diagnostics);
 
-        if let (Some(target), Some(workspace)) = (&target, &raw.workspace) {
-            if !(workspace.starts_with('/') || workspace.starts_with("~/")) {
-                let d = Diagnostic::error(
-                    "target/relative-workspace",
-                    format!(
-                        "{name} runs on {}, so its workspace must start with / or ~/",
-                        target.name
-                    ),
-                )
-                .with_fix(format!("use workspace: ~/agents/{name}"));
-                agent_diagnostics.push(d.with_path([path, &["workspace".into()]].concat()));
-            }
+        if let (Some(target), Some(workspace)) = (&target, &raw.workspace)
+            && !(workspace.starts_with('/') || workspace.starts_with("~/"))
+        {
+            let d = Diagnostic::error(
+                "target/relative-workspace",
+                format!(
+                    "{name} runs on {}, so its workspace must start with / or ~/",
+                    target.name
+                ),
+            )
+            .with_fix(format!("use workspace: ~/agents/{name}"));
+            agent_diagnostics.push(d.with_path([path, &["workspace".into()]].concat()));
         }
 
         if !agent_diagnostics.is_empty() {
@@ -728,19 +729,19 @@ impl<'a> Resolver<'a> {
                     );
                     continue;
                 };
-                if let escadre_provider::Right::Mcp { tool, .. } = &right {
-                    if !tools.contains(tool) {
-                        diagnostics.push(
-                            Diagnostic::error(
-                                "right/missing-tool",
-                                format!("right \"{}\" needs tool \"{}\"", s, tool),
-                            )
-                            .with_fix(format!("add {} to agents.{}.tools", tool, agent))
-                            .with_path(right_path.clone())
-                            .with_location(self.config.locate(&right_path)),
-                        );
-                        continue;
-                    }
+                if let escadre_provider::Right::Mcp { tool, .. } = &right
+                    && !tools.contains(tool)
+                {
+                    diagnostics.push(
+                        Diagnostic::error(
+                            "right/missing-tool",
+                            format!("right \"{}\" needs tool \"{}\"", s, tool),
+                        )
+                        .with_fix(format!("add {} to agents.{}.tools", tool, agent))
+                        .with_path(right_path.clone())
+                        .with_location(self.config.locate(&right_path)),
+                    );
+                    continue;
                 }
                 output.push(right);
             }

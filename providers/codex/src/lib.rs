@@ -90,17 +90,16 @@ impl Provider for Codex {
         if let Some(workspace) = &agent.workspace {
             let path = format!("{}/config.toml", codex_home(&ctx.home, &ctx.env));
             // A config that doesn't parse is left to `read`, which fails with the line and column.
-            if let Some(text) = ctx.fs.read(&path)? {
-                if let Err(Error::Diagnostic(refused)) =
+            if let Some(text) = ctx.fs.read(&path)?
+                && let Err(Error::Diagnostic(refused)) =
                     editable(&text, workspace, &tilde(&path, &ctx.home))
-                {
-                    found.push(
-                        (*refused)
-                            .with_agent(name)
-                            .with_path(vec!["agents".into(), name.into()]),
-                    );
-                    return Ok(found);
-                }
+            {
+                found.push(
+                    (*refused)
+                        .with_agent(name)
+                        .with_path(vec!["agents".into(), name.into()]),
+                );
+                return Ok(found);
             }
         }
         // Now run the full inspect checks

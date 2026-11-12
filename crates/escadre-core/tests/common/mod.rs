@@ -152,18 +152,18 @@ impl Provider for FakeProvider {
         ctx.fs.read(id)
     }
     fn write(&self, resource: &Resource, ctx: &ProviderContext) -> Result<()> {
-        if let Some(agent) = &self.fail_write_for {
-            if resource.id.starts_with(&format!("mem:/{agent}/")) {
-                return Err(Error::Message("disk full".into()));
-            }
+        if let Some(agent) = &self.fail_write_for
+            && resource.id.starts_with(&format!("mem:/{agent}/"))
+        {
+            return Err(Error::Message("disk full".into()));
         }
         ctx.fs.write(&resource.id, &resource.content)
     }
     fn remove(&self, id: &str, ctx: &ProviderContext) -> Result<()> {
-        if let Some(agent) = &self.fail_remove_for {
-            if id.starts_with(&format!("mem:/{agent}/")) {
-                return Err(Error::Message("can't remove".into()));
-            }
+        if let Some(agent) = &self.fail_remove_for
+            && id.starts_with(&format!("mem:/{agent}/"))
+        {
+            return Err(Error::Message("can't remove".into()));
         }
         ctx.fs.remove(id, None)
     }

@@ -1,6 +1,9 @@
 //! Keys in shared JSON or JSON5 files (M4 spec §5): the part of a file such as OpenClaw's
-//! `openclaw.json` that Escadre owns, one member or array element at a time. Everything else in
-//! the file stays yours.
+//! `openclaw.json` that Escadre owns, one member or array element at a time. The keys, array
+//! elements and values Escadre doesn't own are kept; the comments and JSON5 syntax around them
+//! are not, because a changed file is rewritten in the tool's own layout (plain JSON, two-space
+//! indent). Integers beyond 64 bits are read as floats, so they come back as, for example,
+//! `1.8446744073709552e+19`.
 //!
 //! Errors never quote the file: it can hold secrets. A parse error says `line L, column C`.
 
@@ -100,18 +103,48 @@ impl fmt::Display for Pointer {
 }
 
 /// The id of the key at `at` in the file at `path`: `file:<path>#<pointer>`.
-pub fn key_id(path: &str, at: &Pointer) -> String {
-    format!("file:{path}#{at}")
+/// An error when `path` or the pointer holds a `#`: such an id can't be split back safely.
+pub fn key_id(path: &str, at: &Pointer) -> Result<String> {
+    let id = format!("file:{path}#{at}");
+    if path.contains('#') || at.to_string().contains('#') {
+        return Err(ambiguous(&id));
+    }
+    Ok(id)
 }
 
-/// The path and pointer of a key id. The fragment is what follows the last `#`, so a path may
-/// hold `#`; `None` when the id isn't a `file:` id or its fragment doesn't start with `/`.
-pub fn split_key_id(id: &str) -> Option<(&str, Pointer)> {
-    let (path, fragment) = id.strip_prefix("file:")?.rsplit_once('#')?;
-    if !fragment.starts_with('/') {
-        return None;
+fn ambiguous(id: &str) -> Error {
+    Error::Message(format!(
+        "can't use {id}: a # in the path or the pointer can't be told from the one that starts it"
+    ))
+}
+
+/// The path and pointer of a key id. `Ok(None)` when the id isn't a `file:` id or its fragment
+/// doesn't start with `/`; an error when it holds more than one `#`, which can't be split safely.
+pub fn split_key_id(id: &str) -> Result<Option<(&str, Pointer)>> {
+    let Some(rest) = id.strip_prefix("file:") else {
+        return Ok(None);
+    };
+    if rest.matches('#').count() > 1 {
+        return Err(ambiguous(id));
     }
-    Some((path, Pointer::parse(fragment).ok()?))
+    let Some((path, fragment)) = rest.split_once('#') else {
+        return Ok(None);
+    };
+    if !fragment.starts_with('/') {
+        return Ok(None);
+    }
+    Ok(Pointer::parse(fragment).ok().map(|at| (path, at)))
+}
+
+/// Refuses what Escadre can't own safely: the root, and keys holding `#`.
+fn check_pointer(at: &Pointer, what: &str) -> Result<()> {
+    if at.0.is_empty() {
+        return Err(Error::Message(format!("can't {what} the top level")));
+    }
+    if at.to_string().contains('#') {
+        return Err(ambiguous(&at.to_string()));
+    }
+    Ok(())
 }
 
 /// How a file is read: plain JSON, or JSON5 (comments, trailing commas, unquoted keys, single
@@ -131,7 +164,11 @@ pub fn parse(text: Option<&str>, syntax: Syntax) -> Result<Map<String, Value>> {
     };
     let value = match syntax {
         Syntax::Json => {
-            serde_json::from_str::<Value>(text).map_err(|e| at(e.line(), e.column().max(1)))?
+            // serde_json checks the text is strict JSON; its own numbers can be off by one digit,
+            // so the value comes from the JSON5 parser, which reads floats exactly.
+            serde_json::from_str::<de::IgnoredAny>(text)
+                .map_err(|e| json_position(text, e.line(), e.column()))?;
+            json5_value(text)?
         }
         Syntax::Json5 => json5_value(text)?,
     };
@@ -139,6 +176,18 @@ pub fn parse(text: Option<&str>, syntax: Syntax) -> Result<Map<String, Value>> {
         Value::Object(map) => Ok(map),
         _ => Err(Error::Message("should hold a JSON object".into())),
     }
+}
+
+/// serde_json counts bytes in a line; messages count characters, as json5 does.
+fn json_position(text: &str, line: usize, column: usize) -> Error {
+    let column = column.max(1);
+    let chars = text
+        .split('\n')
+        .nth(line.saturating_sub(1))
+        .map_or(column, |l| {
+            l.char_indices().filter(|(i, _)| *i < column).count()
+        });
+    at(line, chars.max(1))
 }
 
 fn at(line: usize, column: usize) -> Error {
@@ -285,6 +334,7 @@ fn select(items: &[Value], member: &str, value: &str, path: &[Segment]) -> Resul
 /// The canonical text of the value at `at`, `None` when a member or element is missing or a
 /// segment meets the wrong type.
 pub fn read_key(text: Option<&str>, at: &Pointer, syntax: Syntax) -> Result<Option<String>> {
+    check_pointer(at, "read")?;
     let doc = Value::Object(parse(text, syntax)?);
     let mut node = &doc;
     for (i, segment) in at.0.iter().enumerate() {
@@ -306,6 +356,7 @@ pub fn read_key(text: Option<&str>, at: &Pointer, syntax: Syntax) -> Result<Opti
 /// or adds it: a member at the end of its object, an element at the start of its array (OpenClaw
 /// matches bindings in order, so Escadre's come first).
 pub fn write_key(text: Option<&str>, at: &Pointer, value: &str, syntax: Syntax) -> Result<String> {
+    check_pointer(at, "write")?;
     let target = at.dotted();
     let value: Value = serde_json::from_str(value)
         .map_err(|_| Error::Message(format!("can't write {target}: the value isn't JSON")))?;
@@ -341,13 +392,10 @@ pub fn write_key(text: Option<&str>, at: &Pointer, value: &str, syntax: Syntax) 
                 member,
                 value: wanted,
             } => {
-                let found = match &*node {
-                    Value::Array(items) => select(items, member, wanted, &segments[..i])?,
-                    _ => return Err(clash(&segments[..i], "a list")),
-                };
                 let Value::Array(items) = node else {
                     return Err(clash(&segments[..i], "a list"));
                 };
+                let found = select(items, member, wanted, &segments[..i])?;
                 let marker = Value::String(wanted.clone());
                 if last {
                     if value.get(member) != Some(&marker) {
@@ -385,6 +433,7 @@ pub fn write_key(text: Option<&str>, at: &Pointer, value: &str, syntax: Syntax) 
 /// is now an empty object or array, deepest first (never the root). A missing target gives `text`
 /// back unchanged, byte for byte; `None` when there's no text or the root is then `{}`.
 pub fn remove_key(text: Option<&str>, at: &Pointer, syntax: Syntax) -> Result<Option<String>> {
+    check_pointer(at, "remove")?;
     let Some(original) = text else {
         return Ok(None);
     };

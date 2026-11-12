@@ -81,23 +81,82 @@ fn parses_pointers_and_writes_them_back() {
 
 #[test]
 fn names_key_resources_by_file_and_pointer() {
-    let id = key_id("/home/me/.openclaw/openclaw.json", &ptr(BINDING));
+    let id = key_id("/home/me/.openclaw/openclaw.json", &ptr(BINDING)).unwrap();
     assert_eq!(
         id,
         "file:/home/me/.openclaw/openclaw.json#/bindings/[comment=escadre:support]"
     );
     assert_eq!(
         split_key_id(&id),
-        Some(("/home/me/.openclaw/openclaw.json", ptr(BINDING)))
+        Ok(Some(("/home/me/.openclaw/openclaw.json", ptr(BINDING))))
     );
-    // The fragment is what follows the last `#`, so a path may hold one.
     assert_eq!(
-        split_key_id("file:/srv/a#b/openclaw.json#/agents/entries/x"),
-        Some(("/srv/a#b/openclaw.json", ptr("/agents/entries/x")))
+        split_key_id("file:/w/config.toml#escadre:support"),
+        Ok(None)
     );
-    assert_eq!(split_key_id("file:/w/config.toml#escadre:support"), None);
-    assert_eq!(split_key_id("file:/w/AGENTS.md"), None);
-    assert_eq!(split_key_id("mem:/w#/a"), None);
+    assert_eq!(split_key_id("file:/w/AGENTS.md"), Ok(None));
+    assert_eq!(split_key_id("mem:/w#/a"), Ok(None));
+}
+
+#[test]
+fn refuses_ids_with_a_hash_in_the_path_or_a_key() {
+    let sharp = "file:/srv/a#b/openclaw.json#/agents/entries/x";
+    assert!(message(split_key_id(sharp)).contains(sharp));
+    let path = message(key_id("/srv/a#b/openclaw.json", &ptr("/agents/x")));
+    assert!(
+        path.starts_with("can't use file:/srv/a#b/openclaw.json#/agents/x"),
+        "{path}"
+    );
+    let ends = message(key_id("/p.json", &Pointer(vec![key("a#"), key("b")])));
+    assert!(ends.starts_with("can't use file:/p.json#/a#/b"), "{ends}");
+    let text = "// mine\n{ a: 1 }";
+    let at = Pointer(vec![key("a#"), key("b")]);
+    assert!(message(read_key(Some(text), &at, Syntax::Json5)).contains("/a#/b"));
+    assert!(message(write_key(Some(text), &at, "{}", Syntax::Json5)).contains("/a#/b"));
+    assert!(message(remove_key(Some(text), &at, Syntax::Json5)).contains("/a#/b"));
+}
+
+#[test]
+fn refuses_the_top_level() {
+    let root = Pointer(vec![]);
+    let text = "// mine\n{ a: 1, }";
+    assert_eq!(
+        message(write_key(Some(text), &root, "{}", Syntax::Json5)),
+        "can't write the top level"
+    );
+    assert_eq!(
+        message(remove_key(Some(text), &root, Syntax::Json5)),
+        "can't remove the top level"
+    );
+    assert_eq!(
+        message(read_key(Some(text), &root, Syntax::Json5)),
+        "can't read the top level"
+    );
+}
+
+#[test]
+fn keeps_the_floats_of_a_strict_json_file_exact() {
+    let text = "{\"a\": 55.236816670756916, \"b\": [1.0715660391465826e-75, 0.30000000000000004, 123.45678901234568]}";
+    let want =
+        "[\n    1.0715660391465826e-75,\n    0.30000000000000004,\n    123.45678901234568\n  ]";
+    let written = write_key(Some(text), &ptr("/c"), "{}", Syntax::Json).unwrap();
+    assert!(written.contains("\"a\": 55.236816670756916,"), "{written}");
+    assert!(written.contains(want), "{written}");
+    let removed = remove_key(Some(&written), &ptr("/c"), Syntax::Json)
+        .unwrap()
+        .unwrap();
+    assert!(removed.contains("\"a\": 55.236816670756916,"), "{removed}");
+    assert!(removed.contains(want), "{removed}");
+}
+
+#[test]
+fn counts_error_columns_in_characters() {
+    for syntax in [Syntax::Json, Syntax::Json5] {
+        assert_eq!(
+            message(read_key(Some("{\"\u{e9}\u{e9}\": x}"), &ptr("/a"), syntax)),
+            "line 1, column 8"
+        );
+    }
 }
 
 #[test]
@@ -494,7 +553,9 @@ fn differs_from_openclaw_only_in_numbers() {
         .expected
         .replace("\"ratio\": 1,", "\"ratio\": 1.0,")
         .replace("\"limit\": 1000,", "\"limit\": 1000.0,")
-        .replace("9007199254740992", "9007199254740993");
+        .replace("9007199254740992", "9007199254740993")
+        // Beyond 64 bits an integer is a float, spelled the way Rust prints one.
+        .replace("18446744073709552000", "1.8446744073709552e+19");
     assert_ne!(expected, numbers.expected);
     assert_eq!(run(numbers), expected);
 }
@@ -546,8 +607,7 @@ fn gives_back_your_values_after_a_write_then_a_remove() {
 fn leaves_a_file_it_cant_parse_alone_without_quoting_it() {
     let broken = "{ \"token\": xoxb-1-example ";
     let what = message(write_key(Some(broken), &ptr("/a"), "{}", Syntax::Json5));
-    assert!(!what.contains("xoxb"), "{what}");
+    assert_eq!(what, "line 1, column 12");
     let what = message(remove_key(Some(broken), &ptr("/a"), Syntax::Json));
-    assert!(!what.contains("xoxb"), "{what}");
-    assert!(what.starts_with("line "), "{what}");
+    assert_eq!(what, "line 1, column 12");
 }

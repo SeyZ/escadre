@@ -20,36 +20,35 @@ pub fn inspect(agent: &AgentSpec, ctx: &ProviderContext) -> Result<Vec<Diagnosti
     let config = format!("{codex}/config.toml");
     let config_text = ctx.fs.read(&config)?;
 
-    if let Some(workspace) = &agent.workspace {
-        if let Some(ref text) = config_text {
-            if let Ok(doc) = text.parse::<DocumentMut>() {
-                if has_non_canonical_trust(&doc, workspace) {
-                    found.push(on_agent(
-                        Diagnostic::error(
-                            "codex/trust-conflict",
-                            format!(
-                                "{} already has an entry for {}",
-                                shown(&config),
-                                shown(workspace)
-                            ),
-                        )
-                        .with_fix(format!(
-                            "remove that {} table, Escadre adds its own",
-                            crate::toml::header(&["projects", workspace])
-                        )),
-                    ));
-                }
-            }
-        }
+    if let Some(workspace) = &agent.workspace
+        && let Some(ref text) = config_text
+        && let Ok(doc) = text.parse::<DocumentMut>()
+        && has_non_canonical_trust(&doc, workspace)
+    {
+        found.push(on_agent(
+            Diagnostic::error(
+                "codex/trust-conflict",
+                format!(
+                    "{} already has an entry for {}",
+                    shown(&config),
+                    shown(workspace)
+                ),
+            )
+            .with_fix(format!(
+                "remove that {} table, Escadre adds its own",
+                crate::toml::header(&["projects", workspace])
+            )),
+        ));
     }
 
     if let Some(text) = config_text {
         let mut servers: Vec<String> = Vec::new();
         for table in user_tables(&text) {
-            if let [first, server, ..] = table.as_slice() {
-                if first == "mcp_servers" && !servers.contains(server) {
-                    servers.push(server.clone());
-                }
+            if let [first, server, ..] = table.as_slice()
+                && first == "mcp_servers"
+                && !servers.contains(server)
+            {
+                servers.push(server.clone());
             }
         }
         if !servers.is_empty() {
@@ -106,20 +105,19 @@ pub fn inspect(agent: &AgentSpec, ctx: &ProviderContext) -> Result<Vec<Diagnosti
         }
     }
 
-    if let Some(workspace) = &agent.workspace {
-        if ctx
+    if let Some(workspace) = &agent.workspace
+        && ctx
             .fs
             .read(&format!("{workspace}/AGENTS.override.md"))?
             .is_some()
-        {
-            found.push(on_agent(
-                Diagnostic::warning(
-                    "codex/instructions-override",
-                    "AGENTS.override.md replaces what Escadre writes in this workspace",
-                )
-                .with_fix("delete it"),
-            ));
-        }
+    {
+        found.push(on_agent(
+            Diagnostic::warning(
+                "codex/instructions-override",
+                "AGENTS.override.md replaces what Escadre writes in this workspace",
+            )
+            .with_fix("delete it"),
+        ));
     }
     Ok(found)
 }

@@ -195,10 +195,10 @@ pub fn load_config(path: &Path, display_path: &str) -> LoadOutcome {
     if !diagnostics.is_empty() {
         for d in &mut diagnostics {
             d.location = Some(locate(&root, display_path, &d.path));
-            if let [PathSegment::Key(first), PathSegment::Key(agent), ..] = d.path.as_slice() {
-                if first == "agents" {
-                    d.agent = Some(agent.clone());
-                }
+            if let [PathSegment::Key(first), PathSegment::Key(agent), ..] = d.path.as_slice()
+                && first == "agents"
+            {
+                d.agent = Some(agent.clone());
             }
         }
         return LoadOutcome {
