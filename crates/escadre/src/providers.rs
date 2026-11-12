@@ -7,7 +7,7 @@ use escadre_claude_code::ClaudeCode;
 use escadre_codex::Codex;
 use escadre_core::{ProviderResolver, is_name};
 use escadre_openclaw::OpenClaw;
-use escadre_provider::plugin::{ExternalProvider, StderrSink};
+use escadre_provider::plugin::{ExternalProvider, SpawnError, StderrSink};
 use escadre_provider::{
     AgentSpec, Capabilities, ChangeAction, ChannelTypeSupport, Diagnostic, Error, HostInfo,
     Location, PathSegment, Provider, ProviderContext, Resource, Result, Support,
@@ -77,10 +77,8 @@ impl ProviderResolver for Providers<'_> {
                     .map(|plugin| Some(Arc::new(Masked { plugin, masker }) as Arc<dyn Provider>))
                     .map_err(|error| match error {
                         // Escadre's own words about a program that never ran.
-                        Error::Message(message) if couldnt_start(&message, &program) => {
-                            Error::Message(message)
-                        }
-                        error => masked_error(&self.masker, error),
+                        SpawnError::Start(error) => error,
+                        SpawnError::Handshake(error) => masked_error(&self.masker, error),
                     })
             }
             None => Ok(None),
@@ -88,11 +86,6 @@ impl ProviderResolver for Providers<'_> {
         started.insert(name.to_string(), outcome.clone());
         outcome
     }
-}
-
-/// Whether `message` is the one `ExternalProvider::spawn` gives when `program` can't be started.
-fn couldnt_start(message: &str, program: &Path) -> bool {
-    message.starts_with(&format!("can't start {}: ", program.display()))
 }
 
 /// A plugin whose words reach Escadre masked with every value it knows (M4 spec §2.4): every
@@ -105,6 +98,11 @@ struct Masked {
 impl Masked {
     fn words(&self, text: &str) -> String {
         self.masker.apply_to_plugin_output(text)
+    }
+
+    /// `text` as it is when it's one of Escadre's own names (`own`), else masked like any word.
+    fn unless_own(&self, text: String, own: bool) -> String {
+        if own { text } else { self.words(&text) }
     }
 
     fn diagnostics(&self, found: Vec<Diagnostic>) -> Vec<Diagnostic> {
@@ -178,14 +176,23 @@ impl Provider for Masked {
     fn check(&self, agent: &AgentSpec) -> Vec<Diagnostic> {
         self.diagnostics(self.plugin.check(agent))
     }
-    /// Labels are printed; ids and contents are Escadre's to use, never masked.
+    /// Labels are printed, and so is a channel the agent doesn't listen to (in Escadre's error
+    /// about it); ids, contents and the agent's own channels are Escadre's to use, never masked.
     fn render(&self, agent: &AgentSpec, host: &HostInfo) -> Result<Vec<Resource>> {
         let resources = self.result(self.plugin.render(agent, host))?;
+        let listened = |channel: &str| agent.channels.iter().any(|c| c.name() == channel);
         Ok(resources
             .into_iter()
-            .map(|resource| Resource {
-                label: self.words(&resource.label),
-                ..resource
+            .map(|resource| {
+                let channel = resource.channel.map(|channel| {
+                    let own = listened(&channel);
+                    self.unless_own(channel, own)
+                });
+                Resource {
+                    label: self.words(&resource.label),
+                    channel,
+                    ..resource
+                }
             })
             .collect())
     }
@@ -225,8 +232,18 @@ impl Provider for Masked {
         }
         capabilities
     }
+    /// A name the agent doesn't reference is printed in Escadre's error about it; the agent's own
+    /// names are Escadre's to use, never masked.
     fn materializes(&self, agent: &AgentSpec) -> Vec<String> {
-        self.plugin.materializes(agent)
+        let referenced = agent.referenced_variables();
+        self.plugin
+            .materializes(agent)
+            .into_iter()
+            .map(|name| {
+                let own = referenced.contains(&name);
+                self.unless_own(name, own)
+            })
+            .collect()
     }
     fn env_presence(&self) -> Vec<String> {
         self.plugin.env_presence()

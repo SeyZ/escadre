@@ -54,6 +54,24 @@ struct Connection {
     next_id: u64,
 }
 
+/// Why [`ExternalProvider::spawn`] gave no provider, by where it failed.
+#[derive(Clone, Debug, PartialEq)]
+pub enum SpawnError {
+    /// The program never ran: Escadre's own words about it, holding nothing the plugin said.
+    Start(Error),
+    /// It ran, then failed the `initialize` handshake: what it said, or Escadre's words about
+    /// what it sent.
+    Handshake(Error),
+}
+
+impl From<SpawnError> for Error {
+    fn from(error: SpawnError) -> Error {
+        match error {
+            SpawnError::Start(error) | SpawnError::Handshake(error) => error,
+        }
+    }
+}
+
 impl ExternalProvider {
     /// Starts `program`, sends `initialize`, and hands each line the plugin writes on stderr to
     /// `stderr`.
@@ -62,7 +80,7 @@ impl ExternalProvider {
         program: &Path,
         path: Option<&std::ffi::OsStr>,
         stderr: StderrSink,
-    ) -> Result<ExternalProvider> {
+    ) -> std::result::Result<ExternalProvider, SpawnError> {
         // The plugin process must NOT inherit Escadre's environment; it receives only PATH and
         // the declared variables through the protocol's env field.
         let mut cmd = Command::new(program);
@@ -73,16 +91,19 @@ impl ExternalProvider {
         if let Some(path) = path {
             cmd.env("PATH", path);
         }
-        let mut child = cmd
-            .spawn()
-            .map_err(|e| Error::Message(format!("can't start {}: {e}", program.display())))?;
+        let mut child = cmd.spawn().map_err(|e| {
+            SpawnError::Start(Error::Message(format!(
+                "can't start {}: {e}",
+                program.display()
+            )))
+        })?;
         let (Some(stdin), Some(stdout), Some(errors)) =
             (child.stdin.take(), child.stdout.take(), child.stderr.take())
         else {
-            return Err(Error::Message(format!(
+            return Err(SpawnError::Start(Error::Message(format!(
                 "can't talk to {}",
                 program.display()
-            )));
+            ))));
         };
         let (done_tx, done_rx) = channel();
         let reader = std::thread::spawn(move || forward_lines(errors, &*stderr, done_tx));
@@ -97,7 +118,7 @@ impl ExternalProvider {
                 let _ = child.kill();
                 let _ = child.wait();
                 wait_for_stderr(reader, done_rx);
-                Err(error)
+                Err(SpawnError::Handshake(error))
             }
         }
     }

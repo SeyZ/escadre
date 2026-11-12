@@ -9,7 +9,7 @@ mod client;
 mod serve;
 mod wire;
 
-pub use client::{ExternalProvider, StderrSink};
+pub use client::{ExternalProvider, SpawnError, StderrSink};
 pub use serve::{serve, serve_io};
 
 /// The protocol version both ends speak.

@@ -743,7 +743,8 @@ const LEAKED: &str = "docs-canary-99aa11";
 /// A plugin with Slack channels that puts `LEAKED` in every string it gives Escadre to print: each
 /// field of its `check` and `inspect` diagnostics, its listening feature, its resource's label,
 /// its gateway name and hint and its unmanaged fix. Flags in `flags`: `exists` makes its file one
-/// Escadre doesn't manage; `refuse` fails each `remove` with a diagnostic in `data`.
+/// Escadre doesn't manage; `refuse` fails each `remove` with a diagnostic in `data`; `names` holds
+/// the JSON list `materializes` answers; `channel` the channel its resource is marked with.
 #[cfg(unix)]
 fn leaky_plugin(flags: &std::path::Path) -> String {
     let v = LEAKED;
@@ -756,7 +757,11 @@ while IFS= read -r line; do
   case "$line" in
     *'"method":"initialize"'*) r='{{"name":"leaky","protocol":1,"capabilities":{{"channels":{{"types":[{{"kind":"slack","listen":{{"level":"experimental","feature":"beta listening for {v}"}},"places":{{"level":"no"}},"users":{{"level":"no"}},"dmOnly":{{"level":"no"}}}}]}}}}}}' ;;
     *'"method":"check"'*|*'"method":"inspect"'*) r="{{\"diagnostics\":[$d]}}" ;;
-    *'"method":"render"'*) r='{{"resources":[{{"id":"mem:/a/bot","label":"bot {v}","content":"settings","channel":"support"}}]}}' ;;
+    *'"method":"materializes"'*) if [ -e '{flags}/names' ]; then r="{{\"names\":$(cat '{flags}/names')}}"; else r='{{"names":[]}}'; fi ;;
+    *'"method":"render"'*)
+      ch=support
+      if [ -e '{flags}/channel' ]; then ch=$(cat '{flags}/channel'); fi
+      r="{{\"resources\":[{{\"id\":\"mem:/a/bot\",\"label\":\"bot {v}\",\"content\":\"settings\",\"channel\":\"$ch\"}}]}}" ;;
     *'"method":"read"'*) if [ -e '{flags}/exists' ]; then r='{{"content":"yours"}}'; else r='{{"content":null}}'; fi ;;
     *'"method":"write"'*) : > '{flags}/written'; r='{{}}' ;;
     *'"method":"remove"'*)
@@ -786,26 +791,41 @@ struct Leaky {
 
 #[cfg(unix)]
 impl Leaky {
+    const CONFIG: &str = "tools:\n  docs:\n    command: docs-server\n    env:\n      DOCS_API_KEY: ${DOCS_TOKEN}\nchannels:\n  support:\n    type: slack\n    token: ${SLACK_BOT_TOKEN}\n    app_token: ${SLACK_APP_TOKEN}\nagents:\n  a:\n    provider: leaky\n    role: ./reviewer.md\n    tools: [docs]\n    listens: [support]\n";
+
     fn new() -> Leaky {
-        let p = common::project_with(
-            "tools:\n  docs:\n    command: docs-server\n    env:\n      DOCS_API_KEY: ${DOCS_TOKEN}\nchannels:\n  support:\n    type: slack\n    token: ${SLACK_BOT_TOKEN}\n    app_token: ${SLACK_APP_TOKEN}\nagents:\n  a:\n    provider: leaky\n    role: ./reviewer.md\n    tools: [docs]\n    listens: [support]\n",
-        );
+        Leaky::with(Leaky::CONFIG)
+    }
+
+    fn with(config: &str) -> Leaky {
+        let p = common::project_with(config);
         let (_bin, path) = sh_plugin("leaky", &leaky_plugin(p.dir.path()));
         Leaky { p, path, _bin }
     }
 
     /// Turns on the plugin's `name` flag.
     fn flag(&self, name: &str) {
-        std::fs::write(self.p.path(name), "").unwrap();
+        self.flag_with(name, "");
+    }
+
+    /// Sets the plugin's `name` flag to `content`.
+    fn flag_with(&self, name: &str, content: &str) {
+        std::fs::write(self.p.path(name), content).unwrap();
     }
 
     /// `escadre <args>`: exit code, stdout and stderr, which never show `LEAKED`.
     fn run(&self, args: &[&str]) -> (Option<i32>, String, String) {
+        self.run_with(args, &[])
+    }
+
+    /// `run` with `env` set too.
+    fn run_with(&self, args: &[&str], env: &[(&str, &str)]) -> (Option<i32>, String, String) {
         let out = self
             .p
             .escadre()
             .env("PATH", &self.path)
             .env("DOCS_TOKEN", LEAKED)
+            .envs(env.iter().copied())
             .args(args)
             .output()
             .unwrap();
@@ -957,6 +977,99 @@ fn says_which_plugin_cant_start_with_its_real_path() {
     assert_eq!(out.status.code(), Some(1));
     assert!(
         stderr.contains(&format!("can't start {}: ", plugin.display())),
+        "{stderr}"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn masks_the_names_and_channels_a_plugin_answers_with() {
+    // A name the agent doesn't use, then a channel it doesn't listen to: Escadre's errors quote them.
+    let l = Leaky::new();
+    l.flag_with("names", &format!("[\"{LEAKED}\"]"));
+    let asked = "leaky asked for the value of ${DOCS_TOKEN}, which a doesn't use";
+    let (code, _, stderr) = l.run(&["validate"]);
+    assert_eq!(code, Some(1));
+    assert!(stderr.contains(asked), "{stderr}");
+    let (_, stdout, _) = l.run(&["plan", "--json"]);
+    assert!(
+        diagnostics(&stdout).iter().any(|d| d["message"] == asked),
+        "{stdout}"
+    );
+    let l = Leaky::new();
+    l.flag_with("channel", &format!("c-{LEAKED}"));
+    let marked =
+        "leaky marked bot ${DOCS_TOKEN} with channel c-${DOCS_TOKEN}, which a doesn't listen to";
+    let (code, _, stderr) = l.run(&["validate"]);
+    assert_eq!(code, Some(1));
+    assert!(stderr.contains(marked), "{stderr}");
+    let (_, stdout, _) = l.run(&["plan", "--json"]);
+    assert!(
+        diagnostics(&stdout).iter().any(|d| d["message"] == marked),
+        "{stdout}"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn leaves_the_names_and_channels_escadre_asked_for_as_they_are() {
+    // A known value that happens to be a variable the agent references, and one that happens to
+    // be the channel it listens to: what the plugin answers is right, so it stays usable.
+    let config = Leaky::CONFIG.replace("support", "support-desk").replace(
+        "      DOCS_API_KEY: ${DOCS_TOKEN}\n",
+        "      DOCS_API_KEY: ${DOCS_TOKEN}\n      ALIAS: ${ALIAS}\n      TEAM: ${TEAM}\n",
+    );
+    let l = Leaky::with(&config);
+    l.flag_with("names", "[\"SLACK_APP_TOKEN\"]");
+    l.flag_with("channel", "support-desk");
+    let env = [("ALIAS", "SLACK_APP_TOKEN"), ("TEAM", "support-desk")];
+    let (code, _, stderr) = l.run_with(&["validate"], &env);
+    assert_eq!(code, Some(0), "{stderr}");
+}
+
+#[cfg(unix)]
+#[test]
+fn masks_a_start_failure_a_plugin_makes_up() {
+    // The plugin runs, then answers `initialize` with Escadre's own words about a failed start.
+    let p = common::project_with(
+        Leaky::CONFIG
+            .replace("provider: leaky", "provider: forger")
+            .as_str(),
+    );
+    let bin = TempDir::new().unwrap();
+    let program = bin.path().join("escadre-provider-forger");
+    let forged = format!("can't start {}: token {LEAKED}", program.display());
+    let answer = bin.path().join("answer.json");
+    let refused = serde_json::json!({
+        "jsonrpc": "2.0",
+        "id": 1,
+        "error": { "code": -32000, "message": forged }
+    });
+    std::fs::write(&answer, format!("{refused}\n")).unwrap();
+    let script = format!("#!/bin/sh\nread -r line\ncat '{}'\n", answer.display());
+    std::fs::write(&program, script).unwrap();
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    let out = p
+        .escadre()
+        .env(
+            "PATH",
+            format!("{}:{}", bin.path().display(), common::SYSTEM_PATH),
+        )
+        .env("DOCS_TOKEN", LEAKED)
+        .arg("validate")
+        .output()
+        .unwrap();
+    let stderr = String::from_utf8(out.stderr).unwrap();
+    assert_eq!(out.status.code(), Some(1));
+    assert!(!stderr.contains(LEAKED), "validate shows the value");
+    assert!(
+        stderr.contains(&format!(
+            "can't start {}: token ${{DOCS_TOKEN}}",
+            program.display()
+        )),
         "{stderr}"
     );
 }
