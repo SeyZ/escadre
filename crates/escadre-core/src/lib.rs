@@ -16,6 +16,7 @@ mod render;
 mod resolve;
 mod rights;
 mod schema;
+mod secrets;
 mod ssh;
 mod state;
 mod targets;
@@ -43,6 +44,7 @@ pub use resolve::{
 };
 pub use rights::{format_right, parse_right};
 pub use schema::config_json_schema;
+pub use secrets::{Secrets, ValueMode, Values, parse_dotenv, resolve_values};
 pub use ssh::{
     SpawnSsh, SshFs, SshOutput, SshRunner, shell_quote, ssh_args, ssh_context, ssh_exit_args,
 };

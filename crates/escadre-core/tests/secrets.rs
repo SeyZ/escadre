@@ -1,0 +1,451 @@
+//! Secret values (M4 spec §2): `.env`, where values come from, and the rules a value follows.
+
+mod common;
+
+use std::collections::BTreeMap;
+
+use common::{config_path, listener, resolver, test_host, write_config};
+use escadre_core::{
+    LoadedConfig, Resolution, Secrets, ValueMode, load_config, parse_dotenv, resolve_config,
+    resolve_values,
+};
+use escadre_provider::{Diagnostic, Location};
+use tempfile::TempDir;
+
+fn parsed(text: &[u8]) -> Result<Vec<(String, String)>, Vec<String>> {
+    parse_dotenv(text, ".env")
+        .map(|values| values.into_iter().collect())
+        .map_err(|errors| {
+            errors
+                .iter()
+                .map(|d| {
+                    let at = d.location.as_ref().unwrap();
+                    format!(
+                        "{} | {} | {}:{}:{}",
+                        d.code, d.message, at.file, at.line, at.col
+                    )
+                })
+                .collect()
+        })
+}
+
+fn pairs(list: &[(&str, &str)]) -> Vec<(String, String)> {
+    list.iter()
+        .map(|(k, v)| (k.to_string(), v.to_string()))
+        .collect()
+}
+
+#[test]
+fn reads_names_and_values_the_way_env_files_write_them() {
+    let text = b"\xEF\xBB\xBF# tokens\n\nSLACK_BOT_TOKEN=xoxb-1-example\r\n  export\tSLACK_APP_TOKEN = xapp-1-example  \nexport=keyword\nEMPTY=\nCOMMENTED= #x\nHASH=#x\nINLINE=abc #note\nSPACED=a b  \nSINGLE='a #b $X \\n'\nDOUBLE=\"q\\\"\\\\\\n\\t\\r\" # done\nRAW=${OTHER}\nlower_case=1\n";
+    assert_eq!(
+        parsed(text),
+        Ok(pairs(&[
+            ("SLACK_BOT_TOKEN", "xoxb-1-example"),
+            ("SLACK_APP_TOKEN", "xapp-1-example"),
+            ("export", "keyword"),
+            ("EMPTY", ""),
+            ("COMMENTED", ""),
+            ("HASH", "#x"),
+            ("INLINE", "abc"),
+            ("SPACED", "a b"),
+            ("SINGLE", "a #b $X \\n"),
+            ("DOUBLE", "q\"\\\n\t\r"),
+            ("RAW", "${OTHER}"),
+            ("lower_case", "1"),
+        ]))
+    );
+}
+
+#[test]
+fn locates_each_bad_line_without_quoting_it() {
+    let text = b"SLACK BOT_TOKEN=xoxb-secret-1\n1X=xoxb-secret-2\n=xoxb-secret-3\nA='xoxb-secret-4\nB=\"xoxb-secret-5\nC=\"xoxb\\qsecret\"\nD='xoxb-secret-6' tail\nE=\"ok\"x\nF= 'xoxb-secret-7\"\nOK=1\nOK=2\nG=\x00xoxb\nH=\xff\n";
+    let errors = parsed(text).unwrap_err();
+    assert_eq!(
+        errors,
+        [
+            "dotenv/syntax | .env line 1: expected NAME=value | .env:1:7",
+            "dotenv/syntax | .env line 2: expected NAME=value | .env:2:1",
+            "dotenv/syntax | .env line 3: expected NAME=value | .env:3:1",
+            "dotenv/syntax | .env line 4: unclosed quote | .env:4:3",
+            "dotenv/syntax | .env line 5: unclosed quote | .env:5:3",
+            "dotenv/syntax | .env line 6: unknown escape | .env:6:8",
+            "dotenv/syntax | .env line 7: unexpected text after the closing quote | .env:7:19",
+            "dotenv/syntax | .env line 8: unexpected text after the closing quote | .env:8:7",
+            "dotenv/syntax | .env line 9: unclosed quote | .env:9:4",
+            "dotenv/duplicate | OK is set twice in .env | .env:11:1",
+            "dotenv/encoding | .env line 12 holds a NUL byte | .env:12:1",
+            "dotenv/encoding | .env line 13 isn't valid UTF-8 | .env:13:1",
+        ]
+    );
+    assert!(
+        errors
+            .iter()
+            .all(|e| !e.contains("secret") && !e.contains("xoxb"))
+    );
+    let fixes: Vec<Option<String>> = parse_dotenv(b"A=1\nA=2\nB=\xff\nC\n", ".env")
+        .unwrap_err()
+        .into_iter()
+        .map(|d| d.fix)
+        .collect();
+    assert_eq!(
+        fixes,
+        [
+            Some("keep one line".to_string()),
+            Some("save .env as UTF-8 text".to_string()),
+            None
+        ]
+    );
+}
+
+const CONFIG: &str = "channels:\n  support:\n    type: slack\n    token: ${SLACK_BOT_TOKEN}\n    app_token: ${SLACK_APP_TOKEN}\n  alerts:\n    type: telegram\n    token: ${ALERTS_BOT_TOKEN}\n  idle:\n    type: telegram\n    token: ${IDLE_BOT_TOKEN}\nagents:\n  support:\n    provider: fake\n    role: ./role.md\n    listens: [support]\n  oncall:\n    provider: fake\n    role: ./role.md\n    listens: [alerts]\n";
+
+/// The config above, resolved, with `dotenv` as its `.env` (none when `None`).
+fn project(dotenv: Option<&[u8]>) -> (TempDir, LoadedConfig, Resolution) {
+    let dir = write_config(CONFIG, &[("role.md", "Answer.\n")]);
+    if let Some(bytes) = dotenv {
+        std::fs::write(dir.path().join(".env"), bytes).unwrap();
+    }
+    let config = load_config(&config_path(&dir), "escadre.yaml")
+        .config
+        .unwrap();
+    let resolution = resolve_config(&config, &resolver([listener().arc()]), &test_host());
+    assert_eq!(resolution.all_diagnostics(), vec![]);
+    (dir, config, resolution)
+}
+
+fn env(pairs: &[(&str, &str)]) -> BTreeMap<String, String> {
+    pairs
+        .iter()
+        .map(|(k, v)| (k.to_string(), v.to_string()))
+        .collect()
+}
+
+fn at(line: usize, col: usize) -> Location {
+    Location {
+        file: "escadre.yaml".into(),
+        line,
+        col,
+    }
+}
+
+const GOOD: &[(&str, &str)] = &[
+    ("SLACK_BOT_TOKEN", "xoxb-1-example"),
+    ("SLACK_APP_TOKEN", "xapp-1-example"),
+    ("ALERTS_BOT_TOKEN", "123456:example-token"),
+];
+
+#[test]
+fn takes_values_from_the_environment_first_then_env_next_to_the_config() {
+    let (_dir, config, resolution) = project(Some(
+        b"SLACK_BOT_TOKEN=xoxb-from-dotenv\nSLACK_APP_TOKEN=xapp-from-dotenv\nALERTS_BOT_TOKEN=\n",
+    ));
+    let secrets = Secrets::new(
+        env(&[
+            ("SLACK_BOT_TOKEN", "xoxb-from-environment"),
+            ("SLACK_APP_TOKEN", ""),
+            ("IDLE_BOT_TOKEN", "never-asked-for"),
+        ]),
+        &config,
+    );
+    let out = resolve_values(&resolution, &config, &secrets, ValueMode::Plan);
+    assert_eq!(
+        out.values,
+        env(&[
+            ("SLACK_BOT_TOKEN", "xoxb-from-environment"),
+            ("SLACK_APP_TOKEN", "xapp-from-dotenv"),
+        ])
+    );
+    assert_eq!(out.unset, ["ALERTS_BOT_TOKEN"]);
+    assert_eq!(
+        out.diagnostics,
+        vec![
+            Diagnostic::warning(
+                "secret/unresolved",
+                "ALERTS_BOT_TOKEN isn't set, so plan skips the checks that need its value"
+            )
+            .with_fix("set it for a full plan; apply needs it")
+            .with_agent("oncall")
+            .with_path(vec!["channels".into(), "alerts".into(), "token".into()])
+            .with_location(at(8, 5))
+        ]
+    );
+}
+
+#[test]
+fn needs_every_value_to_apply() {
+    let (_dir, config, resolution) = project(None);
+    let secrets = Secrets::new(env(&GOOD[..1]), &config);
+    let out = resolve_values(&resolution, &config, &secrets, ValueMode::Apply);
+    let found: Vec<(String, String, String, Option<String>, usize)> = out
+        .diagnostics
+        .iter()
+        .map(|d| {
+            (
+                d.code.clone(),
+                d.message.clone(),
+                d.fix.clone().unwrap_or_default(),
+                d.agent.clone(),
+                d.location.as_ref().unwrap().line,
+            )
+        })
+        .collect();
+    let missing = |name: &str, agent: &str, line| {
+        (
+            "secret/missing".to_string(),
+            format!("{name} isn't set"),
+            "export it, or add it to .env next to escadre.yaml".to_string(),
+            Some(agent.to_string()),
+            line,
+        )
+    };
+    assert_eq!(
+        found,
+        [
+            missing("SLACK_APP_TOKEN", "support", 5),
+            missing("ALERTS_BOT_TOKEN", "oncall", 8),
+        ]
+    );
+}
+
+#[test]
+fn reads_env_only_when_a_needed_value_isnt_set() {
+    // Broken, but nothing needs it.
+    let (_dir, config, resolution) = project(Some(b"BROKEN LINE\n"));
+    let secrets = Secrets::new(env(GOOD), &config);
+    let out = resolve_values(&resolution, &config, &secrets, ValueMode::Apply);
+    assert_eq!(out.diagnostics, vec![]);
+    assert_eq!(out.values.len(), 3);
+    // Needed: its errors once, and the values it would have held count as unset.
+    let secrets = Secrets::new(env(&GOOD[..2]), &config);
+    let out = resolve_values(&resolution, &config, &secrets, ValueMode::Plan);
+    let codes: Vec<&str> = out.diagnostics.iter().map(|d| d.code.as_str()).collect();
+    assert_eq!(codes, ["dotenv/syntax", "secret/unresolved"]);
+    assert_eq!(
+        out.diagnostics[0].location,
+        Some(Location {
+            file: ".env".into(),
+            line: 1,
+            col: 8
+        })
+    );
+}
+
+#[test]
+fn names_env_the_way_it_names_the_config() {
+    let dir = write_config(CONFIG, &[("role.md", "Answer.\n")]);
+    std::fs::write(dir.path().join(".env"), "1=x\n").unwrap();
+    let config = load_config(&config_path(&dir), "../project/escadre.yaml")
+        .config
+        .unwrap();
+    let resolution = resolve_config(&config, &resolver([listener().arc()]), &test_host());
+    let out = resolve_values(
+        &resolution,
+        &config,
+        &Secrets::new(env(&[]), &config),
+        ValueMode::Plan,
+    );
+    assert_eq!(
+        out.diagnostics[0].location.as_ref().unwrap().file,
+        "../project/.env"
+    );
+    assert_eq!(
+        out.diagnostics[0].message,
+        ".env line 1: expected NAME=value"
+    );
+}
+
+#[test]
+fn checks_each_value_without_showing_it() {
+    let (_dir, config, resolution) = project(None);
+    let secrets = Secrets::new(
+        env(&[
+            ("SLACK_BOT_TOKEN", "xoxb-1"),
+            ("SLACK_APP_TOKEN", "xapp-1 has spaces"),
+            ("ALERTS_BOT_TOKEN", "x#"),
+        ]),
+        &config,
+    );
+    let out = resolve_values(&resolution, &config, &secrets, ValueMode::Apply);
+    let found: Vec<(String, String)> = out
+        .diagnostics
+        .iter()
+        .map(|d| (d.code.clone(), d.message.clone()))
+        .collect();
+    let shown = |code: &str, message: &str| (code.to_string(), message.to_string());
+    assert_eq!(
+        found,
+        [
+            shown(
+                "secret/too-short",
+                "SLACK_BOT_TOKEN is shorter than 8 characters"
+            ),
+            shown(
+                "secret/charset",
+                "SLACK_APP_TOKEN has characters other than letters, digits and _ . : , @ / + = -"
+            ),
+            shown(
+                "secret/too-short",
+                "ALERTS_BOT_TOKEN is shorter than 8 characters"
+            ),
+            shown(
+                "secret/charset",
+                "ALERTS_BOT_TOKEN has characters other than letters, digits and _ . : , @ / + = -"
+            ),
+        ]
+    );
+    assert!(
+        out.diagnostics
+            .iter()
+            .all(|d| d.fix.as_deref() == Some("use the token your service issued"))
+    );
+    assert!(out.values.is_empty());
+    assert_eq!(
+        out.unset,
+        ["SLACK_BOT_TOKEN", "SLACK_APP_TOKEN", "ALERTS_BOT_TOKEN"]
+    );
+}
+
+#[test]
+fn warns_about_tokens_that_look_like_something_else() {
+    let (_dir, config, resolution) = project(None);
+    let secrets = Secrets::new(
+        env(&[
+            ("SLACK_BOT_TOKEN", "xapp-1-swapped"),
+            ("SLACK_APP_TOKEN", "xoxb-1-swapped"),
+            ("ALERTS_BOT_TOKEN", "123456-no-colon"),
+        ]),
+        &config,
+    );
+    let out = resolve_values(&resolution, &config, &secrets, ValueMode::Apply);
+    let found: Vec<(String, String, String, usize)> = out
+        .diagnostics
+        .iter()
+        .map(|d| {
+            (
+                d.message.clone(),
+                d.fix.clone().unwrap(),
+                d.agent.clone().unwrap(),
+                d.location.as_ref().unwrap().line,
+            )
+        })
+        .collect();
+    let row = |m: &str, f: &str, a: &str, l| (m.to_string(), f.to_string(), a.to_string(), l);
+    assert_eq!(
+        found,
+        [
+            row(
+                "SLACK_BOT_TOKEN doesn't look like a Slack bot token (xoxb-…)",
+                "check that token and app_token aren't swapped",
+                "support",
+                4
+            ),
+            row(
+                "SLACK_APP_TOKEN doesn't look like a Slack app-level token (xapp-…)",
+                "check that token and app_token aren't swapped",
+                "support",
+                5
+            ),
+            row(
+                "ALERTS_BOT_TOKEN doesn't look like a Telegram bot token (digits:letters)",
+                "copy the token again from the bot's settings",
+                "oncall",
+                8
+            ),
+        ]
+    );
+    assert!(
+        out.diagnostics
+            .iter()
+            .all(|d| d.code == "secret/format" && !d.is_error())
+    );
+    assert_eq!(out.values.len(), 3, "warnings keep the values");
+}
+
+#[test]
+fn refuses_one_bot_behind_two_variables() {
+    let (_dir, config, resolution) = project(None);
+    let secrets = Secrets::new(
+        env(&[
+            ("SLACK_BOT_TOKEN", "xoxb-1-example"),
+            ("SLACK_APP_TOKEN", "xapp-1-example"),
+            ("ALERTS_BOT_TOKEN", "xoxb-1-example"),
+        ]),
+        &config,
+    );
+    let out = resolve_values(&resolution, &config, &secrets, ValueMode::Plan);
+    let shared = out.diagnostics.last().unwrap();
+    assert_eq!(
+        shared,
+        &Diagnostic::error(
+            "channel/shared-token",
+            "channels support and alerts use the same bot (SLACK_BOT_TOKEN and ALERTS_BOT_TOKEN have the same value)"
+        )
+        .with_fix("give each channel its own bot")
+        .with_path(vec!["channels".into(), "alerts".into(), "token".into()])
+        .with_location(at(8, 5))
+    );
+}
+
+#[test]
+fn reports_shared_variables_by_name_or_value_once() {
+    // When the same variable name is used (already caught by Task 9's shared_variables),
+    // the by-value check should not report a duplicate.
+    let config_text = "channels:\n  support:\n    type: slack\n    token: ${SHARED_BOT}\n    app_token: ${SHARED_APP}\n  help:\n    type: slack\n    token: ${SHARED_BOT}\n    app_token: ${HELP_APP}\nagents:\n  support:\n    provider: fake\n    role: ./role.md\n    listens: [support]\n  help:\n    provider: fake\n    role: ./role.md\n    listens: [help]\n";
+    let dir = write_config(config_text, &[("role.md", "Answer.\n")]);
+    let config = load_config(&config_path(&dir), "escadre.yaml")
+        .config
+        .unwrap();
+    let resolution = resolve_config(&config, &resolver([listener().arc()]), &test_host());
+    // Task 9 already caught the shared variable name
+    assert_eq!(resolution.channel_diagnostics.len(), 1);
+    assert_eq!(
+        resolution.channel_diagnostics[0].code,
+        "channel/shared-token"
+    );
+    assert!(
+        resolution.channel_diagnostics[0]
+            .message
+            .contains("both use ${SHARED_BOT}")
+    );
+
+    // Now resolve values - the by-value check should not add another diagnostic
+    let secrets = Secrets::new(
+        env(&[
+            ("SHARED_BOT", "xoxb-shared-example"),
+            ("SHARED_APP", "xapp-shared-example"),
+            ("HELP_APP", "xapp-help-example"),
+        ]),
+        &config,
+    );
+    let out = resolve_values(&resolution, &config, &secrets, ValueMode::Plan);
+    // No channel/shared-token from the by-value check since it was already caught by name
+    assert!(
+        !out.diagnostics
+            .iter()
+            .any(|d| d.code == "channel/shared-token"),
+        "by-value check should not duplicate a diagnostic for variables already caught by name"
+    );
+}
+
+#[test]
+fn refuses_a_value_that_also_appears_in_what_the_plan_prints() {
+    let (_dir, config, resolution) = project(None);
+    let secrets = Secrets::new(env(GOOD), &config);
+    let out = resolve_values(&resolution, &config, &secrets, ValueMode::Apply);
+    assert_eq!(out.diagnostics, vec![]);
+    assert_eq!(
+        out.collisions(["support", "Reply as xapp-1-example would."], &config),
+        vec![
+            Diagnostic::error(
+                "secret/collides",
+                "the value of SLACK_APP_TOKEN also appears in escadre.yaml or in what Escadre writes"
+            )
+            .with_fix("use the token your service issued")
+            .with_agent("support")
+            .with_path(vec!["channels".into(), "support".into(), "app_token".into()])
+            .with_location(at(5, 5))
+        ]
+    );
+    assert_eq!(out.collisions(["nothing in common"], &config), vec![]);
+}
