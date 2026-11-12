@@ -274,6 +274,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "escadre-hermes"
+version = "0.1.0"
+dependencies = [
+ "escadre-provider",
+ "saphyr-parser",
+ "serde_json",
+]
+
+[[package]]
 name = "escadre-openclaw"
 version = "0.1.0"
 dependencies = [

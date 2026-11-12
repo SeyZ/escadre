@@ -6,6 +6,7 @@ members = [
     "providers/claude-code",
     "providers/codex",
     "providers/openclaw",
+    "providers/hermes",
     "crates/escadre",
 ]
 
