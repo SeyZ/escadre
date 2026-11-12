@@ -6,6 +6,7 @@
 mod config;
 mod rights;
 mod toml;
+mod tools;
 
 use escadre_provider::{
     AgentSpec, Diagnostic, Error, HostInfo, Provider, ProviderContext, Resource, Result,
@@ -60,6 +61,7 @@ impl Provider for Codex {
             );
         }
         found.extend(rights::check(agent));
+        found.extend(tools::check(agent));
         found
     }
 

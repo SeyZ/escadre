@@ -2,8 +2,8 @@
 
 use escadre_provider::AgentSpec;
 
-use crate::rights;
 use crate::toml::{self, Table, Value};
+use crate::{rights, tools};
 
 /// The first line of the file, after `# `.
 const HEADER: &str = "Managed by Escadre. Edit escadre.yaml instead.";
@@ -44,5 +44,6 @@ pub fn render(agent: &AgentSpec) -> String {
     if sandbox.no_shell {
         tables.push(flag("features", "shell_tool", false));
     }
+    tables.extend(tools::tables(agent));
     toml::document(HEADER, &top, &tables)
 }

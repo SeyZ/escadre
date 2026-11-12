@@ -1,9 +1,14 @@
-//! The small part of TOML Escadre writes (M3 spec §3), under top-level keys and `[tables]`.
+//! The small part of TOML Escadre writes (M3 spec §3): basic strings, booleans, inline arrays of
+//! strings and inline tables of strings, under top-level keys and `[tables]`.
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum Value {
     Str(String),
     Bool(bool),
+    /// `["a", "b"]`.
+    List(Vec<String>),
+    /// `{ K = "v" }`, keys in insertion order.
+    Map(Vec<(String, String)>),
 }
 
 pub fn str(text: &str) -> Value {
@@ -55,6 +60,17 @@ fn value(v: &Value) -> String {
     match v {
         Value::Str(text) => string(text),
         Value::Bool(b) => b.to_string(),
+        Value::List(items) => {
+            let strings = items.iter().map(|i| string(i)).collect::<Vec<_>>();
+            format!("[{}]", strings.join(", "))
+        }
+        Value::Map(entries) => {
+            let lines = entries
+                .iter()
+                .map(|(k, v)| format!("{} = {}", key(k), string(v)))
+                .collect::<Vec<_>>();
+            format!("{{ {} }}", lines.join(", "))
+        }
     }
 }
 
@@ -116,11 +132,14 @@ mod tests {
         let tables = [
             Table {
                 path: vec!["mcp_servers".into(), "github".into()],
-                entries: vec![entry("command", str("npx")), entry("url", str("x"))],
-            },
-            Table {
-                path: vec!["projects".into(), "/w".into()],
-                entries: vec![entry("trust_level", str("trusted"))],
+                entries: vec![
+                    entry("args", Value::List(vec!["-y".into(), "x".into()])),
+                    entry(
+                        "env",
+                        Value::Map(vec![("A".into(), "1".into()), ("B C".into(), "2".into())]),
+                    ),
+                    entry("env_vars", Value::List(vec![])),
+                ],
             },
             Table {
                 path: vec!["features".into()],
@@ -129,7 +148,7 @@ mod tests {
         ];
         assert_eq!(
             document("Managed.", &[entry("model", str("o3"))], &tables),
-            "# Managed.\n\nmodel = \"o3\"\n\n[mcp_servers.github]\ncommand = \"npx\"\nurl = \"x\"\n\n[projects.\"/w\"]\ntrust_level = \"trusted\"\n\n[features]\nshell_tool = false\n"
+            "# Managed.\n\nmodel = \"o3\"\n\n[mcp_servers.github]\nargs = [\"-y\", \"x\"]\nenv = { A = \"1\", \"B C\" = \"2\" }\nenv_vars = []\n\n[features]\nshell_tool = false\n"
         );
         assert_eq!(document("Managed.", &[], &[]), "# Managed.\n");
     }

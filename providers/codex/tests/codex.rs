@@ -4,8 +4,9 @@ use escadre_codex::Codex;
 use escadre_provider::testing::{Case, MemoryFs, conformance};
 use escadre_provider::{
     AgentSpec, Budget, BuiltinRight, Diagnostic, Error, FileSystem, HostInfo, Provider,
-    ProviderContext, Resource, Result, Right, Rights, SkillFile, SkillSpec,
+    ProviderContext, Resource, Result, Right, Rights, SkillFile, SkillSpec, ToolSpec,
 };
+use indexmap::IndexMap;
 
 const WS: &str = "/home/me/agents/reviewer";
 const CONFIG: &str = "/home/me/.codex/config.toml";
@@ -645,11 +646,44 @@ fn passes_the_conformance_suite() {
         workspace: Some("/home/test/agents/code \"réviseur\" 日本 100%".into()),
         ..with_skills.clone()
     };
+    let mut env = IndexMap::new();
+    env.insert("GITHUB_TOKEN".to_string(), "${GITHUB_TOKEN}".to_string());
+    let with_tools = AgentSpec {
+        tools: vec![
+            ToolSpec::Stdio {
+                name: "github".into(),
+                command: "npx".into(),
+                args: vec!["-y".into(), "@modelcontextprotocol/server-github".into()],
+                env,
+            },
+            ToolSpec::Http {
+                name: "docs".into(),
+                url: "https://mcp.example.com/mcp".into(),
+                headers: IndexMap::new(),
+            },
+        ],
+        rights: Rights {
+            allow: vec![
+                Right::Builtin(BuiltinRight::Shell),
+                Right::Mcp {
+                    tool: "github".into(),
+                    name: "get_pull_request".into(),
+                },
+            ],
+            ask: vec![],
+            deny: vec![Right::Mcp {
+                tool: "docs".into(),
+                name: "*".into(),
+            }],
+        },
+        ..base()
+    };
     conformance(
         &Codex,
         &[
             Case::new("bare agent", base()),
             Case::new("with skills", with_skills),
+            Case::new("with tools", with_tools),
             Case::new("codex home elsewhere", base()).on(host(&[("CODEX_HOME", "/opt/codex")])),
             Case::new("workspace with spaces, quotes and non-ASCII", unusual),
         ],
