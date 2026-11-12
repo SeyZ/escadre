@@ -1,10 +1,12 @@
 mod common;
 
-use common::{FakeProvider, config_path, fake, resolver, write_config, write_fixture};
+use std::collections::BTreeMap;
+
+use common::{FakeProvider, config_path, fake, resolver, test_host, write_config, write_fixture};
 use escadre_core::{Resolution, load_config, resolve_config};
 use escadre_provider::{
-    AgentSpec, Budget, BuiltinRight, Diagnostic, Location, Resource, Right, Rights, SkillFile,
-    SkillSpec, ToolSpec,
+    AgentSpec, Budget, BuiltinRight, Diagnostic, HostInfo, Location, Resource, Right, Rights,
+    SkillFile, SkillSpec, ToolSpec,
 };
 use indexmap::IndexMap;
 
@@ -32,7 +34,7 @@ fn resolve_with(
     let resolution = resolve_config(
         &loaded.config.unwrap(),
         &resolver([provider.arc()]),
-        "/home/test",
+        &test_host(),
     );
     (dir, resolution)
 }
@@ -174,7 +176,7 @@ fn resolves_paths_against_the_config_file_not_the_cwd() {
     let out = resolve_config(
         &loaded.config.unwrap(),
         &resolver([fake().arc()]),
-        "/home/test",
+        &test_host(),
     );
     assert_eq!(out.diagnostics, vec![]);
     assert_eq!(out.agents[0].spec.role, "Review.\n");
@@ -232,6 +234,10 @@ rejects! {
         Some("use ${NAME} with uppercase letters, digits and underscores");
     rejects_an_unknown_provider: agents("    provider: nope\n    role: ./roles/reviewer.md\n"), &[]
         => "provider/unknown", "unknown provider \"nope\"", Some("available providers: fake");
+    rejects_another_official_name: agents("    provider: \"@escadre/nope\"\n    role: ./roles/reviewer.md\n"), &[]
+        => "provider/unknown", "unknown provider \"@escadre/nope\"", Some("available providers: fake");
+    rejects_a_scoped_name_that_isnt_official: agents("    provider: \"@acme/fake\"\n    role: ./roles/reviewer.md\n"), &[]
+        => "provider/unknown", "unknown provider \"@acme/fake\"", Some("available providers: fake");
     rejects_a_missing_role: agents("    provider: fake\n    role: ./roles/missing.md\n"), &[]
         => "role/not-found", "role file not found: ./roles/missing.md", None;
     rejects_a_skill_without_skill_md: agents(&format!("{REVIEWER}    skills: [./skills/empty]\n")), &[("skills/empty/notes.md", "x")]
@@ -347,7 +353,7 @@ fn rejects_a_skill_file_that_isnt_text() {
     let out = resolve_config(
         &loaded.config.unwrap(),
         &resolver([fake().arc()]),
-        "/home/test",
+        &test_host(),
     );
     let found: Vec<(&str, &str)> = out
         .diagnostics
@@ -378,6 +384,26 @@ fn ignores_a_right_repeated_in_the_same_list() {
     );
 }
 
+#[test]
+fn ignores_a_tool_repeated_in_the_same_agent() {
+    let yaml = "tools:
+  github:
+    command: npx
+  docs:
+    url: https://mcp.example.com/mcp
+agents:
+  reviewer:
+    provider: fake
+    role: ./roles/reviewer.md
+    tools: [github, docs, github]
+";
+    let (_dir, out) = resolve(yaml, &[]);
+    assert_eq!(out.diagnostics, vec![]);
+    assert_eq!(out.agents[0].spec.tools.len(), 2);
+    assert_eq!(out.agents[0].spec.tools[0].name(), "github");
+    assert_eq!(out.agents[0].spec.tools[1].name(), "docs");
+}
+
 /// Resolves a `reviewer` using `./skills/code-review` after `prepare` adds to the project dir.
 fn resolve_code_review(prepare: impl FnOnce(&std::path::Path)) -> (tempfile::TempDir, Resolution) {
     let dir = write_config(
@@ -389,7 +415,7 @@ fn resolve_code_review(prepare: impl FnOnce(&std::path::Path)) -> (tempfile::Tem
     let out = resolve_config(
         &loaded.config.unwrap(),
         &resolver([fake().arc()]),
-        "/home/test",
+        &test_host(),
     );
     (dir, out)
 }
@@ -476,4 +502,41 @@ fn reports_an_unreadable_skill_file() {
         )]
     );
     assert!(out.agents.is_empty());
+}
+
+#[test]
+fn renders_local_agents_for_this_machine() {
+    let provider = fake().with_host_render(|a, host| {
+        vec![Resource {
+            id: format!("mem:{}/{}", host.home, a.name),
+            label: host.env.get("FAKE_DIR").cloned().unwrap_or_default(),
+            content: a.role.clone(),
+        }]
+    });
+    let dir = write_config(&agents(REVIEWER), FILES);
+    let loaded = load_config(&config_path(&dir), "escadre.yaml");
+    let host = HostInfo {
+        home: "/home/me".into(),
+        env: BTreeMap::from([("FAKE_DIR".to_string(), "/opt/fake".to_string())]),
+    };
+    let out = resolve_config(&loaded.config.unwrap(), &resolver([provider.arc()]), &host);
+    assert_eq!(out.diagnostics, vec![]);
+    assert_eq!(
+        out.agents[0].resources,
+        vec![Resource {
+            id: "mem:/home/me/reviewer".into(),
+            label: "/opt/fake".into(),
+            content: "Review pull requests.\n".into(),
+        }]
+    );
+}
+
+#[test]
+fn accepts_the_long_name_of_a_built_in_provider() {
+    let (_dir, out) = resolve(
+        &agents("    provider: \"@escadre/fake\"\n    role: ./roles/reviewer.md\n"),
+        &[],
+    );
+    assert_eq!(out.diagnostics, vec![]);
+    assert_eq!(out.agents[0].spec.provider, "fake");
 }

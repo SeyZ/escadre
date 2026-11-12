@@ -1,5 +1,7 @@
+use std::collections::BTreeMap;
+
 use escadre_provider::{
-    AgentSpec, Budget, BuiltinRight, Diagnostic, Error, FileSystem, Location, Provider,
+    AgentSpec, Budget, BuiltinRight, Diagnostic, Error, FileSystem, HostInfo, Location, Provider,
     ProviderContext, Resource, Result, Right, Rights, ToolSpec,
 };
 use indexmap::IndexMap;
@@ -27,7 +29,7 @@ impl Provider for Minimal {
     fn check(&self, _agent: &AgentSpec) -> Vec<Diagnostic> {
         Vec::new()
     }
-    fn render(&self, _agent: &AgentSpec) -> Result<Vec<Resource>> {
+    fn render(&self, _agent: &AgentSpec, _host: &HostInfo) -> Result<Vec<Resource>> {
         Ok(Vec::new())
     }
     fn read(&self, _id: &str, _ctx: &ProviderContext) -> Result<Option<String>> {
@@ -191,4 +193,28 @@ fn adds_an_optional_host_to_diagnostics() {
 fn providers_read_no_environment_unless_they_say_so() {
     let provider: Box<dyn Provider> = Box::new(Minimal);
     assert!(provider.env().is_empty());
+}
+
+#[test]
+fn renders_for_the_host_a_context_describes() {
+    let env = BTreeMap::from([("CODEX_HOME".to_string(), "/opt/codex".to_string())]);
+    let ctx = ProviderContext {
+        fs: &NoFs,
+        home: "/home/test".into(),
+        env: env.clone(),
+    };
+    let host = ctx.host();
+    assert_eq!(
+        host,
+        HostInfo {
+            home: "/home/test".into(),
+            env
+        }
+    );
+    assert_eq!(
+        serde_json::to_value(&host).unwrap(),
+        json!({ "home": "/home/test", "env": { "CODEX_HOME": "/opt/codex" } })
+    );
+    let provider: Box<dyn Provider> = Box::new(Minimal);
+    assert_eq!(provider.render(&agent(), &host), Ok(vec![]));
 }

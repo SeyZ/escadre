@@ -29,20 +29,22 @@ use std::sync::Arc;
 
 use escadre_core::ProviderResolver;
 use escadre_provider::{
-    AgentSpec, Diagnostic, Error, FileSystem, Provider, ProviderContext, Resource, Result,
+    AgentSpec, Diagnostic, Error, FileSystem, HostInfo, Provider, ProviderContext, Resource, Result,
 };
 
 pub use escadre_provider::testing::MemoryFs;
 
 type Hook<T> = Box<dyn Fn(&AgentSpec) -> T + Send + Sync>;
+type RenderHook = Box<dyn Fn(&AgentSpec, &HostInfo) -> Vec<Resource> + Send + Sync>;
 
 /// A provider that keeps each resource in `ctx.fs` at its id.
 pub struct FakeProvider {
     name: String,
     check: Option<Hook<Vec<Diagnostic>>>,
     inspect: Option<Hook<Vec<Diagnostic>>>,
-    render: Option<Hook<Vec<Resource>>>,
+    render: Option<RenderHook>,
     fail_write_for: Option<String>,
+    fail_remove_for: Option<String>,
 }
 
 /// Named `fake`. Renders `mem:/<agent>/role` (the role) and one `mem:/<agent>/skills/<skill>` per skill
@@ -54,6 +56,7 @@ pub fn fake() -> FakeProvider {
         inspect: None,
         render: None,
         fail_write_for: None,
+        fail_remove_for: None,
     }
 }
 
@@ -77,8 +80,15 @@ impl FakeProvider {
         self
     }
     pub fn with_render(
-        mut self,
+        self,
         f: impl Fn(&AgentSpec) -> Vec<Resource> + Send + Sync + 'static,
+    ) -> Self {
+        self.with_host_render(move |agent, _| f(agent))
+    }
+    /// Renders with the host's home and environment too.
+    pub fn with_host_render(
+        mut self,
+        f: impl Fn(&AgentSpec, &HostInfo) -> Vec<Resource> + Send + Sync + 'static,
     ) -> Self {
         self.render = Some(Box::new(f));
         self
@@ -86,6 +96,11 @@ impl FakeProvider {
     /// `write` fails with "disk full" for ids under `mem:/<agent>/`.
     pub fn failing_writes_for(mut self, agent: &str) -> Self {
         self.fail_write_for = Some(agent.into());
+        self
+    }
+    /// `remove` fails with "can't remove" for ids under `mem:/<agent>/`.
+    pub fn failing_removes_for(mut self, agent: &str) -> Self {
+        self.fail_remove_for = Some(agent.into());
         self
     }
     pub fn arc(self) -> Arc<dyn Provider> {
@@ -100,9 +115,9 @@ impl Provider for FakeProvider {
     fn check(&self, agent: &AgentSpec) -> Vec<Diagnostic> {
         self.check.as_ref().map_or_else(Vec::new, |f| f(agent))
     }
-    fn render(&self, agent: &AgentSpec) -> Result<Vec<Resource>> {
+    fn render(&self, agent: &AgentSpec, host: &HostInfo) -> Result<Vec<Resource>> {
         if let Some(f) = &self.render {
-            return Ok(f(agent));
+            return Ok(f(agent, host));
         }
         let mut resources = vec![Resource {
             id: format!("mem:/{}/role", agent.name),
@@ -133,6 +148,11 @@ impl Provider for FakeProvider {
         ctx.fs.write(&resource.id, &resource.content)
     }
     fn remove(&self, id: &str, ctx: &ProviderContext) -> Result<()> {
+        if let Some(agent) = &self.fail_remove_for {
+            if id.starts_with(&format!("mem:/{agent}/")) {
+                return Err(Error::Message("can't remove".into()));
+            }
+        }
         ctx.fs.remove(id, None)
     }
 }
@@ -150,6 +170,14 @@ impl ProviderResolver for FakeResolver {
     }
     fn resolve(&self, name: &str) -> Result<Option<Arc<dyn Provider>>> {
         Ok(self.0.iter().find(|p| p.name() == name).cloned())
+    }
+}
+
+/// The host `ctx_for` describes: home `/home/test`, empty environment.
+pub fn test_host() -> HostInfo {
+    HostInfo {
+        home: "/home/test".into(),
+        env: BTreeMap::new(),
     }
 }
 
@@ -182,7 +210,7 @@ pub fn spec(name: &str) -> AgentSpec {
 
 /// `spec` resolved with `provider`, its resources rendered.
 pub fn resolved(spec: AgentSpec, provider: &Arc<dyn Provider>) -> ResolvedAgent {
-    let resources = provider.render(&spec).unwrap();
+    let resources = provider.render(&spec, &test_host()).unwrap();
     ResolvedAgent {
         spec,
         provider: provider.clone(),
@@ -216,6 +244,7 @@ pub fn state_for(agents: &[ResolvedAgent], fs: &MemoryFs) -> State {
                 target: None,
                 rights: RightsState::from_rights(&agent.spec.rights),
                 resources,
+                retiring: None,
             },
         );
     }
@@ -266,10 +295,11 @@ use escadre_core::{Hosts, ResolvedTarget, SshOutput, SshRunner};
 
 /// `Hosts` over one in-memory `fs`, so operations on every host show up in one `ops()` list. This
 /// machine is `ctx_for(&fs)`; each remote host `<key>` has home `/home/<key>` and an empty
-/// environment. `down.internal` is unreachable; any other host not given to `new` is unknown.
+/// environment unless `with_env` sets one. `down.internal` is unreachable; any other host not given to `new` is unknown.
 pub struct MemoryHosts {
     pub fs: MemoryFs,
     hosts: Vec<String>,
+    env: Vec<(String, String, String)>,
 }
 
 impl MemoryHosts {
@@ -277,7 +307,13 @@ impl MemoryHosts {
         MemoryHosts {
             fs: MemoryFs::new(),
             hosts: hosts.iter().map(|h| h.to_string()).collect(),
+            env: Vec::new(),
         }
+    }
+    /// Sets `key` to `value` in `host`'s environment.
+    pub fn with_env(mut self, host: &str, key: &str, value: &str) -> MemoryHosts {
+        self.env.push((host.into(), key.into(), value.into()));
+        self
     }
 }
 
@@ -305,7 +341,12 @@ impl Hosts for MemoryHosts {
         Ok(ProviderContext {
             fs: &self.fs,
             home: format!("/home/{key}"),
-            env: BTreeMap::new(),
+            env: self
+                .env
+                .iter()
+                .filter(|(h, _, _)| h == key)
+                .map(|(_, k, v)| (k.clone(), v.clone()))
+                .collect(),
         })
     }
 }

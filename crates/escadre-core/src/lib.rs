@@ -46,6 +46,7 @@ pub use ssh::{
     SpawnSsh, SshFs, SshOutput, SshRunner, shell_quote, ssh_args, ssh_context, ssh_exit_args,
 };
 pub use state::{
-    AgentState, ResourceState, RightsState, State, hash_content, read_state, write_state,
+    AgentState, ResourceState, RetiringState, RightsState, State, hash_content, read_state,
+    write_state,
 };
 pub use targets::{BadHost, Host, ResolvedTarget, parse_host};

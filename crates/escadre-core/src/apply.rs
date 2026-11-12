@@ -8,10 +8,11 @@ use indexmap::IndexMap;
 use crate::hosts::{Hosts, Place, provider_id, reached_place};
 use crate::plan::{AgentAction, AgentChange, Plan, ResourceAction, ResourceChange, unavailable};
 use crate::resolve::ProviderResolver;
-use crate::state::{AgentState, ResourceState, State, hash_content, write_state};
+use crate::state::{AgentState, ResourceState, RetiringState, State, hash_content, write_state};
 
-/// Runs `plan` in order (M1 spec §9). For a create or update: record the agent in state and save,
-/// write, then remove deleted resources and save again. For a destroy: remove, drop the agent, save.
+/// Runs `plan` in order (M1 spec §9). For a create or update: record the agent in state (a switch
+/// moves the old record under `retiring`) and save, write, then remove deleted resources and save
+/// again. For a destroy: remove, drop the record (the agent, or its `retiring` one), save.
 /// Each resource is reached on its own host. Calls `on_change` after each completed change.
 /// Returns the final state; on failure, the state on disk reflects every completed step. A failure
 /// on a host keeps its diagnostic (`ssh/...`, with the host); any other is `apply/failed`. Both
@@ -26,10 +27,13 @@ pub fn apply_plan(
 ) -> Result<State> {
     let mut state = state.clone();
     for stale in &plan.stale_hashes {
-        if let Some(recorded) = state
-            .agents
-            .get_mut(&stale.agent)
-            .and_then(|a| a.resources.get_mut(&stale.id))
+        let Some(agent) = state.agents.get_mut(&stale.agent) else {
+            continue;
+        };
+        // In the retiring record when you switch back halfway; the swap then keeps the new hash.
+        for recorded in agent
+            .all_resources_mut()
+            .filter_map(|r| r.get_mut(&stale.id))
         {
             recorded.hash = stale.hash.clone();
         }
@@ -53,14 +57,16 @@ pub fn apply_plan(
     Ok(state)
 }
 
-/// Makes each remote record remember how its host is reached now, so a later plan places it on
-/// the right machine after a port change its file survived. Returns whether anything changed.
+/// Makes each remote record (a pending switch's included) remember how its host is reached now,
+/// so a later plan places it on the right machine after a port change its file survived. Returns
+/// whether anything changed.
 fn refresh_connections(state: &mut State, hosts: &dyn Hosts) -> bool {
     let mut changed = false;
     for record in state
         .agents
         .values_mut()
-        .flat_map(|a| a.resources.values_mut())
+        .flat_map(AgentState::all_resources_mut)
+        .flat_map(|r| r.values_mut())
     {
         let Some(host) = record.host.as_deref().and_then(|key| hosts.host(key)) else {
             continue;
@@ -126,20 +132,44 @@ fn apply_change(
         for resource in removed() {
             remove(resource, provider.as_ref(), hosts, wrote)?;
         }
-        if state
-            .agents
-            .get(&change.agent)
-            .is_some_and(|a| a.provider == change.provider)
-        {
-            state.agents.shift_remove(&change.agent);
+        // Drop the record this destroyed: a pending switch's old one, or the agent's own.
+        if let Some(agent) = state.agents.get_mut(&change.agent) {
+            if agent
+                .retiring
+                .as_ref()
+                .is_some_and(|r| r.provider == change.provider)
+            {
+                agent.retiring = None;
+            } else if agent.provider == change.provider {
+                state.agents.shift_remove(&change.agent);
+            }
         }
         return write_state(state_dir, state);
     }
 
     // 1. Record first, so an interrupted write shows up as a change, never as an unmanaged file.
-    let mut resources = match state.agents.get(&change.agent) {
-        Some(previous) if change.action == AgentAction::Update => previous.resources.clone(),
-        _ => IndexMap::new(),
+    //    A switch keeps the old record under `retiring` until its destroy has run; switching back
+    //    to the retiring provider swaps the two.
+    let (mut resources, retiring) = match state.agents.get(&change.agent) {
+        None => (IndexMap::new(), None),
+        Some(previous) if previous.provider == change.provider => {
+            (previous.resources.clone(), previous.retiring.clone())
+        }
+        Some(previous) => {
+            let back = previous
+                .retiring
+                .as_ref()
+                .filter(|r| r.provider == change.provider);
+            let old = RetiringState {
+                provider: previous.provider.clone(),
+                target: previous.target.clone(),
+                resources: previous.resources.clone(),
+            };
+            (
+                back.map(|r| r.resources.clone()).unwrap_or_default(),
+                Some(old),
+            )
+        }
     };
     let written: Vec<&ResourceChange> = change
         .resources
@@ -162,12 +192,13 @@ fn apply_change(
             },
         );
     }
-    // An id another agent recorded is taken over in the same save, so no two agents record it.
+    // An id another agent recorded (in either of its records) is taken over in the same save, so
+    // no two agents record it.
     for (agent, entry) in state.agents.iter_mut() {
         if agent != &change.agent {
-            entry
-                .resources
-                .retain(|id, _| !written.iter().any(|r| &r.id == id) && !replaced(id));
+            for recorded in entry.all_resources_mut() {
+                recorded.retain(|id, _| !written.iter().any(|r| &r.id == id) && !replaced(id));
+            }
         }
     }
     let rights = change.next_rights.clone().unwrap_or_default();
@@ -178,6 +209,7 @@ fn apply_change(
             target: change.target.clone(),
             rights,
             resources,
+            retiring,
         },
     );
     write_state(state_dir, state)?;

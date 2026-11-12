@@ -174,7 +174,7 @@ fn names_unknown_providers() {
         .assert()
         .code(1)
         .stderr(contains("unknown provider \"nope\""))
-        .stderr(contains("→ available providers: claude-code"));
+        .stderr(contains("→ available providers: claude-code, codex\n"));
 }
 
 #[test]
@@ -447,4 +447,38 @@ fn destroys_a_managed_file_that_isnt_text() {
         .stderr("");
     assert!(!p.path("ws/CLAUDE.md").exists());
     assert!(!p.path("ws/.mcp.json").exists());
+}
+
+#[test]
+fn accepts_official_providers_by_their_long_name() {
+    let p = project(&REVIEWER.replace("claude-code", "\"@escadre/claude-code\""));
+    p.escadre()
+        .args(["apply", "--yes"])
+        .assert()
+        .code(0)
+        .stdout(contains("  + reviewer  claude-code  create\n"));
+    let state: serde_json::Value = serde_json::from_str(&p.read(".escadre/state.json")).unwrap();
+    assert_eq!(state["agents"]["reviewer"]["provider"], "claude-code");
+    std::fs::write(
+        p.path("escadre.yaml"),
+        p.read("escadre.yaml")
+            .replace("\"@escadre/claude-code\"", "claude-code"),
+    )
+    .unwrap();
+    p.escadre()
+        .arg("plan")
+        .assert()
+        .code(0)
+        .stdout("\n  No changes. Your agents match escadre.yaml.\n");
+}
+
+#[test]
+fn suggests_quoting_a_provider_that_starts_with_an_at_sign() {
+    project(&REVIEWER.replace("claude-code", "@escadre/codex"))
+        .escadre()
+        .arg("validate")
+        .assert()
+        .code(1)
+        .stdout("")
+        .stderr("  ✕ unexpected character: `@'  escadre.yaml:8:15\n    → quote it: provider: \"@escadre/codex\"\n");
 }

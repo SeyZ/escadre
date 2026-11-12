@@ -12,7 +12,8 @@ fn escadre(home: &TempDir) -> Command {
     let mut cmd = Command::new(env!("CARGO_BIN_EXE_escadre"));
     cmd.env("HOME", home.path())
         .env("NO_COLOR", "1")
-        .env_remove("CLAUDE_CONFIG_DIR");
+        .env_remove("CLAUDE_CONFIG_DIR")
+        .env_remove("CODEX_HOME");
     cmd
 }
 
@@ -96,4 +97,69 @@ fn keeps_the_readme_fleet_example_valid() {
         !readme.contains('\u{2014}'),
         "the README never uses em dashes"
     );
+}
+
+/// The text of the first ``` block after `marker`, without its first line (`$ npx escadre plan`).
+fn readme_output(readme: &str, marker: &str) -> String {
+    let after = &readme[readme.find(marker).expect("README has the marker")..];
+    let start = after
+        .find("```\n$ npx escadre plan\n")
+        .expect("an output block")
+        + "```\n$ npx escadre plan\n".len();
+    let output = &after[start..];
+    let end = output.find("```").unwrap();
+    output[..end].to_string()
+}
+
+#[test]
+fn keeps_the_readme_provider_switch_true() {
+    let readme = std::fs::read_to_string(repo().join("README.md")).unwrap();
+    let (dir, home) = (TempDir::new().unwrap(), TempDir::new().unwrap());
+    let config = dir.path().join("escadre.yaml");
+    std::fs::create_dir_all(dir.path().join("roles")).unwrap();
+    std::fs::create_dir_all(dir.path().join("skills/code-review")).unwrap();
+    std::fs::write(
+        dir.path().join("roles/reviewer.md"),
+        "Review pull requests.\n",
+    )
+    .unwrap();
+    std::fs::write(
+        dir.path().join("skills/code-review/SKILL.md"),
+        "# Code review\n",
+    )
+    .unwrap();
+    let yaml = readme_yaml(&readme, "## Getting Started");
+    std::fs::write(&config, &yaml).unwrap();
+    let run = |args: &[&str]| {
+        let mut cmd = escadre(&home);
+        cmd.current_dir(dir.path()).args(args);
+        cmd
+    };
+    run(&["apply", "--yes"]).assert().code(0).stderr("");
+
+    let switched = yaml.replace("provider: claude-code", "provider: codex");
+    std::fs::write(&config, &switched).unwrap();
+    run(&["plan"])
+        .assert()
+        .code(0)
+        .stderr("")
+        .stdout(readme_output(&readme, "## Switching Providers"));
+
+    let asking = switched.replace("      deny: [shell]\n", "").replace(
+        "ask: [github.add_issue_comment]",
+        "ask: [github.add_issue_comment, shell]",
+    );
+    std::fs::write(&config, asking).unwrap();
+    run(&["plan"])
+        .assert()
+        .code(1)
+        .stdout("")
+        .stderr(readme_output(
+            &readme,
+            "If your Codex agent lists `shell` under `ask`",
+        ));
+
+    assert!(readme.contains("| Claude Code | `@escadre/claude-code` | Available |"));
+    assert!(readme.contains("| Codex | `@escadre/codex` | Available |"));
+    assert!(readme.contains("provider: \"@escadre/codex\""));
 }

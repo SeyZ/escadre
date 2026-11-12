@@ -66,6 +66,7 @@ fn creates_resources_and_records_them_in_state() {
             target: None,
             rights: RightsState::default(),
             resources,
+            retiring: None,
         },
     );
     let expected = State { version: 1, agents };
@@ -150,6 +151,7 @@ fn writes_the_new_provider_before_removing_the_old_one() {
     );
     assert_eq!(seen, ["reviewer:create", "reviewer:destroy"]);
     assert_eq!(next.agents["reviewer"].provider, "fake2");
+    assert_eq!(next.agents["reviewer"].retiring, None);
     assert_eq!(
         read_state(dir.path()).unwrap().agents["reviewer"]
             .resources

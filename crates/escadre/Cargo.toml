@@ -10,6 +10,7 @@ repository.workspace = true
 [dependencies]
 clap.workspace = true
 escadre-claude-code.workspace = true
+escadre-codex.workspace = true
 escadre-core.workspace = true
 escadre-provider.workspace = true
 serde.workspace = true
@@ -17,6 +18,7 @@ serde_json.workspace = true
 
 [dev-dependencies]
 assert_cmd.workspace = true
+escadre-provider = { workspace = true, features = ["testing"] }
 predicates.workspace = true
 serde_json.workspace = true
 tempfile.workspace = true

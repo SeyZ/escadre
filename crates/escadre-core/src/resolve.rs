@@ -3,8 +3,8 @@ use std::path::Path;
 use std::sync::Arc;
 
 use escadre_provider::{
-    AgentSpec, Budget, Diagnostic, PathSegment, Provider, Resource, Result, Rights, SkillFile,
-    SkillSpec, ToolSpec,
+    AgentSpec, Budget, Diagnostic, HostInfo, PathSegment, Provider, Resource, Result, Rights,
+    SkillFile, SkillSpec, ToolSpec,
 };
 
 use crate::grammar::{RESERVED_TOOL_NAMES, is_name, malformed_variable, parse_budget};
@@ -25,8 +25,8 @@ pub struct ResolvedAgent {
     /// For an agent on a target, `workspace` is as written (`/...` or `~/...`) until plan time.
     pub spec: AgentSpec,
     pub provider: Arc<dyn Provider>,
-    /// `provider.render(&spec)` for a local agent; empty for an agent on a target, which is
-    /// rendered per host at plan time.
+    /// `provider.render(&spec, host)` for a local agent, with this machine's `host`; empty for an
+    /// agent on a target, which is rendered per host at plan time.
     pub resources: Vec<Resource>,
     /// The target the agent runs on; `None` for this machine.
     pub target: Option<ResolvedTarget>,
@@ -41,15 +41,19 @@ pub struct Resolution {
     pub diagnostics: Vec<Diagnostic>,
 }
 
+/// Checks the config and builds each agent's spec. `host` is this machine: `~/` expands against
+/// its home, and local agents render for it.
 pub fn resolve_config(
     config: &LoadedConfig,
     providers: &dyn ProviderResolver,
-    home: &str,
+    host: &HostInfo,
 ) -> Resolution {
+    let home = host.home.as_str();
     let mut resolver = Resolver {
         config,
         providers,
         home,
+        host,
         diagnostics: Vec::new(),
         valid_tools: HashSet::new(),
         targets: Vec::new(),
@@ -67,6 +71,7 @@ struct Resolver<'a> {
     config: &'a LoadedConfig,
     providers: &'a dyn ProviderResolver,
     home: &'a str,
+    host: &'a HostInfo,
     diagnostics: Vec<Diagnostic>,
     valid_tools: HashSet<String>,
     targets: Vec<ResolvedTarget>,
@@ -381,7 +386,14 @@ impl<'a> Resolver<'a> {
         raw: &RawAgent,
         path: &[PathSegment],
     ) -> Option<ResolvedAgent> {
-        let provider = match self.providers.resolve(&raw.provider) {
+        let name_of_provider = official_name(&raw.provider, self.providers);
+        // Other `@` names are never looked up: only official providers have one.
+        let found = if name_of_provider.starts_with('@') {
+            Ok(None)
+        } else {
+            self.providers.resolve(name_of_provider)
+        };
+        let provider = match found {
             Ok(Some(p)) => p,
             Ok(None) => {
                 let builtins = self.providers.builtins().join(", ");
@@ -482,7 +494,7 @@ impl<'a> Resolver<'a> {
 
         let spec = AgentSpec {
             name: name.to_string(),
-            provider: raw.provider.clone(),
+            provider: name_of_provider.to_string(),
             model: raw.model.clone(),
             workspace,
             role: strip_front_matter(&role).to_string(),
@@ -522,7 +534,7 @@ impl<'a> Resolver<'a> {
             });
         }
 
-        let resources = match provider.render(&spec) {
+        let resources = match provider.render(&spec, self.host) {
             Ok(r) => r,
             Err(e) => {
                 self.push(e.into_diagnostic("provider/failed"), path.to_vec());
@@ -537,7 +549,18 @@ impl<'a> Resolver<'a> {
             target: None,
         })
     }
+}
 
+/// The short name of an official provider written in its long form, `@escadre/<name>`, so state
+/// and output always use `<name>`. Any other name as written.
+fn official_name<'a>(written: &'a str, providers: &dyn ProviderResolver) -> &'a str {
+    match written.strip_prefix("@escadre/") {
+        Some(short) if providers.builtins().iter().any(|b| b == short) => short,
+        _ => written,
+    }
+}
+
+impl<'a> Resolver<'a> {
     fn resolve_skills(
         &self,
         skills: &[String],
@@ -607,6 +630,7 @@ impl<'a> Resolver<'a> {
         diagnostics: &mut Vec<Diagnostic>,
     ) -> Vec<ToolSpec> {
         let mut result = Vec::new();
+        let mut seen = HashSet::new();
         for (i, name) in tools.iter().enumerate() {
             let tool_path = [path, &["tools".into(), i.into()]].concat();
             if !self.config.raw.tools.contains_key(name) {
@@ -621,6 +645,11 @@ impl<'a> Resolver<'a> {
             if !self.valid_tools.contains(name) {
                 continue;
             }
+            if seen.contains(name) {
+                // Duplicate tool in the same agent - ignore silently
+                continue;
+            }
+            seen.insert(name.clone());
             let tool = &self.config.raw.tools[name];
             if let Some(command) = &tool.command {
                 result.push(ToolSpec::Stdio {

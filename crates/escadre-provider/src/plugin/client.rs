@@ -14,10 +14,10 @@ use super::PROTOCOL;
 use super::wire::{
     AgentParams, ContentResult, DiagnosticsResult, FsRemoveParams, FsWriteParams, INVALID_PARAMS,
     IdParams, InitializeParams, InitializeResult, InspectParams, METHOD_NOT_FOUND, Message,
-    PathParams, ResourcesResult, RpcError, WriteParams, receive, send,
+    PathParams, RenderParams, ResourcesResult, RpcError, WriteParams, receive, send,
 };
 use crate::{
-    AgentSpec, Diagnostic, Error, FileSystem, Provider, ProviderContext, Resource, Result,
+    AgentSpec, Diagnostic, Error, FileSystem, HostInfo, Provider, ProviderContext, Resource, Result,
 };
 
 /// A community provider running as `escadre-provider-<name>`, started once and stopped on drop.
@@ -213,11 +213,13 @@ impl Provider for ExternalProvider {
         }
     }
 
-    fn render(&self, agent: &AgentSpec) -> Result<Vec<Resource>> {
+    fn render(&self, agent: &AgentSpec, host: &HostInfo) -> Result<Vec<Resource>> {
         self.call::<ResourcesResult>(
             "render",
-            AgentParams {
+            RenderParams {
                 agent: agent.clone(),
+                home: host.home.clone(),
+                env: host.env.clone(),
             },
             None,
         )

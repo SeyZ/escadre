@@ -2,10 +2,10 @@ use std::collections::BTreeMap;
 use std::sync::Mutex;
 
 use escadre_claude_code::{ClaudeCode, to_permission_rule};
-use escadre_provider::testing::MemoryFs;
+use escadre_provider::testing::{Case, MemoryFs, conformance};
 use escadre_provider::{
-    AgentSpec, Budget, BuiltinRight, Diagnostic, Error, FileSystem, Provider, ProviderContext,
-    Resource, Result, Right, Rights, SkillFile, SkillSpec, ToolSpec,
+    AgentSpec, Budget, BuiltinRight, Diagnostic, Error, FileSystem, HostInfo, Provider,
+    ProviderContext, Resource, Result, Right, Rights, SkillFile, SkillSpec, ToolSpec,
 };
 use indexmap::IndexMap;
 use serde_json::json;
@@ -28,6 +28,13 @@ fn base() -> AgentSpec {
 
 fn json_file(value: serde_json::Value) -> String {
     serde_json::to_string_pretty(&value).unwrap() + "\n"
+}
+
+fn host() -> HostInfo {
+    HostInfo {
+        home: "/home/me".into(),
+        env: BTreeMap::new(),
+    }
 }
 
 fn ctx<'a>(fs: &'a dyn FileSystem, env: &[(&str, &str)]) -> ProviderContext<'a> {
@@ -115,7 +122,7 @@ fn maps_rights_to_permission_rules() {
 #[test]
 fn renders_claude_md_and_a_locked_down_settings_file_for_a_bare_agent() {
     assert_eq!(
-        ClaudeCode.render(&base()).unwrap(),
+        ClaudeCode.render(&base(), &host()).unwrap(),
         vec![
             Resource {
                 id: format!("file:{WS}/CLAUDE.md"),
@@ -132,13 +139,25 @@ fn renders_claude_md_and_a_locked_down_settings_file_for_a_bare_agent() {
 }
 
 #[test]
+fn renders_the_same_files_on_every_host() {
+    let elsewhere = HostInfo {
+        home: "/Users/other".into(),
+        env: BTreeMap::from([("CLAUDE_CONFIG_DIR".to_string(), "/opt/claude".to_string())]),
+    };
+    assert_eq!(
+        ClaudeCode.render(&base(), &elsewhere),
+        ClaudeCode.render(&base(), &host())
+    );
+}
+
+#[test]
 fn ends_claude_md_with_exactly_one_newline() {
     let agent = AgentSpec {
         role: "Review.\n\n\n".into(),
         ..base()
     };
     assert!(
-        ClaudeCode.render(&agent).unwrap()[0]
+        ClaudeCode.render(&agent, &host()).unwrap()[0]
             .content
             .ends_with("-->\n\nReview.\n")
     );
@@ -183,7 +202,7 @@ fn renders_settings_mcp_servers_and_skills() {
         },
         ..base()
     };
-    let resources = ClaudeCode.render(&agent).unwrap();
+    let resources = ClaudeCode.render(&agent, &host()).unwrap();
     let labels: Vec<&str> = resources.iter().map(|r| r.label.as_str()).collect();
     assert_eq!(
         labels,
@@ -420,4 +439,50 @@ fn refuses_ids_it_doesnt_render() {
 #[test]
 fn declares_the_environment_it_reads() {
     assert_eq!(ClaudeCode.env(), ["CLAUDE_CONFIG_DIR"]);
+}
+
+#[test]
+fn passes_the_conformance_suite() {
+    let mut env = IndexMap::new();
+    env.insert("GITHUB_TOKEN".to_string(), "${GITHUB_TOKEN}".to_string());
+    let everything = AgentSpec {
+        model: Some("opus".into()),
+        skills: vec![SkillSpec {
+            name: "code-review".into(),
+            files: vec![
+                SkillFile {
+                    path: "SKILL.md".into(),
+                    content: "# Code review\n".into(),
+                },
+                SkillFile {
+                    path: "scripts/run.sh".into(),
+                    content: "echo hi\n".into(),
+                },
+            ],
+        }],
+        tools: vec![ToolSpec::Stdio {
+            name: "github".into(),
+            command: "npx".into(),
+            args: vec![],
+            env,
+        }],
+        rights: Rights {
+            allow: vec![Right::Builtin(BuiltinRight::FilesRead)],
+            ask: vec![mcp("github", "*")],
+            deny: vec![Right::Builtin(BuiltinRight::Shell)],
+        },
+        ..base()
+    };
+    let elsewhere = HostInfo {
+        home: "/Users/me".into(),
+        env: BTreeMap::from([("CLAUDE_CONFIG_DIR".to_string(), "/opt/claude".to_string())]),
+    };
+    conformance(
+        &ClaudeCode,
+        &[
+            Case::new("bare agent", base()),
+            Case::new("everything", everything),
+            Case::new("another host", base()).on(elsewhere),
+        ],
+    );
 }

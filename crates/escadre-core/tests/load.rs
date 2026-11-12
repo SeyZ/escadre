@@ -73,6 +73,30 @@ fn reports_yaml_syntax_errors_with_a_location() {
 }
 
 #[test]
+fn suggests_quoting_a_value_that_starts_with_an_at_sign() {
+    let syntax = |line, col, fix: &str| {
+        vec![
+            Diagnostic::error("config/syntax", "unexpected character: `@'")
+                .with_fix(fix)
+                .with_location(at(line, col)),
+        ]
+    };
+    assert_eq!(
+        load("agents:\n  reviewer:\n    provider: @escadre/codex\n").diagnostics,
+        syntax(3, 15, "quote it: provider: \"@escadre/codex\"")
+    );
+    assert_eq!(
+        load("agents:\n  reviewer:\n    provider:   @escadre/codex  # mine\n").diagnostics,
+        syntax(3, 17, "quote it: provider: \"@escadre/codex\"")
+    );
+    assert_eq!(
+        load("tools:\n  github:\n    args: [-y, @modelcontextprotocol/server-github]\n")
+            .diagnostics,
+        syntax(3, 16, "quote it: \"@modelcontextprotocol/server-github\"")
+    );
+}
+
+#[test]
 fn rejects_duplicate_keys_and_multiple_documents() {
     assert_eq!(
         load(&format!("{BASE}    role: ./other.md\n")).diagnostics,

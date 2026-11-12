@@ -5,7 +5,7 @@ use common::{
 };
 use escadre_core::{
     AgentAction, AgentChange, Level, Outside, Plan, ResolvedAgent, ResourceAction, ResourceChange,
-    RightsChange, RightsState, Sign, StaleHash, State, compute_plan, hash_content,
+    RightsChange, RightsState, Sign, StaleHash, State, compute_plan, has_errors, hash_content,
 };
 use escadre_provider::{BuiltinRight, Diagnostic, Right, SkillFile, SkillSpec};
 
@@ -362,6 +362,34 @@ fn returns_inspect_warnings_with_the_plan() {
 }
 
 #[test]
+fn returns_inspect_errors_with_the_plan() {
+    let conflict = fake()
+        .with_inspect(|_| {
+            vec![Diagnostic::error(
+                "fake/conflict",
+                "your settings already set this",
+            )]
+        })
+        .arc();
+    let fs = MemoryFs::new();
+    let out = compute_plan(
+        &[resolved(spec("reviewer"), &conflict)],
+        &State::empty(),
+        &resolver([conflict.clone()]),
+        &ctx_for(&fs),
+    );
+    assert_eq!(
+        out.diagnostics,
+        vec![
+            Diagnostic::error("fake/conflict", "your settings already set this")
+                .with_agent("reviewer")
+        ]
+    );
+    assert!(has_errors(&out.diagnostics));
+    assert_eq!(fs.ops(), Vec::<String>::new());
+}
+
+#[test]
 fn reports_a_managed_agent_whose_provider_is_gone() {
     let (fake, fake2) = fakes();
     let (fs, mut state) = setup(&[resolved(spec("reviewer"), &fake)]);
@@ -521,6 +549,7 @@ fn refuses_to_delete_ids_the_provider_doesnt_manage() {
                     hash: hash_content("content\n"),
                 },
             },
+            retiring: None,
         },
     );
 
@@ -591,6 +620,7 @@ fn refuses_to_delete_foreign_ids_during_update() {
                     hash: hash_content("content\n"),
                 },
             },
+            retiring: None,
         },
     );
 
@@ -609,7 +639,7 @@ fn refuses_to_delete_foreign_ids_during_update() {
         &[ResolvedAgent {
             spec: reviewer.clone(),
             provider: claude_code.clone(),
-            resources: claude_code.render(&reviewer).unwrap(),
+            resources: claude_code.render(&reviewer, &common::test_host()).unwrap(),
             target: None,
         }],
         &state,

@@ -142,6 +142,16 @@ pub(crate) struct AgentParams {
     pub agent: AgentSpec,
 }
 
+/// `render` carries the host since M3. A request without one renders for an empty home and environment.
+#[derive(Serialize, Deserialize)]
+pub(crate) struct RenderParams {
+    pub agent: AgentSpec,
+    #[serde(default)]
+    pub home: String,
+    #[serde(default)]
+    pub env: Env,
+}
+
 #[derive(Serialize, Deserialize)]
 pub(crate) struct InspectParams {
     pub agent: AgentSpec,

@@ -106,15 +106,16 @@ impl Hosts for HostPool<'_> {
 }
 
 /// Every host a command may reach: the hosts of `targets` in config order, then the hosts state
-/// records that no target lists (`unlisted`). Those are reached with the user and port the first
-/// resource on them recorded, else their key alone, and never an identity, so `~/.ssh/config`
-/// still applies after a target is removed from the file.
+/// records (a pending switch's included) that no target lists (`unlisted`). Those are reached
+/// with the user and port the first resource on them recorded, else their key alone, and never
+/// an identity, so `~/.ssh/config` still applies after a target is removed from the file.
 pub fn known_hosts(targets: &[ResolvedTarget], state: &State) -> Vec<Host> {
     let mut hosts: Vec<Host> = Vec::new();
     let recorded = state
         .agents
         .values()
-        .flat_map(|agent| agent.resources.values())
+        .flat_map(|agent| agent.records())
+        .flat_map(|record| record.resources.values())
         .filter_map(|resource| {
             let host = parse_host(resource.host.as_deref()?).ok()?;
             Some(Host {

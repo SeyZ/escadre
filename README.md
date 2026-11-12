@@ -21,7 +21,7 @@ tools:
     command: npx
     args: ["-y", "@modelcontextprotocol/server-github"]
     env:
-      GITHUB_PERSONAL_ACCESS_TOKEN: ${GITHUB_TOKEN}
+      GITHUB_PERSONAL_ACCESS_TOKEN: ${GITHUB_PERSONAL_ACCESS_TOKEN}
 
 agents:
   reviewer:
@@ -33,6 +33,7 @@ agents:
     rights:
       allow: [files.read, github.get_pull_request]
       ask: [github.add_issue_comment]
+      deny: [shell]
 ```
 
 Preview the changes, then apply them:
@@ -66,6 +67,16 @@ Role, skills, tools, rights and channels move with the agent. If a provider can'
   ✕ support: openclaw has no spend limits, but budget is set
     → remove budget, or move support to a provider that supports it
 ```
+
+Codex runs shell commands inside its sandbox without asking first. If your Codex agent lists `shell` under `ask`, the plan says that right doesn't translate:
+
+```
+$ npx escadre plan
+  ✕ reviewer: codex can't ask before shell  escadre.yaml:17:7
+    → move shell to allow or deny
+```
+
+Escadre adds a trust entry for the agent's folder to `~/.codex/config.toml` and leaves the rest of that file as you wrote it.
 
 ## Deploying to Machines
 
@@ -122,13 +133,13 @@ Secrets are read from your environment and `.env` files. They're never written t
 
 | Provider | Package | Status |
 |---|---|---|
-| Claude Code | `@escadre/claude-code` | Planned |
-| Codex | `@escadre/codex` | Planned |
+| Claude Code | `@escadre/claude-code` | Available |
+| Codex | `@escadre/codex` | Available |
 | OpenClaw | `@escadre/openclaw` | Planned |
 | Hermes Agent | `@escadre/hermes` | Planned |
 | Claude Managed Agents | `@escadre/claude-managed-agents` | Planned |
 
-Official providers ship inside the `escadre` binary. Anyone can publish one: `provider: acme` runs `escadre-provider-acme` from your `PATH`. A guide is coming.
+Official providers ship inside the `escadre` binary. You can name one by its package too, as in `provider: "@escadre/codex"` (keep the quotes, YAML reserves a leading `@`). Anyone can publish one: `provider: acme` runs `escadre-provider-acme` from your `PATH`. A guide is coming.
 
 ## CLI
 

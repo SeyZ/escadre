@@ -276,6 +276,7 @@ fn reports_an_unreachable_host_once_in_drift() {
             target: Some("ci".into()),
             rights: RightsState::default(),
             resources,
+            retiring: None,
         },
     );
     let out = detect_drift(&state, &resolver([provider]), &MemoryHosts::new(&[]));
@@ -359,6 +360,7 @@ fn never_removes_a_file_the_same_apply_wrote_whatever_the_records_say() {
                     hash: hash_content("Review.\n"),
                 },
             },
+            retiring: None,
         },
     );
     // What a plan trusting that port would do: write through the new key, remove through the old.

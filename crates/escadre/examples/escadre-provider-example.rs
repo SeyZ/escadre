@@ -5,7 +5,9 @@
 use std::process::ExitCode;
 
 use escadre_provider::plugin::serve;
-use escadre_provider::{AgentSpec, Diagnostic, Error, Provider, ProviderContext, Resource, Result};
+use escadre_provider::{
+    AgentSpec, Diagnostic, Error, HostInfo, Provider, ProviderContext, Resource, Result,
+};
 
 /// Writes the agent's role to `AGENT.md` in its workspace.
 struct Example;
@@ -26,7 +28,7 @@ impl Provider for Example {
         ]
     }
 
-    fn render(&self, agent: &AgentSpec) -> Result<Vec<Resource>> {
+    fn render(&self, agent: &AgentSpec, _host: &HostInfo) -> Result<Vec<Resource>> {
         let workspace = agent
             .workspace
             .as_deref()

@@ -1,6 +1,6 @@
 mod common;
 
-use common::{config_path, fake, resolver, write_config};
+use common::{config_path, fake, resolver, test_host, write_config};
 use escadre_core::{
     BadHost, Host, Resolution, ResolvedTarget, load_config, parse_host, resolve_config,
 };
@@ -22,7 +22,7 @@ fn resolve(yaml: &str) -> (tempfile::TempDir, Resolution) {
     let resolution = resolve_config(
         &loaded.config.unwrap(),
         &resolver([fake().arc()]),
-        "/home/test",
+        &test_host(),
     );
     (dir, resolution)
 }

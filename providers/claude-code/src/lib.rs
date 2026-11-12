@@ -4,7 +4,9 @@
 mod inspect;
 mod render;
 
-use escadre_provider::{AgentSpec, Diagnostic, Error, Provider, ProviderContext, Resource, Result};
+use escadre_provider::{
+    AgentSpec, Diagnostic, Error, HostInfo, Provider, ProviderContext, Resource, Result,
+};
 
 pub use render::to_permission_rule;
 
@@ -49,7 +51,8 @@ impl Provider for ClaudeCode {
         found
     }
 
-    fn render(&self, agent: &AgentSpec) -> Result<Vec<Resource>> {
+    /// Everything lives in the workspace, so the host doesn't matter.
+    fn render(&self, agent: &AgentSpec, _host: &HostInfo) -> Result<Vec<Resource>> {
         render::render(agent)
     }
 

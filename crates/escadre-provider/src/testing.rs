@@ -1,4 +1,8 @@
-//! Helpers for provider tests.
+//! Helpers for provider tests: an in-memory file system and the conformance suite.
+
+mod conformance;
+
+pub use conformance::{Case, conformance};
 
 use std::collections::BTreeMap;
 use std::sync::{Mutex, MutexGuard};

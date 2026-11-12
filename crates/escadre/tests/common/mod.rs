@@ -45,6 +45,7 @@ impl Project {
             .env("NO_COLOR", "1")
             .env("GITHUB_TOKEN", "s3cret")
             .env_remove("CLAUDE_CONFIG_DIR")
+            .env_remove("CODEX_HOME")
             .env_remove("FORCE_COLOR")
             .env_remove("CI");
         cmd
@@ -60,10 +61,10 @@ impl Project {
 }
 
 /// The fake `ssh` of M2 spec §7. It logs each call to `$ESCADRE_FAKE_SSH_ROOT/calls`, skips the
-/// options up to `--` (`-O exit` exits 0), then runs the command with `sh -c`, stdin passed
-/// through, in `HOME=$ESCADRE_FAKE_SSH_ROOT/<host>/home`, after sourcing `<host>/env` if present.
-/// `down.internal` is unreachable, and so is any host with a `<host>/down` file. Commands run
-/// under `env -i` plus the host's env file, so this machine's environment never leaks to a fake host.
+/// options up to `--` (`-O exit` exits 0), then runs the command with `sh`, stdin passed
+/// through, in `HOME=$ESCADRE_FAKE_SSH_ROOT/<host>/home`. Like a real host, the command sees only
+/// `HOME`, `PATH` and what `<host>/env` sets, never this machine's environment.
+/// `down.internal` is unreachable.
 pub const FAKE_SSH: &str = r#"#!/bin/sh
 printf '%s\n' "$*" >> "$ESCADRE_FAKE_SSH_ROOT/calls"
 while [ "$#" -gt 0 ] && [ "$1" != "--" ]; do
@@ -78,13 +79,10 @@ if [ "$host" = down.internal ] || [ -e "$ESCADRE_FAKE_SSH_ROOT/$host/down" ]; th
   exit 255
 fi
 HOME="$ESCADRE_FAKE_SSH_ROOT/$host/home"
-mkdir -p "$HOME" || exit 255
-cd "$HOME" || exit 255
-if [ -f "$ESCADRE_FAKE_SSH_ROOT/$host/env" ]; then
-  exec env -i HOME="$HOME" sh -c 'set -a; . "$1"; set +a; exec sh -c "$2"' sh "$ESCADRE_FAKE_SSH_ROOT/$host/env" "$1"
-else
-  exec env -i HOME="$HOME" sh -c "$1"
-fi
+mkdir -p "$HOME" && cd "$HOME" || exit 255
+exec env -i HOME="$HOME" PATH="$PATH" sh -c '
+if [ -f "$1" ]; then set -a; . "$1"; set +a; fi
+eval "$2"' sh "$ESCADRE_FAKE_SSH_ROOT/$host/env" "$1"
 "#;
 
 /// A project plus the fake `ssh`: its script sits in `bin`, first on `PATH`; hosts live in `root`.

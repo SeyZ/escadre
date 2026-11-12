@@ -5,9 +5,12 @@ use std::sync::{Arc, Mutex};
 
 use super::{ExternalProvider, serve_io};
 use crate::testing::MemoryFs;
-use crate::{AgentSpec, Diagnostic, Error, Provider, ProviderContext, Resource, Result, Rights};
+use crate::{
+    AgentSpec, Diagnostic, Error, HostInfo, Provider, ProviderContext, Resource, Result, Rights,
+};
 
-/// Renders `<workspace>/AGENT.md` with the role and keeps it in `ctx.fs`. A role of `fail` makes render fail.
+/// Renders `<workspace>/AGENT.md` (`<home>/AGENT.md` without a workspace) with the role and keeps
+/// it in `ctx.fs`. A role of `fail` makes render fail.
 struct Echo;
 
 impl Provider for Echo {
@@ -20,13 +23,13 @@ impl Provider for Echo {
             format!("hello {}", agent.name),
         )]
     }
-    fn render(&self, agent: &AgentSpec) -> Result<Vec<Resource>> {
+    fn render(&self, agent: &AgentSpec, host: &HostInfo) -> Result<Vec<Resource>> {
         if agent.role == "fail" {
             return Err(Diagnostic::error("echo/broken", "can't render")
                 .with_fix("fix it")
                 .into());
         }
-        let ws = agent.workspace.clone().unwrap_or_default();
+        let ws = agent.workspace.clone().unwrap_or_else(|| host.home.clone());
         Ok(vec![Resource {
             id: format!("{ws}/AGENT.md"),
             label: "AGENT.md".into(),
@@ -55,6 +58,13 @@ fn agent(role: &str) -> AgentSpec {
         tools: vec![],
         rights: Rights::default(),
         budget: None,
+    }
+}
+
+fn host() -> HostInfo {
+    HostInfo {
+        home: "/home/test".into(),
+        env: BTreeMap::new(),
     }
 }
 
@@ -159,7 +169,7 @@ fn turns_plugin_errors_into_diagnostics_or_messages() {
     ]);
     let provider = ExternalProvider::connect("echo", input, Box::new(Shared::default())).unwrap();
     assert_eq!(
-        provider.render(&agent("x")),
+        provider.render(&agent("x"), &host()),
         Err(Error::from(Diagnostic::error(
             "echo/broken",
             "can't render"
@@ -212,6 +222,49 @@ fn reports_a_plugin_that_stops_answering() {
         Err(Error::Message(
             "escadre-provider-echo stopped before answering read".into()
         ))
+    );
+}
+
+const AGENT_JSON: &str = r#"{"name":"a","provider":"echo","workspace":"/w","role":"x","skills":[],"tools":[],"rights":{"allow":[],"ask":[],"deny":[]}}"#;
+const HOMELESS_JSON: &str = r#"{"name":"a","provider":"echo","role":"x","skills":[],"tools":[],"rights":{"allow":[],"ask":[],"deny":[]}}"#;
+
+#[test]
+fn sends_the_host_with_render() {
+    let output = Shared::default();
+    let input = script(&[
+        HELLO,
+        r#"{"jsonrpc":"2.0","id":2,"result":{"resources":[]}}"#,
+    ]);
+    let provider = ExternalProvider::connect("echo", input, Box::new(output.clone())).unwrap();
+    let host = HostInfo {
+        home: "/home/me".into(),
+        env: BTreeMap::from([("ECHO_DIR".to_string(), "/opt/echo".to_string())]),
+    };
+    assert_eq!(provider.render(&agent("x"), &host), Ok(vec![]));
+    assert_eq!(
+        output.lines()[1],
+        format!(
+            r#"{{"jsonrpc":"2.0","id":2,"method":"render","params":{{"agent":{AGENT_JSON},"home":"/home/me","env":{{"ECHO_DIR":"/opt/echo"}}}}}}"#
+        )
+    );
+}
+
+#[test]
+fn renders_for_the_host_in_the_request() {
+    let output = Shared::default();
+    let with_host = format!(
+        r#"{{"jsonrpc":"2.0","id":1,"method":"render","params":{{"agent":{HOMELESS_JSON},"home":"/home/me","env":{{}}}}}}"#
+    );
+    let without = format!(
+        r#"{{"jsonrpc":"2.0","id":2,"method":"render","params":{{"agent":{HOMELESS_JSON}}}}}"#
+    );
+    serve_io(&Echo, script(&[&with_host, &without]), output.clone()).unwrap();
+    assert_eq!(
+        output.lines(),
+        [
+            r#"{"jsonrpc":"2.0","id":1,"result":{"resources":[{"id":"/home/me/AGENT.md","label":"AGENT.md","content":"x"}]}}"#,
+            r#"{"jsonrpc":"2.0","id":2,"result":{"resources":[{"id":"/AGENT.md","label":"AGENT.md","content":"x"}]}}"#,
+        ]
     );
 }
 
@@ -278,7 +331,7 @@ fn round_trips_through_serve_and_external_provider() {
         provider.check(&agent("Be nice.")),
         vec![Diagnostic::warning("echo/hello", "hello a")]
     );
-    let resources = provider.render(&agent("Be nice.")).unwrap();
+    let resources = provider.render(&agent("Be nice."), &host()).unwrap();
     provider.write(&resources[0], &ctx(&fs)).unwrap();
     assert_eq!(
         provider.read("/w/AGENT.md", &ctx(&fs)),
@@ -286,7 +339,7 @@ fn round_trips_through_serve_and_external_provider() {
     );
     provider.remove("/w/AGENT.md", &ctx(&fs)).unwrap();
     assert_eq!(
-        provider.render(&agent("fail")),
+        provider.render(&agent("fail"), &host()),
         Err(Error::from(
             Diagnostic::error("echo/broken", "can't render").with_fix("fix it")
         ))

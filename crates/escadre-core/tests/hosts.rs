@@ -5,8 +5,8 @@ use std::sync::Arc;
 
 use common::{FakeSsh, MemoryFs, ctx_for, home_of};
 use escadre_core::{
-    AgentState, Host, HostPool, Hosts, ResolvedTarget, ResourceState, RightsState, State,
-    known_hosts, located_id, provider_id,
+    AgentState, Host, HostPool, Hosts, ResolvedTarget, ResourceState, RetiringState, RightsState,
+    State, known_hosts, located_id, provider_id,
 };
 use escadre_provider::{Diagnostic, Error, ProviderContext};
 use indexmap::IndexMap;
@@ -179,6 +179,7 @@ fn knows_the_hosts_of_targets_then_the_hosts_in_state() {
             target: Some("gone".into()),
             rights: RightsState::default(),
             resources,
+            retiring: None,
         },
     );
     assert_eq!(
@@ -195,5 +196,43 @@ fn knows_the_hosts_of_targets_then_the_hosts_in_state() {
                 ..Host::new("gone.internal", Some("deploy"), Some(2222), None)
             },
         ]
+    );
+}
+
+#[test]
+fn knows_the_hosts_of_a_pending_switch() {
+    let mut old = IndexMap::new();
+    old.insert(
+        "ssh://old.internal/file:/x".to_string(),
+        ResourceState {
+            label: "x".into(),
+            host: Some("old.internal".into()),
+            user: Some("deploy".into()),
+            port: Some(2222),
+            hash: "sha256-x".into(),
+        },
+    );
+    let mut state = State::empty();
+    state.agents.insert(
+        "reviewer".into(),
+        AgentState {
+            provider: "fake2".into(),
+            target: None,
+            rights: RightsState::default(),
+            resources: IndexMap::new(),
+            retiring: Some(RetiringState {
+                provider: "fake".into(),
+                target: Some("gone".into()),
+                resources: old,
+            }),
+        },
+    );
+    assert_eq!(
+        known_hosts(&[], &state),
+        [Host {
+            key: "old.internal".into(),
+            unlisted: true,
+            ..Host::new("old.internal", Some("deploy"), Some(2222), None)
+        }]
     );
 }
