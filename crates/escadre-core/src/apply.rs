@@ -16,10 +16,12 @@ use crate::state::{
 ///
 /// 1. each create and update, in plan order: record the agent (a switch moves the old record
 ///    under `retiring`) with its non-channel hashes and save, write its non-channel resources,
-///    then remove its deleted non-channel ones, dropping each and saving;
+///    then remove its deleted non-channel ones, dropping each and saving, unless it also releases
+///    channel resources;
 /// 2. every channel resource the plan drops, in plan order, each record's in reverse state order
 ///    (a binding before its account), dropping each and saving, with a `released` tombstone for
-///    each bot its record no longer holds;
+///    each bot its record no longer holds; then the deleted non-channel resources phase 1 left,
+///    so an agent's entry outlives its bindings (DECISIONS 53);
 /// 3. each create and update's channel resources: record, save, write, then drop the tombstones
 ///    of the bots its record holds;
 /// 4. destroys, as M1: remove what's left, drop the record (the agent, or its `retiring` one).
@@ -360,7 +362,15 @@ impl Run<'_> {
         self.record_writes(change, false);
         self.save()?;
         self.write_all(change, false, provider)?;
-        // A remove `wrote` skips is forgotten too.
+        if removed(change, true).next().is_none() {
+            self.remove_rest(change, provider)?;
+        }
+        Ok(())
+    }
+
+    /// The non-channel resources a create or update removes, in state order, dropping each and
+    /// saving. A remove `wrote` skips is forgotten too.
+    fn remove_rest(&mut self, change: &AgentChange, provider: &dyn Provider) -> Result<()> {
         for resource in removed(change, false) {
             self.remove(resource, provider)?;
             if let Some(record) = self.record(change) {
@@ -373,7 +383,8 @@ impl Run<'_> {
 
     /// Phase 2: the channel resources `change` drops, last recorded first. Once its record holds
     /// none of a bot's resources, the bot gets a tombstone, saved with that removal, so a failure
-    /// later never forgets who held it.
+    /// later never forgets who held it. Then a create or update removes the rest of what it drops
+    /// (an agent's entry, its files), which phase 1 kept for after its bindings.
     fn release(&mut self, change: &AgentChange, provider: &dyn Provider) -> Result<()> {
         for resource in removed(change, true).rev() {
             self.remove(resource, provider)?;
@@ -389,6 +400,9 @@ impl Run<'_> {
                 self.state.released.push(tombstone);
             }
             self.save()?;
+        }
+        if change.action != AgentAction::Destroy {
+            self.remove_rest(change, provider)?;
         }
         Ok(())
     }

@@ -125,6 +125,7 @@ pub fn hold_a_value(p: &Project) {
 /// `down.internal` is unreachable. `echo.internal`, and a host `Fleet::echo_writes` marks, fail
 /// every write whose content holds a channel token (`Token"`), copying that content to stderr on
 /// one line. For a host `Fleet::record_writes` marks, each call's input is kept in `<host>/writes`.
+/// For a host `Fleet::fail_write` marks, the write it names fails with `disk full`.
 pub const FAKE_SSH: &str = r#"#!/bin/sh
 printf '%s\n' "$*" >> "$ESCADRE_FAKE_SSH_ROOT/calls"
 for arg in "$@"; do printf '%s\n' "$arg" >> "$ESCADRE_FAKE_SSH_ROOT/args.log"; done
@@ -146,6 +147,15 @@ if [ "$host" = echo.internal ] || [ -e "$dir/echo" ]; then echoes=yes; fi
 if [ "$echoes" = yes ] || [ -d "$dir/writes" ]; then
   stdin=$(mktemp "$ESCADRE_FAKE_SSH_ROOT/stdin.XXXXXX")
   cat > "$stdin"
+  if [ -f "$dir/failcount" ] && [ -s "$stdin" ]; then
+    left=$(( $(cat "$dir/failcount") - 1 ))
+    echo "$left" > "$dir/failcount"
+    if [ "$left" -eq 0 ]; then
+      rm -f "$dir/failcount" "$stdin"
+      echo "disk full" >&2
+      exit 1
+    fi
+  fi
   if [ "$echoes" = yes ] && grep -q 'Token"' "$stdin"; then
     tr '\n' ' ' < "$stdin" >&2
     rm -f "$stdin"
@@ -264,6 +274,17 @@ impl Fleet {
     /// Keeps what each call to `host` gets on stdin from now on: what Escadre writes there.
     pub fn record_writes(&self, host: &str) {
         std::fs::create_dir_all(self.root.path().join(host).join("writes")).unwrap();
+    }
+
+    /// Makes the `nth` write to `host` from now on fail with `disk full`, nothing written, and
+    /// keeps what the others write, as `record_writes` does.
+    pub fn fail_write(&self, host: &str, nth: usize) {
+        self.record_writes(host);
+        std::fs::write(
+            self.root.path().join(host).join("failcount"),
+            nth.to_string(),
+        )
+        .unwrap();
     }
 
     /// What `host` was given to write since `record_writes`, in order.

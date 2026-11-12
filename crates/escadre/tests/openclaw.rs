@@ -964,3 +964,75 @@ fn releases_the_bot_on_a_host_before_binding_it_to_its_new_agent() {
         ]
     );
 }
+
+/// The agents `text`'s bindings route to that `agents.entries` lacks.
+fn agentless_bindings(text: &str) -> Vec<String> {
+    let file: serde_json::Value = serde_json::from_str(text).unwrap();
+    let entries = &file["agents"]["entries"];
+    file["bindings"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|b| b["agentId"].as_str())
+        .filter(|agent| entries.get(*agent).is_none())
+        .map(str::to_string)
+        .collect()
+}
+
+#[test]
+fn keeps_an_agents_entry_until_its_bindings_are_gone_from_the_host_it_leaves() {
+    let on = |target: &str| {
+        format!(
+            "targets:\n  a:\n    hosts: [ops-1.internal]\n  b:\n    hosts: [ops-2.internal]\nchannels:\n  support:\n    type: telegram\n    token: ${{SUPPORT_BOT_TOKEN}}\nagents:\n  support:\n    provider: openclaw\n    on: {target}\n    workspace: ~/agents/support\n    role: ./roles/support.md\n    listens: [support]\n"
+        )
+    };
+    let f = Fleet::new(&on("a"));
+    std::fs::create_dir_all(f.project.path("roles")).unwrap();
+    std::fs::write(f.project.path("roles/support.md"), ROLE).unwrap();
+    let config = |host: &str| f.home(host).join(".openclaw/openclaw.json");
+    for host in ["ops-1.internal", "ops-2.internal"] {
+        std::fs::create_dir_all(config(host).parent().unwrap()).unwrap();
+        std::fs::write(
+            config(host),
+            "{\n  \"agents\": {\n    \"ownership\": \"explicit\"\n  }\n}\n",
+        )
+        .unwrap();
+    }
+    let run = |args: &[&str]| {
+        f.escadre()
+            .env("SUPPORT_BOT_TOKEN", "123456:example-token")
+            .args(args)
+            .output()
+            .unwrap()
+    };
+    assert_eq!(run(&["apply", "--yes"]).status.code(), Some(0));
+    f.configure(&on("b"));
+    // The second write to ops-1, whatever it is, fails.
+    f.fail_write("ops-1.internal", 2);
+    let failed = run(&["apply", "--yes", "--handover"]);
+    assert_eq!(failed.status.code(), Some(1));
+    assert!(
+        String::from_utf8(failed.stderr)
+            .unwrap()
+            .contains("command failed on ops-1.internal: disk full")
+    );
+    let mut seen = f.writes("ops-1.internal");
+    seen.push(std::fs::read_to_string(config("ops-1.internal")).unwrap());
+    let agentless: Vec<Vec<String>> = seen.iter().map(|text| agentless_bindings(text)).collect();
+    // Every file written to ops-1, then the one the failure left there.
+    assert_eq!(agentless, vec![Vec::<String>::new(); seen.len()]);
+    // The next run finishes the move.
+    assert_eq!(
+        run(&["apply", "--yes", "--handover"]).status.code(),
+        Some(0)
+    );
+    let old: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(config("ops-1.internal")).unwrap()).unwrap();
+    assert_eq!(
+        old,
+        serde_json::json!({ "agents": { "ownership": "explicit" } })
+    );
+    let new = std::fs::read_to_string(config("ops-2.internal")).unwrap();
+    assert_eq!(agentless_bindings(&new), Vec::<String>::new());
+    assert!(new.contains("\"agentId\": \"support\""));
+}

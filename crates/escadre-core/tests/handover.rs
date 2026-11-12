@@ -1480,6 +1480,95 @@ fn orphaned_bindings(fleet: &Fleet) -> Vec<String> {
         .collect()
 }
 
+/// The bindings on disk whose agent's file (`links.md`, the role, next to the bindings file) is
+/// missing: a binding routing to an agent that isn't there.
+fn agentless_bindings(fleet: &Fleet) -> Vec<String> {
+    let files = fleet.hosts.fs.files();
+    files
+        .iter()
+        .filter(|(path, _)| path.contains("#/bindings/"))
+        .filter(|(path, content)| {
+            let home = file_of(path).trim_end_matches("/links");
+            let agent = content.trim().trim_start_matches("agent=");
+            !files.contains_key(&format!("{home}/{agent}/links.md"))
+        })
+        .map(|(path, _)| path.clone())
+        .collect()
+}
+
+/// `file:/a#/b` without its fragment.
+fn file_of(id: &str) -> &str {
+    id.rsplit_once('#').map_or(id, |(file, _)| file)
+}
+
+#[test]
+fn removes_an_agents_other_files_only_after_its_bindings() {
+    let on = |host: &str| {
+        format!(
+            "targets:\n  ci:\n    hosts: [{host}]\n{CHANNELS}agents:\n  support:\n    provider: links\n    on: ci\n    role: ./role.md\n    listens: [alerts]\n"
+        )
+    };
+    let hosts = || MemoryHosts::new(&["ci-1.internal", "ci-2.internal"]);
+    let fresh = || {
+        let mut fleet = Fleet::new(hosts());
+        fleet.providers.push(links().arc());
+        fleet.apply(&on("ci-1.internal"));
+        fleet
+    };
+    let moved = on("ci-2.internal");
+    let mut fleet = fresh();
+    let before = fleet.hosts.fs.ops().len();
+    fleet.apply(&moved);
+    let ops = fleet.hosts.fs.ops()[before..].to_vec();
+    // The old host's role goes after its binding and account, not in phase 1.
+    assert_eq!(
+        ops,
+        [
+            "write mem:/home/ci-2.internal/support/links.md",
+            "remove mem:/home/ci-1.internal/links#/bindings/alerts",
+            "remove mem:/home/ci-1.internal/links#/accounts/alerts",
+            "remove mem:/home/ci-1.internal/support/links.md",
+            "write mem:/home/ci-2.internal/links#/accounts/alerts",
+            "write mem:/home/ci-2.internal/links#/bindings/alerts",
+        ]
+    );
+    // Stopped right before each step, no binding routes to a missing agent or account, and the
+    // next apply finishes the job.
+    for op in &ops {
+        let mut fleet = fresh();
+        let (kind, path) = op.split_once(' ').unwrap();
+        fleet.hosts.fs.fail_on(path, kind);
+        assert_eq!(fleet.fail(&moved).message, format!("can't {op}"));
+        assert_eq!(
+            agentless_bindings(&fleet),
+            Vec::<String>::new(),
+            "failed at {op}"
+        );
+        assert_eq!(
+            orphaned_bindings(&fleet),
+            Vec::<String>::new(),
+            "failed at {op}"
+        );
+        fleet.recover(hosts());
+        fleet.apply(&moved);
+        let left: Vec<String> = fleet.hosts.fs.files().into_keys().collect();
+        assert_eq!(
+            left,
+            [
+                "mem:/home/ci-2.internal/links#/accounts/alerts",
+                "mem:/home/ci-2.internal/links#/bindings/alerts",
+                "mem:/home/ci-2.internal/support/links.md",
+            ],
+            "failed at {op}"
+        );
+        assert_eq!(
+            text(&fleet.plan(&moved, true)),
+            "\n  No changes. Your agents match escadre.yaml.\n",
+            "failed at {op}"
+        );
+    }
+}
+
 /// `support` on `links`, listening to `alerts`, then the same with `alerts` moved to another bot.
 fn links_fleet() -> Fleet {
     let mut fleet = Fleet::new(MemoryHosts::new(&[]));
