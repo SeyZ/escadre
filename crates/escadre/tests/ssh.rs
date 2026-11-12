@@ -834,3 +834,29 @@ fn reaches_no_host_without_the_fake_ssh() {
         .stdout("")
         .stderr("  ✕ reviewer on ops-1.internal: can't reach ops-1.internal: ssh: tests reach hosts only through the fake ssh\n    → check that ssh ops-1.internal works without a password prompt\n");
 }
+
+#[cfg(unix)]
+#[test]
+fn reads_no_env_file_for_what_a_host_prints_of_a_tool_variable() {
+    // Only a tool names GITHUB_TOKEN, and claude-code writes it as `${GITHUB_TOKEN}`: no value of
+    // it is ever on a host, so what the host prints isn't masked with it and `.env` stays shut.
+    let f = Fleet::new(&format!(
+        "{}targets:\n  ci:\n    hosts: [down.internal]\nagents:\n{}    tools: [github]\n",
+        common::TOOLS,
+        REMOTE.replace("    rights:\n      allow: [files.read]\n", "")
+    ));
+    // Reading this `.env` would wait forever for a writer.
+    let made = std::process::Command::new("/usr/bin/mkfifo")
+        .arg(f.project.path(".env"))
+        .status()
+        .unwrap();
+    assert!(made.success());
+    f.escadre()
+        .env_remove("GITHUB_TOKEN")
+        .arg("plan")
+        .timeout(std::time::Duration::from_secs(20))
+        .assert()
+        .code(1)
+        .stdout("")
+        .stderr("  ✕ reviewer on down.internal: can't reach down.internal: ssh: connect to host down.internal port 22: Connection refused\n    → check that ssh down.internal works without a password prompt\n");
+}

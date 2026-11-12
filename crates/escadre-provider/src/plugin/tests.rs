@@ -2,6 +2,7 @@ use std::collections::BTreeMap;
 use std::io::{BufReader, Cursor, Read, Write};
 use std::sync::mpsc::{Receiver, Sender, channel};
 use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 use super::{ExternalProvider, serve_io};
 use crate::testing::{MemoryFs, Mode};
@@ -697,48 +698,91 @@ fn starts_plugins_with_only_path() {
     std::fs::remove_dir_all(&dir).unwrap();
 }
 
+/// `script` as an executable `escadre-provider-<name>` in `dir`.
+fn sh_plugin(dir: &std::path::Path, name: &str, script: &str) -> std::path::PathBuf {
+    use std::os::unix::fs::PermissionsExt;
+    let program = dir.join(format!("escadre-provider-{name}"));
+    std::fs::write(&program, script).unwrap();
+    std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o755)).unwrap();
+    program
+}
+
+/// A plugin that answers `initialize` as `name`, then runs `after`. Its `PATH` is its own dir
+/// only, so every program it runs is named by its full path.
+fn answering(name: &str, after: &str) -> String {
+    format!(
+        "#!/bin/sh\nread line\nprintf '%s\\n' '{{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{{\"name\":\"{name}\",\"protocol\":1}}}}'\n{after}\n"
+    )
+}
+
 #[test]
 fn bounds_plugin_shutdown_time() {
     let dir = tempfile_dir();
-    let program = dir.join("escadre-provider-sleeper");
-    std::fs::write(
-        &program,
-        "#!/bin/sh\nsleep 30 &\nread line\nprintf '%s\\n' '{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"name\":\"sleeper\",\"protocol\":1}}'\n",
-    )
-    .unwrap();
-    {
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o755)).unwrap();
-    }
     let sink = Arc::new(|_: &str| {});
     let path = Some(dir.as_os_str());
-    let start = std::time::Instant::now();
+    // Its child keeps stderr open for 30 s after the plugin exits: Escadre waits 500 ms for it.
+    let held = "/bin/sleep 30 &";
+    let program = sh_plugin(
+        &dir,
+        "sleeper",
+        &format!("{held}\n{}", answering("sleeper", "")),
+    );
+    let start = Instant::now();
     let provider = ExternalProvider::spawn("sleeper", &program, path, sink.clone()).unwrap();
     drop(provider);
-    // Bounded well under the 30 s its child would hold stderr open, with room for a loaded machine.
+    let took = start.elapsed();
     assert!(
-        start.elapsed() < std::time::Duration::from_secs(10),
-        "drop took too long"
+        took >= Duration::from_millis(500) && took < Duration::from_secs(10),
+        "drop took {took:?}"
     );
 
-    // Also test the error path.
-    let program2 = dir.join("escadre-provider-badname");
-    std::fs::write(
-        &program2,
-        "#!/bin/sh\nsleep 30 &\nread line\nprintf '%s\\n' '{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"name\":\"wrong\",\"protocol\":1}}'\n",
-    )
-    .unwrap();
-    {
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(&program2, std::fs::Permissions::from_mode(0o755)).unwrap();
-    }
-    let start = std::time::Instant::now();
-    let _ = ExternalProvider::spawn("badname", &program2, path, sink);
+    // The same when the handshake fails.
+    let program = sh_plugin(
+        &dir,
+        "badname",
+        &format!("{held}\n{}", answering("wrong", "")),
+    );
+    let start = Instant::now();
+    let _ = ExternalProvider::spawn("badname", &program, path, sink);
+    let took = start.elapsed();
     assert!(
-        start.elapsed() < std::time::Duration::from_secs(10),
-        "error path took too long"
+        took >= Duration::from_millis(500) && took < Duration::from_secs(10),
+        "the failed start took {took:?}"
     );
 
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+#[test]
+fn stops_a_plugin_that_never_exits_within_its_bound() {
+    let dir = tempfile_dir();
+    let pid = dir.join("pid");
+    // After its answer it becomes a 30 s sleep, whatever happens to its stdin.
+    let program = sh_plugin(
+        &dir,
+        "stuck",
+        &answering(
+            "stuck",
+            &format!("echo $$ > '{}'\nexec /bin/sleep 30", pid.display()),
+        ),
+    );
+    let sink = Arc::new(|_: &str| {});
+    let start = Instant::now();
+    let provider = ExternalProvider::spawn("stuck", &program, Some(dir.as_os_str()), sink).unwrap();
+    drop(provider);
+    // Two seconds to exit, then killed; well under the 30 s it would take, even on a loaded machine.
+    let took = start.elapsed();
+    assert!(
+        took >= Duration::from_secs(2) && took < Duration::from_secs(10),
+        "drop took {took:?}"
+    );
+    let pid = std::fs::read_to_string(&pid).unwrap();
+    let alive = std::process::Command::new("/bin/sh")
+        .arg("-c")
+        .arg(format!("kill -0 {} 2>/dev/null", pid.trim()))
+        .status()
+        .unwrap();
+    assert!(!alive.success(), "the plugin still runs");
     std::fs::remove_dir_all(&dir).unwrap();
 }
 
