@@ -1,0 +1,22 @@
+// Everything inspect warns about.
+{
+  "agents": {
+    "ownership": "explicit",
+    "defaults": { "tools": { "deny": ["browser"] } },
+  },
+  "channels": {
+    "telegram": { "botToken": "123456:plain-token" },
+    "slack": {
+      "accounts": {
+        "work": { "signingSecret": "plain-signing", "botToken": "${WORK_BOT_TOKEN}" },
+      },
+    },
+  },
+  "tools": { "elevated": { "enabled": true } },
+  "mcp": {
+    "servers": {
+      "github": { "command": "npx", "env": { "GITHUB_TOKEN": "ghp_plain", "MODE": "${GITHUB_MODE}" } },
+      "docs": { "url": "https://docs.example/mcp" },
+    },
+  },
+}

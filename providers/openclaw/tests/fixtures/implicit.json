@@ -1,0 +1,9 @@
+{
+  "agents": {
+    "entries": {
+      "main": {
+        "workspace": "/home/me/openclaw-main"
+      }
+    }
+  }
+}

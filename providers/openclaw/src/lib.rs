@@ -6,6 +6,7 @@
 #![forbid(unsafe_code)]
 
 mod check;
+mod inspect;
 mod paths;
 mod render;
 
@@ -36,6 +37,10 @@ impl Provider for OpenClaw {
 
     fn render(&self, agent: &AgentSpec, host: &HostInfo) -> Result<Vec<Resource>> {
         render::render(agent, host)
+    }
+
+    fn inspect(&self, agent: &AgentSpec, ctx: &ProviderContext) -> Result<Vec<Diagnostic>> {
+        inspect::inspect(agent, ctx)
     }
 
     fn owns(&self, id: &str) -> bool {
