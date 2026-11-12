@@ -137,6 +137,25 @@ fn refuses_to_plan_or_apply_over_a_trust_entry_you_wrote() {
 }
 
 #[test]
+fn preserves_user_comments_and_tables_in_codex_config() {
+    let p = project_with(&reviewer("codex"));
+    let user_config = p.home.path().join(".codex/config.toml");
+    std::fs::create_dir_all(user_config.parent().unwrap()).unwrap();
+    let user_content =
+        "# My personal config\nmodel = \"o3\"\n\n[tui]\n# I like it fast\nanimations = false\n";
+    std::fs::write(&user_config, user_content).unwrap();
+
+    p.escadre().args(["apply", "--yes"]).assert().code(0);
+    let with_trust = std::fs::read_to_string(&user_config).unwrap();
+    assert!(with_trust.starts_with(user_content));
+    assert!(with_trust.contains(&format!("[projects.\"{}\"]", workspace(&p))));
+
+    std::fs::write(p.path("escadre.yaml"), reviewer("claude-code")).unwrap();
+    p.escadre().args(["apply", "--yes"]).assert().code(0);
+    assert_eq!(std::fs::read_to_string(&user_config).unwrap(), user_content);
+}
+
+#[test]
 fn tells_you_which_rights_codex_cant_enforce() {
     let p = project_with(
         "agents:\n  reviewer:\n    provider: codex\n    workspace: ./ws\n    role: ./reviewer.md\n    rights:\n      ask: [shell]\n",
