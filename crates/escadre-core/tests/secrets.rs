@@ -6,8 +6,8 @@ use std::collections::BTreeMap;
 
 use common::{config_path, listener, resolver, test_host, write_config};
 use escadre_core::{
-    LoadedConfig, Resolution, Secrets, ValueMode, load_config, parse_dotenv, resolve_config,
-    resolve_values,
+    LoadedConfig, Resolution, Secrets, ValueMode, known_values, load_config, parse_dotenv,
+    resolve_config, resolve_values,
 };
 use escadre_provider::{Diagnostic, Location};
 use tempfile::TempDir;
@@ -615,4 +615,86 @@ fn reports_a_broken_env_once_when_only_state_needs_it() {
     let before = out.diagnostics.clone();
     out.add_recorded(&recorded(&["OLD_APP_TOKEN"]), &secrets);
     assert_eq!(out.diagnostics, before);
+}
+
+#[test]
+fn knows_every_value_the_config_or_state_names() {
+    let dir = write_config(
+        "channels:\n  support:\n    type: slack\n    token: ${SLACK_BOT_TOKEN}\n    app_token: ${SLACK_APP_TOKEN}\ntools:\n  docs:\n    command: npx\n    args: [\"${UNSET_TOKEN}/x\"]\n    env:\n      DOCS_API_KEY: ${DOCS_TOKEN}\n      SHORT: ${SHORT_TOKEN}\nagents:\n  support:\n    provider: fake\n    role: ./role.md\n    listens: [support]\n    tools: [docs]\n",
+        &[
+            ("role.md", "Answer.\n"),
+            // One line resolution rejects; the others still count, a name set twice with both values.
+            (
+                ".env",
+                "SLACK_APP_TOKEN=xapp-1-from-env-file\nBROKEN\nSLACK_APP_TOKEN=xapp-2-set-twice\n",
+            ),
+        ],
+    );
+    let config = load_config(&config_path(&dir), "escadre.yaml")
+        .config
+        .unwrap();
+    let mut state = escadre_core::State::empty();
+    let mut agent = escadre_core::AgentState::default();
+    agent.resources.insert(
+        "x".into(),
+        escadre_core::ResourceState {
+            label: "x".into(),
+            channel: Some("old".into()),
+            bot: Some("OLD_BOT_TOKEN".into()),
+            vars: vec!["OLD_APP_TOKEN".into()],
+            hash: "sha256-0".into(),
+            ..Default::default()
+        },
+    );
+    state.agents.insert("old".into(), agent);
+    state.released.push(escadre_core::Released {
+        bot: "GONE_BOT_TOKEN".into(),
+        channel: "gone".into(),
+        agent: "gone".into(),
+        provider: "fake".into(),
+        target: None,
+        host: None,
+        files: vec![],
+    });
+    let secrets = Secrets::new(
+        env(&[
+            ("SLACK_BOT_TOKEN", "xoxb-1-example"),
+            ("DOCS_TOKEN", "docs-token-0001"),
+            ("SHORT_TOKEN", "x"),
+            ("OLD_BOT_TOKEN", "xoxb-0-old-bot"),
+            ("OLD_APP_TOKEN", "xapp-0-old-app"),
+            ("GONE_BOT_TOKEN", "xoxb-9-gone-bot"),
+            ("UNNAMED_TOKEN", "xoxb-8-nobody"),
+        ]),
+        &config,
+    );
+    let mut known = known_values(&config, Some(&state), &secrets);
+    known.sort();
+    let pairs = |list: &[(&str, &str)]| -> Vec<(String, String)> {
+        list.iter()
+            .map(|(k, v)| (k.to_string(), v.to_string()))
+            .collect()
+    };
+    assert_eq!(
+        known,
+        pairs(&[
+            ("DOCS_TOKEN", "docs-token-0001"),
+            ("GONE_BOT_TOKEN", "xoxb-9-gone-bot"),
+            ("OLD_APP_TOKEN", "xapp-0-old-app"),
+            ("OLD_BOT_TOKEN", "xoxb-0-old-bot"),
+            ("SLACK_APP_TOKEN", "xapp-1-from-env-file"),
+            ("SLACK_APP_TOKEN", "xapp-2-set-twice"),
+            ("SLACK_BOT_TOKEN", "xoxb-1-example"),
+        ])
+    );
+    // Without state, only the config's names.
+    let known: Vec<String> = known_values(&config, None, &secrets)
+        .into_iter()
+        .map(|(name, _)| name)
+        .collect();
+    assert!(
+        !known
+            .iter()
+            .any(|n| n.starts_with("OLD_") || n.starts_with("GONE_"))
+    );
 }

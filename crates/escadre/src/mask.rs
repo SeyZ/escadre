@@ -1,35 +1,69 @@
 //! The last line of defense for secret values (M4 spec §2.4): every string Escadre prints goes
-//! through [`Masker::apply`] with the values resolved so far.
+//! through [`Masker::apply`] with the values resolved so far, and what plugins say through
+//! [`Masker::apply_to_plugin_output`] with every value Escadre knows.
 
 use std::collections::BTreeMap;
 use std::io::Write;
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
-/// The values resolved so far, shared by the output, plugin stderr and the panic hook.
+/// The values Escadre masks with, shared by the output, plugin stderr and the panic hook: those
+/// resolved so far, for everything printed, and every value it could know, for what plugins say.
 #[derive(Clone, Default)]
-pub struct Masker(Arc<Mutex<BTreeMap<String, String>>>);
+pub struct Masker {
+    resolved: Arc<Mutex<BTreeMap<String, String>>>,
+    /// Name and value pairs: a name `.env` sets twice has both values.
+    known: Arc<Mutex<Vec<(String, String)>>>,
+}
 
 impl Masker {
-    /// Adds `values` (name to value) to what gets masked.
+    /// Adds `values` (name to value) to what everything printed is masked with.
     pub fn add(&self, values: &BTreeMap<String, String>) {
-        // The map is only ever extended or copied, so a poisoned lock still holds a whole one.
-        let mut known = self.0.lock().unwrap_or_else(PoisonError::into_inner);
-        known.extend(values.iter().map(|(k, v)| (k.clone(), v.clone())));
+        let mut resolved = locked(&self.resolved);
+        resolved.extend(values.iter().map(|(k, v)| (k.clone(), v.clone())));
     }
 
-    /// `text` with every known value written `${NAME}`. The lock is held only to copy the map,
-    /// so nothing that can panic runs under it and the panic hook never waits on its own thread.
+    /// Adds `values` to what plugins' output alone is masked with.
+    pub fn add_known(&self, values: &[(String, String)]) {
+        locked(&self.known).extend_from_slice(values);
+    }
+
+    /// `text` with every resolved value written `${NAME}`. The locks are held only to copy, so
+    /// nothing that can panic runs under them and the panic hook never waits on its own thread.
     pub fn apply(&self, text: &str) -> String {
-        let values = self
-            .0
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .clone();
-        escadre_provider::mask(text, &values)
+        let resolved = locked(&self.resolved).clone();
+        escadre_provider::mask(text, &resolved)
+    }
+
+    /// `apply`, plus every known value: for what a plugin prints. Each value is masked in one
+    /// pass with the others, longest first, except a second value of one name, in a pass after.
+    pub fn apply_to_plugin_output(&self, text: &str) -> String {
+        let mut passes = vec![locked(&self.resolved).clone()];
+        let known = locked(&self.known).clone();
+        for (name, value) in known {
+            let free = passes
+                .iter_mut()
+                .find(|pass| pass.get(&name).is_none_or(|v| *v == value));
+            match free {
+                Some(pass) => {
+                    pass.insert(name, value);
+                }
+                None => passes.push(BTreeMap::from([(name, value)])),
+            }
+        }
+        passes.iter().fold(text.to_string(), |text, pass| {
+            escadre_provider::mask(&text, pass)
+        })
     }
 }
 
-/// Replaces the default panic message with one whose text is masked, written to `out`.
+/// `lock`'s guard, even when poisoned: what it guards is only ever extended, copied or written
+/// to, so it's still whole.
+fn locked<T: ?Sized>(lock: &Mutex<T>) -> MutexGuard<'_, T> {
+    lock.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// Replaces the default panic message with one whose text is masked, written to `out`. A panic
+/// can carry anything, a plugin's words included, so it's masked with every known value.
 pub fn install_panic_hook(masker: Masker, out: Arc<Mutex<dyn Write + Send>>) {
     std::panic::set_hook(Box::new(move |info| {
         let payload = info.payload();
@@ -44,8 +78,9 @@ pub fn install_panic_hook(masker: Masker, out: Arc<Mutex<dyn Write + Send>>) {
             .unwrap_or_default();
         let thread = std::thread::current();
         let name = thread.name().unwrap_or("<unnamed>");
-        let text = masker.apply(&format!("thread '{name}' panicked{at}:\n{message}\n"));
-        let mut out = out.lock().unwrap_or_else(PoisonError::into_inner);
+        let text =
+            masker.apply_to_plugin_output(&format!("thread '{name}' panicked{at}:\n{message}\n"));
+        let mut out = locked(&out);
         let _ = out.write_all(text.as_bytes());
         let _ = out.flush();
     }));
@@ -79,6 +114,25 @@ mod tests {
         assert_eq!(
             Masker::default().apply("xoxb-canary-4f1d9c"),
             "xoxb-canary-4f1d9c"
+        );
+    }
+
+    #[test]
+    fn masks_plugin_output_with_every_known_value_too() {
+        let masker = canary();
+        masker.add_known(&[
+            ("DOCS_ROOT".to_string(), "/srv/docs/root".to_string()),
+            ("SLACK_APP_TOKEN".to_string(), "xapp-canary-1".to_string()),
+            ("SLACK_APP_TOKEN".to_string(), "xapp-canary-2".to_string()),
+        ]);
+        let text = "xoxb-canary-4f1d9c /srv/docs/root xapp-canary-1 xapp-canary-2";
+        assert_eq!(
+            masker.apply_to_plugin_output(text),
+            "${SLACK_BOT_TOKEN} ${DOCS_ROOT} ${SLACK_APP_TOKEN} ${SLACK_APP_TOKEN}"
+        );
+        assert_eq!(
+            masker.apply(text),
+            "${SLACK_BOT_TOKEN} /srv/docs/root xapp-canary-1 xapp-canary-2"
         );
     }
 

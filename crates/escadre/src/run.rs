@@ -88,9 +88,14 @@ fn run(cli: &Cli, env: BTreeMap<String, String>, report: &Report, masker: &Maske
     // Secret values come from this process's environment, then `.env` (M4 spec §2.1).
     let secrets = Secrets::new(host.env.clone(), &config);
     let state = read_state(&config.dir);
-    // Before any plugin starts, so whatever one prints is masked whatever the command.
-    masker.add(&known_values(&config, state.as_ref().ok(), &secrets));
-    let providers = Providers::new(std::env::var_os("PATH"), report.plugin_stderr());
+    // Read when the first plugin starts, so whatever one prints is masked whatever the command.
+    let known = || known_values(&config, state.as_ref().ok(), &secrets);
+    let providers = Providers::new(
+        std::env::var_os("PATH"),
+        report.plugin_stderr(),
+        masker.clone(),
+        Box::new(known),
+    );
     let resolution = resolve_config(&config, &providers, &host);
     let checks = resolution.all_diagnostics();
     // Without errors, `plan` and `apply` show these with the secret checks, in M4 spec §3's order.
@@ -107,13 +112,13 @@ fn run(cli: &Cli, env: BTreeMap<String, String>, report: &Report, masker: &Maske
         report.valid(&config.file_name(), names.collect());
         return 0;
     }
-    let state = match state {
+    let state = match &state {
         Ok(state) => state,
         Err(error) => {
             if later {
                 report.diagnostics(&checks);
             }
-            return report.fail(error.into_diagnostic("state/invalid"));
+            return report.fail(error.clone().into_diagnostic("state/invalid"));
         }
     };
     // One master connection per host for the whole run, closed before exiting (M2 spec §4).
@@ -121,7 +126,7 @@ fn run(cli: &Cli, env: BTreeMap<String, String>, report: &Report, masker: &Maske
         .then(|| format!("/tmp/escadre-{}-%C", std::process::id()));
     // So a `SendEnv` line in your ssh config can't forward a value (M4 spec §2.4).
     let ssh: Arc<dyn SshRunner> =
-        Arc::new(SpawnSsh::default().without_env(secret_names(&resolution, &state)));
+        Arc::new(SpawnSsh::default().without_env(secret_names(&resolution, state)));
     // Every variable set here, by name: `env_present` reports names only, values ignored.
     let present = std::env::vars_os()
         .filter_map(|(key, _)| key.into_string().ok())
@@ -134,14 +139,14 @@ fn run(cli: &Cli, env: BTreeMap<String, String>, report: &Report, masker: &Maske
     };
     let hosts = HostPool::new(
         local,
-        known_hosts(&resolution.targets, &state),
+        known_hosts(&resolution.targets, state),
         ssh.clone(),
         control_path.clone(),
     );
     let run = Run {
         cli,
         config: &config,
-        state: &state,
+        state,
         providers: &providers,
         hosts: &hosts,
         report,

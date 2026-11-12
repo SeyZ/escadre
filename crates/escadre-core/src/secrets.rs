@@ -69,16 +69,17 @@ pub fn plan_texts(
     texts
 }
 
-/// What Escadre masks with before any provider starts, so whatever one prints is masked even
-/// before values are resolved, and in commands that resolve none (`validate`, `destroy`): the
-/// value of every variable `config` references (its channels' secrets, the `${NAME}`s of its
-/// tools) and every name `state` records (resources' `vars` and `bot`, tombstones' bots), where
-/// it's set and follows the rules. Nothing here is reported: resolution reports what it needs.
+/// What plugins' output is masked with, from the moment the first one starts, so whatever one
+/// prints is masked even before values are resolved, and in commands that resolve none
+/// (`validate`, `destroy`): each value of every variable `config` references (its channels'
+/// secrets, the `${NAME}`s of its tools) and every name `state` records (resources' `vars` and
+/// `bot`, tombstones' bots), from the environment, else from each line of `.env` that parses,
+/// that follows the rules. Nothing here is reported: resolution reports what it needs.
 pub fn known_values(
     config: &LoadedConfig,
     state: Option<&State>,
     secrets: &Secrets,
-) -> BTreeMap<String, String> {
+) -> Vec<(String, String)> {
     let raw = &config.raw;
     let mut texts: Vec<&str> = Vec::new();
     for channel in raw.channels.values() {
@@ -99,15 +100,15 @@ pub fn known_values(
         }
         names.extend(state.released.iter().map(|r| r.bot.as_str()));
     }
-    let mut known = BTreeMap::new();
+    names.sort_unstable();
+    names.dedup();
+    let mut known = Vec::new();
     for name in names {
-        if known.contains_key(name) {
-            continue;
-        }
-        if let Ok(Some(value)) = secrets.get(name)
-            && rule_errors(name, &value).is_empty()
-        {
-            known.insert(name.to_string(), value);
+        for value in secrets.every_value(name) {
+            let pair = (name.to_string(), value);
+            if rule_errors(name, &pair.1).is_empty() && !known.contains(&pair) {
+                known.push(pair);
+            }
         }
     }
     known
@@ -136,6 +137,8 @@ pub struct Secrets {
     dotenv: PathBuf,
     /// How locations name the `.env` file, the way they name `escadre.yaml`.
     display: String,
+    /// `.env`'s bytes: `None` when there's no such file, `Err` with why it can't be read.
+    file: OnceCell<Result<Option<Vec<u8>>, String>>,
     read: OnceCell<Dotenv>,
 }
 
@@ -157,8 +160,17 @@ impl Secrets {
             env,
             dotenv,
             display,
+            file: OnceCell::new(),
             read: OnceCell::new(),
         }
+    }
+
+    fn file(&self) -> &Result<Option<Vec<u8>>, String> {
+        self.file.get_or_init(|| match std::fs::read(&self.dotenv) {
+            Ok(bytes) => Ok(Some(bytes)),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+            Err(e) => Err(e.to_string()),
+        })
     }
 
     /// The value of `name`: the environment first, then `.env`. An empty value counts as unset.
@@ -167,13 +179,13 @@ impl Secrets {
         if let Some(value) = self.env.get(name).filter(|v| !v.is_empty()) {
             return Ok(Some(value.clone()));
         }
-        let dotenv = self.read.get_or_init(|| match std::fs::read(&self.dotenv) {
-            Ok(bytes) => parse_dotenv(&bytes, &self.display),
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(IndexMap::new()),
-            Err(e) => Err(vec![
+        let dotenv = self.read.get_or_init(|| match self.file() {
+            Ok(Some(bytes)) => parse_dotenv(bytes, &self.display),
+            Ok(None) => Ok(IndexMap::new()),
+            Err(reason) => Err(vec![
                 Diagnostic::error(
                     "dotenv/unreadable",
-                    format!("can't read {}: {}", self.display, e),
+                    format!("can't read {}: {reason}", self.display),
                 )
                 .with_fix(format!(
                     "make {} a readable file, or remove it",
@@ -191,6 +203,35 @@ impl Secrets {
             Err(diagnostics) => Err(diagnostics.clone()),
         }
     }
+
+    /// Every value `name` may have, for masking only: the environment's, else each one a line of
+    /// `.env` that parses gives it, whatever the other lines hold. Nothing is reported.
+    pub fn every_value(&self, name: &str) -> Vec<String> {
+        if let Some(value) = self.env.get(name).filter(|v| !v.is_empty()) {
+            return vec![value.clone()];
+        }
+        let Ok(Some(bytes)) = self.file() else {
+            return Vec::new();
+        };
+        parsed_lines(bytes)
+            .into_iter()
+            .filter(|(n, value)| n == name && !value.is_empty())
+            .map(|(_, value)| value)
+            .collect()
+    }
+}
+
+/// Each `NAME=value` line of `.env` that parses, in order, names set twice included: what's left
+/// to mask with when a line elsewhere breaks the file.
+fn parsed_lines(bytes: &[u8]) -> Vec<(String, String)> {
+    let bytes = bytes.strip_prefix(b"\xEF\xBB\xBF").unwrap_or(bytes);
+    bytes
+        .split(|b| *b == b'\n')
+        .map(|raw| raw.strip_suffix(b"\r").unwrap_or(raw))
+        .filter(|raw| !raw.contains(&0))
+        .filter_map(|raw| std::str::from_utf8(raw).ok())
+        .filter_map(|line| parse_line(line).ok().flatten())
+        .collect()
 }
 
 fn blank(c: char) -> bool {

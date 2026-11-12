@@ -479,7 +479,8 @@ fn never_applies_a_plan_a_provider_failed_to_finish() {
 }
 
 /// A plugin with Slack channels that says too much: it prints the token it finds in `token` when
-/// it starts and on every `remove`, and logs each `render` and `write` request to `log`.
+/// it starts and on every `remove` (or, once `<token>.refuse` exists, fails the `remove` with it),
+/// and logs each `render` and `write` request to `log`.
 #[cfg(unix)]
 fn chatty_plugin(token: &std::path::Path, log: &std::path::Path) -> String {
     format!(
@@ -496,7 +497,12 @@ while IFS= read -r line; do
       bot=$(printf '%s' "$line" | sed -n 's/.*"SLACK_BOT_TOKEN":"\([^"]*\)".*/\1/p')
       r="{{\"resources\":[{{\"id\":\"mem:/a/bot\",\"label\":\"bot\",\"content\":\"$bot\",\"channel\":\"support\"}}]}}" ;;
     *'"method":"write"'*) printf '%s\n' "$line" >> '{log}'; r='{{}}' ;;
-    *'"method":"remove"'*) echo "removing: $(cat '{token}')" >&2; r='{{}}' ;;
+    *'"method":"remove"'*)
+      if [ -e '{token}.refuse' ]; then
+        printf '{{"jsonrpc":"2.0","id":%s,"error":{{"code":-32000,"message":"cannot remove, token %s"}}}}\n' "$id" "$(cat '{token}')"
+        continue
+      fi
+      echo "removing: $(cat '{token}')" >&2; r='{{}}' ;;
     *'"method":"read"'*) r='{{"content":null}}' ;;
     *) printf '{{"jsonrpc":"2.0","id":%s,"error":{{"code":-32601,"message":"unknown method"}}}}\n' "$id"; continue ;;
   esac
@@ -523,23 +529,38 @@ impl Chatty {
     const CONFIG: &str = "channels:\n  support:\n    type: slack\n    token: ${SLACK_BOT_TOKEN}\n    app_token: ${SLACK_APP_TOKEN}\nagents:\n  a:\n    provider: chatty\n    role: ./reviewer.md\n    listens: [support]\n";
 
     fn new() -> Chatty {
-        let p = common::project_with(Chatty::CONFIG);
-        let token = p.path("plugin-token.txt");
-        std::fs::write(&token, "xoxb-canary-4f1d9c").unwrap();
+        Chatty::with(Chatty::CONFIG, "xoxb-canary-4f1d9c")
+    }
+
+    /// A project with `config`, the plugin printing `token`.
+    fn with(config: &str, token: &str) -> Chatty {
+        let p = common::project_with(config);
+        let file = p.path("plugin-token.txt");
+        std::fs::write(&file, token).unwrap();
         let log = p.path("requests.log");
-        let (_bin, path) = sh_plugin("chatty", &chatty_plugin(&token, &log));
+        let (_bin, path) = sh_plugin("chatty", &chatty_plugin(&file, &log));
         Chatty { p, log, path, _bin }
     }
 
     /// `escadre <args>` with both tokens set: exit code, stdout and stderr, which never show the
     /// token.
     fn run(&self, args: &[&str]) -> (Option<i32>, String, String) {
+        self.run_with(
+            args,
+            &[
+                ("SLACK_BOT_TOKEN", "xoxb-canary-4f1d9c"),
+                ("SLACK_APP_TOKEN", "xapp-canary-77ab01"),
+            ],
+        )
+    }
+
+    /// `run` with only `env` set: the tokens come from `.env` when it holds them.
+    fn run_with(&self, args: &[&str], env: &[(&str, &str)]) -> (Option<i32>, String, String) {
         let out = self
             .p
             .escadre()
             .env("PATH", &self.path)
-            .env("SLACK_BOT_TOKEN", "xoxb-canary-4f1d9c")
-            .env("SLACK_APP_TOKEN", "xapp-canary-77ab01")
+            .envs(env.iter().copied())
             .args(args)
             .output()
             .unwrap();
@@ -620,5 +641,98 @@ fn renders_values_only_to_apply_them() {
     assert!(
         written.contains(r#""content":"xoxb-canary-4f1d9c""#),
         "apply didn't write the value"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn masks_what_plugins_print_with_every_value_and_the_rest_with_resolved_ones() {
+    // A tool names `${HOME}`, so its value is known, but only a plugin's output is masked with it.
+    let config = Chatty::CONFIG.replace(
+        "agents:\n",
+        "tools:\n  docs:\n    command: fs-server\n    args: [\"${HOME}/docs\"]\nagents:\n  b:\n    provider: claude-code\n    workspace: ~/ws\n    role: ./reviewer.md\n    tools: [docs]\n",
+    );
+    let c = Chatty::with(&config, "");
+    // The plugin prints the value of `HOME`.
+    let home = c.p.home.path().display().to_string();
+    std::fs::write(c.p.path("plugin-token.txt"), &home).unwrap();
+    // `b`'s workspace is a file, so reading its CLAUDE.md fails with the path.
+    std::fs::write(c.p.home.path().join("ws"), "not a directory\n").unwrap();
+    let (code, _, stderr) = c.run(&["plan"]);
+    assert_eq!(code, Some(1));
+    assert!(
+        stderr.contains(&format!("can't read {home}/ws/CLAUDE.md")),
+        "{stderr}"
+    );
+    assert!(stderr.contains("boot: loaded token ${HOME}\n"), "{stderr}");
+    assert!(
+        !stderr.contains(&format!("boot: loaded token {home}")),
+        "{stderr}"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn masks_what_plugins_print_with_each_env_line_that_parses() {
+    let c = Chatty::new();
+    let good = "SLACK_BOT_TOKEN=xoxb-canary-4f1d9c\nSLACK_APP_TOKEN=xapp-canary-77ab01\n";
+    // One line Escadre rejects: resolution reports it, but the other lines still mask.
+    let broken =
+        "SLACK_BOT_TOKEN=xoxb-canary-4f1d9c\nNOTE=\"unclosed\nSLACK_APP_TOKEN=xapp-canary-77ab01\n";
+    let env = c.p.path(".env");
+    let run = |args: &[&str]| c.run_with(args, &[]);
+    let boot = "boot: loaded token ${SLACK_BOT_TOKEN}";
+    let removing = "removing: ${SLACK_BOT_TOKEN}";
+    std::fs::write(&env, good).unwrap();
+    assert_eq!(run(&["apply", "--yes"]).0, Some(0));
+    std::fs::write(&env, broken).unwrap();
+    let (code, _, stderr) = run(&["validate"]);
+    assert_eq!(code, Some(0));
+    assert!(stderr.contains(boot), "{stderr}");
+    let (code, stdout, _) = run(&["validate", "--json"]);
+    assert_eq!(code, Some(0));
+    assert!(warns(&stdout, boot), "{stdout}");
+    let (code, _, stderr) = run(&["plan"]);
+    assert_eq!(code, Some(1));
+    assert!(stderr.contains(boot), "{stderr}");
+    assert!(stderr.contains("✕ .env line 2: unclosed quote"), "{stderr}");
+    let (code, stdout, _) = run(&["plan", "--json"]);
+    assert_eq!(code, Some(1));
+    assert!(warns(&stdout, boot), "{stdout}");
+    let (code, _, stderr) = run(&["destroy", "--yes"]);
+    assert_eq!(code, Some(0));
+    assert!(stderr.contains(removing), "{stderr}");
+    std::fs::write(&env, good).unwrap();
+    assert_eq!(run(&["apply", "--yes"]).0, Some(0));
+    std::fs::write(&env, broken).unwrap();
+    let (code, stdout, _) = run(&["destroy", "--yes", "--json"]);
+    assert_eq!(code, Some(0));
+    assert!(warns(&stdout, removing), "{stdout}");
+}
+
+#[cfg(unix)]
+#[test]
+fn masks_what_a_plugin_says_in_its_errors_with_every_known_value() {
+    let c = Chatty::new();
+    assert_eq!(c.run(&["apply", "--yes"]).0, Some(0));
+    // `destroy` resolves nothing, and only state names the token now.
+    let without =
+        "agents:\n  b:\n    provider: claude-code\n    workspace: ./b\n    role: ./reviewer.md\n";
+    std::fs::write(c.p.path("escadre.yaml"), without).unwrap();
+    std::fs::write(c.p.path("plugin-token.txt.refuse"), "").unwrap();
+    let refused = "cannot remove, token ${SLACK_BOT_TOKEN}";
+    let (code, _, stderr) = c.run(&["destroy", "--yes"]);
+    assert_eq!(code, Some(1));
+    assert!(stderr.contains(&format!("✕ a: {refused}\n")), "{stderr}");
+    let (code, stdout, _) = c.run(&["destroy", "--yes", "--json"]);
+    assert_eq!(code, Some(1));
+    let document: serde_json::Value = serde_json::from_str(&stdout).unwrap();
+    assert!(
+        document["diagnostics"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|d| d["message"] == refused),
+        "{stdout}"
     );
 }

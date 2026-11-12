@@ -93,14 +93,15 @@ impl Report {
         }
     }
 
-    /// Where plugins' stderr lines go, masked: stderr, or `provider/stderr` warnings with `--json`.
-    /// It runs on each plugin's reader thread, so it never waits on anything a plugin call holds.
+    /// Where plugins' stderr lines go, masked with every known value: stderr, or `provider/stderr`
+    /// warnings with `--json`. It runs on each plugin's reader thread, so it never waits on
+    /// anything a plugin call holds.
     pub fn plugin_stderr(&self) -> StderrSink {
         let masker = self.masker.clone();
         let pending = self.pending.clone();
         let json = self.json.is_some();
         Arc::new(move |line: &str| {
-            let line = masker.apply(line);
+            let line = masker.apply_to_plugin_output(line);
             if json {
                 let mut pending = pending.lock().unwrap_or_else(PoisonError::into_inner);
                 pending.push(Diagnostic::warning("provider/stderr", line));

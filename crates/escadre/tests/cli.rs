@@ -750,3 +750,74 @@ fn masks_the_strings_of_a_json_document_never_its_keys() {
         assert_eq!(d["severity"], "warning", "{d}");
     }
 }
+
+/// A command's exit code, stdout and stderr.
+type Outcome = (Option<i32>, String, String);
+
+#[cfg(unix)]
+#[test]
+fn reads_no_env_file_for_masking_when_no_plugin_starts() {
+    // A tool names a variable this environment doesn't set, so only `.env` could give its value.
+    let config = format!(
+        "{}      DOCS_ROOT: ${{DOCS_ROOT}}\nagents:\n  reviewer:\n{REVIEWER}",
+        TOOLS
+    );
+    let p = project_with(&config);
+    let run = |args: &[&str]| {
+        let out = p
+            .escadre()
+            .args(args)
+            .timeout(std::time::Duration::from_secs(20))
+            .output()
+            .unwrap();
+        (
+            out.status.code(),
+            String::from_utf8(out.stdout).unwrap(),
+            String::from_utf8(out.stderr).unwrap(),
+        )
+    };
+    // As before M4: a broken `.env` is no one's business when nothing needs its values...
+    std::fs::write(p.path(".env"), "DOCS_ROOT=/srv/docs/root\nBROKEN\n").unwrap();
+    let as_before = |run: &dyn Fn(&[&str]) -> Outcome| {
+        assert_eq!(
+            run(&["validate"]),
+            (
+                Some(0),
+                "\n  ✓ escadre.yaml is valid (1 agent)\n".into(),
+                String::new()
+            )
+        );
+        assert_eq!(
+            run(&["plan"]),
+            (
+                Some(0),
+                "\n  + reviewer  claude-code  create\n      + allow  files.read\n\n  1 to create\n"
+                    .into(),
+                String::new()
+            )
+        );
+        let (code, stdout, stderr) = run(&["apply", "--yes"]);
+        assert_eq!((code, stderr.as_str()), (Some(0), ""));
+        assert!(stdout.ends_with("\n  Done. 1 created.\n"), "{stdout}");
+        assert_eq!(
+            run(&["drift"]),
+            (
+                Some(0),
+                "\n  No drift. Everything matches the last apply.\n".into(),
+                String::new()
+            )
+        );
+        let (code, stdout, stderr) = run(&["destroy", "--yes"]);
+        assert_eq!((code, stderr.as_str()), (Some(0), ""));
+        assert!(stdout.ends_with("\n  Done. 1 destroyed.\n"), "{stdout}");
+    };
+    as_before(&run);
+    // ...and it isn't even opened: reading this one would wait forever for a writer.
+    std::fs::remove_file(p.path(".env")).unwrap();
+    let made = std::process::Command::new("/usr/bin/mkfifo")
+        .arg(p.path(".env"))
+        .status()
+        .unwrap();
+    assert!(made.success());
+    as_before(&run);
+}
