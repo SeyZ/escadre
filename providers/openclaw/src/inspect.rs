@@ -10,8 +10,8 @@ use escadre_provider::{
 };
 use serde_json::{Map, Value};
 
-use crate::OpenClaw;
 use crate::paths::{CONFIG_PATH, PROFILE, STATE_DIR, config_file, tilde, var};
+use crate::{OpenClaw, is_marker};
 
 /// The workspace files OpenClaw injects besides `AGENTS.md` (`MEMORY.md` is the agent's memory).
 const INSTRUCTION_FILES: [&str; 4] = ["SOUL.md", "USER.md", "IDENTITY.md", "BOOTSTRAP.md"];
@@ -298,34 +298,39 @@ impl File<'_> {
         }
 
         // The agent's bots in another account, here or in another OpenClaw home.
-        let docs = self.docs()?;
         let mut unchecked = Vec::new();
-        for channel in &agent.channels {
-            for doc in &docs {
-                for account in accounts(doc, channel.kind().as_str()) {
-                    if self.is_exempt(doc, channel.kind().as_str(), &account) {
-                        continue;
-                    }
-                    let at = format!("{} in {}", account.dotted, doc.shown);
-                    if self.same_bot(channel, account.value) {
-                        found.push(
-                            Diagnostic::error(
-                                "openclaw/shared-bot",
-                                format!("{at} uses the same bot as channels.{}", channel.name()),
-                            )
-                            .with_fix("remove that account, or declare it in escadre.yaml"),
-                        );
-                    } else if hides_its_token(account.value) {
-                        unchecked.push(
-                            Diagnostic::warning(
-                                "openclaw/unchecked-account",
-                                format!("{at} keeps its token where Escadre can't compare it"),
-                            )
-                            .with_fix(format!(
-                                "make sure it isn't the bot behind channels.{}",
-                                channel.name()
-                            )),
-                        );
+        if !agent.channels.is_empty() {
+            let docs = self.docs(found)?;
+            for channel in &agent.channels {
+                for doc in &docs {
+                    for account in accounts(doc, channel.kind().as_str()) {
+                        if self.is_exempt(doc, channel.kind().as_str(), &account) {
+                            continue;
+                        }
+                        let at = format!("{} in {}", account.dotted, doc.shown);
+                        if self.same_bot(channel, account.value) {
+                            found.push(
+                                Diagnostic::error(
+                                    "openclaw/shared-bot",
+                                    format!(
+                                        "{at} uses the same bot as channels.{}",
+                                        channel.name()
+                                    ),
+                                )
+                                .with_fix("remove that account, or declare it in escadre.yaml"),
+                            );
+                        } else if hides_its_token(account.value) {
+                            unchecked.push(
+                                Diagnostic::warning(
+                                    "openclaw/unchecked-account",
+                                    format!("{at} keeps its token where Escadre can't compare it"),
+                                )
+                                .with_fix(format!(
+                                    "make sure it isn't the bot behind channels.{}",
+                                    channel.name()
+                                )),
+                            );
+                        }
                     }
                 }
             }
@@ -381,7 +386,7 @@ impl File<'_> {
             );
         }
         let mut plaintext: Vec<String> = OpenClaw.materializes(agent);
-        plaintext.extend(self.other_plaintext(&docs[0]));
+        plaintext.extend(self.other_plaintext());
         if !plaintext.is_empty() {
             found.push(
                 Diagnostic::warning(
@@ -410,7 +415,8 @@ impl File<'_> {
 
     /// This config, then `openclaw.json` in every other `.openclaw` or `.openclaw-<name>`
     /// directory of the home. A file that doesn't parse can't be compared and is left out.
-    fn docs(&self) -> Result<Vec<Config<'_>>> {
+    /// An unreadable home emits a warning but doesn't fail the inspection.
+    fn docs(&self, found: &mut Vec<Diagnostic>) -> Result<Vec<Config<'_>>> {
         let mut docs = vec![Config {
             doc: Cow::Borrowed(self.doc),
             shown: self.shown.to_string(),
@@ -418,7 +424,10 @@ impl File<'_> {
         }];
         let home = self.ctx.home.trim_end_matches('/');
         let own_dir = self.config.rsplit_once('/').map_or("", |(dir, _)| dir);
-        for entry in self.ctx.fs.list_dir(home)?.unwrap_or_default() {
+        let Some(entries) = self.ctx.fs.list_dir(home)? else {
+            return Ok(docs);
+        };
+        for entry in entries {
             if entry != ".openclaw" && !entry.starts_with(".openclaw-") {
                 continue;
             }
@@ -426,9 +435,27 @@ impl File<'_> {
             if dir == own_dir {
                 continue;
             }
-            let path = format!("{dir}/openclaw.json");
-            let Some(text) = self.ctx.fs.read(&path)? else {
+            // Skip entries that aren't directories.
+            if self.ctx.fs.list_dir(&dir)?.is_none() {
                 continue;
+            }
+            let path = format!("{dir}/openclaw.json");
+            let text = match self.ctx.fs.read(&path) {
+                Ok(Some(t)) => t,
+                Ok(None) => continue,
+                Err(_) => {
+                    found.push(
+                        Diagnostic::warning(
+                            "openclaw/unchecked-home",
+                            format!(
+                                "{} can't be read, so Escadre can't check it for the same bot",
+                                tilde(&dir, &self.ctx.home)
+                            ),
+                        )
+                        .with_fix("check its permissions, or remove it if it's unused"),
+                    );
+                    continue;
+                }
             };
             if let Ok(doc) = parse(Some(&text), Syntax::Json5) {
                 docs.push(Config {
@@ -476,9 +503,14 @@ impl File<'_> {
     /// Plaintext secrets in this file besides the agent's: channel tokens that aren't exactly
     /// `${NAME}` (top level of a type, or an account that isn't Escadre's), and MCP server
     /// environment values. Dotted, in file order.
-    fn other_plaintext(&self, own: &Config) -> Vec<String> {
+    fn other_plaintext(&self) -> Vec<String> {
         let mut keys = Vec::new();
         let plain = |v: &Value| v.as_str().is_some_and(|s| !is_reference(s));
+        let own = Config {
+            doc: Cow::Borrowed(self.doc),
+            shown: self.shown.to_string(),
+            own: true,
+        };
         for (root, value) in self.doc {
             match (root.as_str(), value) {
                 ("channels", Value::Object(types)) => {
@@ -486,18 +518,36 @@ impl File<'_> {
                         let Value::Object(settings) = settings else {
                             continue;
                         };
-                        for key in TOKEN_KEYS {
-                            if settings.get(key).is_some_and(plain) {
+                        // Iterate settings in file order, checking each key.
+                        for (key, val) in settings {
+                            if TOKEN_KEYS.contains(&key.as_str()) && plain(val) {
                                 keys.push(format!("channels.{kind}.{key}"));
-                            }
-                        }
-                        for account in accounts(own, kind).into_iter().filter(|a| a.key.is_some()) {
-                            if self.is_exempt(own, kind, &account) {
-                                continue;
-                            }
-                            for key in TOKEN_KEYS {
-                                if account.value.get(key).is_some_and(plain) {
-                                    keys.push(format!("{}.{key}", account.dotted));
+                            } else if key == "accounts" {
+                                // Handle accounts at their position in the file.
+                                if let Value::Object(accounts) = val {
+                                    for (account_key, account) in accounts {
+                                        let Value::Object(account_value) = account else {
+                                            continue;
+                                        };
+                                        let account_obj = Account {
+                                            dotted: format!(
+                                                "channels.{kind}.accounts.{account_key}"
+                                            ),
+                                            key: Some(account_key),
+                                            value: account_value,
+                                        };
+                                        if self.is_exempt(&own, kind, &account_obj) {
+                                            continue;
+                                        }
+                                        for token_key in TOKEN_KEYS {
+                                            if account_value.get(token_key).is_some_and(plain) {
+                                                keys.push(format!(
+                                                    "{}.{token_key}",
+                                                    account_obj.dotted
+                                                ));
+                                            }
+                                        }
+                                    }
                                 }
                             }
                         }
@@ -573,12 +623,14 @@ fn is_escadre_binding(binding: &Value) -> bool {
     binding
         .get("comment")
         .and_then(Value::as_str)
-        .is_some_and(|c| c.starts_with("escadre:"))
+        .is_some_and(is_marker)
 }
 
-/// A token Escadre can't compare: kept in a file, or a reference object instead of a string.
+/// A token Escadre can't compare: kept in a file, behind $include, or a reference object instead
+/// of a string.
 fn hides_its_token(account: &Map<String, Value>) -> bool {
     account.contains_key("tokenFile")
+        || account.contains_key("$include")
         || TOKEN_KEYS
             .iter()
             .any(|k| account.get(*k).is_some_and(|v| !v.is_string()))

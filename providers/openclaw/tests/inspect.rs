@@ -2,7 +2,10 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use escadre_openclaw::OpenClaw;
 use escadre_provider::testing::MemoryFs;
-use escadre_provider::{AgentSpec, ChannelSpec, Diagnostic, Provider, ProviderContext, Secret};
+use escadre_provider::{
+    AgentSpec, ChannelSpec, Diagnostic, Error, FileSystem, Provider, ProviderContext, Result,
+    Secret,
+};
 
 const C: &str = "/home/me/.openclaw/openclaw.json";
 const WS: &str = "/home/me/agents/support";
@@ -87,7 +90,11 @@ fn inspect_with(agent: &AgentSpec, fs: &MemoryFs, env: &[(&str, &str)]) -> Vec<D
             .collect::<BTreeMap<_, _>>(),
         env_present: BTreeSet::new(),
     };
+    let ops_before = fs.ops();
     let found = OpenClaw.inspect(agent, &ctx).unwrap();
+    // Inspect records no write or remove operations.
+    let ops_after = fs.ops();
+    assert_eq!(ops_before, ops_after, "inspect must be read-only");
     for d in &found {
         assert_eq!(d.agent.as_deref(), Some("support"), "{}", d.code);
         assert_eq!(
@@ -328,6 +335,29 @@ fn refuses_your_bindings_that_can_take_its_accounts_messages() {
 }
 
 #[test]
+fn refuses_your_bindings_before_escadres() {
+    let fix = "remove it, or limit its match to another accountId";
+    assert_eq!(
+        only(
+            &inspect(&example(&[]), &fixture("bindings-before.json")),
+            "openclaw/binding-conflict"
+        ),
+        [
+            (
+                "openclaw/binding-conflict",
+                "bindings[0] in ~/.openclaw/openclaw.json can also take messages for slack account support",
+                fix
+            ),
+            (
+                "openclaw/binding-conflict",
+                "bindings[2] in ~/.openclaw/openclaw.json can also take messages for telegram account alerts",
+                fix
+            ),
+        ]
+    );
+}
+
+#[test]
 fn refuses_channel_settings_next_to_its_accounts() {
     let agent = example(&[]);
     assert_eq!(
@@ -417,12 +447,18 @@ fn refuses_a_bot_another_account_uses() {
             "channels.slack.accounts.work in ~/.openclaw-dev/openclaw.json uses the same bot as channels.support",
         ]
     );
+    // No message or fix contains any of the test token values.
     for d in &found {
-        assert!(
-            !d.message.contains("xoxb") && !d.message.contains("xapp"),
-            "{}",
-            d.message
-        );
+        for (_, value) in &VALUES {
+            assert!(
+                !d.message.contains(value),
+                "message contains {value}: {}",
+                d.message
+            );
+            if let Some(fix) = &d.fix {
+                assert!(!fix.contains(value), "fix contains {value}: {fix}");
+            }
+        }
     }
 }
 
@@ -630,4 +666,89 @@ fn reports_everything_in_table_order() {
     );
     let errors = found.iter().filter(|d| d.is_error()).count();
     assert_eq!(errors, 7);
+}
+
+/// A filesystem that can fail reads for testing.
+struct FailingFs {
+    inner: MemoryFs,
+    fail_path: String,
+}
+
+impl FailingFs {
+    fn new(fail_path: &str) -> Self {
+        Self {
+            inner: MemoryFs::new(),
+            fail_path: fail_path.into(),
+        }
+    }
+}
+
+impl FileSystem for FailingFs {
+    fn read(&self, path: &str) -> Result<Option<String>> {
+        if path == self.fail_path {
+            return Err(Error::Message("Permission denied".into()));
+        }
+        self.inner.read(path)
+    }
+
+    fn write(&self, path: &str, content: &str) -> Result<()> {
+        self.inner.write(path, content)
+    }
+
+    fn remove(&self, path: &str, prune_up_to: Option<&str>) -> Result<()> {
+        self.inner.remove(path, prune_up_to)
+    }
+
+    fn write_private(&self, path: &str, content: &str) -> Result<()> {
+        self.inner.write_private(path, content)
+    }
+
+    fn exists(&self, path: &str) -> Result<bool> {
+        self.inner.exists(path)
+    }
+
+    fn list_dir(&self, path: &str) -> Result<Option<Vec<String>>> {
+        self.inner.list_dir(path)
+    }
+}
+
+#[test]
+fn skips_non_directories_and_warns_about_unreadable_homes() {
+    let fs = FailingFs::new("/home/me/.openclaw-old/openclaw.json");
+    fs.inner.set(C, &fixture("shared.json"));
+    fs.inner.set("/home/me/.openclaw-notes", "not a directory");
+    fs.inner.set_dir("/home/me/.openclaw-old");
+    let agent = listening(
+        vec![slack("support", "SLACK_BOT_TOKEN", "SLACK_APP_TOKEN")],
+        &VALUES,
+    );
+    let ctx = ProviderContext {
+        fs: &fs,
+        home: "/home/me".into(),
+        env: BTreeMap::new(),
+        env_present: BTreeSet::new(),
+    };
+    let ops_before = fs.inner.ops();
+    let found = OpenClaw.inspect(&agent, &ctx).unwrap();
+    let ops_after = fs.inner.ops();
+    assert_eq!(ops_before, ops_after, "inspect must be read-only");
+    for d in &found {
+        assert_eq!(d.agent.as_deref(), Some("support"), "{}", d.code);
+        assert_eq!(
+            d.path,
+            vec!["agents".into(), "support".into()],
+            "{}",
+            d.code
+        );
+    }
+    assert_eq!(
+        only(&found, "openclaw/unchecked-home"),
+        [(
+            "openclaw/unchecked-home",
+            "~/.openclaw-old can't be read, so Escadre can't check it for the same bot",
+            "check its permissions, or remove it if it's unused"
+        )]
+    );
+    // The regular file is silently skipped, plan not blocked.
+    assert!(found.iter().all(|d| !d.message.contains("notes")));
 }
