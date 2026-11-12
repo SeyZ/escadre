@@ -29,7 +29,8 @@ use std::sync::Arc;
 
 use escadre_core::ProviderResolver;
 use escadre_provider::{
-    AgentSpec, Diagnostic, Error, FileSystem, HostInfo, Provider, ProviderContext, Resource, Result,
+    AgentSpec, Capabilities, ChannelKind, ChannelSupport, ChannelTypeSupport, Diagnostic, Error,
+    FileSystem, HostInfo, Provider, ProviderContext, Resource, Result, Support,
 };
 
 pub use escadre_provider::testing::MemoryFs;
@@ -46,6 +47,9 @@ pub struct FakeProvider {
     fail_write_for: Option<String>,
     fail_remove_for: Option<String>,
     env: Vec<String>,
+    capabilities: Capabilities,
+    materializes: bool,
+    materialized: Option<Vec<String>>,
 }
 
 /// Named `fake`. Renders `mem:/<agent>/role` (the role) and one `mem:/<agent>/skills/<skill>` per skill
@@ -59,12 +63,54 @@ pub fn fake() -> FakeProvider {
         fail_write_for: None,
         fail_remove_for: None,
         env: Vec::new(),
+        capabilities: Capabilities::default(),
+        materializes: false,
+        materialized: None,
     }
+}
+
+/// Every channel feature at `Yes`, for Slack and Telegram.
+pub fn every_channel_feature() -> Capabilities {
+    let all = |kind| ChannelTypeSupport {
+        kind,
+        listen: Support::Yes,
+        places: Support::Yes,
+        users: Support::Yes,
+        dm_only: Support::Yes,
+    };
+    Capabilities {
+        channels: Some(ChannelSupport {
+            types: vec![all(ChannelKind::Slack), all(ChannelKind::Telegram)],
+        }),
+    }
+}
+
+/// `fake` with every channel feature, writing its channels' secrets: besides `mem:/<agent>/role`,
+/// each channel `c` renders `mem:/<agent>/channels/<c>` (marked with `c`), one `NAME=<value>`
+/// line per secret.
+pub fn listener() -> FakeProvider {
+    fake()
+        .with_capabilities(every_channel_feature())
+        .materializing()
 }
 
 impl FakeProvider {
     pub fn named(mut self, name: &str) -> Self {
         self.name = name.into();
+        self
+    }
+    pub fn with_capabilities(mut self, capabilities: Capabilities) -> Self {
+        self.capabilities = capabilities;
+        self
+    }
+    /// Materializes every channel secret, in `listens` order.
+    pub fn materializing(mut self) -> Self {
+        self.materializes = true;
+        self
+    }
+    /// Materializes exactly these names, whatever the agent references.
+    pub fn with_materialized(mut self, names: &[&str]) -> Self {
+        self.materialized = Some(names.iter().map(|n| n.to_string()).collect());
         self
     }
     /// Declares the environment variables the provider reads.
@@ -122,6 +168,23 @@ impl Provider for FakeProvider {
     fn env(&self) -> Vec<String> {
         self.env.clone()
     }
+    fn capabilities(&self) -> Capabilities {
+        self.capabilities.clone()
+    }
+    fn materializes(&self, agent: &AgentSpec) -> Vec<String> {
+        if let Some(names) = &self.materialized {
+            return names.clone();
+        }
+        if !self.materializes {
+            return Vec::new();
+        }
+        agent
+            .channels
+            .iter()
+            .flat_map(|c| c.secret_vars())
+            .map(str::to_string)
+            .collect()
+    }
     fn check(&self, agent: &AgentSpec) -> Vec<Diagnostic> {
         self.check.as_ref().map_or_else(Vec::new, |f| f(agent))
     }
@@ -141,6 +204,22 @@ impl Provider for FakeProvider {
                 id: format!("mem:/{}/skills/{}", agent.name, skill.name),
                 label: format!("skills/{}", skill.name),
                 content: skill.files.iter().map(|f| f.content.as_str()).collect(),
+            });
+        }
+        for channel in &agent.channels {
+            let content = channel
+                .secret_vars()
+                .iter()
+                .map(|name| {
+                    let value = agent.vars.get(*name).map_or("", |v| v.expose());
+                    format!("{name}={value}\n")
+                })
+                .collect();
+            resources.push(Resource {
+                id: format!("mem:/{}/channels/{}", agent.name, channel.name()),
+                label: format!("channels/{}", channel.name()),
+                content,
+                channel: Some(channel.name().to_string()),
             });
         }
         Ok(resources)
@@ -226,6 +305,7 @@ pub fn spec(name: &str) -> AgentSpec {
 pub fn resolved(spec: AgentSpec, provider: &Arc<dyn Provider>) -> ResolvedAgent {
     let resources = provider.render(&spec, &test_host()).unwrap();
     ResolvedAgent {
+        materialized: Vec::new(),
         spec,
         provider: provider.clone(),
         resources,
@@ -409,6 +489,7 @@ pub fn on_target(
     let mut spec = spec(name);
     spec.workspace = Some(format!("~/agents/{name}"));
     ResolvedAgent {
+        materialized: Vec::new(),
         spec,
         provider: provider.clone(),
         resources: Vec::new(),

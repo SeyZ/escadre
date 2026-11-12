@@ -80,8 +80,9 @@ fn run(cli: &Cli, env: BTreeMap<String, String>, report: &Report) -> u8 {
         Arc::new(|line: &str| eprintln!("{line}")),
     );
     let resolution = resolve_config(&config, &providers, &host);
-    report.diagnostics(&resolution.diagnostics);
-    if has_errors(&resolution.diagnostics) {
+    let found = resolution.all_diagnostics();
+    report.diagnostics(&found);
+    if has_errors(&found) {
         return 1;
     }
     if cli.command == Command::Validate {

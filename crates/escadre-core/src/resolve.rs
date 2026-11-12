@@ -3,10 +3,12 @@ use std::path::Path;
 use std::sync::Arc;
 
 use escadre_provider::{
-    AgentSpec, Budget, Diagnostic, HostInfo, PathSegment, Provider, Resource, Result, Rights,
-    SkillFile, SkillSpec, ToolSpec,
+    AgentSpec, Budget, ChannelSpec, Diagnostic, HostInfo, PathSegment, Provider, Resource, Result,
+    Rights, Secret, SkillFile, SkillSpec, ToolSpec,
 };
+use indexmap::IndexMap;
 
+use crate::channels::{capability_diagnostics, check_channel, shared_variables};
 use crate::grammar::{RESERVED_TOOL_NAMES, is_name, malformed_variable, parse_budget};
 use crate::load::{LoadedConfig, RawAgent, RawTarget, RawTool, dotted};
 use crate::paths::resolve_path;
@@ -23,13 +25,29 @@ pub trait ProviderResolver {
 
 pub struct ResolvedAgent {
     /// For an agent on a target, `workspace` is as written (`/...` or `~/...`) until plan time.
+    /// `vars` holds a placeholder for each materialized name.
     pub spec: AgentSpec,
     pub provider: Arc<dyn Provider>,
-    /// `provider.render(&spec, host)` for a local agent, with this machine's `host`; empty for an
-    /// agent on a target, which is rendered per host at plan time.
+    /// `provider.render(&spec, host)` for a local agent, with this machine's `host`: the
+    /// placeholder render. Empty for an agent on a target, which is rendered per host at plan time.
     pub resources: Vec<Resource>,
     /// The target the agent runs on; `None` for this machine.
     pub target: Option<ResolvedTarget>,
+    /// What `provider.materializes` returned: the variables whose values it writes, in order.
+    pub materialized: Vec<String>,
+}
+
+impl ResolvedAgent {
+    /// `spec` with each materialized variable set to `values[name]`, or left a placeholder.
+    pub fn spec_with(&self, values: &std::collections::BTreeMap<String, String>) -> AgentSpec {
+        let mut spec = self.spec.clone();
+        for name in &self.materialized {
+            if let Some(value) = values.get(name) {
+                spec.vars.insert(name.clone(), Secret::new(value.clone()));
+            }
+        }
+        spec
+    }
 }
 
 pub struct Resolution {
@@ -37,45 +55,97 @@ pub struct Resolution {
     pub agents: Vec<ResolvedAgent>,
     /// Targets whose checks passed, in config order.
     pub targets: Vec<ResolvedTarget>,
-    /// Any error here means the caller must stop.
+    /// Channels whose checks passed, in config order.
+    pub channels: Vec<ChannelSpec>,
+    /// The core's channel checks (M4 spec §3), by location. Any error here means the caller must stop.
+    pub channel_diagnostics: Vec<Diagnostic>,
+    /// Everything else. Any error here means the caller must stop.
     pub diagnostics: Vec<Diagnostic>,
 }
 
+impl Resolution {
+    /// The order diagnostics are shown in: the core's channel checks by location, then the rest.
+    pub fn all_diagnostics(&self) -> Vec<Diagnostic> {
+        let mut all = by_location(self.channel_diagnostics.clone());
+        all.extend(self.diagnostics.iter().cloned());
+        all
+    }
+}
+
+/// Sorted by line, then column, unlocated ones last, each group keeping emission order.
+pub fn by_location(mut diagnostics: Vec<Diagnostic>) -> Vec<Diagnostic> {
+    diagnostics.sort_by_key(|d| match &d.location {
+        Some(at) => (0, at.line, at.col),
+        None => (1, 0, 0),
+    });
+    diagnostics
+}
+
 /// Checks the config and builds each agent's spec. `host` is this machine: `~/` expands against
-/// its home, and local agents render for it.
+/// its home, and local agents render for it, seeing only the variables their provider declares.
 pub fn resolve_config(
     config: &LoadedConfig,
     providers: &dyn ProviderResolver,
     host: &HostInfo,
 ) -> Resolution {
     let home = host.home.as_str();
-    let mut resolver = Resolver {
+    let mut r = Resolver {
         config,
-        providers,
-        home,
-        host,
         diagnostics: Vec::new(),
-        valid_tools: HashSet::new(),
-        targets: Vec::new(),
-        agents: Vec::new(),
+        channel_diagnostics: Vec::new(),
+        channels: IndexMap::new(),
+        with_channels: providers
+            .builtins()
+            .into_iter()
+            .filter(|name| {
+                providers
+                    .resolve(name)
+                    .ok()
+                    .flatten()
+                    .is_some_and(|p| p.capabilities().channels.is_some())
+            })
+            .collect(),
     };
-    resolver.resolve();
+    let mut targets = Vec::new();
+    for (name, target) in &config.raw.targets {
+        if let Some(target) = r.target(name, target, home, &targets) {
+            targets.push(target);
+        }
+    }
+    let mut valid_tools: HashSet<&str> = HashSet::new();
+    for (name, _) in &config.raw.tools {
+        if r.check_tool(name) {
+            valid_tools.insert(name.as_str());
+        }
+    }
+    r.check_channels();
+    let bad_listens = r.check_listens();
+    let mut agents = Vec::new();
+    for (name, raw) in &config.raw.agents {
+        if let Some(agent) = r.agent(name, raw, &valid_tools, &targets, providers, host)
+            && !bad_listens.contains(name)
+        {
+            agents.push(agent);
+        }
+    }
+    r.duplicate_resources(&agents);
     Resolution {
-        agents: resolver.agents,
-        targets: resolver.targets,
-        diagnostics: resolver.diagnostics,
+        agents,
+        targets,
+        channels: r.channels.into_values().collect(),
+        channel_diagnostics: by_location(r.channel_diagnostics),
+        diagnostics: r.diagnostics,
     }
 }
 
 struct Resolver<'a> {
     config: &'a LoadedConfig,
-    providers: &'a dyn ProviderResolver,
-    home: &'a str,
-    host: &'a HostInfo,
     diagnostics: Vec<Diagnostic>,
-    valid_tools: HashSet<String>,
-    targets: Vec<ResolvedTarget>,
-    agents: Vec<ResolvedAgent>,
+    channel_diagnostics: Vec<Diagnostic>,
+    /// Channels whose own checks passed.
+    channels: IndexMap<String, ChannelSpec>,
+    /// Built-in providers that declare channels, in built-in order.
+    with_channels: Vec<String>,
 }
 
 impl<'a> Resolver<'a> {
@@ -93,53 +163,144 @@ impl<'a> Resolver<'a> {
         self.diagnostics.push(d);
     }
 
-    fn resolve(&mut self) {
-        for (name, target) in &self.config.raw.targets {
-            if let Some(target) = self.target(name, target, self.home) {
-                self.targets.push(target);
-            }
-        }
-        self.resolve_tools();
-        self.resolve_agents();
-        self.check_duplicate_resources();
+    /// Records a channel diagnostic at its own path, located. Its agent stays as given.
+    fn push_channel(&mut self, d: Diagnostic) {
+        let location = self.config.locate(&d.path);
+        self.channel_diagnostics.push(d.with_location(location));
     }
 
-    fn resolve_tools(&mut self) {
-        if self.config.raw.tools.is_empty() {
-            return;
+    /// Each channel's own keys, then `channel/shared-token` for variables two channels use.
+    fn check_channels(&mut self) {
+        let mut found = Vec::new();
+        let mut valid = IndexMap::new();
+        for (name, raw) in &self.config.raw.channels {
+            if let Some(spec) = check_channel(name, raw, &mut found) {
+                valid.insert(name.clone(), spec);
+            }
         }
-        for (name, tool) in &self.config.raw.tools {
-            let path = vec!["tools".into(), name.clone().into()];
-            if !is_name(name) {
-                self.push(
+        let specs: Vec<&ChannelSpec> = valid.values().collect();
+        let shared = shared_variables(&specs);
+        let taken: HashSet<String> = shared
+            .iter()
+            .filter_map(|d| match d.path.get(1) {
+                Some(PathSegment::Key(name)) => Some(name.clone()),
+                _ => None,
+            })
+            .collect();
+        found.extend(shared);
+        valid.retain(|name, _| !taken.contains(name));
+        self.channels = valid;
+        for d in found {
+            self.push_channel(d);
+        }
+    }
+
+    /// What every agent lists under `listens`, whatever its provider: `channel/undefined`,
+    /// `channel/listed-twice`, `channel/taken` and `channel/many-hosts`. Returns the agents that
+    /// can't be planned because of them (a listed channel with errors included).
+    fn check_listens(&mut self) -> HashSet<String> {
+        let mut failed = HashSet::new();
+        let mut first: HashMap<&str, &str> = HashMap::new();
+        let mut found = Vec::new();
+        for (agent, raw) in &self.config.raw.agents {
+            let mut seen: Vec<&str> = Vec::new();
+            for (i, channel) in raw.listens.iter().enumerate() {
+                let path: Vec<PathSegment> = vec![
+                    "agents".into(),
+                    agent.as_str().into(),
+                    "listens".into(),
+                    i.into(),
+                ];
+                let d = if !self.config.raw.channels.contains_key(channel) {
                     Diagnostic::error(
-                        "name/tool",
+                        "channel/undefined",
+                        format!("channel \"{channel}\" isn't defined"),
+                    )
+                    .with_fix("add it under channels:")
+                } else if seen.contains(&channel.as_str()) {
+                    Diagnostic::error(
+                        "channel/listed-twice",
+                        format!("{agent} lists channel \"{channel}\" twice"),
+                    )
+                } else if let Some(earlier) = first.get(channel.as_str()) {
+                    seen.push(channel);
+                    Diagnostic::error(
+                        "channel/taken",
+                        format!("{earlier} and {agent} both listen to channel {channel}"),
+                    )
+                    .with_fix("keep it on one agent, so only one answers each message")
+                } else {
+                    seen.push(channel);
+                    first.insert(channel, agent);
+                    if !self.channels.contains_key(channel) {
+                        // Its errors are already reported.
+                        failed.insert(agent.clone());
+                    }
+                    continue;
+                };
+                failed.insert(agent.clone());
+                found.push(d.with_agent(agent).with_path(path));
+            }
+            let on = raw.on.as_deref().filter(|on| *on != "local");
+            let hosts = on
+                .and_then(|on| self.config.raw.targets.get(on))
+                .map(|t| t.hosts.len());
+            if let (false, Some(on), Some(count @ 2..)) = (raw.listens.is_empty(), on, hosts) {
+                failed.insert(agent.clone());
+                found.push(
+                    Diagnostic::error(
+                        "channel/many-hosts",
                         format!(
-                            "tool name \"{}\" should use lowercase letters, digits and dashes",
-                            name
+                            "{agent} listens to channels, so it can run on one host only, but target {on} has {count}"
                         ),
-                    ),
-                    path,
+                    )
+                    .with_fix(format!("give {agent} a target with a single host"))
+                    .with_agent(agent)
+                    .with_path(vec!["agents".into(), agent.as_str().into(), "on".into()]),
                 );
-                continue;
-            }
-            if RESERVED_TOOL_NAMES.contains(&name.as_str()) {
-                self.push(
-                    Diagnostic::error("name/reserved", format!("\"{}\" is a reserved name", name))
-                        .with_fix("rename this tool"),
-                    path,
-                );
-                continue;
-            }
-            if self.check_tool_transport(name, tool, &path) && self.check_tool_variables(name, tool)
-            {
-                self.valid_tools.insert(name.clone());
             }
         }
+        for d in found {
+            self.push_channel(d);
+        }
+        failed
+    }
+
+    fn check_tool(&mut self, name: &str) -> bool {
+        let tool = &self.config.raw.tools[name];
+        let path = vec!["tools".into(), name.into()];
+        if !is_name(name) {
+            self.push(
+                Diagnostic::error(
+                    "name/tool",
+                    format!(
+                        "tool name \"{}\" should use lowercase letters, digits and dashes",
+                        name
+                    ),
+                ),
+                path,
+            );
+            return false;
+        }
+        if RESERVED_TOOL_NAMES.contains(&name) {
+            self.push(
+                Diagnostic::error("name/reserved", format!("\"{}\" is a reserved name", name))
+                    .with_fix("rename this tool"),
+                path,
+            );
+            return false;
+        }
+        self.check_tool_transport(name, tool, &path) && self.check_tool_variables(name, tool, &path)
     }
 
     /// Checks one target; `None` when it has an error.
-    fn target(&mut self, name: &str, raw: &RawTarget, home: &str) -> Option<ResolvedTarget> {
+    fn target(
+        &mut self,
+        name: &str,
+        raw: &RawTarget,
+        home: &str,
+        targets: &[ResolvedTarget],
+    ) -> Option<ResolvedTarget> {
         let at = |segments: &[PathSegment]| {
             let mut p = vec!["targets".into(), name.into()];
             p.extend_from_slice(segments);
@@ -212,8 +373,7 @@ impl<'a> Resolver<'a> {
             // must give it the same user and port. A bad `port` is reported once, below.
             let differs =
                 |h: &Host| h.user != host.user || h.port.unwrap_or(22) != host.port.unwrap_or(22);
-            let conflict = self
-                .targets
+            let conflict = targets
                 .iter()
                 .find(|t| {
                     !bad_target_port && t.hosts.iter().any(|h| h.key == host.key && differs(h))
@@ -300,7 +460,7 @@ impl<'a> Resolver<'a> {
         true
     }
 
-    fn check_tool_variables(&mut self, name: &str, tool: &RawTool) -> bool {
+    fn check_tool_variables(&mut self, name: &str, tool: &RawTool, _path: &[PathSegment]) -> bool {
         let mut check = |value: &str, path: Vec<PathSegment>| -> bool {
             if let Some(bad) = malformed_variable(value) {
                 self.push(
@@ -359,66 +519,59 @@ impl<'a> Resolver<'a> {
         ok
     }
 
-    fn resolve_agents(&mut self) {
-        for (name, raw) in &self.config.raw.agents {
-            let path = vec!["agents".into(), name.clone().into()];
-            if !is_name(name) {
-                self.push(
-                    Diagnostic::error(
-                        "name/agent",
-                        format!(
-                            "agent name \"{}\" should use lowercase letters, digits and dashes",
-                            name
-                        ),
-                    ),
-                    path,
-                );
-                continue;
-            }
-            if let Some(resolved) = self.resolve_agent(name, raw, &path) {
-                self.agents.push(resolved);
-            }
-        }
-    }
-
-    fn resolve_agent(
+    fn agent(
         &mut self,
         name: &str,
         raw: &RawAgent,
-        path: &[PathSegment],
+        valid_tools: &HashSet<&str>,
+        targets: &[ResolvedTarget],
+        providers: &dyn ProviderResolver,
+        host: &HostInfo,
     ) -> Option<ResolvedAgent> {
-        let name_of_provider = official_name(&raw.provider, self.providers);
+        let home = host.home.as_str();
+        let at = |segments: &[PathSegment]| {
+            let mut p = vec!["agents".into(), name.into()];
+            p.extend_from_slice(segments);
+            p
+        };
+        if !is_name(name) {
+            let message =
+                format!("agent name \"{name}\" should use lowercase letters, digits and dashes");
+            self.push(Diagnostic::error("name/agent", message), at(&[]));
+            return None;
+        }
+        let name_of_provider = official_name(&raw.provider, providers);
         // Other `@` names are never looked up: only official providers have one.
         let found = if name_of_provider.starts_with('@') {
             Ok(None)
         } else {
-            self.providers.resolve(name_of_provider)
+            providers.resolve(name_of_provider)
         };
         let provider = match found {
             Ok(Some(p)) => p,
             Ok(None) => {
-                let builtins = self.providers.builtins().join(", ");
+                let builtins = providers.builtins().join(", ");
                 self.push(
                     Diagnostic::error(
                         "provider/unknown",
                         format!("unknown provider \"{}\"", raw.provider),
                     )
                     .with_fix(format!("available providers: {}", builtins)),
-                    [path, &["provider".into()]].concat(),
+                    at(&["provider".into()]),
                 );
                 return None;
             }
             Err(e) => {
                 self.push(
                     e.into_diagnostic("provider/failed"),
-                    [path, &["provider".into()]].concat(),
+                    at(&["provider".into()]),
                 );
                 return None;
             }
         };
         let target = match raw.on.as_deref() {
             None | Some("local") => None,
-            Some(on) => match self.targets.iter().find(|t| t.name == on) {
+            Some(on) => match targets.iter().find(|t| t.name == on) {
                 Some(target) => Some(target.clone()),
                 // A target with errors was already reported.
                 None if self.config.raw.targets.contains_key(on) => return None,
@@ -428,13 +581,13 @@ impl<'a> Resolver<'a> {
                         format!("target \"{on}\" isn't defined"),
                     )
                     .with_fix("add it under targets:");
-                    self.push(d, [path, &["on".into()]].concat());
+                    self.push(d, at(&["on".into()]));
                     return None;
                 }
             },
         };
 
-        let role_path = resolve_path(&raw.role, &self.config.dir, self.home);
+        let role_path = resolve_path(&raw.role, &self.config.dir, home);
         let role = match std::fs::read_to_string(&role_path) {
             Ok(content) => content,
             Err(_) => {
@@ -443,18 +596,17 @@ impl<'a> Resolver<'a> {
                         "role/not-found",
                         format!("role file not found: {}", raw.role),
                     ),
-                    [path, &["role".into()]].concat(),
+                    at(&["role".into()]),
                 );
                 return None;
             }
         };
 
-        let mut agent_diagnostics = Vec::new();
-        let skills = self.resolve_skills(&raw.skills, path, &mut agent_diagnostics);
-        let tools = self.resolve_agent_tools(&raw.tools, path, &mut agent_diagnostics);
-        let rights =
-            self.resolve_rights(name, &raw.rights, &raw.tools, path, &mut agent_diagnostics);
-        let budget = self.resolve_budget(&raw.budget, path, &mut agent_diagnostics);
+        let errors_before = self.diagnostics.len();
+        let skills = self.resolve_skills(&raw.skills, &at(&[]), home);
+        let tools = self.resolve_agent_tools(&raw.tools, valid_tools, &at(&[]));
+        let rights = self.resolve_rights(name, &raw.rights, &raw.tools, &at(&[]));
+        let budget = self.resolve_budget(&raw.budget, &at(&[]));
 
         if let (Some(target), Some(workspace)) = (&target, &raw.workspace)
             && !(workspace.starts_with('/') || workspace.starts_with("~/"))
@@ -467,18 +619,28 @@ impl<'a> Resolver<'a> {
                 ),
             )
             .with_fix(format!("use workspace: ~/agents/{name}"));
-            agent_diagnostics.push(d.with_path([path, &["workspace".into()]].concat()));
+            self.push(d, at(&["workspace".into()]));
         }
-
-        if !agent_diagnostics.is_empty() {
-            for d in agent_diagnostics {
-                let path = d.path.clone();
-                let mut d = d.with_agent(name);
-                if d.location.is_none() {
-                    d.location = Some(self.config.locate(&path));
-                }
-                self.diagnostics.push(d);
-            }
+        // The channels it listens to, in `listens` order, and what its provider can't do with them.
+        let listens: Vec<(usize, ChannelSpec)> = raw
+            .listens
+            .iter()
+            .enumerate()
+            .filter_map(|(i, c)| self.channels.get(c).map(|spec| (i, spec.clone())))
+            .collect();
+        let refs: Vec<(usize, &ChannelSpec)> = listens.iter().map(|(i, c)| (*i, c)).collect();
+        let found = capability_diagnostics(
+            provider.name(),
+            &provider.capabilities(),
+            name,
+            &refs,
+            &self.with_channels,
+        );
+        let channel_errors = found.iter().any(Diagnostic::is_error);
+        for d in found {
+            self.push_channel(d);
+        }
+        if self.diagnostics.len() > errors_before || channel_errors {
             return None;
         }
 
@@ -487,13 +649,13 @@ impl<'a> Resolver<'a> {
             raw.workspace.clone()
         } else {
             raw.workspace.as_ref().map(|w| {
-                resolve_path(w, &self.config.dir, self.home)
+                resolve_path(w, &self.config.dir, home)
                     .to_string_lossy()
                     .into_owned()
             })
         };
 
-        let spec = AgentSpec {
+        let mut spec = AgentSpec {
             name: name.to_string(),
             provider: name_of_provider.to_string(),
             model: raw.model.clone(),
@@ -503,14 +665,16 @@ impl<'a> Resolver<'a> {
             tools,
             rights,
             budget,
+            channels: listens.into_iter().map(|(_, c)| c).collect(),
             ..AgentSpec::default()
         };
-
-        let check_diagnostics = provider.check(&spec);
-        for mut d in check_diagnostics {
+        let checks = provider.check(&spec);
+        let mut failed = false;
+        for mut d in checks {
             if d.agent.is_none() {
                 d.agent = Some(name.to_string());
             }
+            failed |= d.is_error();
             if d.path.is_empty() {
                 self.diagnostics.push(d);
             } else {
@@ -518,51 +682,127 @@ impl<'a> Resolver<'a> {
                 self.push(d, path);
             }
         }
-
-        if self
-            .diagnostics
-            .iter()
-            .any(|d| d.agent.as_deref() == Some(name) && d.is_error())
-        {
+        if failed {
             return None;
         }
-
+        // The values it writes: names its channels or tools reference, nothing else.
+        let materialized = provider.materializes(&spec);
+        let referenced = spec.referenced_variables();
+        if let Some(extra) = materialized.iter().find(|n| !referenced.contains(n)) {
+            let d = Diagnostic::error(
+                "provider/bad-variable-request",
+                format!(
+                    "{} asked for the value of {extra}, which {name} doesn't use",
+                    provider.name()
+                ),
+            );
+            self.push(d, at(&[]));
+            return None;
+        }
+        spec.vars = materialized
+            .iter()
+            .map(|n| (n.clone(), Secret::placeholder(n)))
+            .collect();
         if target.is_some() {
             return Some(ResolvedAgent {
                 spec,
                 provider,
                 resources: Vec::new(),
                 target,
+                materialized,
             });
         }
-
         // Like every context, the host a local agent renders for holds only the declared variables.
         let declared = provider.env();
         let local = HostInfo {
-            home: self.host.home.clone(),
-            env: self
-                .host
+            home: host.home.clone(),
+            env: host
                 .env
                 .iter()
                 .filter(|(key, _)| declared.contains(key))
                 .map(|(key, value)| (key.clone(), value.clone()))
                 .collect(),
         };
-        let resources = match provider.render(&spec, &local) {
-            Ok(r) => r,
-            Err(e) => {
-                self.push(e.into_diagnostic("provider/failed"), path.to_vec());
-                return None;
+        match provider.render(&spec, &local) {
+            Ok(resources) => {
+                if let Some(d) = channel_marks(provider.name(), &spec, &resources) {
+                    self.push(*d, at(&[]));
+                    return None;
+                }
+                Some(ResolvedAgent {
+                    spec,
+                    provider,
+                    resources,
+                    target: None,
+                    materialized,
+                })
             }
-        };
-
-        Some(ResolvedAgent {
-            spec,
-            provider,
-            resources,
-            target: None,
-        })
+            Err(error) => {
+                self.push(error.into_diagnostic("provider/failed"), at(&[]));
+                None
+            }
+        }
     }
+
+    fn duplicate_resources(&mut self, agents: &[ResolvedAgent]) {
+        let mut seen: HashMap<String, (String, String)> = HashMap::new();
+        for agent in agents {
+            for resource in &agent.resources {
+                if let Some((first_agent, first_label)) = seen.get(&resource.id) {
+                    self.diagnostics.push(
+                        Diagnostic::error(
+                            "resource/duplicate",
+                            format!(
+                                "{} and {} both write {}",
+                                first_agent, agent.spec.name, first_label
+                            ),
+                        )
+                        .with_fix("give each agent its own workspace"),
+                    );
+                    return;
+                }
+                seen.insert(
+                    resource.id.clone(),
+                    (agent.spec.name.clone(), resource.label.clone()),
+                );
+            }
+        }
+    }
+}
+
+/// `provider/bad-channel-resource` when a resource is marked with a channel `spec` doesn't listen
+/// to, or a channel it listens to has no marked resource (M4 spec §4.3). A provider bug.
+pub(crate) fn channel_marks(
+    provider: &str,
+    spec: &AgentSpec,
+    resources: &[Resource],
+) -> Option<Box<Diagnostic>> {
+    let name = &spec.name;
+    for resource in resources {
+        if let Some(channel) = &resource.channel
+            && !spec.channels.iter().any(|c| c.name() == channel)
+        {
+            return Some(Box::new(Diagnostic::error(
+                "provider/bad-channel-resource",
+                format!(
+                    "{provider} marked {} with channel {channel}, which {name} doesn't listen to",
+                    resource.label
+                ),
+            )));
+        }
+    }
+    let unmarked = spec.channels.iter().find(|c| {
+        !resources
+            .iter()
+            .any(|r| r.channel.as_deref() == Some(c.name()))
+    })?;
+    Some(Box::new(Diagnostic::error(
+        "provider/bad-channel-resource",
+        format!(
+            "{provider} marked no resource with channel {}, which {name} listens to",
+            unmarked.name()
+        ),
+    )))
 }
 
 /// The short name of an official provider written in its long form, `@escadre/<name>`, so state
@@ -576,37 +816,35 @@ fn official_name<'a>(written: &'a str, providers: &dyn ProviderResolver) -> &'a 
 
 impl<'a> Resolver<'a> {
     fn resolve_skills(
-        &self,
+        &mut self,
         skills: &[String],
         path: &[PathSegment],
-        diagnostics: &mut Vec<Diagnostic>,
+        home: &str,
     ) -> Vec<SkillSpec> {
         let mut result = Vec::new();
         let mut seen = HashSet::new();
         for (i, written) in skills.iter().enumerate() {
             let skill_path = [path, &["skills".into(), i.into()]].concat();
-            let dir = resolve_path(written, &self.config.dir, self.home);
+            let dir = resolve_path(written, &self.config.dir, home);
             let name = dir
                 .file_name()
                 .and_then(|n| n.to_str())
                 .unwrap_or("")
                 .to_string();
             if !dir.join("SKILL.md").exists() {
-                diagnostics.push(
-                    Diagnostic::error("skill/no-skill-md", format!("{} has no SKILL.md", written))
-                        .with_path(skill_path.clone())
-                        .with_location(self.config.locate(&skill_path)),
+                self.push(
+                    Diagnostic::error("skill/no-skill-md", format!("{} has no SKILL.md", written)),
+                    skill_path.clone(),
                 );
                 continue;
             }
             if !seen.insert(name.clone()) {
-                diagnostics.push(
+                self.push(
                     Diagnostic::error(
                         "skill/duplicate",
                         format!("two skills are named \"{}\"", name),
-                    )
-                    .with_path(skill_path.clone())
-                    .with_location(self.config.locate(&skill_path)),
+                    ),
+                    skill_path.clone(),
                 );
                 continue;
             }
@@ -628,35 +866,30 @@ impl<'a> Resolver<'a> {
                     Diagnostic::error("skill/unreadable", format!("can't read {shown}: {reason}"))
                 }
             };
-            diagnostics.push(
-                error
-                    .with_path(skill_path.clone())
-                    .with_location(self.config.locate(&skill_path)),
-            );
+            self.push(error, skill_path.clone());
         }
         result
     }
 
     fn resolve_agent_tools(
-        &self,
+        &mut self,
         tools: &[String],
+        valid_tools: &HashSet<&str>,
         path: &[PathSegment],
-        diagnostics: &mut Vec<Diagnostic>,
     ) -> Vec<ToolSpec> {
         let mut result = Vec::new();
         let mut seen = HashSet::new();
         for (i, name) in tools.iter().enumerate() {
             let tool_path = [path, &["tools".into(), i.into()]].concat();
             if !self.config.raw.tools.contains_key(name) {
-                diagnostics.push(
+                self.push(
                     Diagnostic::error("tool/undefined", format!("tool \"{}\" isn't defined", name))
-                        .with_fix("add it under tools:")
-                        .with_path(tool_path.clone())
-                        .with_location(self.config.locate(&tool_path)),
+                        .with_fix("add it under tools:"),
+                    tool_path.clone(),
                 );
                 continue;
             }
-            if !self.valid_tools.contains(name) {
+            if !valid_tools.contains(name.as_str()) {
                 continue;
             }
             if seen.contains(name) {
@@ -684,12 +917,11 @@ impl<'a> Resolver<'a> {
     }
 
     fn resolve_rights(
-        &self,
+        &mut self,
         agent: &str,
         rights: &crate::load::RawRights,
         tools: &[String],
         path: &[PathSegment],
-        diagnostics: &mut Vec<Diagnostic>,
     ) -> Rights {
         let mut result = Rights::default();
         let mut first_level: HashMap<String, &str> = HashMap::new();
@@ -707,39 +939,36 @@ impl<'a> Resolver<'a> {
                         continue;
                     } else {
                         // Conflict across levels
-                        diagnostics.push(
+                        self.push(
                             Diagnostic::error(
                                 "right/conflict",
                                 format!("\"{}\" is in both {} and {}", s, first, level_name),
                             )
-                            .with_fix("keep it in one list")
-                            .with_path(right_path.clone())
-                            .with_location(self.config.locate(&right_path)),
+                            .with_fix("keep it in one list"),
+                            right_path.clone(),
                         );
                         continue;
                     }
                 }
                 first_level.insert(s.clone(), level_name);
                 let Some(right) = parse_right(s) else {
-                    diagnostics.push(
+                    self.push(
                         Diagnostic::error("right/invalid", format!("\"{}\" isn't a valid right", s))
-                            .with_fix("use shell, files.read, files.write, web.fetch, web.search, or tool.name")
-                            .with_path(right_path.clone())
-                            .with_location(self.config.locate(&right_path)),
+                            .with_fix("use shell, files.read, files.write, web.fetch, web.search, or tool.name"),
+                        right_path.clone(),
                     );
                     continue;
                 };
                 if let escadre_provider::Right::Mcp { tool, .. } = &right
                     && !tools.contains(tool)
                 {
-                    diagnostics.push(
+                    self.push(
                         Diagnostic::error(
                             "right/missing-tool",
                             format!("right \"{}\" needs tool \"{}\"", s, tool),
                         )
-                        .with_fix(format!("add {} to agents.{}.tools", tool, agent))
-                        .with_path(right_path.clone())
-                        .with_location(self.config.locate(&right_path)),
+                        .with_fix(format!("add {} to agents.{}.tools", tool, agent)),
+                        right_path.clone(),
                     );
                     continue;
                 }
@@ -749,12 +978,7 @@ impl<'a> Resolver<'a> {
         result
     }
 
-    fn resolve_budget(
-        &self,
-        budget: &Option<String>,
-        path: &[PathSegment],
-        diagnostics: &mut Vec<Diagnostic>,
-    ) -> Option<Budget> {
+    fn resolve_budget(&mut self, budget: &Option<String>, path: &[PathSegment]) -> Option<Budget> {
         let Some(budget_str) = budget else {
             return None;
         };
@@ -765,37 +989,12 @@ impl<'a> Resolver<'a> {
                 period: "month".to_string(),
             }),
             None => {
-                diagnostics.push(
-                    Diagnostic::error("budget/format", "budget should look like 50usd/month")
-                        .with_path([path, &["budget".into()]].concat())
-                        .with_location(self.config.locate(&[path, &["budget".into()]].concat())),
+                let budget_path = [path, &["budget".into()]].concat();
+                self.push(
+                    Diagnostic::error("budget/format", "budget should look like 50usd/month"),
+                    budget_path,
                 );
                 None
-            }
-        }
-    }
-
-    fn check_duplicate_resources(&mut self) {
-        let mut seen: HashMap<String, (String, String)> = HashMap::new();
-        for agent in &self.agents {
-            for resource in &agent.resources {
-                if let Some((first_agent, first_label)) = seen.get(&resource.id) {
-                    self.diagnostics.push(
-                        Diagnostic::error(
-                            "resource/duplicate",
-                            format!(
-                                "{} and {} both write {}",
-                                first_agent, agent.spec.name, first_label
-                            ),
-                        )
-                        .with_fix("give each agent its own workspace"),
-                    );
-                    return;
-                }
-                seen.insert(
-                    resource.id.clone(),
-                    (agent.spec.name.clone(), resource.label.clone()),
-                );
             }
         }
     }

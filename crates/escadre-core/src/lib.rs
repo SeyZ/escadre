@@ -3,6 +3,7 @@
 
 mod ansi;
 mod apply;
+mod channels;
 mod diagnostics;
 mod drift;
 mod fs;
@@ -38,7 +39,7 @@ pub use render::{
     Columns, plan_columns, render_apply_line, render_apply_summary, render_plan, render_valid,
 };
 pub use resolve::{
-    ProviderResolver, Resolution, ResolvedAgent, resolve_config, strip_front_matter,
+    ProviderResolver, Resolution, ResolvedAgent, by_location, resolve_config, strip_front_matter,
 };
 pub use rights::{format_right, parse_right};
 pub use schema::config_json_schema;

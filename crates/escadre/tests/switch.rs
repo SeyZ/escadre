@@ -47,6 +47,7 @@ fn reviewer(provider: &Arc<dyn Provider>) -> ResolvedAgent {
         env: BTreeMap::new(),
     };
     ResolvedAgent {
+        materialized: Vec::new(),
         resources: provider.render(&spec, &host).unwrap(),
         spec,
         provider: provider.clone(),
