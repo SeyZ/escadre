@@ -424,6 +424,138 @@ fn survives_codex_adding_tables_after_escadres() {
 }
 
 #[test]
+fn keeps_your_comment_above_the_trust_table_when_it_goes() {
+    let fs = MemoryFs::new();
+    // A line you commented out at the end of your own table, right above Escadre's.
+    let yours = "[tui]\nanimations = false\n# notifications = true\n";
+    fs.set(CONFIG, &format!("{yours}\n{TRUST}"));
+    Codex.remove(TRUST_ID, &ctx(&fs)).unwrap();
+    assert_eq!(fs.files()[CONFIG], yours);
+
+    // With a table Codex added after Escadre's, your comment stays above that one.
+    fs.set(
+        CONFIG,
+        &format!(
+            "model = \"o3\"\n\n# Trusted for review:\n{TRUST}\n[projects.\"/other\"]\ntrust_level = \"trusted\"\n"
+        ),
+    );
+    Codex.remove(TRUST_ID, &ctx(&fs)).unwrap();
+    assert_eq!(
+        fs.files()[CONFIG],
+        "model = \"o3\"\n\n# Trusted for review:\n\n[projects.\"/other\"]\ntrust_level = \"trusted\"\n"
+    );
+}
+
+#[test]
+fn keeps_your_keys_and_tables_under_the_trust_table() {
+    let fs = MemoryFs::new();
+    fs.set(CONFIG, &format!("model = \"o3\"\n\n{TRUST}notify = true\n"));
+    // `plan` and `apply` refuse such an entry, so only a recorded one meets `remove`.
+    let codes: Vec<String> = Codex
+        .inspect(&base(), &ctx(&fs))
+        .unwrap()
+        .into_iter()
+        .map(|d| d.code)
+        .collect();
+    assert_eq!(codes, ["codex/trust-conflict"]);
+    Codex.remove(TRUST_ID, &ctx(&fs)).unwrap();
+    assert_eq!(
+        fs.files()[CONFIG],
+        "model = \"o3\"\n\n[projects.\"/home/me/agents/reviewer\"]\nnotify = true\n"
+    );
+
+    fs.set(
+        CONFIG,
+        &format!(
+            "model = \"o3\"\n\n{TRUST}\n[projects.\"/home/me/agents/reviewer\".tools]\nlint = true\n"
+        ),
+    );
+    Codex.remove(TRUST_ID, &ctx(&fs)).unwrap();
+    assert_eq!(
+        fs.files()[CONFIG],
+        "model = \"o3\"\n\n[projects.\"/home/me/agents/reviewer\"]\n\n[projects.\"/home/me/agents/reviewer\".tools]\nlint = true\n"
+    );
+
+    // A trust level you changed (at Codex's prompt, say) is yours too.
+    let untrusted = TRUST.replace("\"trusted\"", "\"untrusted\"");
+    fs.set(CONFIG, &untrusted);
+    Codex.remove(TRUST_ID, &ctx(&fs)).unwrap();
+    assert_eq!(fs.files()[CONFIG], untrusted);
+}
+
+#[test]
+fn keeps_a_line_you_uncomment_later_out_of_the_trust_table() {
+    let fs = MemoryFs::new();
+    fs.set(
+        CONFIG,
+        "[tui]\nanimations = false\n# notifications = true\n",
+    );
+    Codex.write(&trust(), &ctx(&fs)).unwrap();
+    let uncommented = fs.files()[CONFIG].replace("# notifications", "notifications");
+    assert_eq!(
+        uncommented,
+        format!("[tui]\nanimations = false\nnotifications = true\n\n{TRUST}")
+    );
+    fs.set(CONFIG, &uncommented);
+    assert_eq!(Codex.inspect(&base(), &ctx(&fs)), Ok(vec![]));
+    Codex.remove(TRUST_ID, &ctx(&fs)).unwrap();
+    assert_eq!(
+        fs.files()[CONFIG],
+        "[tui]\nanimations = false\nnotifications = true\n"
+    );
+}
+
+#[test]
+fn keeps_your_trailing_comments_above_the_trust_table() {
+    for (yours, written) in [
+        // Options you keep commented out at the end: uncomment one later and it's still yours.
+        (
+            "model = \"o3\"\n\n# [tui]\n# animations = false\n",
+            format!("model = \"o3\"\n\n# [tui]\n# animations = false\n\n{TRUST}"),
+        ),
+        (
+            "# Nothing set yet.\n",
+            format!("# Nothing set yet.\n\n{TRUST}"),
+        ),
+        (
+            "model = \"o3\"\n# no final newline",
+            format!("model = \"o3\"\n# no final newline\n\n{}", TRUST.trim_end()),
+        ),
+        // Escadre's table goes before your last table, so your comments stay at the end.
+        (
+            "[projects.\"/other\"]\ntrust_level = \"trusted\"\n\n[tui]\nanimations = false\n# the end\n",
+            format!(
+                "[projects.\"/other\"]\ntrust_level = \"trusted\"\n\n{TRUST}\n[tui]\nanimations = false\n# the end\n"
+            ),
+        ),
+    ] {
+        let fs = MemoryFs::new();
+        fs.set(CONFIG, yours);
+        Codex.write(&trust(), &ctx(&fs)).unwrap();
+        assert_eq!(fs.files()[CONFIG], written, "write {yours}");
+        Codex.remove(TRUST_ID, &ctx(&fs)).unwrap();
+        assert_eq!(fs.files()[CONFIG], yours, "remove {yours}");
+    }
+}
+
+#[test]
+fn never_quotes_your_config_in_a_parse_error() {
+    let fs = MemoryFs::new();
+    let yours =
+        "model = \"o3\"\nhttp_headers = { Authorization = \"Bearer sk-live-SECRET\" broken }\n";
+    fs.set(CONFIG, yours);
+    let refused = Some(Error::Message(
+        "~/.codex/config.toml isn't valid TOML (line 2, column 58)".into(),
+    ));
+    assert_eq!(Codex.read(TRUST_ID, &ctx(&fs)).err(), refused);
+    assert_eq!(Codex.write(&trust(), &ctx(&fs)).err(), refused);
+    assert_eq!(Codex.remove(TRUST_ID, &ctx(&fs)).err(), refused);
+    assert_eq!(Codex.inspect(&base(), &ctx(&fs)), Ok(vec![]));
+    assert_eq!(fs.files()[CONFIG], yours);
+    assert_eq!(fs.ops(), Vec::<String>::new());
+}
+
+#[test]
 fn refuses_a_config_with_windows_line_endings() {
     let fs = MemoryFs::new();
     let yours = "model = \"o3\"\r\nnotes = \"\"\"x\r\ny\"\"\"\r\n\r\n[projects.\"/other\"]\r\ntrust_level = \"trusted\"\r\n";

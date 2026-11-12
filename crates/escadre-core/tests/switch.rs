@@ -251,6 +251,41 @@ fn destroys_both_records_of_a_pending_switch() {
 }
 
 #[test]
+fn tells_you_to_drop_only_the_retiring_record_when_its_provider_is_gone() {
+    let (fake, fake2) = fakes();
+    let fs = MemoryFs::new();
+    let state = mid_switch(&fs);
+    let without_fake = resolver([fake2.clone()]);
+    let gone = |fix: &str| {
+        vec![
+            Diagnostic::error(
+                "provider/unavailable",
+                "provider \"fake\" isn't available for reviewer",
+            )
+            .with_fix(fix)
+            .with_agent("reviewer"),
+        ]
+    };
+    let retiring = gone(
+        "install escadre-provider-fake, or remove the retiring entry of reviewer from .escadre/state.json",
+    );
+    // Resuming the switch, then destroying the agent.
+    for agents in [vec![on(&fake2)], vec![]] {
+        let out = compute_plan(&agents, &state, &without_fake, &ctx_for(&fs));
+        assert_eq!(out.diagnostics, retiring);
+    }
+
+    // A switch that hasn't started has no retiring record yet: M1's fix.
+    let fs = MemoryFs::new();
+    let state = state_for(&[on(&fake)], &fs);
+    let out = compute_plan(&[on(&fake2)], &state, &without_fake, &ctx_for(&fs));
+    assert_eq!(
+        out.diagnostics,
+        gone("install escadre-provider-fake, or remove reviewer from .escadre/state.json")
+    );
+}
+
+#[test]
 fn keeps_the_old_record_when_a_later_agent_fails() {
     let failing = fake().failing_writes_for("triager").arc();
     let (_, fake2) = fakes();

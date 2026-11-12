@@ -136,6 +136,67 @@ fn refuses_to_plan_or_apply_over_a_trust_entry_you_wrote() {
     assert_eq!(std::fs::read_to_string(&user_config).unwrap(), yours);
 }
 
+/// `escadre` in `p` with a `PATH` that holds no program at all.
+fn sealed(p: &Project) -> assert_cmd::Command {
+    let mut cmd = p.escadre();
+    cmd.env("PATH", p.home.path().join("no-programs"));
+    cmd
+}
+
+/// Writes your Codex config in `p`'s home.
+fn your_codex_config(p: &Project, text: &str) -> std::path::PathBuf {
+    let user_config = p.home.path().join(".codex/config.toml");
+    std::fs::create_dir_all(user_config.parent().unwrap()).unwrap();
+    std::fs::write(&user_config, text).unwrap();
+    user_config
+}
+
+#[test]
+fn stops_plan_and_apply_when_inspect_finds_an_error() {
+    let p = project_with(&reviewer("codex"));
+    sealed(&p).args(["apply", "--yes"]).assert().code(0);
+    let state = p.read(".escadre/state.json");
+    std::fs::write(p.path("reviewer.md"), "Review pull requests carefully.\n").unwrap();
+    let ws = workspace(&p);
+    let inline = format!("projects = {{ \"{ws}\" = {{ trust_level = \"trusted\" }} }}\n");
+    let user_config = your_codex_config(&p, &inline);
+    let refusal = "  ✕ reviewer: ~/.codex/config.toml sets projects inline, so Escadre can't add its trust entry safely\n    → rewrite it with [projects.\"<W>\"] tables\n";
+    for args in [vec!["plan"], vec!["apply", "--yes"]] {
+        sealed(&p)
+            .args(args)
+            .assert()
+            .code(1)
+            .stdout("")
+            .stderr(refusal);
+    }
+    assert_eq!(p.read(".escadre/state.json"), state);
+    assert_eq!(p.read("ws/AGENTS.md"), AGENTS_MD);
+    assert_eq!(p.read("ws/.codex/config.toml"), CONFIG_TOML);
+    assert_eq!(std::fs::read_to_string(&user_config).unwrap(), inline);
+}
+
+#[test]
+fn never_shows_your_codex_config_in_an_error() {
+    let p = project_with(&reviewer("codex"));
+    your_codex_config(
+        &p,
+        "model = \"o3\"\nhttp_headers = { Authorization = \"Bearer sk-live-SECRET\" broken }\n",
+    );
+    sealed(&p)
+        .arg("plan")
+        .assert()
+        .code(1)
+        .stdout("")
+        .stderr("  ✕ reviewer: ~/.codex/config.toml isn't valid TOML (line 2, column 58)\n");
+    let out = sealed(&p).args(["plan", "--json"]).assert().code(1);
+    let json = String::from_utf8(out.get_output().stdout.clone()).unwrap();
+    assert!(
+        json.contains("\"message\": \"~/.codex/config.toml isn't valid TOML (line 2, column 58)\"")
+    );
+    assert!(!json.contains("SECRET"));
+    assert!(!p.path("ws").exists());
+}
+
 #[test]
 fn preserves_user_comments_and_tables_in_codex_config() {
     let p = project_with(&reviewer("codex"));

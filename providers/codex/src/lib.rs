@@ -14,7 +14,7 @@ use std::collections::BTreeMap;
 use escadre_provider::{
     AgentSpec, Diagnostic, Error, HostInfo, Provider, ProviderContext, Resource, Result,
 };
-use toml_edit::{DocumentMut, Item, Table};
+use toml_edit::{Decor, DocumentMut, Item, RawString, Table};
 
 pub struct Codex;
 
@@ -89,7 +89,7 @@ impl Provider for Codex {
         }
         if let Some(workspace) = &agent.workspace {
             let path = format!("{}/config.toml", codex_home(&ctx.home, &ctx.env));
-            // A config that doesn't parse is left to `read`, which fails with the parser's message.
+            // A config that doesn't parse is left to `read`, which fails with the line and column.
             if let Some(text) = ctx.fs.read(&path)? {
                 if let Err(Error::Diagnostic(refused)) =
                     editable(&text, workspace, &tilde(&path, &ctx.home))
@@ -260,10 +260,26 @@ fn trust_table(workspace: &str) -> String {
     )
 }
 
-/// `text` as a TOML document. `shown` names the file in errors.
+/// `text` as a TOML document. `shown` names the file in errors, which give a line and column but
+/// never quote the file: a line of your config can hold a secret.
 fn parse(text: &str, shown: &str) -> Result<DocumentMut> {
-    text.parse()
-        .map_err(|e| Error::Message(format!("{shown}: {e}")))
+    text.parse().map_err(|e: toml_edit::TomlError| {
+        let at = e.span().map_or_else(String::new, |span| {
+            let (line, column) = line_and_column(text, span.start);
+            format!(" (line {line}, column {column})")
+        });
+        Error::Message(format!("{shown} isn't valid TOML{at}"))
+    })
+}
+
+/// The 1-based line and column (in characters) of byte `offset` in `text`, as toml_edit counts them.
+fn line_and_column(text: &str, offset: usize) -> (usize, usize) {
+    let before = text.get(..offset).unwrap_or(text);
+    let line_start = before.rfind('\n').map_or(0, |i| i + 1);
+    (
+        before.matches('\n').count() + 1,
+        before[line_start..].chars().count() + 1,
+    )
 }
 
 /// Whether Codex trusts `workspace`, however its entry is written.
@@ -311,7 +327,9 @@ fn trust_inline(shown: &str) -> Error {
     .into()
 }
 
-/// `text` with `[projects."<W>"]` trusted. Everything outside that table stays byte for byte.
+/// `text` with `[projects."<W>"]` trusted. Everything outside that table stays byte for byte, and
+/// what ends your file (comments, blank lines) stays above a table Escadre appends, so a line you
+/// uncomment there later never lands in Escadre's table.
 fn write_trust_table(text: &str, workspace: &str, shown: &str) -> Result<String> {
     let mut doc = editable(text, workspace, shown)?;
     let projects = doc.entry("projects").or_insert_with(|| {
@@ -321,34 +339,147 @@ fn write_trust_table(text: &str, workspace: &str, shown: &str) -> Result<String>
         Item::Table(table)
     });
     // `editable` made sure both are standard tables when present.
-    let entry = projects
+    let projects = projects.as_table_mut().ok_or_else(|| trust_inline(shown))?;
+    let added = !projects.contains_key(workspace);
+    projects
+        .entry(workspace)
+        .or_insert_with(|| Item::Table(Table::new()))
         .as_table_mut()
-        .map(|projects| {
-            projects
-                .entry(workspace)
-                .or_insert_with(|| Item::Table(Table::new()))
-        })
-        .and_then(Item::as_table_mut)
-        .ok_or_else(|| trust_inline(shown))?;
-    entry.insert("trust_level", toml_edit::value("trusted"));
+        .ok_or_else(|| trust_inline(shown))?
+        .insert("trust_level", toml_edit::value("trusted"));
+    let trailing = raw(doc.trailing()).to_string();
+    if added && !trailing.is_empty() && is_last_table(&doc, workspace) {
+        let mut prefix = trailing;
+        if !prefix.ends_with('\n') {
+            prefix.push('\n');
+        }
+        // The one blank line Escadre writes above its table.
+        prefix.push('\n');
+        if let Some(entry) = trust_entry(&mut doc, workspace) {
+            entry.decor_mut().set_prefix(prefix);
+            doc.set_trailing("");
+        }
+    }
     Ok(keep_final_newline(text, doc.to_string()))
 }
 
-/// `text` without `[projects."<W>"]`: unchanged when it has none, `None` when nothing else is
-/// left. A `[projects]` header you wrote stays.
+/// `text` without Escadre's `trust_level = "trusted"` in `[projects."<W>"]`: unchanged when it has
+/// none, `None` when nothing else is left. The table goes only when nothing of yours is left in
+/// it, and the lines above its header (beyond Escadre's blank line) stay where they were. A
+/// `[projects]` header you wrote stays.
 fn remove_trust_table(text: &str, workspace: &str, shown: &str) -> Result<Option<String>> {
+    let unchanged = Ok(Some(text.to_string()));
     let mut doc = editable(text, workspace, shown)?;
-    let Some(projects) = doc.get_mut("projects").and_then(Item::as_table_mut) else {
-        return Ok(Some(text.to_string()));
-    };
-    if projects.remove(workspace).is_none() {
-        return Ok(Some(text.to_string()));
+    if !trusted(&doc, workspace) {
+        return unchanged;
     }
-    if projects.is_empty() && projects.is_implicit() {
-        doc.remove("projects");
+    let Some(entry) = trust_entry(&mut doc, workspace) else {
+        return unchanged;
+    };
+    entry.remove("trust_level");
+    if entry.is_empty() {
+        let position = entry.position();
+        let above = without_escadres_blank_line(raw_prefix(entry.decor())).to_string();
+        if let Some(projects) = doc.get_mut("projects").and_then(Item::as_table_mut) {
+            projects.remove(workspace);
+            if projects.is_empty() && projects.is_implicit() {
+                doc.remove("projects");
+            }
+        }
+        if !above.is_empty() {
+            put_back(&mut doc, position, &above);
+        }
     }
     let rest = keep_final_newline(text, doc.to_string());
     Ok((!rest.trim().is_empty()).then_some(rest))
+}
+
+/// The `[projects."<W>"]` table, when it's a standard table.
+fn trust_entry<'a>(doc: &'a mut DocumentMut, workspace: &str) -> Option<&'a mut Table> {
+    doc.get_mut("projects")?
+        .as_table_mut()?
+        .get_mut(workspace)?
+        .as_table_mut()
+}
+
+/// Whether `[projects."<W>"]` is the last table of `doc` once written.
+fn is_last_table(doc: &DocumentMut, workspace: &str) -> bool {
+    // A table added in memory has no position yet; written and parsed again, every table has its
+    // place in the file.
+    let Ok(mut written) = doc.to_string().parse::<DocumentMut>() else {
+        return false;
+    };
+    let own = trust_entry(&mut written, workspace).and_then(|entry| entry.position());
+    own.is_some() && own == positions(&mut written).into_iter().max()
+}
+
+/// Puts `text`, the lines above a table that's gone, in front of the table that followed it, or
+/// at the end of the file when none did.
+fn put_back(doc: &mut DocumentMut, after: Option<isize>, text: &str) {
+    let next = positions(doc)
+        .into_iter()
+        .filter(|position| Some(*position) > after)
+        .min();
+    match next {
+        Some(next) => each_table(doc.as_table_mut(), &mut |table| {
+            if table.position() == Some(next) {
+                let prefix = format!("{text}{}", raw_prefix(table.decor()));
+                table.decor_mut().set_prefix(prefix);
+            }
+        }),
+        None => {
+            let trailing = format!("{text}{}", raw(doc.trailing()));
+            doc.set_trailing(trailing);
+        }
+    }
+}
+
+/// Where each table with a header sits in the file, as parsed: one position per header, in file
+/// order (implicit and dotted tables have none).
+fn positions(doc: &mut DocumentMut) -> Vec<isize> {
+    let mut found = Vec::new();
+    each_table(doc.as_table_mut(), &mut |table| {
+        found.extend(table.position())
+    });
+    found
+}
+
+/// Calls `f` on every table nested in `table`, arrays of tables included.
+fn each_table(table: &mut Table, f: &mut dyn FnMut(&mut Table)) {
+    for (_, item) in table.iter_mut() {
+        match item {
+            Item::Table(child) => {
+                f(child);
+                each_table(child, f);
+            }
+            Item::ArrayOfTables(array) => {
+                for child in array.iter_mut() {
+                    f(child);
+                    each_table(child, f);
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+/// A table's prefix without the blank line right above its header, the one Escadre writes.
+fn without_escadres_blank_line(prefix: &str) -> &str {
+    if prefix == "\n" || prefix.ends_with("\n\n") {
+        &prefix[..prefix.len() - 1]
+    } else {
+        prefix
+    }
+}
+
+/// The text before a table's header, as parsed.
+fn raw_prefix(decor: &Decor) -> &str {
+    decor.prefix().map_or("", raw)
+}
+
+/// `text` as written. A parsed `DocumentMut` holds explicit text, never spans into its source.
+fn raw(text: &RawString) -> &str {
+    text.as_str().unwrap_or_default()
 }
 
 /// toml_edit ends the last key line with `\n`; a file of yours that didn't end with one still
@@ -416,5 +547,29 @@ fn tilde(path: &str, home: &str) -> String {
         Some("") if !home.is_empty() => "~".into(),
         Some(rest) if !home.is_empty() && rest.starts_with('/') => format!("~{rest}"),
         _ => path.to_string(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn counts_lines_and_columns_as_toml_edit_does() {
+        for text in [
+            "a = 1 x\n",
+            "a = 1\nb = \"réviseur\" x\n",
+            "[t]\n\u{1F600} = 1\n",
+            "a = [\n  1,\n",
+            "a = \"unterminated",
+        ] {
+            let error = text.parse::<DocumentMut>().unwrap_err();
+            let (line, column) = line_and_column(text, error.span().unwrap().start);
+            let expected = format!("TOML parse error at line {line}, column {column}\n");
+            assert!(
+                error.to_string().starts_with(&expected),
+                "{text:?}: {error}"
+            );
+        }
     }
 }

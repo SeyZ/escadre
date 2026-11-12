@@ -41,6 +41,8 @@ pub(crate) struct Record<'a> {
     pub provider: &'a str,
     pub target: Option<&'a str>,
     pub resources: &'a IndexMap<String, ResourceState>,
+    /// Whether this is the `retiring` record of a pending switch.
+    pub retiring: bool,
 }
 
 impl AgentState {
@@ -50,11 +52,13 @@ impl AgentState {
             provider: &self.provider,
             target: self.target.as_deref(),
             resources: &self.resources,
+            retiring: false,
         };
         let retiring = self.retiring.iter().map(|r| Record {
             provider: &r.provider,
             target: r.target.as_deref(),
             resources: &r.resources,
+            retiring: true,
         });
         std::iter::once(own).chain(retiring)
     }

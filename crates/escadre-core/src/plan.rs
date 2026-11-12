@@ -658,6 +658,9 @@ fn destroy(
 ) -> Result<AgentChange, Box<Diagnostic>> {
     let provider = match providers.resolve(record.provider) {
         Ok(Some(p)) => p,
+        Ok(None) if record.retiring => {
+            return Err(Box::new(retiring_unavailable(name, record.provider)));
+        }
         Ok(None) => return Err(Box::new(unavailable(name, record.provider))),
         Err(error) => {
             return Err(Box::new(
@@ -743,4 +746,12 @@ pub(crate) fn unavailable(agent: &str, provider: &str) -> Diagnostic {
         "install escadre-provider-{provider}, or remove {agent} from .escadre/state.json"
     ))
     .with_agent(agent)
+}
+
+/// `provider/unavailable` for the provider a pending switch is retiring. Dropping that record
+/// alone lets the switch finish; dropping the whole agent would leave its new files unmanaged.
+fn retiring_unavailable(agent: &str, provider: &str) -> Diagnostic {
+    unavailable(agent, provider).with_fix(format!(
+        "install escadre-provider-{provider}, or remove the retiring entry of {agent} from .escadre/state.json"
+    ))
 }

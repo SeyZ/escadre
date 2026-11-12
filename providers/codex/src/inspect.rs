@@ -131,17 +131,7 @@ fn has_non_canonical_trust(doc: &DocumentMut, workspace: &str) -> bool {
     let Some(projects) = doc.get("projects").and_then(Item::as_table) else {
         return false; // No projects table at all
     };
-
-    // Check for sub-tables first: any key in projects starting with "workspace."
-    for key in projects.iter().map(|(k, _)| k) {
-        if let Some(rest) = key.strip_prefix(workspace) {
-            if rest.starts_with('.') {
-                // Sub-table like projects."W".sub exists
-                return true;
-            }
-        }
-    }
-
+    // A sub-table of W is a key of W's entry, so the key count below catches it.
     let Some(entry_item) = projects.get(workspace) else {
         return false; // No entry for this workspace
     };

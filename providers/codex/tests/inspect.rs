@@ -106,6 +106,19 @@ fn refuses_a_trust_entry_you_wrote_yourself() {
 }
 
 #[test]
+fn accepts_a_trust_entry_for_a_sibling_folder() {
+    let fs = MemoryFs::new();
+    let sibling = "[projects.\"/home/me/agents/reviewer.old\"]\ntrust_level = \"trusted\"\n";
+    fs.set(CONFIG, sibling);
+    assert_eq!(inspect(&fs, &[]), Ok(vec![]));
+    fs.set(
+        CONFIG,
+        &format!("{sibling}\n[projects.\"/home/me/agents/reviewer\"]\ntrust_level = \"trusted\"\n"),
+    );
+    assert_eq!(inspect(&fs, &[]), Ok(vec![]));
+}
+
+#[test]
 fn follows_codex_home() {
     let fs = MemoryFs::new();
     fs.set(
