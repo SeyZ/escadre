@@ -127,6 +127,25 @@ default_tools_approval_mode = \"prompt\"
 }
 
 #[test]
+fn reads_authorization_header_as_env_variable_not_bearer() {
+    let docs = http(
+        "docs",
+        "https://mcp.example.com/mcp",
+        &[("Authorization", "${DOCS_TOKEN}")],
+    );
+    let agent = agent("reviewer", vec![docs], &[], &[], &[]);
+    assert_eq!(Codex.check(&agent), vec![]);
+    assert_eq!(
+        servers(&agent),
+        "[mcp_servers.docs]
+url = \"https://mcp.example.com/mcp\"
+env_http_headers = { Authorization = \"DOCS_TOKEN\" }
+default_tools_approval_mode = \"prompt\"
+"
+    );
+}
+
+#[test]
 fn maps_tool_rights_to_approval_modes() {
     let agent = agent(
         "reviewer",
@@ -171,6 +190,25 @@ approval_mode = \"prompt\"
 [mcp_servers.slack]
 command = \"slack-mcp\"
 enabled = false
+"
+    );
+}
+
+#[test]
+fn sets_default_prompt_when_tool_wildcard_is_in_ask() {
+    let agent = agent(
+        "reviewer",
+        vec![stdio("github", "npx", &[], &[])],
+        &[],
+        &["github.*"],
+        &[],
+    );
+    assert_eq!(Codex.check(&agent), vec![]);
+    assert_eq!(
+        servers(&agent),
+        "[mcp_servers.github]
+command = \"npx\"
+default_tools_approval_mode = \"prompt\"
 "
     );
 }
@@ -281,5 +319,79 @@ fn refuses_header_variables_codex_cant_read() {
     assert_eq!(
         Codex.check(&agent("reviewer", vec![docs], &[], &[], &[])),
         vec![header("X-Key"), header("Proxy-Authorization")]
+    );
+}
+
+#[test]
+fn renders_a_repeated_tool_once() {
+    let github = stdio(
+        "github",
+        "npx",
+        &[],
+        &[("GITHUB_PERSONAL_ACCESS_TOKEN", "${GITHUB_TOKEN}")],
+    );
+    // Core dedupes, so the provider sees each tool once.
+    let agent = agent("reviewer", vec![github], &[], &[], &[]);
+    let diagnostics = Codex.check(&agent);
+    assert_eq!(diagnostics.len(), 1);
+    assert_eq!(diagnostics[0].code, "codex/env-rename");
+    let config = servers(&agent);
+    assert_eq!(config.matches("[mcp_servers.github]").count(), 1);
+    // The config parses as valid TOML.
+    let full = format!("# Managed.\n{config}");
+    full.parse::<toml_edit::DocumentMut>().unwrap();
+}
+
+#[test]
+fn refuses_duplicate_headers_that_differ_by_case() {
+    let docs = http(
+        "docs",
+        "https://mcp.example.com/mcp",
+        &[
+            ("X-Api-Key", "key1"),
+            ("x-api-key", "key2"),
+            ("Content-Type", "application/json"),
+        ],
+    );
+    let diagnostics = Codex.check(&agent("reviewer", vec![docs], &[], &[], &[]));
+    assert_eq!(diagnostics.len(), 1);
+    assert_eq!(
+        diagnostics[0],
+        Diagnostic::error(
+            "codex/duplicate-header",
+            "tool \"docs\" sets the X-Api-Key header twice"
+        )
+        .with_fix("keep one of them")
+        .with_agent("reviewer")
+        .with_path(path(&["tools", "docs", "headers", "x-api-key"]))
+    );
+}
+
+#[test]
+fn escapes_header_values_with_quotes_and_newlines() {
+    let docs = http(
+        "docs",
+        "https://mcp.example.com/mcp",
+        &[
+            ("X-Message", "Hello \"world\""),
+            ("X-Multi", "Line\nOne\nTwo"),
+        ],
+    );
+    let agent = agent("reviewer", vec![docs], &[], &[], &[]);
+    assert_eq!(Codex.check(&agent), vec![]);
+    let config = servers(&agent);
+    // The config parses as valid TOML with escaped characters.
+    let full = format!("# Managed.\n{config}");
+    let doc = full.parse::<toml_edit::DocumentMut>().unwrap();
+    // http_headers is an inline table, so we need to read it differently
+    let headers_item = &doc["mcp_servers"]["docs"]["http_headers"];
+    let headers = headers_item.as_inline_table().unwrap();
+    assert_eq!(
+        headers.get("X-Message").unwrap().as_str().unwrap(),
+        "Hello \"world\""
+    );
+    assert_eq!(
+        headers.get("X-Multi").unwrap().as_str().unwrap(),
+        "Line\nOne\nTwo"
     );
 }

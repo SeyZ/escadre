@@ -137,7 +137,21 @@ fn server(tool: &ToolSpec) -> Server {
                 problems.push(literal(at(name, &["url".into()]), url, false));
             }
             let (mut bearer, mut from_env, mut plain) = (None, Vec::new(), Vec::new());
+            let mut seen_headers: Vec<String> = Vec::new();
             for (header, value) in headers {
+                // Check for duplicate headers (case-insensitive)
+                if let Some(first) = seen_headers.iter().find(|h| h.eq_ignore_ascii_case(header)) {
+                    problems.push(
+                        Diagnostic::error(
+                            "codex/duplicate-header",
+                            format!("tool \"{}\" sets the {} header twice", name, first),
+                        )
+                        .with_fix("keep one of them")
+                        .with_path(at(name, &["headers".into(), header.as_str().into()])),
+                    );
+                    continue;
+                }
+                seen_headers.push(header.clone());
                 let token = value.strip_prefix("Bearer ").and_then(whole_variable);
                 match (whole_variable(value), token) {
                     _ if !value.contains("${") => plain.push((header.clone(), value.clone())),

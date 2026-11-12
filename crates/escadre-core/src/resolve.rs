@@ -612,6 +612,7 @@ impl<'a> Resolver<'a> {
         diagnostics: &mut Vec<Diagnostic>,
     ) -> Vec<ToolSpec> {
         let mut result = Vec::new();
+        let mut seen = HashSet::new();
         for (i, name) in tools.iter().enumerate() {
             let tool_path = [path, &["tools".into(), i.into()]].concat();
             if !self.config.raw.tools.contains_key(name) {
@@ -626,6 +627,11 @@ impl<'a> Resolver<'a> {
             if !self.valid_tools.contains(name) {
                 continue;
             }
+            if seen.contains(name) {
+                // Duplicate tool in the same agent - ignore silently
+                continue;
+            }
+            seen.insert(name.clone());
             let tool = &self.config.raw.tools[name];
             if let Some(command) = &tool.command {
                 result.push(ToolSpec::Stdio {

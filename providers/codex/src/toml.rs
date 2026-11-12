@@ -65,11 +65,11 @@ fn value(v: &Value) -> String {
             format!("[{}]", strings.join(", "))
         }
         Value::Map(entries) => {
-            let lines = entries
+            let pairs = entries
                 .iter()
                 .map(|(k, v)| format!("{} = {}", key(k), string(v)))
                 .collect::<Vec<_>>();
-            format!("{{ {} }}", lines.join(", "))
+            format!("{{ {} }}", pairs.join(", "))
         }
     }
 }

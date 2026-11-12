@@ -380,6 +380,26 @@ fn ignores_a_right_repeated_in_the_same_list() {
     );
 }
 
+#[test]
+fn ignores_a_tool_repeated_in_the_same_agent() {
+    let yaml = "tools:
+  github:
+    command: npx
+  docs:
+    url: https://mcp.example.com/mcp
+agents:
+  reviewer:
+    provider: fake
+    role: ./roles/reviewer.md
+    tools: [github, docs, github]
+";
+    let (_dir, out) = resolve(yaml, &[]);
+    assert_eq!(out.diagnostics, vec![]);
+    assert_eq!(out.agents[0].spec.tools.len(), 2);
+    assert_eq!(out.agents[0].spec.tools[0].name(), "github");
+    assert_eq!(out.agents[0].spec.tools[1].name(), "docs");
+}
+
 /// Resolves a `reviewer` using `./skills/code-review` after `prepare` adds to the project dir.
 fn resolve_code_review(prepare: impl FnOnce(&std::path::Path)) -> (tempfile::TempDir, Resolution) {
     let dir = write_config(
