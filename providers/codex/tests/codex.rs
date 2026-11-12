@@ -1,4 +1,3 @@
-use std::collections::BTreeMap;
 use std::sync::Mutex;
 
 use escadre_codex::Codex;
@@ -9,6 +8,7 @@ use escadre_provider::{
 };
 
 const WS: &str = "/home/me/agents/reviewer";
+const CONFIG: &str = "/home/me/.codex/config.toml";
 const TRUST_ID: &str = "file:/home/me/.codex/config.toml#projects:/home/me/agents/reviewer";
 const TRUST: &str = "[projects.\"/home/me/agents/reviewer\"]\ntrust_level = \"trusted\"\n";
 
@@ -57,11 +57,47 @@ fn host(env: &[(&str, &str)]) -> HostInfo {
 }
 
 fn ctx<'a>(fs: &'a dyn FileSystem) -> ProviderContext<'a> {
+    ctx_on(fs, &[])
+}
+
+fn ctx_on<'a>(fs: &'a dyn FileSystem, env: &[(&str, &str)]) -> ProviderContext<'a> {
+    let host = host(env);
     ProviderContext {
         fs,
-        home: "/home/me".into(),
-        env: BTreeMap::new(),
+        home: host.home,
+        env: host.env,
     }
+}
+
+/// The trust table of `base()`, as `render` gives it.
+fn trust() -> Resource {
+    Resource {
+        id: TRUST_ID.into(),
+        label: "~/.codex/config.toml (trust)".into(),
+        content: TRUST.into(),
+    }
+}
+
+/// `d` as `inspect` reports it for `reviewer`.
+fn for_reviewer(d: Diagnostic) -> Diagnostic {
+    d.with_agent("reviewer")
+        .with_path(vec!["agents".into(), "reviewer".into()])
+}
+
+fn windows_line_endings(shown: &str) -> Diagnostic {
+    Diagnostic::error(
+        "codex/crlf-config",
+        format!("{shown} uses Windows line endings"),
+    )
+    .with_fix("convert it to LF line endings, then run escadre again")
+}
+
+fn projects_inline(shown: &str) -> Diagnostic {
+    Diagnostic::error(
+        "codex/trust-inline",
+        format!("{shown} sets projects inline, so Escadre can't add its trust entry safely"),
+    )
+    .with_fix("rewrite it with [projects.\"<W>\"] tables")
 }
 
 /// The `.codex/config.toml` of `base()`.
@@ -97,6 +133,27 @@ fn needs_a_workspace() {
 }
 
 #[test]
+fn refuses_a_workspace_path_that_contains_a_hash() {
+    let agent = AgentSpec {
+        workspace: Some("/home/me/a#b/reviewer".into()),
+        ..base()
+    };
+    assert_eq!(
+        Codex.check(&agent),
+        vec![
+            Diagnostic::error(
+                "codex/workspace-hash",
+                "codex can't use a workspace path that contains #"
+            )
+            .with_fix("move reviewer to a folder without # in its path")
+            .with_agent("reviewer")
+            .with_path(vec!["agents".into(), "reviewer".into(), "workspace".into()])
+        ]
+    );
+    assert_eq!(Codex.check(&base()), vec![]);
+}
+
+#[test]
 fn has_no_spend_limits() {
     let agent = AgentSpec {
         budget: Some(Budget {
@@ -122,33 +179,21 @@ fn has_no_spend_limits() {
 
 #[test]
 fn refuses_a_relative_codex_home() {
-    let ctx_rel = ProviderContext {
-        fs: &MemoryFs::new(),
-        home: "/home/me".into(),
-        env: vec![("CODEX_HOME".into(), "codex-home".into())]
-            .into_iter()
-            .collect(),
-    };
-    let ctx_abs = ProviderContext {
-        fs: &MemoryFs::new(),
-        home: "/home/me".into(),
-        env: vec![("CODEX_HOME".into(), "/opt/codex".into())]
-            .into_iter()
-            .collect(),
-    };
+    let fs = MemoryFs::new();
     assert_eq!(
-        Codex.inspect(&base(), &ctx_rel),
-        Ok(vec![
+        Codex.inspect(&base(), &ctx_on(&fs, &[("CODEX_HOME", "codex-home")])),
+        Ok(vec![for_reviewer(
             Diagnostic::error(
                 "codex/relative-home",
                 "CODEX_HOME should be an absolute path (found codex-home)"
             )
             .with_fix("set CODEX_HOME to an absolute path, or unset it")
-            .with_agent("reviewer")
-            .with_path(vec!["agents".into(), "reviewer".into()])
-        ])
+        )])
     );
-    assert_eq!(Codex.inspect(&base(), &ctx_abs), Ok(vec![]));
+    assert_eq!(
+        Codex.inspect(&base(), &ctx_on(&fs, &[("CODEX_HOME", "/opt/codex")])),
+        Ok(vec![])
+    );
 }
 
 #[test]
@@ -172,11 +217,7 @@ fn renders_instructions_config_skills_and_trust() {
             file(".codex/config.toml", BARE_CONFIG),
             file(".agents/skills/code-review/SKILL.md", "# Code review\n"),
             file(".agents/skills/code-review/scripts/run.sh", "echo hi\n"),
-            Resource {
-                id: TRUST_ID.into(),
-                label: "~/.codex/config.toml (trust)".into(),
-                content: TRUST.into(),
-            },
+            trust(),
         ])
     );
 }
@@ -238,107 +279,224 @@ fn normalizes_codex_home() {
 }
 
 #[test]
+fn percent_encodes_the_workspace_in_the_trust_id() {
+    let agent = AgentSpec {
+        workspace: Some("/home/me/agents/code réviseur".into()),
+        ..base()
+    };
+    let resources = Codex.render(&agent, &host(&[])).unwrap();
+    assert_eq!(
+        resources.last().unwrap().id,
+        "file:/home/me/.codex/config.toml#projects:/home/me/agents/code%20r%C3%A9viseur"
+    );
+}
+
+#[test]
 fn adds_its_trust_table_to_your_config_and_takes_it_back() {
     let fs = MemoryFs::new();
-    let config = "/home/me/.codex/config.toml";
-    fs.set(config, "model = \"o3\"\n");
-    let trust = Resource {
-        id: TRUST_ID.into(),
-        label: "~/.codex/config.toml (trust)".into(),
-        content: TRUST.into(),
-    };
-    Codex.write(&trust, &ctx(&fs)).unwrap();
-    let written = &fs.files()[config];
-    assert!(written.starts_with("model = \"o3\"\n"));
-    assert!(written.contains("[projects.\"/home/me/agents/reviewer\"]"));
-    assert!(written.contains("trust_level = \"trusted\""));
-
+    fs.set(CONFIG, "model = \"o3\"\n");
+    Codex.write(&trust(), &ctx(&fs)).unwrap();
+    assert_eq!(fs.files()[CONFIG], format!("model = \"o3\"\n\n{TRUST}"));
     assert_eq!(Codex.read(TRUST_ID, &ctx(&fs)), Ok(Some(TRUST.into())));
 
     Codex.remove(TRUST_ID, &ctx(&fs)).unwrap();
     Codex.remove(TRUST_ID, &ctx(&fs)).unwrap();
-    assert_eq!(fs.files()[config], "model = \"o3\"\n");
+    assert_eq!(fs.files()[CONFIG], "model = \"o3\"\n");
     assert_eq!(
         fs.ops(),
-        [format!("write {config}"), format!("write {config}")]
+        [format!("write {CONFIG}"), format!("write {CONFIG}")]
     );
 
-    fs.delete(config);
-    Codex.write(&trust, &ctx(&fs)).unwrap();
+    fs.delete(CONFIG);
+    Codex.write(&trust(), &ctx(&fs)).unwrap();
     Codex.remove(TRUST_ID, &ctx(&fs)).unwrap();
     assert!(fs.files().is_empty());
     assert_eq!(Codex.read(TRUST_ID, &ctx(&fs)), Ok(None));
 }
 
 #[test]
-fn preserves_your_config_with_comments_and_other_tables() {
+fn creates_a_config_that_ends_with_one_newline() {
     let fs = MemoryFs::new();
-    let config = "/home/me/.codex/config.toml";
-    let user_config = r#"# My Codex config
+    Codex.write(&trust(), &ctx(&fs)).unwrap();
+    assert_eq!(fs.files()[CONFIG], TRUST);
+}
+
+#[test]
+fn preserves_config_bytes_exactly_on_write_then_remove() {
+    let fs = MemoryFs::new();
+    let yours = r#"# My Codex setup
 model = "o3"
 
-# Other project
+# My projects
 [projects."/other"]
 trust_level = "untrusted"
 
 [mcp_servers.github]
 command = "npx"
+args = ["-y", "@modelcontextprotocol/server-github"]
 "#;
-    fs.set(config, user_config);
+    fs.set(CONFIG, yours);
 
-    let trust = Resource {
-        id: TRUST_ID.into(),
-        label: "~/.codex/config.toml (trust)".into(),
-        content: TRUST.into(),
-    };
+    Codex.write(&trust(), &ctx(&fs)).unwrap();
+    assert_eq!(
+        fs.files()[CONFIG],
+        r#"# My Codex setup
+model = "o3"
 
-    Codex.write(&trust, &ctx(&fs)).unwrap();
-    let written = &fs.files()[config];
+# My projects
+[projects."/other"]
+trust_level = "untrusted"
 
-    // Check that user content is preserved
-    assert!(written.contains("# My Codex config"));
-    assert!(written.contains("model = \"o3\""));
-    assert!(written.contains("[projects.\"/other\"]"));
-    assert!(written.contains("[mcp_servers.github]"));
-    assert!(written.contains("command = \"npx\""));
-    assert!(written.contains("[projects.\"/home/me/agents/reviewer\"]"));
-    assert!(written.contains("trust_level = \"trusted\""));
+[projects."/home/me/agents/reviewer"]
+trust_level = "trusted"
 
-    // Remove should restore original (minus our table)
+[mcp_servers.github]
+command = "npx"
+args = ["-y", "@modelcontextprotocol/server-github"]
+"#
+    );
     Codex.remove(TRUST_ID, &ctx(&fs)).unwrap();
-    let after_remove = &fs.files()[config];
-    assert!(after_remove.contains("# My Codex config"));
-    assert!(after_remove.contains("[projects.\"/other\"]"));
-    assert!(!after_remove.contains("[projects.\"/home/me/agents/reviewer\"]"));
+    assert_eq!(fs.files()[CONFIG], yours);
+}
+
+#[test]
+fn preserves_absence_of_final_newline() {
+    let fs = MemoryFs::new();
+    fs.set(CONFIG, "model = \"o3\"");
+    Codex.write(&trust(), &ctx(&fs)).unwrap();
+    assert_eq!(
+        fs.files()[CONFIG],
+        format!("model = \"o3\"\n\n{}", TRUST.trim_end())
+    );
+    Codex.remove(TRUST_ID, &ctx(&fs)).unwrap();
+    assert_eq!(fs.files()[CONFIG], "model = \"o3\"");
+}
+
+#[test]
+fn keeps_a_projects_header_you_wrote() {
+    let fs = MemoryFs::new();
+    let yours = "# mine\n[projects]\n";
+    fs.set(CONFIG, yours);
+    Codex.write(&trust(), &ctx(&fs)).unwrap();
+    Codex.remove(TRUST_ID, &ctx(&fs)).unwrap();
+    assert_eq!(fs.files()[CONFIG], yours);
+}
+
+#[test]
+fn removing_absent_table_is_a_noop() {
+    let fs = MemoryFs::new();
+    let yours = "model = \"o3\"\n\n[projects.\"/other\"]\ntrust_level = \"trusted\"\n";
+    fs.set(CONFIG, yours);
+    Codex.remove(TRUST_ID, &ctx(&fs)).unwrap();
+    assert_eq!(fs.files()[CONFIG], yours);
+    assert_eq!(fs.ops(), Vec::<String>::new());
 }
 
 #[test]
 fn survives_codex_adding_tables_after_escadres() {
     let fs = MemoryFs::new();
-    let config = "/home/me/.codex/config.toml";
-    fs.set(config, "model = \"o3\"\n");
+    fs.set(CONFIG, "model = \"o3\"\n");
+    Codex.write(&trust(), &ctx(&fs)).unwrap();
 
-    let trust = Resource {
-        id: TRUST_ID.into(),
-        label: "~/.codex/config.toml (trust)".into(),
-        content: TRUST.into(),
-    };
+    // What Codex does when you trust another directory at its prompt.
+    let mut doc: toml_edit::DocumentMut = fs.files()[CONFIG].parse().unwrap();
+    let mut other = toml_edit::Table::new();
+    other.insert("trust_level", toml_edit::value("trusted"));
+    doc["projects"]
+        .as_table_mut()
+        .unwrap()
+        .insert("/other", toml_edit::Item::Table(other));
+    let codex_wrote = doc.to_string();
+    assert_eq!(
+        codex_wrote,
+        format!("model = \"o3\"\n\n{TRUST}\n[projects.\"/other\"]\ntrust_level = \"trusted\"\n")
+    );
+    fs.set(CONFIG, &codex_wrote);
 
-    Codex.write(&trust, &ctx(&fs)).unwrap();
+    Codex.write(&trust(), &ctx(&fs)).unwrap();
+    assert_eq!(fs.files()[CONFIG], codex_wrote);
+    Codex.remove(TRUST_ID, &ctx(&fs)).unwrap();
+    assert_eq!(
+        fs.files()[CONFIG],
+        "model = \"o3\"\n\n[projects.\"/other\"]\ntrust_level = \"trusted\"\n"
+    );
+}
 
-    // Simulate Codex adding another table (what would happen with toml_edit append)
-    let mut doc: toml_edit::DocumentMut = fs.files()[config].parse().unwrap();
-    let projects = doc["projects"].as_table_mut().unwrap();
-    let mut new_table = toml_edit::Table::new();
-    new_table.insert("trust_level", toml_edit::value("trusted"));
-    projects.insert("/other", toml_edit::Item::Table(new_table));
-    fs.set(config, &doc.to_string());
+#[test]
+fn refuses_a_config_with_windows_line_endings() {
+    let fs = MemoryFs::new();
+    let yours = "model = \"o3\"\r\nnotes = \"\"\"x\r\ny\"\"\"\r\n\r\n[projects.\"/other\"]\r\ntrust_level = \"trusted\"\r\n";
+    fs.set(CONFIG, yours);
+    let refused = Err(Error::from(windows_line_endings("~/.codex/config.toml")));
+    assert_eq!(Codex.write(&trust(), &ctx(&fs)), refused);
+    assert_eq!(Codex.remove(TRUST_ID, &ctx(&fs)), refused);
+    assert_eq!(fs.files()[CONFIG], yours);
+    assert_eq!(fs.ops(), Vec::<String>::new());
 
-    // Escadre rewrite should preserve the other table
-    Codex.write(&trust, &ctx(&fs)).unwrap();
-    let rewritten = &fs.files()[config];
-    assert!(rewritten.contains("[projects.\"/home/me/agents/reviewer\"]"));
-    assert!(rewritten.contains("[projects.\"/other\"]"));
+    // An error from `inspect` stops `plan` and `apply` before anything is written.
+    assert_eq!(
+        Codex.inspect(&base(), &ctx(&fs)),
+        Ok(vec![for_reviewer(windows_line_endings(
+            "~/.codex/config.toml"
+        ))])
+    );
+    fs.set("/opt/codex/config.toml", yours);
+    assert_eq!(
+        Codex.inspect(&base(), &ctx_on(&fs, &[("CODEX_HOME", "/opt/codex")])),
+        Ok(vec![for_reviewer(windows_line_endings(
+            "/opt/codex/config.toml"
+        ))])
+    );
+}
+
+#[test]
+fn refuses_projects_written_inline_or_with_dotted_keys() {
+    let trusted = Some(TRUST.to_string());
+    let refused = Err(Error::from(projects_inline("~/.codex/config.toml")));
+    for (yours, read) in [
+        (
+            "projects = { \"/home/me/agents/reviewer\" = { trust_level = \"trusted\" } }\n",
+            trusted.clone(),
+        ),
+        (
+            "projects = { \"/other\" = { trust_level = \"trusted\" } }\n",
+            None,
+        ),
+        (
+            "[projects]\n\"/home/me/agents/reviewer\" = { trust_level = \"trusted\" }\n",
+            trusted.clone(),
+        ),
+        (
+            "projects.\"/home/me/agents/reviewer\".trust_level = \"trusted\"\n",
+            trusted.clone(),
+        ),
+        ("projects.\"/other\".trust_level = \"trusted\"\n", None),
+        (
+            "[projects]\n\"/home/me/agents/reviewer\".trust_level = \"trusted\"\n",
+            trusted.clone(),
+        ),
+    ] {
+        let fs = MemoryFs::new();
+        fs.set(CONFIG, yours);
+        assert_eq!(Codex.read(TRUST_ID, &ctx(&fs)), Ok(read), "read {yours}");
+        assert_eq!(Codex.write(&trust(), &ctx(&fs)), refused, "write {yours}");
+        assert_eq!(Codex.remove(TRUST_ID, &ctx(&fs)), refused, "remove {yours}");
+        assert_eq!(fs.files()[CONFIG], yours);
+        assert_eq!(fs.ops(), Vec::<String>::new(), "ops {yours}");
+        assert_eq!(
+            Codex.inspect(&base(), &ctx(&fs)),
+            Ok(vec![for_reviewer(projects_inline("~/.codex/config.toml"))]),
+            "inspect {yours}"
+        );
+    }
+
+    // Another workspace's entry written inline under your own `[projects]` is fine.
+    let fs = MemoryFs::new();
+    fs.set(
+        CONFIG,
+        "[projects]\n\"/other\" = { trust_level = \"trusted\" }\n",
+    );
+    assert_eq!(Codex.inspect(&base(), &ctx(&fs)), Ok(vec![]));
 }
 
 /// Records what `remove` passes as `prune_up_to`.
@@ -366,11 +524,12 @@ impl FileSystem for RecordingFs {
 #[test]
 fn prunes_empty_directories_only_inside_the_workspace() {
     let fs = RecordingFs::default();
-    for ws in [
+    let workspaces = [
         WS,
         "/home/me/.codex/agents/x",
         "/home/me/.agents/skills/bot",
-    ] {
+    ];
+    for ws in workspaces {
         for label in [
             "AGENTS.md",
             ".codex/config.toml",
@@ -382,88 +541,97 @@ fn prunes_empty_directories_only_inside_the_workspace() {
         }
     }
     let removed = fs.removed.lock().unwrap().clone();
-    let expected: Vec<(String, Option<String>)> = [
-        WS,
-        "/home/me/.codex/agents/x",
-        "/home/me/.agents/skills/bot",
-    ]
-    .iter()
-    .flat_map(|ws| {
-        [
-            (format!("{ws}/AGENTS.md"), None),
-            (format!("{ws}/.codex/config.toml"), Some(ws.to_string())),
-            (
-                format!("{ws}/.agents/skills/code-review/scripts/run.sh"),
-                Some(ws.to_string()),
-            ),
-        ]
-    })
-    .collect();
+    let expected: Vec<(String, Option<String>)> = workspaces
+        .iter()
+        .flat_map(|ws| {
+            [
+                (format!("{ws}/AGENTS.md"), None),
+                (format!("{ws}/.codex/config.toml"), Some(ws.to_string())),
+                (
+                    format!("{ws}/.agents/skills/code-review/scripts/run.sh"),
+                    Some(ws.to_string()),
+                ),
+            ]
+        })
+        .collect();
     assert_eq!(removed, expected);
 }
 
 #[test]
 fn refuses_foreign_ids() {
+    let fs = MemoryFs::new();
+    fs.set(CONFIG, "model = \"o3\"\n");
+    let table = |suffix: &str| format!("file:{CONFIG}#projects:{suffix}");
     for id in [
-        "file:/home/me/.ssh/id_ed25519",
-        "file:/home/me/CLAUDE.md",
-        "file:relative/x",
-        "file:/w/../../x/AGENTS.md",
-        "file:/home/me/.codex/config.toml#other:reviewer",
-        "file:/home/me/.codex/other.toml#projects:/w",
-        "mem:/x",
+        "mem:/x".to_string(),
+        "file:/home/me/.ssh/id_ed25519".into(),
+        "file:/home/me/CLAUDE.md".into(),
+        "file:relative/AGENTS.md".into(),
+        "file:/AGENTS.md".into(),
+        "file:/w/../../x/AGENTS.md".into(),
+        "file:/home/me/ws//AGENTS.md".into(),
+        "file:/home/me/ws/./AGENTS.md".into(),
+        "file:/home/me/ws/.agents/skills/review".into(),
+        "file:/home/me/ws/.agents/skills/x/../../../../.ssh/id_ed25519".into(),
+        format!("file:{CONFIG}#escadre:reviewer"),
+        format!("file:{CONFIG}#other:/w"),
+        "file:/home/me/.codex/other.toml#projects:/w".into(),
+        "file:relative/config.toml#projects:/w".into(),
+        table("relative"),
+        table("/w/../x"),
+        table("/home/me/agents/%2ftest"),
+        table("%2Fw"),
+        table("/w%41"),
+        table("/w%+1"),
+        table("/w%2"),
+        table("/w x"),
+        table("/réviseur"),
+        table("/a#b"),
     ] {
+        let refused = Some(Error::Message(format!("codex doesn't manage {id}")));
+        let resource = Resource {
+            id: id.clone(),
+            label: "x".into(),
+            content: "x".into(),
+        };
+        assert_eq!(Codex.read(&id, &ctx(&fs)).err(), refused, "read {id}");
         assert_eq!(
-            Codex.read(id, &ctx(&MemoryFs::new())),
-            Err(Error::Message(format!("codex doesn't manage {id}")))
+            Codex.write(&resource, &ctx(&fs)).err(),
+            refused,
+            "write {id}"
         );
-        assert!(!Codex.owns(id));
+        assert_eq!(Codex.remove(&id, &ctx(&fs)).err(), refused, "remove {id}");
+        assert!(!Codex.owns(&id), "owns {id}");
     }
+    assert_eq!(fs.ops(), Vec::<String>::new());
 }
 
 #[test]
 fn owns_every_rendered_id() {
-    let with_skills = AgentSpec {
-        skills: vec![skill()],
-        ..base()
-    };
-    for agent in [&base(), &with_skills] {
-        for env in [vec![], vec![("CODEX_HOME", "/opt/codex")]] {
-            let resources = Codex.render(agent, &host(&env)).unwrap();
-            for resource in resources {
-                assert!(
-                    Codex.owns(&resource.id),
-                    "Codex should own rendered id: {}",
-                    resource.id
-                );
+    for workspace in [
+        WS,
+        "/home/me/agents/code reviewer",
+        "/home/me/agents/réviseur",
+        "/home/me/agents/日本",
+        "/home/me/agents/100%",
+        "/home/me/agents/\"q\"",
+    ] {
+        let bare = AgentSpec {
+            workspace: Some(workspace.into()),
+            ..base()
+        };
+        let with_skills = AgentSpec {
+            skills: vec![skill()],
+            ..bare.clone()
+        };
+        for agent in [&bare, &with_skills] {
+            for env in [vec![], vec![("CODEX_HOME", "/opt/codex")]] {
+                for resource in Codex.render(agent, &host(&env)).unwrap() {
+                    assert!(Codex.owns(&resource.id), "owns {}", resource.id);
+                }
             }
         }
     }
-}
-
-#[test]
-fn handles_workspace_paths_with_special_characters() {
-    let agent = AgentSpec {
-        workspace: Some("/home/me/agents/#test".into()),
-        ..base()
-    };
-    let resources = Codex.render(&agent, &host(&[])).unwrap();
-    let trust = resources.last().unwrap();
-    assert_eq!(
-        trust.id,
-        "file:/home/me/.codex/config.toml#projects:/home/me/agents/%23test"
-    );
-    assert!(Codex.owns(&trust.id));
-
-    // Write and read should work
-    let fs = MemoryFs::new();
-    Codex.write(trust, &ctx(&fs)).unwrap();
-    assert_eq!(
-        Codex.read(&trust.id, &ctx(&fs)),
-        Ok(Some(
-            "[projects.\"/home/me/agents/#test\"]\ntrust_level = \"trusted\"\n".into()
-        ))
-    );
 }
 
 #[test]
@@ -473,217 +641,17 @@ fn passes_the_conformance_suite() {
         skills: vec![skill()],
         ..base()
     };
+    let unusual = AgentSpec {
+        workspace: Some("/home/test/agents/code \"réviseur\" 日本 100%".into()),
+        ..with_skills.clone()
+    };
     conformance(
         &Codex,
         &[
             Case::new("bare agent", base()),
             Case::new("with skills", with_skills),
             Case::new("codex home elsewhere", base()).on(host(&[("CODEX_HOME", "/opt/codex")])),
+            Case::new("workspace with spaces, quotes and non-ASCII", unusual),
         ],
     );
-}
-
-#[test]
-fn preserves_config_bytes_exactly_on_write_then_remove() {
-    let fs = MemoryFs::new();
-    let config = "/home/me/.codex/config.toml";
-    let realistic_config = r#"# My Codex setup
-model = "o3"
-
-# My projects
-[projects."/other"]
-trust_level = "untrusted"
-
-[mcp_servers.github]
-command = "npx"
-args = ["-y", "@modelcontextprotocol/server-github"]
-"#;
-    fs.set(config, realistic_config);
-
-    let trust = Resource {
-        id: TRUST_ID.into(),
-        label: "~/.codex/config.toml (trust)".into(),
-        content: TRUST.into(),
-    };
-
-    Codex.write(&trust, &ctx(&fs)).unwrap();
-    Codex.remove(TRUST_ID, &ctx(&fs)).unwrap();
-
-    // Should match original exactly
-    assert_eq!(fs.files()[config], realistic_config);
-}
-
-#[test]
-fn preserves_crlf_line_endings() {
-    let fs = MemoryFs::new();
-    let config = "/home/me/.codex/config.toml";
-    let crlf_config =
-        "model = \"o3\"\r\n\r\n[projects.\"/other\"]\r\ntrust_level = \"untrusted\"\r\n";
-    fs.set(config, crlf_config);
-
-    let trust = Resource {
-        id: TRUST_ID.into(),
-        label: "~/.codex/config.toml (trust)".into(),
-        content: TRUST.into(),
-    };
-
-    Codex.write(&trust, &ctx(&fs)).unwrap();
-    let written = &fs.files()[config];
-    // Should still have CRLF
-    assert!(written.contains("\r\n"));
-    assert!(!written.contains("\n\n")); // No bare LF
-
-    Codex.remove(TRUST_ID, &ctx(&fs)).unwrap();
-    assert_eq!(fs.files()[config], crlf_config);
-}
-
-#[test]
-fn preserves_absence_of_final_newline() {
-    let fs = MemoryFs::new();
-    let config = "/home/me/.codex/config.toml";
-    let no_newline = "model = \"o3\"";
-    fs.set(config, no_newline);
-
-    let trust = Resource {
-        id: TRUST_ID.into(),
-        label: "~/.codex/config.toml (trust)".into(),
-        content: TRUST.into(),
-    };
-
-    Codex.write(&trust, &ctx(&fs)).unwrap();
-    let written = &fs.files()[config];
-    assert!(!written.ends_with('\n'), "should not add final newline");
-
-    Codex.remove(TRUST_ID, &ctx(&fs)).unwrap();
-    assert_eq!(fs.files()[config], no_newline);
-}
-
-#[test]
-fn removing_absent_table_is_a_noop() {
-    let fs = MemoryFs::new();
-    let config = "/home/me/.codex/config.toml";
-    let original = "model = \"o3\"\r\n\r\n[projects.\"/other\"]\r\ntrust_level = \"trusted\"\r\n";
-    fs.set(config, original);
-
-    // Remove a table that doesn't exist
-    Codex.remove(TRUST_ID, &ctx(&fs)).unwrap();
-
-    // Should be unchanged, including no filesystem ops
-    assert_eq!(fs.files()[config], original);
-    assert!(fs.ops().is_empty(), "should not write when nothing removed");
-}
-
-#[test]
-fn refuses_inline_projects_root() {
-    let fs = MemoryFs::new();
-    let config = "/home/me/.codex/config.toml";
-    fs.set(
-        config,
-        "projects = { \"/w\" = { trust_level = \"trusted\" } }\n",
-    );
-
-    let trust = Resource {
-        id: TRUST_ID.into(),
-        label: "~/.codex/config.toml (trust)".into(),
-        content: TRUST.into(),
-    };
-
-    assert_eq!(
-        Codex.write(&trust, &ctx(&fs)),
-        Err(Error::from(Diagnostic::error(
-            "codex/trust-inline",
-            "~/.codex/config.toml sets projects inline, so Escadre can't add its trust entry safely"
-        )
-        .with_fix("rewrite it with [projects.\"<W>\"] tables")))
-    );
-
-    assert_eq!(
-        Codex.read(TRUST_ID, &ctx(&fs)),
-        Err(Error::from(Diagnostic::error(
-            "codex/trust-inline",
-            "~/.codex/config.toml sets projects inline, so Escadre can't add its trust entry safely"
-        )
-        .with_fix("rewrite it with [projects.\"<W>\"] tables")))
-    );
-}
-
-#[test]
-fn refuses_inline_workspace_entry() {
-    let fs = MemoryFs::new();
-    let config = "/home/me/.codex/config.toml";
-    fs.set(
-        config,
-        "[projects]\n\"/home/me/agents/reviewer\" = { trust_level = \"trusted\" }\n",
-    );
-
-    let trust = Resource {
-        id: TRUST_ID.into(),
-        label: "~/.codex/config.toml (trust)".into(),
-        content: TRUST.into(),
-    };
-
-    assert_eq!(
-        Codex.write(&trust, &ctx(&fs)),
-        Err(Error::from(Diagnostic::error(
-            "codex/trust-inline",
-            "~/.codex/config.toml sets projects inline, so Escadre can't add its trust entry safely"
-        )
-        .with_fix("rewrite it with [projects.\"<W>\"] tables")))
-    );
-
-    // Read should also detect and error
-    assert_eq!(
-        Codex.read(TRUST_ID, &ctx(&fs)),
-        Err(Error::from(Diagnostic::error(
-            "codex/trust-inline",
-            "~/.codex/config.toml sets projects inline, so Escadre can't add its trust entry safely"
-        )
-        .with_fix("rewrite it with [projects.\"<W>\"] tables")))
-    );
-}
-
-#[test]
-fn handles_workspace_containing_hash_projects() {
-    // Workspace path containing "#projects:" should still work
-    let agent = AgentSpec {
-        workspace: Some("/home/me/agents/#projects:test".into()),
-        ..base()
-    };
-    let resources = Codex.render(&agent, &host(&[])).unwrap();
-    let trust = resources.last().unwrap();
-
-    // Should use the LAST # to split
-    assert_eq!(
-        trust.id,
-        "file:/home/me/.codex/config.toml#projects:/home/me/agents/%23projects%3Atest"
-    );
-    assert!(Codex.owns(&trust.id));
-
-    // Write and read should work
-    let fs = MemoryFs::new();
-    Codex.write(trust, &ctx(&fs)).unwrap();
-    assert_eq!(
-        Codex.read(&trust.id, &ctx(&fs)),
-        Ok(Some(
-            "[projects.\"/home/me/agents/#projects:test\"]\ntrust_level = \"trusted\"\n".into()
-        ))
-    );
-}
-
-#[test]
-fn refuses_non_canonical_encoding() {
-    // Lowercase hex should be refused
-    assert!(!Codex.owns("file:/home/me/.codex/config.toml#projects:/home/me/agents/%2ftest"));
-
-    // Raw `/` in encoded part is non-canonical if it should have been encoded
-    assert!(!Codex.owns("file:/home/me/.codex/config.toml#projects:/w#x"));
-
-    // But proper encoding should work
-    assert!(Codex.owns("file:/home/me/.codex/config.toml#projects:/home/me/agents/test"));
-}
-
-#[test]
-fn refuses_skill_file_without_path() {
-    // A skill directory without a file path should be refused
-    assert!(!Codex.owns("file:/home/me/agents/reviewer/.agents/skills/foo"));
 }
