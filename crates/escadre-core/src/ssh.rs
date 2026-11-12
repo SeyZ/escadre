@@ -338,5 +338,10 @@ pub fn ssh_context<'a>(fs: &'a SshFs, env_keys: &[String]) -> Result<ProviderCon
         .filter_map(|part| part.split_once('='))
         .map(|(key, value)| (key.to_string(), value.to_string()))
         .collect();
-    Ok(ProviderContext { fs, home, env })
+    Ok(ProviderContext {
+        env_present: Default::default(),
+        fs,
+        home,
+        env,
+    })
 }

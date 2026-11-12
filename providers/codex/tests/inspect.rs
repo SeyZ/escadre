@@ -26,6 +26,7 @@ fn agent() -> AgentSpec {
 
 fn inspect(fs: &dyn FileSystem, env: &[(&str, &str)]) -> Result<Vec<Diagnostic>> {
     let ctx = ProviderContext {
+        env_present: Default::default(),
         fs,
         home: "/home/me".into(),
         env: env
@@ -289,6 +290,7 @@ fn combines_task_5_errors_with_task_8_warnings() {
                 .inspect(
                     &agent(),
                     &ProviderContext {
+                        env_present: Default::default(),
                         fs: &fs,
                         home: "/home/me".into(),
                         env: [("CODEX_HOME", "relative")]

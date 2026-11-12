@@ -65,6 +65,7 @@ fn ctx<'a>(fs: &'a dyn FileSystem) -> ProviderContext<'a> {
 fn ctx_on<'a>(fs: &'a dyn FileSystem, env: &[(&str, &str)]) -> ProviderContext<'a> {
     let host = host(env);
     ProviderContext {
+        env_present: Default::default(),
         fs,
         home: host.home,
         env: host.env,

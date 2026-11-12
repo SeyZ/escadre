@@ -95,6 +95,7 @@ fn run(cli: &Cli, env: BTreeMap<String, String>, report: &Report) -> u8 {
         .then(|| format!("/tmp/escadre-{}-%C", std::process::id()));
     let ssh: Arc<dyn SshRunner> = Arc::new(SpawnSsh::default());
     let local = ProviderContext {
+        env_present: Default::default(),
         fs: &LocalFs,
         home: host.home,
         env: host.env,

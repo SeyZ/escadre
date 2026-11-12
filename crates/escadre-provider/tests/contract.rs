@@ -63,6 +63,7 @@ fn agent() -> AgentSpec {
 fn a_provider_only_implements_the_required_methods() {
     let provider: Box<dyn Provider> = Box::new(Minimal);
     let ctx = ProviderContext {
+        env_present: Default::default(),
         fs: &NoFs,
         home: "/home/test".into(),
         env: Default::default(),
@@ -201,6 +202,7 @@ fn providers_read_no_environment_unless_they_say_so() {
 fn renders_for_the_host_a_context_describes() {
     let env = BTreeMap::from([("CODEX_HOME".to_string(), "/opt/codex".to_string())]);
     let ctx = ProviderContext {
+        env_present: Default::default(),
         fs: &NoFs,
         home: "/home/test".into(),
         env: env.clone(),
@@ -395,4 +397,46 @@ fn providers_have_no_channels_secrets_or_gateway_unless_they_say_so() {
     assert_eq!(provider.gateway_name("support"), None);
     assert_eq!(provider.gateway_hint("support", ChangeAction::Create), None);
     assert_eq!(provider.unmanaged_fix(&agent(), &resource), None);
+}
+
+#[test]
+fn lists_the_variables_an_agent_references() {
+    let mut spec = agent();
+    spec.channels = vec![
+        slack("support"),
+        ChannelSpec::Telegram {
+            name: "alerts".into(),
+            token: "ALERTS_BOT_TOKEN".into(),
+            chats: vec![],
+            users: vec![],
+            dm_only: false,
+        },
+    ];
+    spec.tools = vec![
+        ToolSpec::Stdio {
+            name: "github".into(),
+            command: "npx".into(),
+            args: vec!["--token=${GITHUB_TOKEN}".into()],
+            env: IndexMap::from([("TOKEN".to_string(), "${GITHUB_TOKEN}".to_string())]),
+        },
+        ToolSpec::Http {
+            name: "docs".into(),
+            url: "https://docs.example/mcp".into(),
+            headers: IndexMap::from([(
+                "Authorization".to_string(),
+                "Bearer ${DOCS_TOKEN} ${SLACK_BOT_TOKEN} ${UNCLOSED".to_string(),
+            )]),
+        },
+    ];
+    assert_eq!(
+        spec.referenced_variables(),
+        [
+            "SLACK_BOT_TOKEN",
+            "SLACK_APP_TOKEN",
+            "ALERTS_BOT_TOKEN",
+            "GITHUB_TOKEN",
+            "DOCS_TOKEN"
+        ]
+    );
+    assert!(agent().referenced_variables().is_empty());
 }

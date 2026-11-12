@@ -16,6 +16,7 @@ fn pool<'a>(fs: &'a MemoryFs, run: Arc<FakeSsh>, hosts: &[&str]) -> HostPool<'a>
     let mut env = BTreeMap::new();
     env.insert("LOCAL_ONLY".to_string(), "1".to_string());
     let local = ProviderContext {
+        env_present: Default::default(),
         fs,
         home: "/home/test".into(),
         env,

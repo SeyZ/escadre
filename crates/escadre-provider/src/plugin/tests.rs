@@ -72,6 +72,7 @@ fn host() -> HostInfo {
 
 fn ctx(fs: &MemoryFs) -> ProviderContext<'_> {
     ProviderContext {
+        env_present: Default::default(),
         fs,
         home: "/home/test".into(),
         env: BTreeMap::new(),

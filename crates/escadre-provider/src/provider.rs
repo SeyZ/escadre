@@ -1,8 +1,8 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use serde::{Deserialize, Serialize};
 
-use crate::{AgentSpec, Capabilities, Diagnostic, Resource, Result};
+use crate::{AgentSpec, Capabilities, Diagnostic, Error, Resource, Result};
 
 /// What an applied change did to an agent, for `Provider::gateway_hint`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -22,6 +22,19 @@ pub trait FileSystem: Send + Sync {
     /// No-op when the file is missing. With `prune_up_to`, also deletes the parent
     /// directories that are left empty, stopping before `prune_up_to`, which is never removed.
     fn remove(&self, path: &str, prune_up_to: Option<&str>) -> Result<()>;
+    /// Like `write`, but the file is created with mode 600 and new parent directories with 700.
+    /// For files that hold secret values. A file system that can't do that refuses.
+    fn write_private(&self, path: &str, _content: &str) -> Result<()> {
+        Err(Error::Message(format!("can't write {path} privately here")))
+    }
+    /// True if a file or directory exists at `path`. Never reads it.
+    fn exists(&self, path: &str) -> Result<bool> {
+        Err(Error::Message(format!("can't check {path} here")))
+    }
+    /// Entry names of a directory, sorted by bytes; `None` if it isn't a directory.
+    fn list_dir(&self, path: &str) -> Result<Option<Vec<String>>> {
+        Err(Error::Message(format!("can't list {path} here")))
+    }
 }
 
 /// The machine an agent runs on, as `render` sees it: that user's home and environment.
@@ -36,8 +49,10 @@ pub struct ProviderContext<'a> {
     pub fs: &'a dyn FileSystem,
     /// Home directory of the user the agent runs as.
     pub home: String,
-    /// That user's environment, set variables only.
+    /// That user's environment: the provider's declared `env` keys that are set.
     pub env: BTreeMap<String, String>,
+    /// Names from the provider's `env_presence()` that are set on the host. Never values.
+    pub env_present: BTreeSet<String>,
 }
 
 impl ProviderContext<'_> {

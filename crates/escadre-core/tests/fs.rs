@@ -55,3 +55,66 @@ fn ignores_missing_files_on_remove() {
     let dir = write_fixture(&[]);
     assert_eq!(LocalFs.remove(&path(&dir, "gone.txt"), None), Ok(()));
 }
+
+fn mode(path: &str) -> u32 {
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::metadata(path).unwrap().permissions().mode() & 0o777
+}
+
+#[test]
+fn writes_private_files_with_mode_600_in_new_directories_with_mode_700() {
+    let dir = write_fixture(&[("home/.openclaw-old/keep", "")]);
+    let config = path(&dir, "home/.openclaw/openclaw.json");
+    LocalFs.write_private(&config, "{}\n").unwrap();
+    assert_eq!(LocalFs.read(&config), Ok(Some("{}\n".into())));
+    assert_eq!(mode(&config), 0o600);
+    assert_eq!(mode(&path(&dir, "home/.openclaw")), 0o700);
+    // Directories that already exist keep their mode.
+    assert_ne!(mode(&path(&dir, "home")), 0o700);
+}
+
+#[test]
+fn replaces_a_readable_file_and_a_leftover_temp_file() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = write_fixture(&[
+        ("openclaw.json", "{\"old\": true}\n"),
+        ("openclaw.json.escadre-tmp", "half a write"),
+    ]);
+    let config = path(&dir, "openclaw.json");
+    std::fs::set_permissions(&config, std::fs::Permissions::from_mode(0o644)).unwrap();
+    LocalFs.write_private(&config, "{}\n").unwrap();
+    assert_eq!(LocalFs.read(&config), Ok(Some("{}\n".into())));
+    assert_eq!(mode(&config), 0o600);
+    assert!(!dir.path().join("openclaw.json.escadre-tmp").exists());
+}
+
+#[test]
+fn tells_whether_a_path_exists_without_reading_it() {
+    let dir = write_fixture(&[("ws/SOUL.md", "x")]);
+    std::os::unix::fs::symlink(dir.path().join("gone"), dir.path().join("dangling")).unwrap();
+    assert_eq!(LocalFs.exists(&path(&dir, "ws/SOUL.md")), Ok(true));
+    assert_eq!(LocalFs.exists(&path(&dir, "ws")), Ok(true));
+    assert_eq!(LocalFs.exists(&path(&dir, "dangling")), Ok(true));
+    assert_eq!(LocalFs.exists(&path(&dir, "ws/USER.md")), Ok(false));
+}
+
+#[test]
+fn lists_a_directory_sorted_by_bytes() {
+    let dir = write_fixture(&[
+        ("home/.openclaw/openclaw.json", "{}"),
+        ("home/.openclaw-dev/openclaw.json", "{}"),
+        ("home/Notes", ""),
+        ("home/a", ""),
+    ]);
+    assert_eq!(
+        LocalFs.list_dir(&path(&dir, "home")),
+        Ok(Some(vec![
+            ".openclaw".to_string(),
+            ".openclaw-dev".to_string(),
+            "Notes".to_string(),
+            "a".to_string()
+        ]))
+    );
+    assert_eq!(LocalFs.list_dir(&path(&dir, "home/a")), Ok(None));
+    assert_eq!(LocalFs.list_dir(&path(&dir, "nowhere")), Ok(None));
+}

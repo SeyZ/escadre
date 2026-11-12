@@ -186,6 +186,7 @@ pub fn test_host() -> HostInfo {
 /// A context with a fake home and an empty environment.
 pub fn ctx_for(fs: &dyn FileSystem) -> ProviderContext<'_> {
     ProviderContext {
+        env_present: Default::default(),
         fs,
         home: "/home/test".into(),
         env: BTreeMap::new(),
@@ -344,6 +345,7 @@ impl Hosts for MemoryHosts {
             return Err(Error::Message(format!("{key} isn't a known host")));
         }
         Ok(ProviderContext {
+            env_present: Default::default(),
             fs: &self.fs,
             home: format!("/home/{key}"),
             env: self

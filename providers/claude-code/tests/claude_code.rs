@@ -44,6 +44,7 @@ fn ctx<'a>(fs: &'a dyn FileSystem, env: &[(&str, &str)]) -> ProviderContext<'a> 
         .map(|(k, v)| (k.to_string(), v.to_string()))
         .collect();
     ProviderContext {
+        env_present: Default::default(),
         fs,
         home: "/home/me".into(),
         env,

@@ -26,6 +26,7 @@ impl Hosts for ProviderContext<'_> {
     fn context(&self, host: Option<&str>, _env_keys: &[String]) -> Result<ProviderContext<'_>> {
         match host {
             None => Ok(ProviderContext {
+                env_present: Default::default(),
                 fs: self.fs,
                 home: self.home.clone(),
                 env: self.env.clone(),
@@ -94,7 +95,12 @@ impl Hosts for HostPool<'_> {
             .entry(cache_key)
             .or_insert_with(|| ssh_context(fs, env_keys).map(|ctx| (ctx.home, ctx.env)))
             .clone()?;
-        Ok(ProviderContext { fs, home, env })
+        Ok(ProviderContext {
+            env_present: Default::default(),
+            fs,
+            home,
+            env,
+        })
     }
 
     fn host(&self, key: &str) -> Option<&Host> {

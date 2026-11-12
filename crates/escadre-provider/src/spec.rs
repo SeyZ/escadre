@@ -165,6 +165,45 @@ pub struct AgentSpec {
     pub vars: BTreeMap<String, Secret>,
 }
 
+impl AgentSpec {
+    /// Every variable the agent's channels and tools name: channel secrets (token, then app token,
+    /// in `listens` order), then each `${NAME}` in its tools, in order, each name once.
+    pub fn referenced_variables(&self) -> Vec<String> {
+        let mut names: Vec<String> = Vec::new();
+        let mut add = |name: &str| {
+            if !names.iter().any(|n| n == name) {
+                names.push(name.to_string());
+            }
+        };
+        for channel in &self.channels {
+            channel.secret_vars().into_iter().for_each(&mut add);
+        }
+        for tool in &self.tools {
+            let values: Vec<&str> = match tool {
+                ToolSpec::Stdio {
+                    command, args, env, ..
+                } => std::iter::once(command.as_str())
+                    .chain(args.iter().map(String::as_str))
+                    .chain(env.values().map(String::as_str))
+                    .collect(),
+                ToolSpec::Http { url, headers, .. } => std::iter::once(url.as_str())
+                    .chain(headers.values().map(String::as_str))
+                    .collect(),
+            };
+            for value in values {
+                let mut rest = value;
+                while let Some(start) = rest.find("${") {
+                    let after = &rest[start + 2..];
+                    let Some(end) = after.find('}') else { break };
+                    add(&after[..end]);
+                    rest = &after[end + 1..];
+                }
+            }
+        }
+        names
+    }
+}
+
 /// `Debug` shows the content's length only: it may hold secret values.
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]

@@ -100,7 +100,12 @@ fn dispatch(
     params: Value,
 ) -> std::result::Result<Value, RpcError> {
     let fs = RemoteFs { link };
-    let ctx = |home: String, env| ProviderContext { fs: &fs, home, env };
+    let ctx = |home: String, env| ProviderContext {
+        env_present: Default::default(),
+        fs: &fs,
+        home,
+        env,
+    };
     match method {
         "initialize" => to_value(InitializeResult {
             name: provider.name().to_string(),
