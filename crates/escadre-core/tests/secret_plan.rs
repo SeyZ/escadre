@@ -11,9 +11,9 @@ use common::{
     test_host, write_config,
 };
 use escadre_core::{
-    AgentAction, Outside, Plan, PlanInputs, ResolvedAgent, ResourceAction, State, apply_plan,
-    compute_plan_with, detect_drift_with, hash_content, load_config, read_state, render_plan,
-    resolve_config,
+    AgentAction, DriftKind, Outside, Plan, PlanInputs, ResolvedAgent, ResourceAction, State,
+    apply_plan, compute_plan_with, detect_drift_with, hash_content, load_config, read_state,
+    render_plan, resolve_config,
 };
 use escadre_provider::{
     AgentSpec, Capabilities, Diagnostic, Error, HostInfo, Provider, ProviderContext, Resource,
@@ -376,65 +376,146 @@ fn values_only() -> Arc<dyn Provider> {
 
 #[test]
 fn refreshes_the_names_state_records_after_a_rename() {
-    let provider = values_only();
+    // The new name sorts before the old one, then after it: with both set, masking the host's
+    // copy with the resource's own variables finds the new one either way.
+    for new in ["HELP_BOT_TOKEN", "TEAM_BOT_TOKEN"] {
+        let provider = values_only();
+        let (dir, agents) = resolved(CONFIG, provider.clone());
+        let fs = MemoryFs::new();
+        let first = plan(&agents, &State::empty(), &provider, &fs, &values(SET));
+        let resolver = resolver([provider.clone()]);
+        let state = apply_plan(
+            &first,
+            &State::empty(),
+            dir.path(),
+            &resolver,
+            &ctx_for(&fs),
+            &mut |_| {},
+        )
+        .unwrap();
+        let written = fs.files();
+        // The bot's variable renamed, its value kept: the host already holds what the new config
+        // renders, so nothing is written, but state names the new variable.
+        let changed = CONFIG.replace("${SLACK_BOT_TOKEN}", &format!("${{{new}}}"));
+        let (_d, agents) = resolved(&changed, provider.clone());
+        let renamed = values(&[
+            (new, "xoxb-1-example"),
+            ("SLACK_BOT_TOKEN", "xoxb-1-example"),
+            ("SLACK_APP_TOKEN", "xapp-1-example"),
+        ]);
+        let refresh = plan(&agents, &state, &provider, &fs, &renamed);
+        assert_eq!(refresh.changes, vec![], "{new}");
+        let state = apply_plan(
+            &refresh,
+            &state,
+            dir.path(),
+            &resolver,
+            &ctx_for(&fs),
+            &mut |_| {},
+        )
+        .unwrap();
+        assert_eq!(fs.files(), written, "{new}");
+        let bots = &state.agents["support"].resources[ID];
+        assert_eq!(
+            (
+                bots.hash.as_str(),
+                bots.bot.as_deref(),
+                bots.vars.as_slice()
+            ),
+            (
+                hash_content(&format!("${{{new}}}\n${{SLACK_APP_TOKEN}}\n")).as_str(),
+                Some(new),
+                [new.to_string(), "SLACK_APP_TOKEN".to_string()].as_slice()
+            ),
+            "{new}"
+        );
+        let route = &state.agents["support"].resources["mem:/support/routes/support"];
+        assert_eq!(
+            (route.channel.as_deref(), route.bot.as_deref()),
+            (Some("support"), Some(new))
+        );
+        assert_eq!(read_state(dir.path()).unwrap(), state);
+        assert_eq!(
+            plan(&agents, &state, &provider, &fs, &renamed),
+            Plan::default(),
+            "{new}"
+        );
+    }
+}
+
+#[test]
+fn flags_a_placeholder_written_in_place_of_its_value() {
+    let (_dir, agents, provider, fs, state) = applied();
+    fs.set(
+        ID,
+        "SLACK_BOT_TOKEN=${SLACK_BOT_TOKEN}\nSLACK_APP_TOKEN=xapp-1-example\n",
+    );
+    let planned = plan(&agents, &state, &provider, &fs, &values(SET));
+    let resources: Vec<(&str, ResourceAction, Option<Outside>)> = planned
+        .changes
+        .iter()
+        .flat_map(|c| &c.resources)
+        .map(|r| (r.id.as_str(), r.action, r.outside))
+        .collect();
+    assert_eq!(
+        resources,
+        [(ID, ResourceAction::Update, Some(Outside::Changed))]
+    );
+    let drift = detect_drift_with(
+        &state,
+        &resolver([provider.clone()]),
+        &ctx_for(&fs),
+        &values(SET).values,
+    );
+    let found: Vec<(&str, DriftKind)> = drift
+        .items
+        .iter()
+        .map(|i| (i.label.as_str(), i.kind))
+        .collect();
+    assert_eq!(found, [("channels/support", DriftKind::Changed)]);
+}
+
+#[test]
+fn still_matches_a_placeholder_it_writes_as_it_is() {
+    // A reference to a variable the resource doesn't hold, written as `${NAME}` on purpose.
+    let provider = fake()
+        .with_capabilities(every_channel_feature())
+        .materializing()
+        .with_render(|a| {
+            vec![Resource {
+                id: ID.into(),
+                label: "channels/support".into(),
+                content: format!(
+                    "{}\nref=${{GITHUB_TOKEN}}\n",
+                    a.vars["SLACK_BOT_TOKEN"].expose()
+                ),
+                channel: Some("support".into()),
+            }]
+        })
+        .arc();
     let (dir, agents) = resolved(CONFIG, provider.clone());
     let fs = MemoryFs::new();
     let first = plan(&agents, &State::empty(), &provider, &fs, &values(SET));
-    let resolver = resolver([provider.clone()]);
     let state = apply_plan(
         &first,
         &State::empty(),
         dir.path(),
-        &resolver,
+        &resolver([provider.clone()]),
         &ctx_for(&fs),
         &mut |_| {},
     )
     .unwrap();
-    let written = fs.files();
-    // The bot's variable renamed, its value kept: the host already holds what the new config
-    // renders, so nothing is written, but state names the new variable.
-    let changed = CONFIG.replace("${SLACK_BOT_TOKEN}", "${HELP_BOT_TOKEN}");
-    let (_d, agents) = resolved(&changed, provider.clone());
-    let renamed = values(&[
-        ("HELP_BOT_TOKEN", "xoxb-1-example"),
-        ("SLACK_BOT_TOKEN", "xoxb-1-example"),
-        ("SLACK_APP_TOKEN", "xapp-1-example"),
-    ]);
-    let refresh = plan(&agents, &state, &provider, &fs, &renamed);
-    assert_eq!(refresh.changes, vec![]);
-    let state = apply_plan(
-        &refresh,
-        &state,
-        dir.path(),
-        &resolver,
-        &ctx_for(&fs),
-        &mut |_| {},
-    )
-    .unwrap();
-    assert_eq!(fs.files(), written);
-    let bots = &state.agents["support"].resources[ID];
     assert_eq!(
-        (
-            bots.hash.as_str(),
-            bots.bot.as_deref(),
-            bots.vars.as_slice()
-        ),
-        (
-            hash_content("${HELP_BOT_TOKEN}\n${SLACK_APP_TOKEN}\n").as_str(),
-            Some("HELP_BOT_TOKEN"),
-            ["HELP_BOT_TOKEN".to_string(), "SLACK_APP_TOKEN".to_string()].as_slice()
-        )
-    );
-    let route = &state.agents["support"].resources["mem:/support/routes/support"];
-    assert_eq!(
-        (route.channel.as_deref(), route.bot.as_deref()),
-        (Some("support"), Some("HELP_BOT_TOKEN"))
-    );
-    assert_eq!(read_state(dir.path()).unwrap(), state);
-    assert_eq!(
-        plan(&agents, &state, &provider, &fs, &renamed),
+        plan(&agents, &state, &provider, &fs, &values(SET)),
         Plan::default()
     );
+    let drift = detect_drift_with(
+        &state,
+        &resolver([provider.clone()]),
+        &ctx_for(&fs),
+        &values(SET).values,
+    );
+    assert_eq!(drift.items, vec![]);
 }
 
 /// Reports what `inspect` sees: `vars` and `env_present`.

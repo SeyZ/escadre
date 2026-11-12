@@ -756,9 +756,9 @@ pub fn compute_plan_with(
                         }
                     }
                     (Some(recorded), Some(actual)) => {
-                        let seen = seen(&actual, &vars, &inputs.values);
-                        if seen == resource.content.as_str() {
-                            let stale = refreshed(hash_content(&seen), recorded);
+                        let masked = seen(&actual, &vars, &inputs.values);
+                        if masked == resource.content.as_str() {
+                            let stale = refreshed(hash_content(&masked), recorded);
                             if resource.channel.is_none() {
                                 stale_hashes.extend(stale);
                                 continue;
@@ -766,11 +766,13 @@ pub fn compute_plan_with(
                             holds = Some(stale);
                             (ResourceAction::Create, None)
                         } else {
+                            // Against the record: masked with the variables it was written with.
+                            let as_recorded = seen(&actual, &recorded.vars, &inputs.values);
                             let outside = if !vars.is_empty()
                                 && matches_pattern(&actual, &resource.content, &vars)
                             {
                                 Some(Outside::Secret)
-                            } else if hash_content(&seen) != recorded.hash {
+                            } else if hash_content(&as_recorded) != recorded.hash {
                                 Some(Outside::Changed)
                             } else {
                                 None
@@ -1412,17 +1414,27 @@ fn value_render(
 }
 
 /// What a host's copy of a resource is compared as (M4 spec §6.3, §6.7): itself, or, when it
-/// holds the variables `vars`, its values masked back to their placeholders.
+/// holds the variables `vars`, itself with their values, and theirs only, masked back to their
+/// placeholders. A value never holds `$`, so a placeholder of `vars` already in the copy was
+/// written there by hand: escaped first, it never passes for a value Escadre wrote.
 pub(crate) fn seen<'a>(
     actual: &'a str,
     vars: &[String],
     values: &BTreeMap<String, String>,
 ) -> Cow<'a, str> {
     if vars.is_empty() {
-        Cow::Borrowed(actual)
-    } else {
-        Cow::Owned(mask(actual, values))
+        return Cow::Borrowed(actual);
     }
+    let mut escaped = actual.to_string();
+    for name in vars {
+        escaped = escaped.replace(&format!("${{{name}}}"), &format!("$\0{{{name}}}"));
+    }
+    let own: BTreeMap<String, String> = values
+        .iter()
+        .filter(|(name, _)| vars.contains(name))
+        .map(|(name, value)| (name.clone(), value.clone()))
+        .collect();
+    Cow::Owned(mask(&escaped, &own))
 }
 
 /// Whether `actual` is `desired` with its placeholders (for `vars`) replaced by values: the
