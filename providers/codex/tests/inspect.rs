@@ -64,26 +64,43 @@ fn is_quiet_on_a_clean_host() {
 #[test]
 fn refuses_a_trust_entry_you_wrote_yourself() {
     let fs = MemoryFs::new();
+    // With extra keys
     fs.set(
         CONFIG,
-        "model = \"o3\"\n\n  [projects.\"/home/me/agents/reviewer\"] # mine\ntrust_level = \"trusted\"\n",
+        "[projects.\"/home/me/agents/reviewer\"]\ntrust_level = \"trusted\"\nextra = \"key\"\n",
     );
     assert_eq!(
         inspect(&fs, &[]),
         Ok(vec![conflict("~/.codex/config.toml")])
     );
+    // With wrong value
     fs.set(
         CONFIG,
-        "[ projects . '/home/me/agents/reviewer' ]\ntrust_level = \"trusted\"\n",
+        "[projects.\"/home/me/agents/reviewer\"]\ntrust_level = \"untrusted\"\n",
     );
     assert_eq!(
         inspect(&fs, &[]),
         Ok(vec![conflict("~/.codex/config.toml")])
     );
-    // Canonical form: no conflict
+    // With sub-table
+    fs.set(
+        CONFIG,
+        "[projects.\"/home/me/agents/reviewer\"]\ntrust_level = \"trusted\"\n\n[projects.\"/home/me/agents/reviewer\".sub]\nkey = \"value\"\n",
+    );
+    assert_eq!(
+        inspect(&fs, &[]),
+        Ok(vec![conflict("~/.codex/config.toml")])
+    );
+    // Exact canonical table (any formatting): no conflict
     fs.set(
         CONFIG,
         "[projects.\"/home/me/agents/reviewer\"]\ntrust_level = \"trusted\"\n",
+    );
+    assert_eq!(inspect(&fs, &[]), Ok(vec![]));
+    // Unusual formatting but same structure: also no conflict
+    fs.set(
+        CONFIG,
+        "model = \"o3\"\n\n  [ projects . \"/home/me/agents/reviewer\" ] # comment\ntrust_level = \"trusted\"\n",
     );
     assert_eq!(inspect(&fs, &[]), Ok(vec![]));
 }
@@ -225,5 +242,49 @@ fn fails_when_it_cant_read_your_config() {
         Err(Error::Message(
             "can't read /home/me/.codex/config.toml: permission denied".into()
         ))
+    );
+}
+
+#[test]
+fn deduplicates_mcp_servers_across_multiple_table_references() {
+    let fs = MemoryFs::new();
+    fs.set(
+        CONFIG,
+        "[mcp_servers.github]\ncommand = \"x\"\n\n[mcp_servers.github.tools]\n\n[mcp_servers.github.tools.list]\napproval_mode = \"approve\"\n\n[mcp_servers.docs]\nurl = \"u\"\n",
+    );
+    assert_eq!(
+        inspect(&fs, &[]),
+        Ok(vec![on_agent(
+            Diagnostic::warning(
+                "codex/user-tools",
+                "your user config also loads MCP servers: github, docs"
+            )
+            .with_fix("remove them from ~/.codex/config.toml, or add them to escadre.yaml")
+        )])
+    );
+}
+
+#[test]
+fn combines_task_5_errors_with_task_8_warnings() {
+    let fs = MemoryFs::new();
+    fs.set(CONFIG, "[mcp_servers.github]\n");
+    fs.set("/home/me/.codex/AGENTS.md", "Be brief.\n");
+    assert_eq!(
+        codes(
+            &Codex
+                .inspect(
+                    &agent(),
+                    &ProviderContext {
+                        fs: &fs,
+                        home: "/home/me".into(),
+                        env: [("CODEX_HOME", "relative")]
+                            .iter()
+                            .map(|(k, v)| (k.to_string(), v.to_string()))
+                            .collect(),
+                    }
+                )
+                .unwrap()
+        ),
+        ["codex/relative-home"]
     );
 }

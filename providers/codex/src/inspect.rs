@@ -22,30 +22,22 @@ pub fn inspect(agent: &AgentSpec, ctx: &ProviderContext) -> Result<Vec<Diagnosti
 
     if let Some(workspace) = &agent.workspace {
         if let Some(ref text) = config_text {
-            // Parse with toml_edit to check for trust conflicts
             if let Ok(doc) = text.parse::<DocumentMut>() {
-                if has_trust_entry(&doc, workspace) {
-                    // Check if it's the exact canonical form that Escadre writes
-                    let canonical = format!(
-                        "{}\ntrust_level = \"trusted\"",
-                        crate::toml::header(&["projects", workspace])
-                    );
-                    if !text.contains(&canonical) {
-                        found.push(on_agent(
-                            Diagnostic::error(
-                                "codex/trust-conflict",
-                                format!(
-                                    "{} already has an entry for {}",
-                                    shown(&config),
-                                    shown(workspace)
-                                ),
-                            )
-                            .with_fix(format!(
-                                "remove that {} table, Escadre adds its own",
-                                crate::toml::header(&["projects", workspace])
-                            )),
-                        ));
-                    }
+                if has_non_canonical_trust(&doc, workspace) {
+                    found.push(on_agent(
+                        Diagnostic::error(
+                            "codex/trust-conflict",
+                            format!(
+                                "{} already has an entry for {}",
+                                shown(&config),
+                                shown(workspace)
+                            ),
+                        )
+                        .with_fix(format!(
+                            "remove that {} table, Escadre adds its own",
+                            crate::toml::header(&["projects", workspace])
+                        )),
+                    ));
                 }
             }
         }
@@ -132,12 +124,40 @@ pub fn inspect(agent: &AgentSpec, ctx: &ProviderContext) -> Result<Vec<Diagnosti
     Ok(found)
 }
 
-/// Whether the document has a trust entry for `workspace` at all.
-fn has_trust_entry(doc: &DocumentMut, workspace: &str) -> bool {
-    doc.get("projects")
-        .and_then(Item::as_table_like)
-        .and_then(|projects| projects.get(workspace))
-        .is_some()
+/// Whether the document has a trust entry for `workspace` that isn't the exact canonical form.
+/// Returns `true` (conflict exists) when there's an entry that differs from what Escadre writes:
+/// a standard table with only `trust_level = "trusted"` and no sub-tables.
+fn has_non_canonical_trust(doc: &DocumentMut, workspace: &str) -> bool {
+    let Some(projects) = doc.get("projects").and_then(Item::as_table) else {
+        return false; // No projects table at all
+    };
+
+    // Check for sub-tables first: any key in projects starting with "workspace."
+    for key in projects.iter().map(|(k, _)| k) {
+        if let Some(rest) = key.strip_prefix(workspace) {
+            if rest.starts_with('.') {
+                // Sub-table like projects."W".sub exists
+                return true;
+            }
+        }
+    }
+
+    let Some(entry_item) = projects.get(workspace) else {
+        return false; // No entry for this workspace
+    };
+    let Some(entry) = entry_item.as_table() else {
+        return true; // Entry exists but isn't a standard table (inline, dotted, etc.)
+    };
+    if entry.is_dotted() {
+        return true; // Dotted table
+    }
+
+    // Check that it has exactly one key: trust_level = "trusted"
+    let keys: Vec<_> = entry.iter().collect();
+    if keys.len() != 1 {
+        return true; // Extra keys or no keys
+    }
+    keys[0].0 != "trust_level" || keys[0].1.as_str() != Some("trusted")
 }
 
 /// The keys of every `[table]` header outside Escadre's blocks, in file order.

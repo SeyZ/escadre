@@ -388,7 +388,7 @@ fn percent_decode(encoded: &str) -> Option<String> {
 }
 
 /// `path` without empty and `.` segments.
-pub(crate) fn normalize_path(path: &str) -> String {
+fn normalize_path(path: &str) -> String {
     let segments: Vec<&str> = path
         .split('/')
         .filter(|segment| !matches!(*segment, "" | "."))
