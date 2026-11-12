@@ -106,7 +106,7 @@ fn reach<'h, 'r>(
     hosts: &'h dyn Hosts,
 ) -> Result<(ProviderContext<'h>, &'r str)> {
     let host = resource.host.as_deref();
-    let ctx = hosts.context(host, &provider.env())?;
+    let ctx = hosts.context(host, &provider.env(), &provider.env_presence())?;
     Ok((ctx, provider_id(host, &resource.id)))
 }
 

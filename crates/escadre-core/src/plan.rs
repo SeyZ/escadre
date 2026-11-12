@@ -308,14 +308,15 @@ pub fn compute_plan(
 
         for host in placements(agent) {
             let key = host.map(|h| h.key.as_str());
-            let ctx = match hosts.context(key, &agent.provider.env()) {
-                Ok(ctx) => ctx,
-                Err(error) => {
-                    agent_diags.push(failed(error, name, key));
-                    blocked = true;
-                    continue;
-                }
-            };
+            let ctx =
+                match hosts.context(key, &agent.provider.env(), &agent.provider.env_presence()) {
+                    Ok(ctx) => ctx,
+                    Err(error) => {
+                        agent_diags.push(failed(error, name, key));
+                        blocked = true;
+                        continue;
+                    }
+                };
             let spec = match key {
                 None => Cow::Borrowed(&agent.spec),
                 Some(_) => Cow::Owned(on_host(&agent.spec, &ctx.home)),
@@ -416,14 +417,15 @@ pub fn compute_plan(
 
         for placement in placements_list {
             let key = placement.host.map(|h| h.key.as_str());
-            let ctx = match hosts.context(key, &agent.provider.env()) {
-                Ok(ctx) => ctx,
-                Err(error) => {
-                    diagnostics.push(failed(error, name, key));
-                    blocked = true;
-                    continue;
-                }
-            };
+            let ctx =
+                match hosts.context(key, &agent.provider.env(), &agent.provider.env_presence()) {
+                    Ok(ctx) => ctx,
+                    Err(error) => {
+                        diagnostics.push(failed(error, name, key));
+                        blocked = true;
+                        continue;
+                    }
+                };
 
             for resource in &placement.rendered {
                 let id = located_id(key, &resource.id);

@@ -45,6 +45,7 @@ pub struct FakeProvider {
     render: Option<RenderHook>,
     fail_write_for: Option<String>,
     fail_remove_for: Option<String>,
+    env: Vec<String>,
 }
 
 /// Named `fake`. Renders `mem:/<agent>/role` (the role) and one `mem:/<agent>/skills/<skill>` per skill
@@ -57,12 +58,18 @@ pub fn fake() -> FakeProvider {
         render: None,
         fail_write_for: None,
         fail_remove_for: None,
+        env: Vec::new(),
     }
 }
 
 impl FakeProvider {
     pub fn named(mut self, name: &str) -> Self {
         self.name = name.into();
+        self
+    }
+    /// Declares the environment variables the provider reads.
+    pub fn reading(mut self, keys: &[&str]) -> Self {
+        self.env = keys.iter().map(|k| k.to_string()).collect();
         self
     }
     pub fn with_check(
@@ -111,6 +118,9 @@ impl FakeProvider {
 impl Provider for FakeProvider {
     fn name(&self) -> &str {
         &self.name
+    }
+    fn env(&self) -> Vec<String> {
+        self.env.clone()
     }
     fn check(&self, agent: &AgentSpec) -> Vec<Diagnostic> {
         self.check.as_ref().map_or_else(Vec::new, |f| f(agent))
@@ -323,11 +333,13 @@ impl MemoryHosts {
     }
 }
 
+/// Like a real host, a remote `env_present` holds the presence keys its environment sets.
 impl Hosts for MemoryHosts {
     fn context(
         &self,
         host: Option<&str>,
         _env_keys: &[String],
+        presence_keys: &[String],
     ) -> escadre_provider::Result<ProviderContext<'_>> {
         let Some(key) = host else {
             return Ok(ctx_for(&self.fs));
@@ -344,16 +356,21 @@ impl Hosts for MemoryHosts {
         if !self.hosts.iter().any(|h| h == key) {
             return Err(Error::Message(format!("{key} isn't a known host")));
         }
+        let env: BTreeMap<String, String> = self
+            .env
+            .iter()
+            .filter(|(h, _, _)| h == key)
+            .map(|(_, k, v)| (k.clone(), v.clone()))
+            .collect();
         Ok(ProviderContext {
-            env_present: Default::default(),
             fs: &self.fs,
             home: format!("/home/{key}"),
-            env: self
-                .env
+            env_present: presence_keys
                 .iter()
-                .filter(|(h, _, _)| h == key)
-                .map(|(_, k, v)| (k.clone(), v.clone()))
+                .filter(|k| env.contains_key(*k))
+                .cloned()
                 .collect(),
+            env,
         })
     }
 }

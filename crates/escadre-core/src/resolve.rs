@@ -535,7 +535,19 @@ impl<'a> Resolver<'a> {
             });
         }
 
-        let resources = match provider.render(&spec, self.host) {
+        // Like every context, the host a local agent renders for holds only the declared variables.
+        let declared = provider.env();
+        let local = HostInfo {
+            home: self.host.home.clone(),
+            env: self
+                .host
+                .env
+                .iter()
+                .filter(|(key, _)| declared.contains(key))
+                .map(|(key, value)| (key.clone(), value.clone()))
+                .collect(),
+        };
+        let resources = match provider.render(&spec, &local) {
             Ok(r) => r,
             Err(e) => {
                 self.push(e.into_diagnostic("provider/failed"), path.to_vec());

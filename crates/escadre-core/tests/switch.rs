@@ -625,8 +625,9 @@ impl Hosts for Reaching<'_> {
         &self,
         host: Option<&str>,
         env_keys: &[String],
+        presence_keys: &[String],
     ) -> escadre_provider::Result<ProviderContext<'_>> {
-        self.0.context(host, env_keys)
+        self.0.context(host, env_keys, presence_keys)
     }
 
     fn host(&self, key: &str) -> Option<&Host> {

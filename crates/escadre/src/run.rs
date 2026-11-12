@@ -94,11 +94,15 @@ fn run(cli: &Cli, env: BTreeMap<String, String>, report: &Report) -> u8 {
     let control_path = (host.env.get("ESCADRE_SSH_MULTIPLEX").map(String::as_str) != Some("0"))
         .then(|| format!("/tmp/escadre-{}-%C", std::process::id()));
     let ssh: Arc<dyn SshRunner> = Arc::new(SpawnSsh::default());
+    // Every variable set here, by name: `env_present` reports names only, values ignored.
+    let present = std::env::vars_os()
+        .filter_map(|(key, _)| key.into_string().ok())
+        .collect();
     let local = ProviderContext {
-        env_present: Default::default(),
         fs: &LocalFs,
         home: host.home,
         env: host.env,
+        env_present: present,
     };
     let hosts = HostPool::new(
         local,

@@ -125,6 +125,7 @@ fn reads_the_remote_home_and_only_the_declared_variables_in_one_invocation() {
     let ctx = ssh_context(
         &fs,
         &["CLAUDE_CONFIG_DIR", "MULTI", "UNSET_ONE", "bad-key"].map(String::from),
+        &["OTHER", "UNSET_TWO", "bad-key"].map(String::from),
     )
     .unwrap();
     let home = home_of(root.path(), "ci-1.internal");
@@ -139,9 +140,12 @@ fn reads_the_remote_home_and_only_the_declared_variables_in_one_invocation() {
             ("MULTI".to_string(), "a\nb=c".to_string()),
         ]
     );
+    assert_eq!(ctx.env_present.into_iter().collect::<Vec<_>>(), ["OTHER"]);
     let calls = run.calls();
     assert_eq!(calls.len(), 1);
     assert!(!calls[0].last().unwrap().contains("bad-key"));
+    // The presence check never prints a value.
+    assert!(!calls[0].last().unwrap().contains("$OTHER"));
     let file = home.join("x.md").to_string_lossy().into_owned();
     ctx.fs.write(&file, "x").unwrap();
     assert_eq!(ctx.fs.read(&file), Ok(Some("x".into())));
@@ -199,7 +203,7 @@ fn tells_you_to_forget_an_unreachable_host_no_target_lists() {
 #[test]
 fn falls_back_to_the_exit_code_without_stderr() {
     let fs = SshFs::new(ci1(), fixed(255, " \n"), None);
-    let d = error_of(ssh_context(&fs, &[]).map(|ctx| ctx.home));
+    let d = error_of(ssh_context(&fs, &[], &[]).map(|ctx| ctx.home));
     assert_eq!(
         (d.code.as_str(), d.message.as_str()),
         (
@@ -348,7 +352,7 @@ fn refuses_an_empty_or_relative_home() {
     let root = TempDir::new().unwrap();
     let run = Arc::new(FakeSsh::new(root.path()).with_env("ci-1.internal", "HOME", "relative"));
     let fs = SshFs::new(ci1(), run, None);
-    let d = error_of(ssh_context(&fs, &[]).map(|ctx| ctx.home));
+    let d = error_of(ssh_context(&fs, &[], &[]).map(|ctx| ctx.home));
     assert_eq!(d.code, "ssh/failed");
     assert_eq!(
         d.message,
@@ -377,7 +381,7 @@ fn handles_a_home_with_spaces() {
         home_with_space.to_str().unwrap(),
     ));
     let fs = SshFs::new(ci1(), run, None);
-    let ctx = ssh_context(&fs, &[]).unwrap();
+    let ctx = ssh_context(&fs, &[], &[]).unwrap();
     assert_eq!(ctx.home, home_with_space.to_string_lossy());
     let file = home_with_space
         .join("test.md")
@@ -407,4 +411,119 @@ fn reports_a_missing_ssh_as_unreachable() {
     let out = SpawnSsh::new(&missing).run(&args(&["x"]), None);
     assert_eq!(out.code, 255);
     assert!(out.stderr.starts_with("can't run ssh: "), "{}", out.stderr);
+}
+
+fn mode(path: &std::path::Path) -> u32 {
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::symlink_metadata(path)
+        .unwrap()
+        .permissions()
+        .mode()
+        & 0o777
+}
+
+#[test]
+fn writes_private_files_with_umask_077_and_noclobber() {
+    let root = TempDir::new().unwrap();
+    let home = home_of(root.path(), "ci-1.internal");
+    let run = Arc::new(FakeSsh::new(root.path()));
+    let fs = SshFs::new(ci1(), run.clone(), None);
+    let config = home.join(".openclaw/openclaw.json");
+    let path = config.to_string_lossy().into_owned();
+    std::fs::create_dir_all(&home).unwrap();
+    std::fs::write(home.join(".openclaw.leftover"), "").unwrap();
+    fs.write_private(&path, "{}\n").unwrap();
+    assert_eq!(std::fs::read_to_string(&config).unwrap(), "{}\n");
+    assert_eq!(mode(&config), 0o600);
+    assert_eq!(mode(&home.join(".openclaw")), 0o700);
+    let dir = home.join(".openclaw").to_string_lossy().into_owned();
+    assert_eq!(
+        run.calls()[0].last().unwrap(),
+        &format!(
+            "if [ -d '{path}' ]; then echo '{path}: is a directory' >&2; exit 1; fi; umask 077 && mkdir -p '{dir}' && rm -f '{path}.escadre-tmp' && (set -C && cat > '{path}.escadre-tmp') && mv -f '{path}.escadre-tmp' '{path}' || {{ rm -f '{path}.escadre-tmp'; exit 1; }}"
+        )
+    );
+    // A leftover temp file goes; the file is replaced, still private.
+    std::fs::write(format!("{path}.escadre-tmp"), "half").unwrap();
+    fs.write_private(&path, "{\"a\": 1}\n").unwrap();
+    assert_eq!(std::fs::read_to_string(&config).unwrap(), "{\"a\": 1}\n");
+    assert!(!std::path::Path::new(&format!("{path}.escadre-tmp")).exists());
+}
+
+#[test]
+fn never_writes_through_a_temp_file_that_appears_after_the_rm() {
+    // What `(set -C && cat > T)` does when something is already at T.
+    let dir = TempDir::new().unwrap();
+    let target = dir.path().join("elsewhere");
+    let temp = dir.path().join("openclaw.json.escadre-tmp");
+    std::os::unix::fs::symlink(&target, &temp).unwrap();
+    let out = std::process::Command::new("sh")
+        .arg("-c")
+        .arg(format!("(set -C && echo secret > '{}')", temp.display()))
+        .output()
+        .unwrap();
+    assert!(!out.status.success());
+    assert!(!target.exists());
+}
+
+#[test]
+fn tells_whether_remote_paths_exist() {
+    let (_root, home, fs) = remote();
+    std::fs::create_dir_all(home.join("ws")).unwrap();
+    std::fs::write(home.join("ws/SOUL.md"), "x").unwrap();
+    std::os::unix::fs::symlink(home.join("gone"), home.join("dangling")).unwrap();
+    let at = |p: &str| home.join(p).to_string_lossy().into_owned();
+    assert_eq!(fs.exists(&at("ws/SOUL.md")), Ok(true));
+    assert_eq!(fs.exists(&at("ws")), Ok(true));
+    assert_eq!(fs.exists(&at("dangling")), Ok(true));
+    assert_eq!(fs.exists(&at("ws/USER.md")), Ok(false));
+    assert_eq!(fs.exists(&at("it's here")), Ok(false));
+}
+
+#[test]
+fn lists_remote_directories_hidden_entries_included() {
+    let (_root, home, fs) = remote();
+    for dir in [".openclaw", ".openclaw-dev", "..odd", "empty"] {
+        std::fs::create_dir_all(home.join(dir)).unwrap();
+    }
+    std::fs::write(home.join("a b"), "").unwrap();
+    std::fs::write(home.join(".x"), "").unwrap();
+    std::os::unix::fs::symlink(home.join("gone"), home.join("link")).unwrap();
+    let at = |p: &str| home.join(p).to_string_lossy().into_owned();
+    assert_eq!(
+        fs.list_dir(&at("")),
+        Ok(Some(
+            [
+                "..odd",
+                ".openclaw",
+                ".openclaw-dev",
+                ".x",
+                "a b",
+                "empty",
+                "link"
+            ]
+            .map(String::from)
+            .to_vec()
+        ))
+    );
+    assert_eq!(fs.list_dir(&at("empty")), Ok(Some(vec![])));
+    assert_eq!(fs.list_dir(&at("a b")), Ok(None));
+    assert_eq!(fs.list_dir(&at("missing")), Ok(None));
+}
+
+#[test]
+fn starts_ssh_without_the_variables_it_must_not_forward() {
+    let bin = TempDir::new().unwrap();
+    let script = bin.path().join("ssh");
+    std::fs::write(&script, "#!/bin/sh\nprintf '%s' \"${HOME-unset}\"\n").unwrap();
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    let out = SpawnSsh::new(&script)
+        .without_env(vec!["HOME".into()])
+        .run(&args(&["x"]), None);
+    assert_eq!(out.stdout, "unset");
+    let out = SpawnSsh::new(&script).run(&args(&["x"]), None);
+    assert_ne!(out.stdout, "unset");
 }
