@@ -1036,3 +1036,98 @@ fn keeps_an_agents_entry_until_its_bindings_are_gone_from_the_host_it_leaves() {
     assert_eq!(agentless_bindings(&new), Vec::<String>::new());
     assert!(new.contains("\"agentId\": \"support\""));
 }
+
+#[test]
+fn asks_for_a_handover_to_revert_a_move_that_failed_on_the_new_host() {
+    let config = |support: &str, oncall: &str| {
+        let agent = |name: &str, on: &str, listens: &str| {
+            format!(
+                "  {name}:\n    provider: openclaw\n    on: {on}\n    workspace: ~/agents/{name}\n    role: ./roles/support.md\n    listens: [{listens}]\n"
+            )
+        };
+        format!(
+            "targets:\n  a:\n    hosts: [ops-1.internal]\n  b:\n    hosts: [ops-2.internal]\nchannels:\n  s1:\n    type: telegram\n    token: ${{S1_TOKEN}}\n  s2:\n    type: telegram\n    token: ${{S2_TOKEN}}\nagents:\n{}{}",
+            agent("support", "a", support),
+            agent("oncall", "b", oncall)
+        )
+    };
+    let f = Fleet::new(&config("s1, s2", ""));
+    std::fs::create_dir_all(f.project.path("roles")).unwrap();
+    std::fs::write(f.project.path("roles/support.md"), ROLE).unwrap();
+    for host in ["ops-1.internal", "ops-2.internal"] {
+        let file = f.home(host).join(".openclaw/openclaw.json");
+        std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+        std::fs::write(
+            file,
+            "{\n  \"agents\": {\n    \"ownership\": \"explicit\"\n  }\n}\n",
+        )
+        .unwrap();
+    }
+    let run = |args: &[&str]| {
+        f.escadre()
+            .env("S1_TOKEN", "111111:example-token")
+            .env("S2_TOKEN", "222222:example-token")
+            .args(args)
+            .output()
+            .unwrap()
+    };
+    assert_eq!(run(&["apply", "--yes"]).status.code(), Some(0));
+    f.configure(&config("", "s1, s2"));
+    // On ops-2: s1's account, s1's binding, s2's account, then s2's binding fails.
+    f.fail_write("ops-2.internal", 4);
+    assert_eq!(
+        run(&["apply", "--yes", "--handover"]).status.code(),
+        Some(1)
+    );
+    let on_ops_2 = f.read("ops-2.internal", ".openclaw/openclaw.json");
+    assert!(on_ops_2.contains("\"comment\": \"escadre:s1\""));
+    // Reverted: oncall's gateway on ops-2 may serve s1's bot, so that's a handover too.
+    f.configure(&config("s1, s2", ""));
+    let handover = |sign: &str, channel: &str, token: &str, line: u32| {
+        format!(
+            "  {sign} the bot behind {channel} ({token}) is held by oncall on openclaw at ops-2.internal  escadre.yaml:{line}:3\n    → stop the OpenClaw gateway on ops-2.internal, then run escadre apply --handover\n"
+        )
+    };
+    let plan = run(&["plan"]);
+    assert_eq!(plan.status.code(), Some(0));
+    let stderr = String::from_utf8(plan.stderr).unwrap();
+    assert!(
+        stderr.starts_with(&format!(
+            "{}{}",
+            handover("!", "s1", "S1_TOKEN", 7),
+            handover("!", "s2", "S2_TOKEN", 10)
+        )),
+        "{stderr}"
+    );
+    let stdout = String::from_utf8(plan.stdout).unwrap();
+    assert!(
+        stdout.contains(
+            "      + listens  s1  (handover from oncall on openclaw at ops-2.internal)\n"
+        ),
+        "{stdout}"
+    );
+    let refused = run(&["apply", "--yes"]);
+    assert_eq!(refused.status.code(), Some(1));
+    assert!(
+        String::from_utf8(refused.stderr)
+            .unwrap()
+            .starts_with(&handover("✕", "s1", "S1_TOKEN", 7))
+    );
+    assert_eq!(
+        f.read("ops-2.internal", ".openclaw/openclaw.json"),
+        on_ops_2,
+        "nothing written"
+    );
+    assert_eq!(
+        run(&["apply", "--yes", "--handover"]).status.code(),
+        Some(0)
+    );
+    assert!(
+        !f.read("ops-2.internal", ".openclaw/openclaw.json")
+            .contains("escadre:s1")
+    );
+    assert!(
+        f.read("ops-1.internal", ".openclaw/openclaw.json")
+            .contains("\"comment\": \"escadre:s1\"")
+    );
+}

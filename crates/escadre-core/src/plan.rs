@@ -978,12 +978,13 @@ pub fn compute_plan_with(
     // that agent's changes leave the plan.
     let mut warnings: Vec<(String, Diagnostic)> = Vec::new();
     for wanted in wanted {
-        let Some(found) = known(&wanted.bot, &held, state) else {
+        // The recorded holder when it differs (it may be bound on disk), else the tombstone.
+        let Some(found) = known(&wanted.bot, &held, state)
+            .into_iter()
+            .find(|k| k.holder != wanted.holder)
+        else {
             continue;
         };
-        if found.holder == wanted.holder {
-            continue;
-        }
         match handover_diagnostic(
             &wanted.holder.channel,
             &wanted.bot,
@@ -1043,7 +1044,7 @@ pub fn compute_plan_with(
         .filter(|a| blocked_agents.contains(&a.spec.name))
     {
         for channel in &agent.spec.channels {
-            if let Some(found) = known(channel.bot(), &held, state) {
+            for found in known(channel.bot(), &held, state) {
                 pairs.push([agent.spec.name.clone(), found.holder.agent]);
             }
         }

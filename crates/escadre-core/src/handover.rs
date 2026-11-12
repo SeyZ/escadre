@@ -137,31 +137,36 @@ pub(crate) fn holders(state: &State) -> (HashMap<String, Holder>, Vec<Diagnostic
     (found, problems)
 }
 
-/// The bot's tombstone, else its holder in state. Both only exist when an apply failed in phase 3
-/// after it released the bot and recorded the new holder: before it wrote that holder's binding,
-/// or after it wrote it but before a later write of the same change. The tombstone wins either
-/// way, so the next apply asks for `--handover` again, even when the binding is already on disk:
-/// the safe side, and that apply drops the tombstone.
-pub(crate) fn known(bot: &str, holders: &HashMap<String, Holder>, state: &State) -> Option<Known> {
-    if let Some(tombstone) = state.released.iter().find(|r| r.bot == bot) {
-        let mut files = tombstone.files.clone();
-        files.sort();
-        return Some(Known {
-            holder: Holder {
-                agent: tombstone.agent.clone(),
-                provider: tombstone.provider.clone(),
-                target: tombstone.target.clone(),
-                host: tombstone.host.clone(),
-                channel: tombstone.channel.clone(),
-                files,
-            },
-            released: true,
-        });
-    }
-    holders.get(bot).map(|holder| Known {
+/// Who state says a bot changed hands from: its holder in state, then its tombstone. Both exist
+/// only when an apply failed in phase 3 after it released the bot and recorded the new holder:
+/// before it wrote that holder's binding, or after it wrote it but before a later write of the
+/// same change. A desired holder that differs from either is a handover (DECISIONS 54): the
+/// recorded one may be bound on disk, and the next apply drops the tombstone.
+pub(crate) fn known(bot: &str, holders: &HashMap<String, Holder>, state: &State) -> Vec<Known> {
+    let recorded = holders.get(bot).map(|holder| Known {
         holder: holder.clone(),
         released: false,
-    })
+    });
+    let tombstone = state
+        .released
+        .iter()
+        .find(|r| r.bot == bot)
+        .map(|released| {
+            let mut files = released.files.clone();
+            files.sort();
+            Known {
+                holder: Holder {
+                    agent: released.agent.clone(),
+                    provider: released.provider.clone(),
+                    target: released.target.clone(),
+                    host: released.host.clone(),
+                    channel: released.channel.clone(),
+                    files,
+                },
+                released: true,
+            }
+        });
+    recorded.into_iter().chain(tombstone).collect()
 }
 
 /// What serves `agent`'s channels on `provider`: its `gateway_name` (`the OpenClaw gateway`),

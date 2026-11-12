@@ -2121,3 +2121,101 @@ fn keeps_the_record_of_a_bot_another_key_takes_over_until_it_binds() {
     );
     assert_eq!(bound_to_alerts(&fleet), ["mem:/srv/bots#/alerts"]);
 }
+
+#[test]
+fn asks_for_a_handover_to_revert_a_move_that_failed_while_binding() {
+    let (support, oncall) = (
+        agent("support", "links", "support, alerts"),
+        agent("oncall", "links", ""),
+    );
+    let start = format!("{CHANNELS}agents:\n{support}{oncall}");
+    let (support, oncall) = (
+        agent("support", "links", ""),
+        agent("oncall", "links", "support, alerts"),
+    );
+    let moved = format!("{CHANNELS}agents:\n{support}{oncall}");
+    let mut fleet = Fleet::new(MemoryHosts::new(&[]));
+    fleet.providers.push(links().arc());
+    fleet.apply(&start);
+    // oncall binds the Slack bot, then fails to bind the Telegram one.
+    fleet
+        .hosts
+        .fs
+        .fail_on("mem:/home/test/links#/bindings/alerts", "write");
+    fleet.fail(&moved);
+    assert_eq!(
+        fleet.hosts.fs.files()["mem:/home/test/links#/bindings/support"],
+        "agent=oncall\n"
+    );
+    assert_eq!(tombstones(&fleet), ["ALERTS_BOT_TOKEN", "SLACK_BOT_TOKEN"]);
+    fleet.recover(MemoryHosts::new(&[]));
+    // When support can't take them back, oncall keeps them too: a handover goes ahead on both
+    // sides or on neither.
+    fleet
+        .hosts
+        .fs
+        .set("mem:/home/test/support/relay.md", "mine\n");
+    let blocked = fleet.plan(
+        &start.replacen("provider: links", "provider: relay", 1),
+        false,
+    );
+    assert_eq!(changed(&blocked), []);
+    fleet.hosts.fs.delete("mem:/home/test/support/relay.md");
+    // Reverted, the bots go back to the agent their tombstones name, but oncall's record holds
+    // them, and its gateway may serve the Slack one: a handover from oncall.
+    let out = fleet.plan(&start, false);
+    assert_eq!(
+        shown(&out.channel_diagnostics),
+        [
+            "channel/handover | the bot behind support (SLACK_BOT_TOKEN) is held by oncall on links | stop the links gateway for oncall, then run escadre apply --handover | 2:3",
+            "channel/handover | the bot behind alerts (ALERTS_BOT_TOKEN) is held by oncall on links | stop the links gateway for oncall, then run escadre apply --handover | 6:3",
+        ]
+    );
+    let shown_plan = text(&out);
+    let lines: Vec<&str> = shown_plan
+        .lines()
+        .filter(|l| l.contains("listens"))
+        .collect();
+    assert_eq!(
+        lines,
+        [
+            "      + listens  support  (handover from oncall on links)",
+            "      + listens  alerts  (handover from oncall on links)",
+            "      - listens  support",
+            "      - listens  alerts",
+        ]
+    );
+    let refused = fleet.plan(&start, true);
+    assert!(
+        refused.channel_diagnostics.iter().all(Diagnostic::is_error),
+        "apply needs --handover"
+    );
+    fleet.apply(&start);
+    let bound: Vec<(String, String)> = fleet
+        .hosts
+        .fs
+        .files()
+        .into_iter()
+        .filter(|(path, _)| path.contains("#/bindings/"))
+        .collect();
+    assert_eq!(
+        bound,
+        [
+            (
+                "mem:/home/test/links#/bindings/alerts".to_string(),
+                "agent=support\n".to_string()
+            ),
+            (
+                "mem:/home/test/links#/bindings/support".to_string(),
+                "agent=support\n".to_string()
+            ),
+        ]
+    );
+    assert_eq!(fleet.state.released, vec![]);
+    let again = fleet.plan(&start, true);
+    assert_eq!(again.channel_diagnostics, vec![]);
+    assert_eq!(
+        text(&again),
+        "\n  No changes. Your agents match escadre.yaml.\n"
+    );
+}
