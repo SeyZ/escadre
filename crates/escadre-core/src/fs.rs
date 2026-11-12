@@ -8,6 +8,60 @@ use escadre_provider::{Error, FileSystem, Result};
 /// The machine Escadre runs on.
 pub struct LocalFs;
 
+fn write_private_inner(
+    path: &str,
+    content: &str,
+    after_temp: impl FnOnce(&Path) -> std::io::Result<()>,
+) -> Result<()> {
+    let failed = |e: std::io::Error| Error::Message(format!("can't write {path}: {e}"));
+    if std::fs::metadata(path).is_ok_and(|m| m.is_dir()) {
+        return Err(Error::Message(format!(
+            "can't write {path}: is a directory"
+        )));
+    }
+    if let Some(parent) = Path::new(path).parent() {
+        DirBuilder::new()
+            .recursive(true)
+            .mode(0o700)
+            .create(parent)
+            .map_err(failed)?;
+    }
+    let temp = format!("{path}.escadre-tmp");
+    let temp_path = Path::new(&temp);
+    match std::fs::remove_file(temp_path) {
+        Ok(()) => {}
+        Err(e) if e.kind() == ErrorKind::NotFound => {}
+        Err(e) => return Err(failed(e)),
+    }
+    let mut file = OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(temp_path)
+        .map_err(failed)?;
+    let cleanup = || {
+        let _ = std::fs::remove_file(temp_path);
+    };
+    if let Err(e) = file.write_all(content.as_bytes()) {
+        cleanup();
+        return Err(failed(e));
+    }
+    if let Err(e) = file.sync_all() {
+        cleanup();
+        return Err(failed(e));
+    }
+    drop(file);
+    if let Err(e) = after_temp(temp_path) {
+        cleanup();
+        return Err(failed(e));
+    }
+    if let Err(e) = std::fs::rename(temp_path, path) {
+        cleanup();
+        return Err(failed(e));
+    }
+    Ok(())
+}
+
 impl FileSystem for LocalFs {
     fn read(&self, path: &str) -> Result<Option<String>> {
         match std::fs::read_to_string(path) {
@@ -20,7 +74,9 @@ impl FileSystem for LocalFs {
     fn write(&self, path: &str, content: &str) -> Result<()> {
         let failed = |e: std::io::Error| Error::Message(format!("can't write {path}: {e}"));
         if std::fs::metadata(path).is_ok_and(|m| m.is_dir()) {
-            return Err(Error::Message(format!("{path} is a directory")));
+            return Err(Error::Message(format!(
+                "can't write {path}: is a directory"
+            )));
         }
         if let Some(parent) = Path::new(path).parent() {
             std::fs::create_dir_all(parent).map_err(failed)?;
@@ -43,46 +99,7 @@ impl FileSystem for LocalFs {
     /// Missing parents are created with mode 700, then a temp file with mode 600 is written and
     /// renamed over `path`.
     fn write_private(&self, path: &str, content: &str) -> Result<()> {
-        let failed = |e: std::io::Error| Error::Message(format!("can't write {path}: {e}"));
-        if std::fs::metadata(path).is_ok_and(|m| m.is_dir()) {
-            return Err(Error::Message(format!("{path} is a directory")));
-        }
-        if let Some(parent) = Path::new(path).parent() {
-            DirBuilder::new()
-                .recursive(true)
-                .mode(0o700)
-                .create(parent)
-                .map_err(failed)?;
-        }
-        let temp = format!("{path}.escadre-tmp");
-        match std::fs::remove_file(&temp) {
-            Ok(()) => {}
-            Err(e) if e.kind() == ErrorKind::NotFound => {}
-            Err(e) => return Err(failed(e)),
-        }
-        let mut file = OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .mode(0o600)
-            .open(&temp)
-            .map_err(failed)?;
-        let cleanup = || {
-            let _ = std::fs::remove_file(&temp);
-        };
-        if let Err(e) = file.write_all(content.as_bytes()) {
-            cleanup();
-            return Err(failed(e));
-        }
-        if let Err(e) = file.sync_all() {
-            cleanup();
-            return Err(failed(e));
-        }
-        drop(file);
-        if let Err(e) = std::fs::rename(&temp, path) {
-            cleanup();
-            return Err(failed(e));
-        }
-        Ok(())
+        write_private_inner(path, content, |_| Ok(()))
     }
 
     fn exists(&self, path: &str) -> Result<bool> {
@@ -127,5 +144,33 @@ fn prune(path: &Path, boundary: &Path) {
             Err(_) => break,
         }
         dir = current.parent();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io;
+
+    #[test]
+    fn cleans_up_temp_file_when_hook_fails() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let path = dir.path().join("test.txt");
+        let path_str = path.to_string_lossy();
+        let temp = format!("{}.escadre-tmp", path_str);
+        let temp_path = Path::new(&temp);
+
+        // Inject an error after the temp file is created
+        let result = write_private_inner(&path_str, "secret content", |_| {
+            Err(io::Error::other("injected failure"))
+        });
+
+        // Should return an error
+        assert!(result.is_err());
+        assert!(result.unwrap_err().to_string().contains("injected failure"));
+        // Temp file should not exist
+        assert!(!temp_path.exists());
+        // Target should not have been created
+        assert!(!path.exists());
     }
 }

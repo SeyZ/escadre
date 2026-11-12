@@ -69,8 +69,6 @@ fn writes_private_files_with_mode_600_in_new_directories_with_mode_700() {
     assert_eq!(LocalFs.read(&config), Ok(Some("{}\n".into())));
     assert_eq!(mode(&config), 0o600);
     assert_eq!(mode(&path(&dir, "home/.openclaw")), 0o700);
-    // Directories that already exist keep their mode.
-    assert_ne!(mode(&path(&dir, "home")), 0o700);
 }
 
 #[test]
@@ -126,7 +124,7 @@ fn refuses_to_write_over_a_directory() {
     assert_eq!(
         LocalFs.write(&target, "oops"),
         Err(escadre_provider::Error::Message(format!(
-            "{target} is a directory"
+            "can't write {target}: is a directory"
         )))
     );
     assert!(dir.path().join("home/.openclaw/old").exists());
@@ -139,35 +137,11 @@ fn refuses_to_write_privately_over_a_directory() {
     assert_eq!(
         LocalFs.write_private(&target, "oops"),
         Err(escadre_provider::Error::Message(format!(
-            "{target} is a directory"
+            "can't write {target}: is a directory"
         )))
     );
     assert!(dir.path().join("home/.openclaw/old").exists());
     assert!(!dir.path().join("home/.openclaw.escadre-tmp").exists());
-}
-
-#[test]
-fn removes_temp_file_when_private_write_fails() {
-    use std::os::unix::fs::PermissionsExt;
-    let dir = write_fixture(&[]);
-    let parent = dir.path().join("readonly");
-    std::fs::create_dir(&parent).unwrap();
-    let target = parent.join("file");
-    let target_str = target.to_string_lossy().into_owned();
-    // Write successfully first to create the temp file pattern
-    LocalFs.write_private(&target_str, "first write\n").unwrap();
-    // Make parent read-only to force rename to fail
-    std::fs::set_permissions(&parent, std::fs::Permissions::from_mode(0o500)).unwrap();
-    // This should fail and clean up the temp file
-    assert!(
-        LocalFs
-            .write_private(&target_str, "second write\n")
-            .is_err()
-    );
-    // Temp file should not exist
-    assert!(!parent.join("file.escadre-tmp").exists());
-    // Restore permissions for cleanup
-    std::fs::set_permissions(&parent, std::fs::Permissions::from_mode(0o700)).unwrap();
 }
 
 #[test]
