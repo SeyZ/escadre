@@ -271,6 +271,8 @@ pub struct Values {
     pub diagnostics: Vec<Diagnostic>,
     /// Where each name is first referenced, and the first agent that materializes it.
     references: BTreeMap<String, (Vec<PathSegment>, Option<String>)>,
+    /// Whether `diagnostics` already holds why `.env` can't be used, reported once per command.
+    dotenv_reported: bool,
 }
 
 impl std::fmt::Debug for Values {
@@ -290,6 +292,21 @@ pub(crate) fn value_char(c: char) -> bool {
 }
 
 impl Values {
+    /// The value of `name`, keeping `.env`'s diagnostics the first time it turns out broken. A
+    /// broken `.env` holds no value.
+    fn lookup(&mut self, name: &str, secrets: &Secrets) -> Option<String> {
+        match secrets.get(name) {
+            Ok(value) => value,
+            Err(found) => {
+                if !self.dotenv_reported {
+                    self.diagnostics.extend(found);
+                    self.dotenv_reported = true;
+                }
+                None
+            }
+        }
+    }
+
     /// `d` for variable `name`: at its first reference, for its first materializing agent.
     fn about(&self, name: &str, d: Diagnostic, config: &LoadedConfig) -> Diagnostic {
         let (path, agent) = self.references.get(name).cloned().unwrap_or_default();
@@ -299,7 +316,8 @@ impl Values {
     }
 
     /// Also resolves the variables state records on resources, quietly: masking a host's copy
-    /// then uses the values it was written with. A value that breaks the rules isn't used.
+    /// then uses the values it was written with. A value that breaks the rules isn't used. Only a
+    /// broken `.env` is reported, unless it already was.
     pub fn add_recorded(&mut self, state: &State, secrets: &Secrets) {
         let recorded = state
             .agents
@@ -311,8 +329,8 @@ impl Values {
             if self.values.contains_key(name) || self.unset.contains(name) {
                 continue;
             }
-            match secrets.get(name) {
-                Ok(Some(value)) if value.chars().count() >= 8 && value.chars().all(value_char) => {
+            match self.lookup(name, secrets) {
+                Some(value) if value.chars().count() >= 8 && value.chars().all(value_char) => {
                     self.values.insert(name.clone(), value);
                 }
                 _ => self.unset.push(name.clone()),
@@ -406,19 +424,8 @@ pub fn resolve_values(
             }
         }
     }
-    let mut broken = false;
     for name in names {
-        let value = match secrets.get(name) {
-            Ok(value) => value,
-            Err(found) => {
-                if !broken {
-                    out.diagnostics.extend(found);
-                    broken = true;
-                }
-                None
-            }
-        };
-        let Some(value) = value else {
+        let Some(value) = out.lookup(name, secrets) else {
             let d = match mode {
                 ValueMode::Plan => Diagnostic::warning(
                     "secret/unresolved",

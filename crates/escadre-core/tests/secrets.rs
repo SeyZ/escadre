@@ -561,3 +561,48 @@ fn also_resolves_the_variables_state_records() {
     );
     assert_eq!(out.diagnostics, before, "quietly");
 }
+
+#[test]
+fn reports_a_broken_env_once_when_only_state_needs_it() {
+    let recorded = |names: &[&str]| {
+        let mut state = escadre_core::State::empty();
+        let mut agent = escadre_core::AgentState::default();
+        for name in names {
+            let resource = escadre_core::ResourceState {
+                label: "x".into(),
+                vars: vec![name.to_string()],
+                hash: "sha256-0".into(),
+                ..Default::default()
+            };
+            agent.resources.insert(name.to_string(), resource);
+        }
+        state.agents.insert("support".into(), agent);
+        state
+    };
+    let syntax = Diagnostic::error("dotenv/syntax", ".env line 1: expected NAME=value")
+        .with_location(Location {
+            file: ".env".into(),
+            line: 1,
+            col: 1,
+        });
+    // Every value the config needs is in the environment, so only state's names read `.env`.
+    let (_dir, config, resolution) = project(Some(b"=xoxb-broken\n"));
+    let secrets = Secrets::new(env(GOOD), &config);
+    let mut out = resolve_values(&resolution, &config, &secrets, ValueMode::Plan);
+    let before = out.diagnostics.clone();
+    out.add_recorded(&recorded(&["OLD_APP_TOKEN", "OLDER_APP_TOKEN"]), &secrets);
+    let mut expected = before;
+    expected.push(syntax.clone());
+    assert_eq!(out.diagnostics, expected);
+    assert_eq!(
+        &out.unset[out.unset.len() - 2..],
+        ["OLD_APP_TOKEN", "OLDER_APP_TOKEN"]
+    );
+    // Already reported while resolving the config's values: not again.
+    let secrets = Secrets::new(env(&GOOD[..1]), &config);
+    let mut out = resolve_values(&resolution, &config, &secrets, ValueMode::Plan);
+    assert_eq!(out.diagnostics.iter().filter(|d| **d == syntax).count(), 1);
+    let before = out.diagnostics.clone();
+    out.add_recorded(&recorded(&["OLD_APP_TOKEN"]), &secrets);
+    assert_eq!(out.diagnostics, before);
+}

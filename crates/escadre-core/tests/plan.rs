@@ -517,6 +517,7 @@ fn plans_no_change_for_a_stale_hash_but_records_it() {
             agent: "reviewer".into(),
             id: "mem:/reviewer/role".into(),
             hash: hash_content("Edited.\n"),
+            ..Default::default()
         }]
     );
 }

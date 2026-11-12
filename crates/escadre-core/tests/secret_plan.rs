@@ -24,7 +24,15 @@ const CONFIG: &str = "channels:\n  support:\n    type: slack\n    token: ${SLACK
 const ID: &str = "mem:/support/channels/support";
 
 fn resolved(config: &str, provider: Arc<dyn Provider>) -> (TempDir, Vec<ResolvedAgent>) {
-    let dir = write_config(config, &[("role.md", "Answer.\n")]);
+    resolved_with_role(config, "Answer.\n", provider)
+}
+
+fn resolved_with_role(
+    config: &str,
+    role: &str,
+    provider: Arc<dyn Provider>,
+) -> (TempDir, Vec<ResolvedAgent>) {
+    let dir = write_config(config, &[("role.md", role)]);
     let loaded = load_config(&config_path(&dir), "escadre.yaml")
         .config
         .unwrap();
@@ -289,7 +297,140 @@ fn creates_without_values_but_never_writes_placeholders() {
         error.into_diagnostic("apply/failed").message,
         "can't write channels/support without the values of SLACK_BOT_TOKEN, SLACK_APP_TOKEN"
     );
-    assert!(!fs.files().contains_key(ID));
+    // Refused before anything changes: no file written, not even the role, and no state saved.
+    assert_eq!(fs.files(), BTreeMap::new());
+    assert!(!dir.path().join(".escadre").exists());
+}
+
+#[test]
+fn refuses_an_update_without_its_values_before_changing_anything() {
+    let (dir, _agents, provider, fs, state) = applied();
+    let saved = std::fs::read_to_string(dir.path().join(".escadre/state.json")).unwrap();
+    let files = fs.files();
+    // A new role, written first, and a renamed variable that isn't set.
+    let changed = CONFIG.replace("${SLACK_APP_TOKEN}", "${SUPPORT_APP_TOKEN}");
+    let (_d, agents) = resolved_with_role(&changed, "Answer briefly.\n", provider.clone());
+    let without = values(&SET[..1]);
+    let update = plan(&agents, &state, &provider, &fs, &without);
+    assert_eq!(update.changes[0].resources.len(), 2);
+    let error = apply_plan(
+        &update,
+        &state,
+        dir.path(),
+        &resolver([provider.clone()]),
+        &ctx_for(&fs),
+        &mut |_| {},
+    )
+    .unwrap_err();
+    assert_eq!(
+        error.into_diagnostic("apply/failed"),
+        Diagnostic::error(
+            "apply/failed",
+            "can't write channels/support without the values of SLACK_BOT_TOKEN, SUPPORT_APP_TOKEN"
+        )
+        .with_agent("support")
+    );
+    // State keeps the old hash and names, the host its files, so the change still shows.
+    assert_eq!(
+        std::fs::read_to_string(dir.path().join(".escadre/state.json")).unwrap(),
+        saved
+    );
+    assert_eq!(fs.files(), files);
+    assert_eq!(plan(&agents, &state, &provider, &fs, &without), update);
+}
+
+/// `listener()`, except that each channel renders two files: its values alone, one per line (the
+/// way an account entry holds its tokens without their names), and a route holding no value.
+fn values_only() -> Arc<dyn Provider> {
+    fake()
+        .with_capabilities(every_channel_feature())
+        .materializing()
+        .with_render(|a| {
+            let mut resources = Vec::new();
+            for c in &a.channels {
+                resources.push(Resource {
+                    id: format!("mem:/{}/channels/{}", a.name, c.name()),
+                    label: format!("channels/{}", c.name()),
+                    content: c
+                        .secret_vars()
+                        .iter()
+                        .map(|n| format!("{}\n", a.vars[*n].expose()))
+                        .collect(),
+                    channel: Some(c.name().to_string()),
+                });
+                resources.push(Resource {
+                    id: format!("mem:/{}/routes/{}", a.name, c.name()),
+                    label: format!("routes/{}", c.name()),
+                    content: format!("{} answers {}\n", a.name, c.name()),
+                    channel: Some(c.name().to_string()),
+                });
+            }
+            resources
+        })
+        .arc()
+}
+
+#[test]
+fn refreshes_the_names_state_records_after_a_rename() {
+    let provider = values_only();
+    let (dir, agents) = resolved(CONFIG, provider.clone());
+    let fs = MemoryFs::new();
+    let first = plan(&agents, &State::empty(), &provider, &fs, &values(SET));
+    let resolver = resolver([provider.clone()]);
+    let state = apply_plan(
+        &first,
+        &State::empty(),
+        dir.path(),
+        &resolver,
+        &ctx_for(&fs),
+        &mut |_| {},
+    )
+    .unwrap();
+    let written = fs.files();
+    // The bot's variable renamed, its value kept: the host already holds what the new config
+    // renders, so nothing is written, but state names the new variable.
+    let changed = CONFIG.replace("${SLACK_BOT_TOKEN}", "${HELP_BOT_TOKEN}");
+    let (_d, agents) = resolved(&changed, provider.clone());
+    let renamed = values(&[
+        ("HELP_BOT_TOKEN", "xoxb-1-example"),
+        ("SLACK_BOT_TOKEN", "xoxb-1-example"),
+        ("SLACK_APP_TOKEN", "xapp-1-example"),
+    ]);
+    let refresh = plan(&agents, &state, &provider, &fs, &renamed);
+    assert_eq!(refresh.changes, vec![]);
+    let state = apply_plan(
+        &refresh,
+        &state,
+        dir.path(),
+        &resolver,
+        &ctx_for(&fs),
+        &mut |_| {},
+    )
+    .unwrap();
+    assert_eq!(fs.files(), written);
+    let bots = &state.agents["support"].resources[ID];
+    assert_eq!(
+        (
+            bots.hash.as_str(),
+            bots.bot.as_deref(),
+            bots.vars.as_slice()
+        ),
+        (
+            hash_content("${HELP_BOT_TOKEN}\n${SLACK_APP_TOKEN}\n").as_str(),
+            Some("HELP_BOT_TOKEN"),
+            ["HELP_BOT_TOKEN".to_string(), "SLACK_APP_TOKEN".to_string()].as_slice()
+        )
+    );
+    let route = &state.agents["support"].resources["mem:/support/routes/support"];
+    assert_eq!(
+        (route.channel.as_deref(), route.bot.as_deref()),
+        (Some("support"), Some("HELP_BOT_TOKEN"))
+    );
+    assert_eq!(read_state(dir.path()).unwrap(), state);
+    assert_eq!(
+        plan(&agents, &state, &provider, &fs, &renamed),
+        Plan::default()
+    );
 }
 
 /// Reports what `inspect` sees: `vars` and `env_present`.
@@ -484,6 +625,8 @@ fn sends_no_value_to_materializes_or_unmanaged_fix() {
             &values(SET),
         );
         let seen = noting.seen.lock().unwrap().clone();
+        // Either way the agent is blocked: not even its role is created.
+        assert_eq!(out.plan.changes, vec![]);
         (out.diagnostics, seen)
     };
     let seen = [

@@ -5,7 +5,7 @@ use std::sync::Arc;
 use escadre_provider::{Diagnostic, Error, Provider, ProviderContext, Resource, Result};
 use indexmap::IndexMap;
 
-use crate::hosts::{Hosts, Place, provider_id, reached_place};
+use crate::hosts::{Hosts, Place, display_label, provider_id, reached_place};
 use crate::plan::{AgentAction, AgentChange, Plan, ResourceAction, ResourceChange, unavailable};
 use crate::resolve::ProviderResolver;
 use crate::state::{AgentState, ResourceState, RetiringState, State, hash_content, write_state};
@@ -17,6 +17,8 @@ use crate::state::{AgentState, ResourceState, RetiringState, State, hash_content
 /// Returns the final state; on failure, the state on disk reflects every completed step. A failure
 /// on a host keeps its diagnostic (`ssh/...`, with the host); any other is `apply/failed`. Both
 /// carry the agent. No remove ever undoes a write of the same apply, whatever the records say.
+/// A plan that would write a resource without the values it holds is refused before anything is
+/// saved or written.
 pub fn apply_plan(
     plan: &Plan,
     state: &State,
@@ -25,6 +27,7 @@ pub fn apply_plan(
     hosts: &dyn Hosts,
     on_change: &mut dyn FnMut(&AgentChange),
 ) -> Result<State> {
+    refuse_missing_values(plan)?;
     let mut state = state.clone();
     for stale in &plan.stale_hashes {
         let Some(agent) = state.agents.get_mut(&stale.agent) else {
@@ -36,6 +39,9 @@ pub fn apply_plan(
             .filter_map(|r| r.get_mut(&stale.id))
         {
             recorded.hash = stale.hash.clone();
+            recorded.channel = stale.channel.clone();
+            recorded.bot = stale.bot.clone();
+            recorded.vars = stale.vars.clone();
         }
     }
     if refresh_connections(&mut state, hosts) || !plan.stale_hashes.is_empty() {
@@ -55,6 +61,28 @@ pub fn apply_plan(
         on_change(change);
     }
     Ok(state)
+}
+
+/// Refuses a plan that would write a resource holding variables without their values (a plan
+/// made without them), before anything is saved or written (M4 spec §2.1).
+fn refuse_missing_values(plan: &Plan) -> Result<()> {
+    for change in &plan.changes {
+        let missing = change
+            .resources
+            .iter()
+            .find(|r| r.content.is_some() && !r.vars.is_empty() && r.values.is_none());
+        if let Some(resource) = missing {
+            let message = format!(
+                "can't write {} without the values of {}",
+                display_label(resource.host.as_deref(), &resource.label),
+                resource.vars.join(", ")
+            );
+            return Err(Diagnostic::error("apply/failed", message)
+                .with_agent(&change.agent)
+                .into());
+        }
+    }
+    Ok(())
 }
 
 /// Makes each remote record (a pending switch's included) remember how its host is reached now,
@@ -114,20 +142,15 @@ fn recorded(resource: &ResourceChange, hosts: &dyn Hosts) -> ResourceState {
     }
 }
 
-/// Writes `resource` on its host: its value render when it holds values, which a plan made
-/// for `apply` always has.
+/// Writes `resource` on its host: its value render when it holds values (`apply_plan` refused a
+/// plan without them), else its content.
 fn write(resource: &ResourceChange, provider: &dyn Provider, hosts: &dyn Hosts) -> Result<()> {
-    let content = match (&resource.values, resource.vars.is_empty()) {
-        (Some(values), _) => values.clone(),
-        (None, true) => resource.content.clone().unwrap_or_default(),
-        (None, false) => {
-            return Err(Error::Message(format!(
-                "can't write {} without the values of {}",
-                resource.label,
-                resource.vars.join(", ")
-            )));
-        }
-    };
+    let content = resource
+        .values
+        .as_ref()
+        .or(resource.content.as_ref())
+        .cloned()
+        .unwrap_or_default();
     let (ctx, id) = reach(resource, provider, hosts)?;
     let to_write = Resource {
         id: id.to_string(),

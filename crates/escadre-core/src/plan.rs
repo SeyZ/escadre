@@ -190,15 +190,31 @@ pub struct AgentChange {
     pub replaces: Vec<String>,
 }
 
-/// A resource that already holds the desired content but was recorded with another hash (edited
-/// by hand, then the same edit made in the config).
-#[derive(Clone, Debug, PartialEq, Eq)]
+/// A resource that already holds the desired content but was recorded otherwise: with another
+/// hash (edited by hand, then the same edit made in the config), or other variable names (a
+/// variable renamed, its value kept). Apply refreshes the record silently.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct StaleHash {
     pub agent: String,
     pub id: String,
     /// The hash of the content on disk (its values masked back to placeholders), which is also
     /// the desired content.
     pub hash: String,
+    /// What the render says of it, names only: its channel, that channel's bot, the
+    /// materialized variables it holds.
+    pub channel: Option<String>,
+    pub bot: Option<String>,
+    pub vars: Vec<String>,
+}
+
+impl StaleHash {
+    /// Whether `recorded` already says all of this.
+    fn is_recorded(&self, recorded: &ResourceState) -> bool {
+        self.hash == recorded.hash
+            && self.channel == recorded.channel
+            && self.bot == recorded.bot
+            && self.vars == recorded.vars
+    }
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -584,11 +600,32 @@ pub fn compute_plan_with(
                     .filter(|n| !inputs.values.contains_key(*n))
                     .cloned()
                     .collect();
+                let bot = resource.channel.as_ref().and_then(|c| {
+                    agent
+                        .spec
+                        .channels
+                        .iter()
+                        .find(|spec| spec.name() == c)
+                        .map(|spec| spec.bot().to_string())
+                });
+                // The record of a resource that holds `hash`, as this render describes it.
+                let refreshed = |hash: String| StaleHash {
+                    agent: name.clone(),
+                    id: id.clone(),
+                    hash,
+                    channel: resource.channel.clone(),
+                    bot: bot.clone(),
+                    vars: vars.clone(),
+                };
                 let mut not_checked = Vec::new();
                 let (action, outside) = match (recorded, actual) {
                     // Without one of its values, only the placeholder render's hash is known.
                     (Some(recorded), Some(_)) if !unset.is_empty() => {
                         if hash_content(&resource.content) == recorded.hash {
+                            let stale = refreshed(recorded.hash.clone());
+                            if !stale.is_recorded(recorded) {
+                                stale_hashes.push(stale);
+                            }
                             continue;
                         }
                         not_checked = unset;
@@ -603,13 +640,9 @@ pub fn compute_plan_with(
                             Cow::Owned(mask(&actual, &inputs.values))
                         };
                         if seen == resource.content.as_str() {
-                            let hash = hash_content(&seen);
-                            if hash != recorded.hash {
-                                stale_hashes.push(StaleHash {
-                                    agent: name.clone(),
-                                    id: id.clone(),
-                                    hash,
-                                });
+                            let stale = refreshed(hash_content(&seen));
+                            if !stale.is_recorded(recorded) {
+                                stale_hashes.push(stale);
                             }
                             continue;
                         }
@@ -667,14 +700,6 @@ pub fn compute_plan_with(
                         }
                     }
                 }
-                let bot = resource.channel.as_ref().and_then(|c| {
-                    agent
-                        .spec
-                        .channels
-                        .iter()
-                        .find(|spec| spec.name() == c)
-                        .map(|spec| spec.bot().to_string())
-                });
                 resources.push(ResourceChange {
                     id,
                     host: key.map(str::to_string),
@@ -886,7 +911,7 @@ fn value_render(
 
 /// Whether `actual` is `desired` with its placeholders (for `vars`) replaced by values: the
 /// literal pieces around them unchanged, each value a non-empty run of value characters
-/// (M4 spec §6.3). One anchored match, each value as short as it can be.
+/// (M4 spec §6.3), as one anchored match.
 fn matches_pattern(actual: &str, desired: &str, vars: &[String]) -> bool {
     let placeholders: Vec<Secret> = vars.iter().map(|n| Secret::placeholder(n)).collect();
     let mut pieces: Vec<&str> = Vec::new();
@@ -903,29 +928,43 @@ fn matches_pattern(actual: &str, desired: &str, vars: &[String]) -> bool {
         pieces.push(&rest[..at]);
         rest = &rest[at + len..];
     }
-    matches_pieces(actual, &pieces)
+    matches_pieces(actual.as_bytes(), &pieces)
 }
 
-fn matches_pieces(actual: &str, pieces: &[&str]) -> bool {
+/// `pieces` with a value between each two, as one anchored match. Tracks every offset where the
+/// next value may start instead of backtracking: a value never crosses a byte that isn't a value
+/// character, so each offset is tried once per piece, and the work is bounded by the text's
+/// length times the number of pieces.
+fn matches_pieces(actual: &[u8], pieces: &[&str]) -> bool {
     let Some((first, rest)) = pieces.split_first() else {
         return actual.is_empty();
     };
-    let Some(after) = actual.strip_prefix(first) else {
+    if !actual.starts_with(first.as_bytes()) {
         return false;
-    };
-    if rest.is_empty() {
-        return after.is_empty();
     }
-    // A value: the shortest run of value characters that lets the rest match.
-    for (i, c) in after.char_indices() {
-        if !value_char(c) {
+    // Ascending, without repeats.
+    let mut starts = vec![first.len()];
+    for piece in rest {
+        let mut next = Vec::new();
+        // Offsets below `tried` already ended a value that an earlier start began.
+        let mut tried = 0;
+        for &start in &starts {
+            let mut end = start.max(tried);
+            // Value characters are ASCII, so every `end` falls between two characters.
+            while end < actual.len() && value_char(char::from(actual[end])) {
+                end += 1;
+                if actual[end..].starts_with(piece.as_bytes()) {
+                    next.push(end + piece.len());
+                }
+            }
+            tried = end;
+        }
+        if next.is_empty() {
             return false;
         }
-        if matches_pieces(&after[i + c.len_utf8()..], rest) {
-            return true;
-        }
+        starts = next;
     }
-    false
+    starts.last() == Some(&actual.len())
 }
 
 /// Deletes every resource `record` holds except the files `keep` still renders, through its
@@ -1036,4 +1075,41 @@ fn retiring_unavailable(agent: &str, provider: &str) -> Diagnostic {
     unavailable(agent, provider).with_fix(format!(
         "install escadre-provider-{provider}, or remove the retiring entry of {agent} from .escadre/state.json"
     ))
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::mpsc;
+    use std::time::Duration;
+
+    use super::matches_pattern;
+
+    #[test]
+    fn matches_adjacent_placeholders_in_time_linear_in_the_text() {
+        let vars: Vec<String> = ["A", "B", "C"].map(String::from).to_vec();
+        let run = "x".repeat(4096);
+        let (sender, receiver) = mpsc::channel();
+        std::thread::spawn(move || {
+            let found = [
+                matches_pattern(&run, "${A}${B}${C}", &vars),
+                matches_pattern(&format!("{run} "), "${A}${B}${C}", &vars),
+                matches_pattern(&format!("{run}:{run}"), "${A}:${B}${C}", &vars),
+                matches_pattern(&format!("{run}:{run}"), "${A}${B}:${C}${A}", &vars),
+                matches_pattern("xxx", "${A}${B}${C}", &vars),
+                matches_pattern("xx", "${A}${B}${C}", &vars),
+                matches_pattern("x=y", "${A}=${B}", &vars),
+                matches_pattern("x==", "${A}=${B}", &vars),
+                matches_pattern("x=", "${A}=${B}", &vars),
+            ];
+            sender.send(found).unwrap();
+        });
+        // A generous bound: backtracking takes minutes on this text.
+        let found = receiver
+            .recv_timeout(Duration::from_secs(30))
+            .expect("matched within 30 seconds");
+        assert_eq!(
+            found,
+            [true, false, true, true, true, false, true, true, false]
+        );
+    }
 }
