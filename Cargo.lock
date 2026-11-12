@@ -230,6 +230,7 @@ dependencies = [
  "assert_cmd",
  "clap",
  "escadre-claude-code",
+ "escadre-codex",
  "escadre-core",
  "escadre-provider",
  "predicates",

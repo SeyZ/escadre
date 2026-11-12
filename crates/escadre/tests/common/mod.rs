@@ -45,6 +45,7 @@ impl Project {
             .env("NO_COLOR", "1")
             .env("GITHUB_TOKEN", "s3cret")
             .env_remove("CLAUDE_CONFIG_DIR")
+            .env_remove("CODEX_HOME")
             .env_remove("FORCE_COLOR")
             .env_remove("CI");
         cmd

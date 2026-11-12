@@ -234,6 +234,10 @@ rejects! {
         Some("use ${NAME} with uppercase letters, digits and underscores");
     rejects_an_unknown_provider: agents("    provider: nope\n    role: ./roles/reviewer.md\n"), &[]
         => "provider/unknown", "unknown provider \"nope\"", Some("available providers: fake");
+    rejects_another_official_name: agents("    provider: \"@escadre/nope\"\n    role: ./roles/reviewer.md\n"), &[]
+        => "provider/unknown", "unknown provider \"@escadre/nope\"", Some("available providers: fake");
+    rejects_a_scoped_name_that_isnt_official: agents("    provider: \"@acme/fake\"\n    role: ./roles/reviewer.md\n"), &[]
+        => "provider/unknown", "unknown provider \"@acme/fake\"", Some("available providers: fake");
     rejects_a_missing_role: agents("    provider: fake\n    role: ./roles/missing.md\n"), &[]
         => "role/not-found", "role file not found: ./roles/missing.md", None;
     rejects_a_skill_without_skill_md: agents(&format!("{REVIEWER}    skills: [./skills/empty]\n")), &[("skills/empty/notes.md", "x")]
@@ -525,4 +529,14 @@ fn renders_local_agents_for_this_machine() {
             content: "Review pull requests.\n".into(),
         }]
     );
+}
+
+#[test]
+fn accepts_the_long_name_of_a_built_in_provider() {
+    let (_dir, out) = resolve(
+        &agents("    provider: \"@escadre/fake\"\n    role: ./roles/reviewer.md\n"),
+        &[],
+    );
+    assert_eq!(out.diagnostics, vec![]);
+    assert_eq!(out.agents[0].spec.provider, "fake");
 }

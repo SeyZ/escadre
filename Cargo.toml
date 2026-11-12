@@ -19,6 +19,7 @@ repository = "https://github.com/escadre/escadre"
 escadre-provider = { path = "crates/escadre-provider", version = "0.1.0" }
 escadre-core = { path = "crates/escadre-core", version = "0.1.0" }
 escadre-claude-code = { path = "providers/claude-code", version = "0.1.0" }
+escadre-codex = { path = "providers/codex", version = "0.1.0" }
 indexmap = { version = "2", features = ["serde"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = { version = "1", features = ["preserve_order"] }

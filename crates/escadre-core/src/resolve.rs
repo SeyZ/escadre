@@ -386,7 +386,14 @@ impl<'a> Resolver<'a> {
         raw: &RawAgent,
         path: &[PathSegment],
     ) -> Option<ResolvedAgent> {
-        let provider = match self.providers.resolve(&raw.provider) {
+        let name_of_provider = official_name(&raw.provider, self.providers);
+        // Other `@` names are never looked up: only official providers have one.
+        let found = if name_of_provider.starts_with('@') {
+            Ok(None)
+        } else {
+            self.providers.resolve(name_of_provider)
+        };
+        let provider = match found {
             Ok(Some(p)) => p,
             Ok(None) => {
                 let builtins = self.providers.builtins().join(", ");
@@ -487,7 +494,7 @@ impl<'a> Resolver<'a> {
 
         let spec = AgentSpec {
             name: name.to_string(),
-            provider: raw.provider.clone(),
+            provider: name_of_provider.to_string(),
             model: raw.model.clone(),
             workspace,
             role: strip_front_matter(&role).to_string(),
@@ -542,7 +549,18 @@ impl<'a> Resolver<'a> {
             target: None,
         })
     }
+}
 
+/// The short name of an official provider written in its long form, `@escadre/<name>`, so state
+/// and output always use `<name>`. Any other name as written.
+fn official_name<'a>(written: &'a str, providers: &dyn ProviderResolver) -> &'a str {
+    match written.strip_prefix("@escadre/") {
+        Some(short) if providers.builtins().iter().any(|b| b == short) => short,
+        _ => written,
+    }
+}
+
+impl<'a> Resolver<'a> {
     fn resolve_skills(
         &self,
         skills: &[String],

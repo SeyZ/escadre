@@ -16,6 +16,14 @@ const example = join(repo, "examples/basic/escadre.yaml");
 const temp = mkdtempSync(join(tmpdir(), "escadre-package-"));
 const home = join(temp, "home");
 mkdirSync(home);
+// A codex agent, named the long way, so the installed binary proves it ships the codex provider.
+const codex = join(temp, "codex");
+mkdirSync(codex);
+writeFileSync(join(codex, "reviewer.md"), "Review pull requests.\n");
+writeFileSync(
+  join(codex, "escadre.yaml"),
+  'agents:\n  reviewer:\n    provider: "@escadre/codex"\n    workspace: ./ws\n    role: ./reviewer.md\n    rights:\n      allow: [files.read]\n      deny: [shell]\n',
+);
 
 function fail(message) {
   console.error(`package test failed: ${message}`);
@@ -44,8 +52,10 @@ function expect(label, result, status, stdout) {
 function check(label, binary, extraEnv = {}) {
   const env = { ...process.env, HOME: home, NO_COLOR: "1", ...extraEnv };
   delete env.CLAUDE_CONFIG_DIR;
+  delete env.CODEX_HOME;
   expect(`${label} --version`, run(binary, ["--version"], { env }), 0, `escadre ${launcher.version}\n`);
   expect(`${label} validate`, run(binary, ["validate", "--config", example], { env }), 0, "\n  ✓ escadre.yaml is valid (1 agent)\n");
+  expect(`${label} validate (codex)`, run(binary, ["validate", "--config", join(codex, "escadre.yaml")], { env }), 0, "\n  ✓ escadre.yaml is valid (1 agent)\n");
   expect(`${label} validate (missing config)`, run(binary, ["validate", "--config", join(temp, "missing.yaml")], { env }), 1);
 }
 

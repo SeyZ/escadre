@@ -4,6 +4,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
 use escadre_claude_code::ClaudeCode;
+use escadre_codex::Codex;
 use escadre_core::{ProviderResolver, is_name};
 use escadre_provider::plugin::ExternalProvider;
 use escadre_provider::{Provider, Result};
@@ -21,7 +22,7 @@ pub struct Providers {
 impl Providers {
     pub fn new(path: Option<OsString>) -> Self {
         Providers {
-            builtins: vec![Arc::new(ClaudeCode)],
+            builtins: vec![Arc::new(ClaudeCode), Arc::new(Codex)],
             path,
             started: Mutex::new(HashMap::new()),
         }

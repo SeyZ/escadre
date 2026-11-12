@@ -140,7 +140,7 @@ fn still_names_unknown_providers() {
         .arg("validate")
         .assert()
         .code(1)
-        .stderr("  ✕ a: unknown provider \"nope\"  escadre.yaml:3:5\n    → available providers: claude-code\n");
+        .stderr("  ✕ a: unknown provider \"nope\"  escadre.yaml:3:5\n    → available providers: claude-code, codex\n");
 }
 
 #[test]
@@ -157,7 +157,7 @@ fn rejects_names_longer_than_63_characters() {
         .arg("validate")
         .assert()
         .code(1)
-        .stderr(format!("  ✕ a: unknown provider \"{long}\"  escadre.yaml:3:5\n    → available providers: claude-code\n"));
+        .stderr(format!("  ✕ a: unknown provider \"{long}\"  escadre.yaml:3:5\n    → available providers: claude-code, codex\n"));
 }
 
 #[test]
@@ -174,5 +174,5 @@ fn ignores_relative_path_entries() {
         .arg("validate")
         .assert()
         .code(1)
-        .stderr("  ✕ a: unknown provider \"fake\"  escadre.yaml:3:5\n    → available providers: claude-code\n");
+        .stderr("  ✕ a: unknown provider \"fake\"  escadre.yaml:3:5\n    → available providers: claude-code, codex\n");
 }

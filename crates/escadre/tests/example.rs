@@ -12,7 +12,8 @@ fn escadre(home: &TempDir) -> Command {
     let mut cmd = Command::new(env!("CARGO_BIN_EXE_escadre"));
     cmd.env("HOME", home.path())
         .env("NO_COLOR", "1")
-        .env_remove("CLAUDE_CONFIG_DIR");
+        .env_remove("CLAUDE_CONFIG_DIR")
+        .env_remove("CODEX_HOME");
     cmd
 }
 

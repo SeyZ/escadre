@@ -153,7 +153,11 @@ pub fn load_config(path: &Path, display_path: &str) -> LoadOutcome {
     let mut root = match yaml::parse(&source) {
         Ok(root) => root,
         Err(YamlError::Syntax { message, pos }) => {
-            return fail(Diagnostic::error("config/syntax", message).with_location(at(pos)));
+            let mut d = Diagnostic::error("config/syntax", message).with_location(at(pos));
+            if let Some(fix) = quote_fix(&source, pos) {
+                d = d.with_fix(fix);
+            }
+            return fail(d);
         }
         Err(YamlError::DuplicateKey { key, pos }) => {
             return fail(
@@ -218,6 +222,29 @@ pub fn load_config(path: &Path, display_path: &str) -> LoadOutcome {
         }),
         diagnostics: Vec::new(),
     }
+}
+
+/// `quote it: provider: "@escadre/codex"` when the error points at a plain value starting with `@`,
+/// which YAML reserves. Inside a flow list or map, just the quoted value.
+fn quote_fix(source: &str, pos: Pos) -> Option<String> {
+    let line = source.lines().nth(pos.line.checked_sub(1)?)?;
+    let start = line.char_indices().nth(pos.col.checked_sub(1)?)?.0;
+    let rest = &line[start..];
+    if !rest.starts_with('@') {
+        return None;
+    }
+    let value = &rest[..rest.find([',', ']', '}']).unwrap_or(rest.len())];
+    let value = value.find(" #").map_or(value, |i| &value[..i]).trim_end();
+    let quoted = format!("\"{}\"", value.replace('\\', "\\\\").replace('"', "\\\""));
+    let key = line[..start]
+        .trim_end()
+        .strip_suffix(':')
+        .map(|key| key.trim().trim_start_matches("- ").trim())
+        .filter(|key| !key.is_empty() && !key.contains([' ', '{', '[', ',']));
+    Some(match key {
+        Some(key) => format!("quote it: {key}: {quoted}"),
+        None => format!("quote it: {quoted}"),
+    })
 }
 
 fn newer_version(root: &Node) -> Option<Diagnostic> {
