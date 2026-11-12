@@ -1,11 +1,16 @@
 //! The shape of `escadre.yaml`, used by the validator and the JSON Schema generator.
 
+use escadre_provider::Diagnostic;
 use serde_json::{Map, Value as Json, json};
 
 pub enum Shape {
     /// A whole number.
     Int,
     Str,
+    /// `true` or `false`.
+    Bool,
+    /// A whole number or a string, read as text: a channel, chat or user ID.
+    Id,
     /// A string matching `^[a-z_][a-z0-9_.-]{0,31}$`: an SSH user name.
     User,
     List(&'static Shape),
@@ -13,6 +18,16 @@ pub enum Shape {
     MapOf(&'static Shape),
     /// A map with known keys only.
     Object(&'static [Field]),
+    /// A map whose `tag` key (a string) picks the branch that gives the other keys.
+    Union(&'static Union),
+}
+
+pub struct Union {
+    pub tag: &'static str,
+    /// Tag value, then that branch's fields, the tag itself included.
+    pub branches: &'static [(&'static str, &'static [Field])],
+    /// The error for a tag value no branch has.
+    pub unknown: fn(&str) -> Diagnostic,
 }
 
 pub struct Field {
@@ -70,14 +85,51 @@ const AGENT: Shape = Shape::Object(&[
     optional("skills", Shape::List(&Shape::Str)),
     optional("tools", Shape::List(&Shape::Str)),
     optional("rights", RIGHTS),
+    optional("listens", Shape::List(&Shape::Str)),
     optional("budget", Shape::Str),
 ]);
 
-/// The root of `escadre.yaml`. `schema.json` lists the keys in this order.
+/// A channel's keys, in M4 spec §1 order, per type.
+const CHANNEL: Shape = Shape::Union(&Union {
+    tag: "type",
+    branches: &[
+        (
+            "slack",
+            &[
+                required("type", Shape::Str),
+                required("token", Shape::Str),
+                required("app_token", Shape::Str),
+                optional("channel", Shape::Str),
+                optional("users", Shape::List(&Shape::Id)),
+                optional("dm_only", Shape::Bool),
+            ],
+        ),
+        (
+            "telegram",
+            &[
+                required("type", Shape::Str),
+                required("token", Shape::Str),
+                optional("chats", Shape::List(&Shape::Id)),
+                optional("users", Shape::List(&Shape::Id)),
+                optional("dm_only", Shape::Bool),
+            ],
+        ),
+    ],
+    unknown: |kind| {
+        Diagnostic::error(
+            "channel/unknown-type",
+            format!("unknown channel type \"{kind}\""),
+        )
+        .with_fix("use slack or telegram")
+    },
+});
+
+/// The root of `escadre.yaml`, keys in M4 spec §1 order.
 pub const CONFIG: Shape = Shape::Object(&[
     optional("version", Shape::Int),
     optional("targets", Shape::MapOf(&TARGET)),
     optional("tools", Shape::MapOf(&TOOL)),
+    optional("channels", Shape::MapOf(&CHANNEL)),
     required("agents", Shape::MapOf(&AGENT)),
 ]);
 
@@ -98,29 +150,47 @@ fn shape_schema(shape: &Shape) -> Json {
     match shape {
         Shape::Int => json!({ "type": "integer" }),
         Shape::Str => json!({ "type": "string" }),
+        Shape::Bool => json!({ "type": "boolean" }),
+        Shape::Id => json!({ "type": ["integer", "string"] }),
+        Shape::Union(union) => {
+            let branches: Vec<Json> = union
+                .branches
+                .iter()
+                .map(|(tag, fields)| {
+                    let mut branch = object_schema(fields);
+                    if let Some(Json::Object(properties)) = branch.get_mut("properties") {
+                        properties.insert(union.tag.into(), json!({ "const": tag }));
+                    }
+                    branch
+                })
+                .collect();
+            json!({ "oneOf": branches })
+        }
         Shape::User => json!({ "type": "string", "pattern": USER_PATTERN }),
         Shape::List(item) => json!({ "type": "array", "items": shape_schema(item) }),
         Shape::MapOf(value) => {
             json!({ "type": "object", "additionalProperties": shape_schema(value) })
         }
-        Shape::Object(fields) => {
-            let properties: Map<String, Json> = fields
-                .iter()
-                .map(|f| (f.key.to_string(), shape_schema(&f.shape)))
-                .collect();
-            let required: Vec<&str> = fields
-                .iter()
-                .filter(|f| f.required)
-                .map(|f| f.key)
-                .collect();
-            let mut object = Map::new();
-            object.insert("type".into(), json!("object"));
-            object.insert("properties".into(), Json::Object(properties));
-            if !required.is_empty() {
-                object.insert("required".into(), json!(required));
-            }
-            object.insert("additionalProperties".into(), json!(false));
-            Json::Object(object)
-        }
+        Shape::Object(fields) => object_schema(fields),
     }
+}
+
+fn object_schema(fields: &[Field]) -> Json {
+    let properties: Map<String, Json> = fields
+        .iter()
+        .map(|f| (f.key.to_string(), shape_schema(&f.shape)))
+        .collect();
+    let required: Vec<&str> = fields
+        .iter()
+        .filter(|f| f.required)
+        .map(|f| f.key)
+        .collect();
+    let mut object = Map::new();
+    object.insert("type".into(), json!("object"));
+    object.insert("properties".into(), Json::Object(properties));
+    if !required.is_empty() {
+        object.insert("required".into(), json!(required));
+    }
+    object.insert("additionalProperties".into(), json!(false));
+    Json::Object(object)
 }

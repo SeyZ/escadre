@@ -27,8 +27,8 @@ pub use fs::LocalFs;
 pub use grammar::is_name;
 pub use hosts::{HostPool, Hosts, display_label, known_hosts, located_id, provider_id};
 pub use load::{
-    LoadOutcome, LoadedConfig, RawAgent, RawConfig, RawRights, RawTarget, RawTool,
-    config_not_found, find_config, load_config,
+    LoadOutcome, LoadedConfig, RawAgent, RawChannel, RawConfig, RawId, RawRights, RawTarget,
+    RawTool, config_not_found, find_config, load_config,
 };
 pub use plan::{
     AgentAction, AgentChange, Level, Outside, Plan, PlanOutput, ResourceAction, ResourceChange,
