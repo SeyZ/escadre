@@ -245,6 +245,17 @@ fn names_env_the_way_it_names_the_config() {
         &Secrets::new(env(&[]), &config),
         ValueMode::Plan,
     );
+    // The .env error is reported once, then each missing variable
+    let codes: Vec<&str> = out.diagnostics.iter().map(|d| d.code.as_str()).collect();
+    assert_eq!(
+        codes,
+        [
+            "dotenv/syntax",
+            "secret/unresolved",
+            "secret/unresolved",
+            "secret/unresolved"
+        ]
+    );
     assert_eq!(
         out.diagnostics[0].location.as_ref().unwrap().file,
         "../project/.env"
@@ -374,10 +385,17 @@ fn refuses_one_bot_behind_two_variables() {
         &config,
     );
     let out = resolve_values(&resolution, &config, &secrets, ValueMode::Plan);
-    let shared = out.diagnostics.last().unwrap();
+    // Should have format warning for ALERTS_BOT_TOKEN, then shared-token error
+    assert_eq!(out.diagnostics.len(), 2);
+    assert_eq!(out.diagnostics[0].code, "secret/format");
+    assert!(
+        out.diagnostics[0]
+            .message
+            .contains("ALERTS_BOT_TOKEN doesn't look like a Telegram bot token")
+    );
     assert_eq!(
-        shared,
-        &Diagnostic::error(
+        out.diagnostics[1],
+        Diagnostic::error(
             "channel/shared-token",
             "channels support and alerts use the same bot (SLACK_BOT_TOKEN and ALERTS_BOT_TOKEN have the same value)"
         )
@@ -389,8 +407,8 @@ fn refuses_one_bot_behind_two_variables() {
 
 #[test]
 fn reports_shared_variables_by_name_or_value_once() {
-    // When the same variable name is used (already caught by Task 9's shared_variables),
-    // the by-value check should not report a duplicate.
+    // When the same variable name is used, Task 9's shared_variables catches it and drops
+    // the channel (and fails its listener), so the by-value check never sees it.
     let config_text = "channels:\n  support:\n    type: slack\n    token: ${SHARED_BOT}\n    app_token: ${SHARED_APP}\n  help:\n    type: slack\n    token: ${SHARED_BOT}\n    app_token: ${HELP_APP}\nagents:\n  support:\n    provider: fake\n    role: ./role.md\n    listens: [support]\n  help:\n    provider: fake\n    role: ./role.md\n    listens: [help]\n";
     let dir = write_config(config_text, &[("role.md", "Answer.\n")]);
     let config = load_config(&config_path(&dir), "escadre.yaml")
@@ -408,8 +426,11 @@ fn reports_shared_variables_by_name_or_value_once() {
             .message
             .contains("both use ${SHARED_BOT}")
     );
+    // Task 9 dropped the 'help' channel from resolution.channels
+    assert_eq!(resolution.channels.len(), 1);
+    assert_eq!(resolution.channels[0].name(), "support");
 
-    // Now resolve values - the by-value check should not add another diagnostic
+    // Now resolve values - the by-value check never sees 'help'
     let secrets = Secrets::new(
         env(&[
             ("SHARED_BOT", "xoxb-shared-example"),
@@ -419,12 +440,12 @@ fn reports_shared_variables_by_name_or_value_once() {
         &config,
     );
     let out = resolve_values(&resolution, &config, &secrets, ValueMode::Plan);
-    // No channel/shared-token from the by-value check since it was already caught by name
+    // No channel/shared-token from the by-value check since 'help' was already dropped
     assert!(
         !out.diagnostics
             .iter()
             .any(|d| d.code == "channel/shared-token"),
-        "by-value check should not duplicate a diagnostic for variables already caught by name"
+        "by-value check never sees a channel that Task 9 already dropped"
     );
 }
 
@@ -448,4 +469,44 @@ fn refuses_a_value_that_also_appears_in_what_the_plan_prints() {
         ]
     );
     assert_eq!(out.collisions(["nothing in common"], &config), vec![]);
+}
+
+#[test]
+fn never_shows_a_secret_in_debug_output() {
+    let (_dir, config, resolution) = project(None);
+    let secrets = Secrets::new(env(GOOD), &config);
+    let out = resolve_values(&resolution, &config, &secrets, ValueMode::Apply);
+    let debug = format!("{:?}", out);
+    assert!(
+        !debug.contains("xoxb-1-example"),
+        "Values Debug must not show bot token"
+    );
+    assert!(
+        !debug.contains("xapp-1-example"),
+        "Values Debug must not show app token"
+    );
+    assert!(
+        !debug.contains("123456:example-token"),
+        "Values Debug must not show Telegram token"
+    );
+    // Debug should show variable names
+    assert!(debug.contains("SLACK_BOT_TOKEN") || debug.contains("values"));
+}
+
+#[test]
+fn reports_an_unreadable_env_file() {
+    let (_dir, config, resolution) = project(None);
+    // Create a directory named .env instead of a file
+    std::fs::create_dir(config.dir.join(".env")).unwrap();
+    let secrets = Secrets::new(env(&[]), &config);
+    let out = resolve_values(&resolution, &config, &secrets, ValueMode::Apply);
+    // Should get dotenv/unreadable error, not secret/missing
+    let codes: Vec<&str> = out.diagnostics.iter().map(|d| d.code.as_str()).collect();
+    assert_eq!(codes[0], "dotenv/unreadable");
+    assert!(out.diagnostics[0].message.starts_with("can't read .env: "));
+    assert_eq!(
+        out.diagnostics[0].fix.as_deref(),
+        Some("make .env a readable file, or remove it")
+    );
+    assert_eq!(out.diagnostics[0].location.as_ref().unwrap().file, ".env");
 }

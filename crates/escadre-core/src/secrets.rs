@@ -55,7 +55,22 @@ impl Secrets {
         }
         let dotenv = self.read.get_or_init(|| match std::fs::read(&self.dotenv) {
             Ok(bytes) => parse_dotenv(&bytes, &self.display),
-            Err(_) => Ok(IndexMap::new()),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(IndexMap::new()),
+            Err(e) => Err(vec![
+                Diagnostic::error(
+                    "dotenv/unreadable",
+                    format!("can't read {}: {}", self.display, e),
+                )
+                .with_fix(format!(
+                    "make {} a readable file, or remove it",
+                    self.display
+                ))
+                .with_location(Location {
+                    file: self.display.clone(),
+                    line: 1,
+                    col: 1,
+                }),
+            ]),
         });
         match dotenv {
             Ok(values) => Ok(values.get(name).filter(|v| !v.is_empty()).cloned()),
@@ -246,7 +261,7 @@ pub enum ValueMode {
 }
 
 /// The values a command resolved, by name, and the names it couldn't.
-#[derive(Clone, Debug, Default, PartialEq)]
+#[derive(Clone, Default, PartialEq)]
 pub struct Values {
     pub values: BTreeMap<String, String>,
     /// In first-use order.
@@ -255,6 +270,17 @@ pub struct Values {
     pub diagnostics: Vec<Diagnostic>,
     /// Where each name is first referenced, and the first agent that materializes it.
     references: BTreeMap<String, (Vec<PathSegment>, Option<String>)>,
+}
+
+impl std::fmt::Debug for Values {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let names: Vec<&str> = self.values.keys().map(|k| k.as_str()).collect();
+        f.debug_struct("Values")
+            .field("values", &names)
+            .field("unset", &self.unset)
+            .field("diagnostics", &self.diagnostics)
+            .finish()
+    }
 }
 
 /// Characters a value may hold (M4 spec §2.1).
@@ -493,7 +519,7 @@ fn shared_values(
             let earlier = channels[..i].iter().find_map(|c| {
                 c.secret_vars()
                     .into_iter()
-                    .find(|n| *n != name && values.get(*n) == Some(value))
+                    .find(|n| values.get(*n) == Some(value))
                     .map(|n| (c, n))
             });
             if let Some((first, other)) = earlier {
@@ -519,4 +545,28 @@ fn shared_values(
         }
     }
     found
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tempfile::TempDir;
+
+    #[test]
+    fn reads_env_at_most_once() {
+        let dir = TempDir::new().unwrap();
+        let env_path = dir.path().join(".env");
+        std::fs::write(&env_path, "X=first\n").unwrap();
+
+        let secrets = Secrets::at(BTreeMap::new(), env_path.clone(), ".env".to_string());
+        // First read
+        assert_eq!(secrets.get("X").unwrap(), Some("first".to_string()));
+
+        // Replace the file with broken content
+        std::fs::write(&env_path, "BROKEN\n").unwrap();
+
+        // Second read should still get the first result
+        assert_eq!(secrets.get("X").unwrap(), Some("first".to_string()));
+        assert_eq!(secrets.get("Y").unwrap(), None);
+    }
 }
