@@ -50,6 +50,7 @@ fn creates_a_new_agent_with_its_rights() {
                 action: ResourceAction::Create,
                 outside: None,
                 content: Some("Review.\n".into()),
+                ..Default::default()
             }],
             next_rights: Some(RightsState {
                 allow: vec!["files.read".into()],
@@ -57,6 +58,7 @@ fn creates_a_new_agent_with_its_rights() {
                 deny: vec![]
             }),
             replaces: vec![],
+            ..Default::default()
         }]
     );
 }
@@ -97,6 +99,7 @@ fn updates_a_resource_whose_config_changed() {
             action: ResourceAction::Update,
             outside: None,
             content: Some("New.\n".into()),
+            ..Default::default()
         }]
     );
 }
@@ -121,6 +124,7 @@ fn marks_a_resource_edited_outside_escadre() {
             action: ResourceAction::Update,
             outside: Some(Outside::Changed),
             content: Some("Review.\n".into()),
+            ..Default::default()
         }]
     );
 }
@@ -170,6 +174,7 @@ fn deletes_resources_that_are_no_longer_rendered() {
             action: ResourceAction::Delete,
             outside: None,
             content: None,
+            ..Default::default()
         }]
     );
 }
@@ -291,6 +296,7 @@ fn orders_creates_switches_then_destroys() {
             action: ResourceAction::Delete,
             outside: None,
             content: None,
+            ..Default::default()
         }]
     );
 }
@@ -540,6 +546,7 @@ fn refuses_to_delete_ids_the_provider_doesnt_manage() {
                     user: None,
                     port: None,
                     hash: hash_content("role\n"),
+                    ..Default::default()
                 },
                 foreign.clone() => escadre_core::ResourceState {
                     label: "unrelated.txt".into(),
@@ -547,9 +554,11 @@ fn refuses_to_delete_ids_the_provider_doesnt_manage() {
                     user: None,
                     port: None,
                     hash: hash_content("content\n"),
+                    ..Default::default()
                 },
             },
             retiring: None,
+            ..Default::default()
         },
     );
 
@@ -604,6 +613,7 @@ fn refuses_to_delete_foreign_ids_during_update() {
                     user: None,
                     port: None,
                     hash: hash_content("Review.\n"),
+                    ..Default::default()
                 },
                 mcp.clone() => escadre_core::ResourceState {
                     label: ".mcp.json".into(),
@@ -611,6 +621,7 @@ fn refuses_to_delete_foreign_ids_during_update() {
                     user: None,
                     port: None,
                     hash: hash_content("{}"),
+                    ..Default::default()
                 },
                 foreign.clone() => escadre_core::ResourceState {
                     label: "unrelated.txt".into(),
@@ -618,9 +629,11 @@ fn refuses_to_delete_foreign_ids_during_update() {
                     user: None,
                     port: None,
                     hash: hash_content("content\n"),
+                    ..Default::default()
                 },
             },
             retiring: None,
+            ..Default::default()
         },
     );
 

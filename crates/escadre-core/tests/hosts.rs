@@ -180,6 +180,7 @@ fn knows_the_hosts_of_targets_then_the_hosts_in_state() {
                 user: None,
                 port: None,
                 hash: "sha256-x".into(),
+                ..Default::default()
             },
         );
     }
@@ -191,6 +192,7 @@ fn knows_the_hosts_of_targets_then_the_hosts_in_state() {
             user: Some("deploy".into()),
             port: Some(2222),
             hash: "sha256-x".into(),
+            ..Default::default()
         },
     );
     resources.insert(
@@ -201,6 +203,7 @@ fn knows_the_hosts_of_targets_then_the_hosts_in_state() {
             user: None,
             port: None,
             hash: "sha256-x".into(),
+            ..Default::default()
         },
     );
     let mut state = State::empty();
@@ -212,6 +215,7 @@ fn knows_the_hosts_of_targets_then_the_hosts_in_state() {
             rights: RightsState::default(),
             resources,
             retiring: None,
+            ..Default::default()
         },
     );
     assert_eq!(
@@ -242,6 +246,7 @@ fn knows_the_hosts_of_a_pending_switch() {
             user: Some("deploy".into()),
             port: Some(2222),
             hash: "sha256-x".into(),
+            ..Default::default()
         },
     );
     let mut state = State::empty();
@@ -257,6 +262,7 @@ fn knows_the_hosts_of_a_pending_switch() {
                 target: Some("gone".into()),
                 resources: old,
             }),
+            ..Default::default()
         },
     );
     assert_eq!(

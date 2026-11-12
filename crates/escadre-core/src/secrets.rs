@@ -11,6 +11,7 @@ use indexmap::IndexMap;
 use crate::channels::secret_key;
 use crate::load::LoadedConfig;
 use crate::resolve::Resolution;
+use crate::state::State;
 
 /// What `.env` gave: its variables, or why it can't be read.
 type Dotenv = Result<IndexMap<String, String>, Vec<Diagnostic>>;
@@ -284,7 +285,7 @@ impl std::fmt::Debug for Values {
 }
 
 /// Characters a value may hold (M4 spec §2.1).
-fn value_char(c: char) -> bool {
+pub(crate) fn value_char(c: char) -> bool {
     c.is_ascii_alphanumeric() || "_.:,@/+=-".contains(c)
 }
 
@@ -295,6 +296,28 @@ impl Values {
         let mut d = d.with_location(config.locate(&path)).with_path(path);
         d.agent = agent;
         d
+    }
+
+    /// Also resolves the variables state records on resources, quietly: masking a host's copy
+    /// then uses the values it was written with. A value that breaks the rules isn't used.
+    pub fn add_recorded(&mut self, state: &State, secrets: &Secrets) {
+        let recorded = state
+            .agents
+            .values()
+            .flat_map(|agent| agent.records())
+            .flat_map(|record| record.resources.values())
+            .flat_map(|resource| resource.vars.iter());
+        for name in recorded {
+            if self.values.contains_key(name) || self.unset.contains(name) {
+                continue;
+            }
+            match secrets.get(name) {
+                Ok(Some(value)) if value.chars().count() >= 8 && value.chars().all(value_char) => {
+                    self.values.insert(name.clone(), value);
+                }
+                _ => self.unset.push(name.clone()),
+            }
+        }
     }
 
     /// `secret/collides` for every value found in `texts`: the placeholder renders, names, ids,

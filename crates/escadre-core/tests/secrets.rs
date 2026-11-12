@@ -510,3 +510,54 @@ fn reports_an_unreadable_env_file() {
     );
     assert_eq!(out.diagnostics[0].location.as_ref().unwrap().file, ".env");
 }
+
+#[test]
+fn also_resolves_the_variables_state_records() {
+    let (_dir, config, resolution) = project(None);
+    let secrets = Secrets::new(
+        env(&[
+            ("SLACK_BOT_TOKEN", "xoxb-1-example"),
+            ("OLD_APP_TOKEN", "xapp-0-old-one"),
+            ("SHORT_TOKEN", "x"),
+        ]),
+        &config,
+    );
+    let mut out = resolve_values(&resolution, &config, &secrets, ValueMode::Plan);
+    let mut state = escadre_core::State::empty();
+    let resource = |vars: &[&str]| escadre_core::ResourceState {
+        label: "x".into(),
+        vars: vars.iter().map(|v| v.to_string()).collect(),
+        hash: "sha256-0".into(),
+        ..Default::default()
+    };
+    let mut agent = escadre_core::AgentState::default();
+    agent
+        .resources
+        .insert("a".into(), resource(&["OLD_APP_TOKEN", "SLACK_BOT_TOKEN"]));
+    // A pending switch's record counts too.
+    agent.retiring = Some(escadre_core::RetiringState {
+        provider: "fake2".into(),
+        target: None,
+        resources: [("b".into(), resource(&["SHORT_TOKEN", "GONE_TOKEN"]))].into(),
+    });
+    state.agents.insert("support".into(), agent);
+    let before = out.diagnostics.clone();
+    out.add_recorded(&state, &secrets);
+    assert_eq!(
+        out.values,
+        env(&[
+            ("SLACK_BOT_TOKEN", "xoxb-1-example"),
+            ("OLD_APP_TOKEN", "xapp-0-old-one")
+        ])
+    );
+    assert_eq!(
+        out.unset,
+        [
+            "SLACK_APP_TOKEN",
+            "ALERTS_BOT_TOKEN",
+            "SHORT_TOKEN",
+            "GONE_TOKEN"
+        ]
+    );
+    assert_eq!(out.diagnostics, before, "quietly");
+}

@@ -56,6 +56,7 @@ fn creates_resources_and_records_them_in_state() {
             user: None,
             port: None,
             hash: hash_content("Review.\n"),
+            ..Default::default()
         },
     );
     let mut agents = IndexMap::new();
@@ -67,9 +68,14 @@ fn creates_resources_and_records_them_in_state() {
             rights: RightsState::default(),
             resources,
             retiring: None,
+            ..Default::default()
         },
     );
-    let expected = State { version: 1, agents };
+    let expected = State {
+        released: Vec::new(),
+        version: 1,
+        agents,
+    };
     assert_eq!(read_state(dir.path()), Ok(expected.clone()));
     assert_eq!(next, expected);
 }

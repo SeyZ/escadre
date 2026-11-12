@@ -30,6 +30,7 @@ fn applied(hosts: &MemoryHosts, agent: &str, target: &str, on: &[&str]) -> State
                 user: None,
                 port: None,
                 hash: hash_content("Review.\n"),
+                ..Default::default()
             },
         );
     }
@@ -42,6 +43,7 @@ fn applied(hosts: &MemoryHosts, agent: &str, target: &str, on: &[&str]) -> State
             rights: RightsState::default(),
             resources,
             retiring: None,
+            ..Default::default()
         },
     );
     state
@@ -55,6 +57,7 @@ fn create(host: &str, agent: &str) -> ResourceChange {
         action: ResourceAction::Create,
         outside: None,
         content: Some("Review.\n".into()),
+        ..Default::default()
     }
 }
 
@@ -225,6 +228,7 @@ fn moves_a_local_agent_onto_a_target() {
                 action: ResourceAction::Delete,
                 outside: None,
                 content: None,
+                ..Default::default()
             },
         ]
     );
@@ -544,9 +548,11 @@ fn takes_over_a_file_another_key_for_the_same_machine_recorded() {
                     user: None,
                     port: None,
                     hash: hash_content("Review.\n"),
+                    ..Default::default()
                 },
             },
             retiring: None,
+            ..Default::default()
         },
     );
     let ci = ResolvedTarget {
@@ -573,9 +579,11 @@ fn takes_over_a_file_another_key_for_the_same_machine_recorded() {
                 action: ResourceAction::Create,
                 outside: None,
                 content: Some("Review.\n".into()),
+                ..Default::default()
             }],
             next_rights: Some(RightsState::default()),
             replaces: vec![old.into()],
+            ..Default::default()
         }]
     );
 }
@@ -604,6 +612,7 @@ fn refuses_to_delete_ids_the_provider_doesnt_manage_on_a_host() {
                     user: None,
                     port: None,
                     hash: hash_content("role\n"),
+                    ..Default::default()
                 },
                 foreign.clone() => ResourceState {
                     label: "unrelated.txt".into(),
@@ -611,9 +620,11 @@ fn refuses_to_delete_ids_the_provider_doesnt_manage_on_a_host() {
                     user: None,
                     port: None,
                     hash: hash_content("content\n"),
+                    ..Default::default()
                 },
             },
             retiring: None,
+            ..Default::default()
         },
     );
 
@@ -677,9 +688,11 @@ fn replan(
                     user: None,
                     port: recorded_port,
                     hash: hash_content("Review.\n"),
+                    ..Default::default()
                 },
             },
             retiring: None,
+            ..Default::default()
         },
     );
     let ci = ResolvedTarget {

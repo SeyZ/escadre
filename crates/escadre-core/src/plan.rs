@@ -1,8 +1,12 @@
 use std::borrow::Cow;
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::fmt;
 use std::path::Path;
 
-use escadre_provider::{AgentSpec, Diagnostic, Error, Provider, Resource, Rights};
+use escadre_provider::{
+    AgentSpec, Diagnostic, Error, HostInfo, Provider, ProviderContext, Resource, Rights, Secret,
+    mask,
+};
 use serde::Serialize;
 
 use crate::hosts::{
@@ -10,24 +14,27 @@ use crate::hosts::{
     reached_place,
 };
 use crate::paths::resolve_path;
-use crate::resolve::{ProviderResolver, ResolvedAgent};
+use crate::resolve::{ProviderResolver, ResolvedAgent, channel_marks};
 use crate::rights::format_right;
+use crate::secrets::value_char;
 use crate::state::{AgentState, Record, ResourceState, RightsState, State, hash_content};
 use crate::targets::Host;
 
 // The plan types serialize to the `changes` of `--json` (M2 spec §6).
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "lowercase")]
 pub enum AgentAction {
+    #[default]
     Create,
     Update,
     Destroy,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "lowercase")]
 pub enum ResourceAction {
+    #[default]
     Create,
     Update,
     Delete,
@@ -39,6 +46,10 @@ pub enum ResourceAction {
 pub enum Outside {
     Changed,
     Deleted,
+    /// Only secret values differ: a rotated token, or one changed by hand.
+    Secret,
+    /// A value it holds isn't set, and its hash differs from state's.
+    Unchecked,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
@@ -88,7 +99,8 @@ impl RightsState {
     }
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+/// `Debug` shows `values` by length only: it holds secret values.
+#[derive(Clone, Default, PartialEq, Eq, Serialize)]
 pub struct ResourceChange {
     /// The located id, the resource's key in state.
     pub id: String,
@@ -100,9 +112,49 @@ pub struct ResourceChange {
     pub action: ResourceAction,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub outside: Option<Outside>,
-    /// The content to write, for `Create` and `Update`. Never serialized.
+    /// For `Outside::Unchecked`: the variables it holds that aren't set, in `vars` order.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub unset: Vec<String>,
+    /// The channel a channel resource binds its agent to.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub channel: Option<String>,
+    /// For `Create` and `Update`: the placeholder render, what state hashes. Never serialized.
     #[serde(skip)]
     pub content: Option<String>,
+    /// The value render, what `apply` writes, when the resource holds variables and every one is
+    /// resolved. Never serialized.
+    #[serde(skip)]
+    pub values: Option<String>,
+    /// That channel's bot (its token's variable name). Never serialized.
+    #[serde(skip)]
+    pub bot: Option<String>,
+    /// The materialized variables it holds. Never serialized.
+    #[serde(skip)]
+    pub vars: Vec<String>,
+}
+
+impl fmt::Debug for ResourceChange {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        struct Bytes(usize);
+        impl fmt::Debug for Bytes {
+            fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                write!(f, "<{} bytes>", self.0)
+            }
+        }
+        f.debug_struct("ResourceChange")
+            .field("id", &self.id)
+            .field("host", &self.host)
+            .field("label", &self.label)
+            .field("action", &self.action)
+            .field("outside", &self.outside)
+            .field("unset", &self.unset)
+            .field("channel", &self.channel)
+            .field("content", &self.content)
+            .field("values", &self.values.as_ref().map(|v| Bytes(v.len())))
+            .field("bot", &self.bot)
+            .field("vars", &self.vars)
+            .finish()
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
@@ -112,7 +164,7 @@ pub struct RightsChange {
     pub right: String,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct AgentChange {
     pub agent: String,
@@ -128,6 +180,9 @@ pub struct AgentChange {
     /// The rights to record, for `Create` and `Update`. Never serialized.
     #[serde(skip)]
     pub next_rights: Option<RightsState>,
+    /// The channels to record as listened to, for `Create` and `Update`. Never serialized.
+    #[serde(skip)]
+    pub next_listens: Vec<String>,
     /// State records of files this change writes under another key for the same machine (the
     /// host entry changed, `ci-1.internal` to `deploy@ci-1.internal`). Apply drops them in the
     /// same save that records the change, instead of removing the file. Never serialized.
@@ -141,7 +196,8 @@ pub struct AgentChange {
 pub struct StaleHash {
     pub agent: String,
     pub id: String,
-    /// The hash of the content on disk, which is also the desired content.
+    /// The hash of the content on disk (its values masked back to placeholders), which is also
+    /// the desired content.
     pub hash: String,
 }
 
@@ -178,6 +234,22 @@ pub struct PlanOutput {
     pub diagnostics: Vec<Diagnostic>,
 }
 
+/// What a plan knows beyond agents and state. `Debug` shows names only.
+#[derive(Clone, Default)]
+pub struct PlanInputs {
+    /// Resolved secret values, by name. A materialized name missing here is unset.
+    pub values: BTreeMap<String, String>,
+}
+
+impl fmt::Debug for PlanInputs {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let names: Vec<&String> = self.values.keys().collect();
+        f.debug_struct("PlanInputs")
+            .field("values", &names)
+            .finish()
+    }
+}
+
 /// `-` for strings that left a level (previous order), then `+` for strings that joined it (next order),
 /// level by level: allow, ask, deny.
 pub fn diff_rights(previous: &RightsState, next: &RightsState) -> Vec<RightsChange> {
@@ -205,7 +277,11 @@ pub fn diff_rights(previous: &RightsState, next: &RightsState) -> Vec<RightsChan
 /// The resources an agent renders on one placement.
 struct Placement<'a> {
     host: Option<&'a Host>,
+    /// The placeholder render.
     rendered: Vec<Resource>,
+    /// The value render's contents, by provider id, when the agent materializes variables and
+    /// every one is resolved: what `apply` writes.
+    values: HashMap<String, String>,
 }
 
 /// The place of `resource`, rendered on `host`.
@@ -271,12 +347,25 @@ impl<'h> Desired<'h> {
 /// Diffs the configured agents against state and what providers read back (M1 spec §8), on every
 /// placement: one agent on one host (M2 spec §5). A switch that stopped halfway resumes: its
 /// `retiring` record becomes the `destroy (after create)`. Destroying everything is
-/// `compute_plan(&[], ..)`.
+/// `compute_plan(&[], ..)`. Without secret values: `compute_plan_with` and default inputs.
 pub fn compute_plan(
     agents: &[ResolvedAgent],
     state: &State,
     providers: &dyn ProviderResolver,
     hosts: &dyn Hosts,
+) -> PlanOutput {
+    compute_plan_with(agents, state, providers, hosts, &PlanInputs::default())
+}
+
+/// `compute_plan` with secret values (M4 spec §6.3): resources holding materialized variables are
+/// compared through their placeholder render, and get their value render to write when every
+/// value they need is resolved.
+pub fn compute_plan_with(
+    agents: &[ResolvedAgent],
+    state: &State,
+    providers: &dyn ProviderResolver,
+    hosts: &dyn Hosts,
+    inputs: &PlanInputs,
 ) -> PlanOutput {
     let mut changes = Vec::new();
     let mut after_create = Vec::new();
@@ -305,23 +394,31 @@ pub fn compute_plan(
         let mut placements_list = Vec::new();
         let mut agent_renders = Vec::new();
         let mut blocked = false;
+        // What inspect sees: the values that are resolved, placeholders elsewhere. The value
+        // render, which `apply` writes, needs every one (M4 spec §2.3).
+        let with_values = (!agent.materialized.is_empty()).then(|| agent.spec_with(&inputs.values));
+        let resolved = with_values.is_some()
+            && agent
+                .materialized
+                .iter()
+                .all(|n| inputs.values.contains_key(n));
 
         for host in placements(agent) {
             let key = host.map(|h| h.key.as_str());
-            let ctx =
-                match hosts.context(key, &agent.provider.env(), &agent.provider.env_presence()) {
-                    Ok(ctx) => ctx,
-                    Err(error) => {
-                        agent_diags.push(failed(error, name, key));
-                        blocked = true;
-                        continue;
-                    }
-                };
-            let spec = match key {
-                None => Cow::Borrowed(&agent.spec),
-                Some(_) => Cow::Owned(on_host(&agent.spec, &ctx.home)),
+            let ctx = match context(hosts, agent, key) {
+                Ok(ctx) => ctx,
+                Err(error) => {
+                    agent_diags.push(failed(error, name, key));
+                    blocked = true;
+                    continue;
+                }
             };
-            match agent.provider.inspect(&spec, &ctx) {
+            let spec = placed(&agent.spec, key, &ctx.home);
+            let valued = match &with_values {
+                Some(with) => placed(with, key, &ctx.home),
+                None => Cow::Borrowed(spec.as_ref()),
+            };
+            match agent.provider.inspect(&valued, &ctx) {
                 Ok(found) => agent_diags.extend(found.into_iter().map(|mut d| {
                     d.agent.get_or_insert_with(|| name.to_string());
                     if let Some(key) = key {
@@ -334,13 +431,32 @@ pub fn compute_plan(
             let rendered: Vec<Resource> = match key {
                 None => agent.resources.clone(),
                 Some(_) => match agent.provider.render(&spec, &ctx.host()) {
-                    Ok(r) => r,
+                    Ok(r) => match channel_marks(agent.provider.name(), &spec, &r) {
+                        Some(d) => {
+                            agent_diags.push(failed(Error::from(*d), name, key));
+                            blocked = true;
+                            continue;
+                        }
+                        None => r,
+                    },
                     Err(error) => {
                         agent_diags.push(failed(error, name, key));
                         blocked = true;
                         continue;
                     }
                 },
+            };
+            let values = if resolved {
+                match value_render(agent.provider.as_ref(), &valued, &ctx.host(), &rendered) {
+                    Ok(values) => values,
+                    Err(error) => {
+                        agent_diags.push(failed(error, name, key));
+                        blocked = true;
+                        continue;
+                    }
+                }
+            } else {
+                HashMap::new()
             };
             for resource in &rendered {
                 let id = desired.insert(host, resource);
@@ -352,7 +468,11 @@ pub fn compute_plan(
                 }
                 agent_renders.push(id);
             }
-            placements_list.push(Placement { host, rendered });
+            placements_list.push(Placement {
+                host,
+                rendered,
+                values,
+            });
         }
 
         if blocked {
@@ -417,15 +537,14 @@ pub fn compute_plan(
 
         for placement in placements_list {
             let key = placement.host.map(|h| h.key.as_str());
-            let ctx =
-                match hosts.context(key, &agent.provider.env(), &agent.provider.env_presence()) {
-                    Ok(ctx) => ctx,
-                    Err(error) => {
-                        diagnostics.push(failed(error, name, key));
-                        blocked = true;
-                        continue;
-                    }
-                };
+            let ctx = match context(hosts, agent, key) {
+                Ok(ctx) => ctx,
+                Err(error) => {
+                    diagnostics.push(failed(error, name, key));
+                    blocked = true;
+                    continue;
+                }
+            };
 
             for resource in &placement.rendered {
                 let id = located_id(key, &resource.id);
@@ -453,23 +572,59 @@ pub fn compute_plan(
                 };
                 let replaced = superseded.get(&rendered_place(placement.host, resource));
                 let recorded = same_provider.and_then(|r| r.resources.get(&id));
+                // The materialized variables it holds, and those of them that aren't set.
+                let vars: Vec<String> = agent
+                    .materialized
+                    .iter()
+                    .filter(|n| resource.content.contains(Secret::placeholder(n).expose()))
+                    .cloned()
+                    .collect();
+                let unset: Vec<String> = vars
+                    .iter()
+                    .filter(|n| !inputs.values.contains_key(*n))
+                    .cloned()
+                    .collect();
+                let mut not_checked = Vec::new();
                 let (action, outside) = match (recorded, actual) {
-                    (Some(recorded), Some(actual)) if actual == resource.content => {
-                        let hash = hash_content(&actual);
-                        if hash != recorded.hash {
-                            stale_hashes.push(StaleHash {
-                                agent: name.clone(),
-                                id: id.clone(),
-                                hash,
-                            });
+                    // Without one of its values, only the placeholder render's hash is known.
+                    (Some(recorded), Some(_)) if !unset.is_empty() => {
+                        if hash_content(&resource.content) == recorded.hash {
+                            continue;
                         }
-                        continue;
+                        not_checked = unset;
+                        (ResourceAction::Update, Some(Outside::Unchecked))
+                    }
+                    (Some(recorded), Some(actual)) => {
+                        // A resource holding values compares masked back to its placeholders
+                        // (M4 spec §6.3).
+                        let seen: Cow<str> = if vars.is_empty() {
+                            Cow::Borrowed(&actual)
+                        } else {
+                            Cow::Owned(mask(&actual, &inputs.values))
+                        };
+                        if seen == resource.content.as_str() {
+                            let hash = hash_content(&seen);
+                            if hash != recorded.hash {
+                                stale_hashes.push(StaleHash {
+                                    agent: name.clone(),
+                                    id: id.clone(),
+                                    hash,
+                                });
+                            }
+                            continue;
+                        }
+                        let outside = if !vars.is_empty()
+                            && matches_pattern(&actual, &resource.content, &vars)
+                        {
+                            Some(Outside::Secret)
+                        } else if hash_content(&seen) != recorded.hash {
+                            Some(Outside::Changed)
+                        } else {
+                            None
+                        };
+                        (ResourceAction::Update, outside)
                     }
                     (Some(_), None) => (ResourceAction::Update, Some(Outside::Deleted)),
-                    (Some(recorded), Some(actual)) if hash_content(&actual) != recorded.hash => {
-                        (ResourceAction::Update, Some(Outside::Changed))
-                    }
-                    (Some(_), Some(_)) => (ResourceAction::Update, None),
                     (None, None) => (ResourceAction::Create, None),
                     (None, Some(_)) if released.contains(id.as_str()) || replaced.is_some() => {
                         (ResourceAction::Create, None)
@@ -480,12 +635,24 @@ pub fn compute_plan(
                         continue;
                     }
                     (None, Some(_)) => {
+                        // The provider's fix sees the placeholder render, never a value.
+                        let spec = placed(&agent.spec, key, &ctx.home);
+                        let fix = match agent.provider.unmanaged_fix(&spec, resource) {
+                            Ok(fix) => fix.unwrap_or_else(|| {
+                                format!("remove it, or point {name} at an empty workspace")
+                            }),
+                            Err(error) => {
+                                diagnostics.push(failed(error, name, key));
+                                blocked = true;
+                                continue;
+                            }
+                        };
                         diagnostics.push(
                             Diagnostic::error(
                                 "resource/unmanaged",
                                 format!("{label} already exists and isn't managed by Escadre"),
                             )
-                            .with_fix(format!("remove it, or point {name} at an empty workspace"))
+                            .with_fix(fix)
                             .with_agent(name)
                             .with_path(vec!["agents".into(), name.as_str().into()]),
                         );
@@ -500,13 +667,30 @@ pub fn compute_plan(
                         }
                     }
                 }
+                let bot = resource.channel.as_ref().and_then(|c| {
+                    agent
+                        .spec
+                        .channels
+                        .iter()
+                        .find(|spec| spec.name() == c)
+                        .map(|spec| spec.bot().to_string())
+                });
                 resources.push(ResourceChange {
                     id,
                     host: key.map(str::to_string),
                     label: resource.label.clone(),
                     action,
                     outside,
+                    unset: not_checked,
+                    channel: resource.channel.clone(),
                     content: Some(resource.content.clone()),
+                    values: placement
+                        .values
+                        .get(&resource.id)
+                        .filter(|_| !vars.is_empty())
+                        .cloned(),
+                    bot,
+                    vars,
                 });
             }
         }
@@ -562,6 +746,12 @@ pub fn compute_plan(
             rights,
             resources,
             next_rights: Some(next_rights),
+            next_listens: agent
+                .spec
+                .channels
+                .iter()
+                .map(|c| c.name().to_string())
+                .collect(),
             replaces,
         });
     }
@@ -627,6 +817,29 @@ fn placements(agent: &ResolvedAgent) -> Vec<Option<&Host>> {
     }
 }
 
+/// The context of `agent` on `key`. Locally, the names it materializes are Escadre's own inputs,
+/// not this machine's settings, so `env_present` leaves them out (M4 spec §4.5).
+fn context<'h>(
+    hosts: &'h dyn Hosts,
+    agent: &ResolvedAgent,
+    key: Option<&str>,
+) -> escadre_provider::Result<ProviderContext<'h>> {
+    let mut ctx = hosts.context(key, &agent.provider.env(), &agent.provider.env_presence())?;
+    if key.is_none() {
+        ctx.env_present
+            .retain(|name| !agent.materialized.contains(name));
+    }
+    Ok(ctx)
+}
+
+/// `spec` on `key`: as resolved on this machine, `on_host` on a remote host whose home is `home`.
+fn placed<'s>(spec: &'s AgentSpec, key: Option<&str>, home: &str) -> Cow<'s, AgentSpec> {
+    match key {
+        None => Cow::Borrowed(spec),
+        Some(_) => Cow::Owned(on_host(spec, home)),
+    }
+}
+
 /// `spec` for one remote host: its workspace's `~/` expanded against that host's `home`.
 fn on_host(spec: &AgentSpec, home: &str) -> AgentSpec {
     let mut spec = spec.clone();
@@ -644,9 +857,75 @@ fn deleted(id: &str, recorded: &ResourceState) -> ResourceChange {
         host: recorded.host.clone(),
         label: recorded.label.clone(),
         action: ResourceAction::Delete,
-        outside: None,
-        content: None,
+        channel: recorded.channel.clone(),
+        bot: recorded.bot.clone(),
+        vars: recorded.vars.clone(),
+        ..ResourceChange::default()
     }
+}
+
+/// What `apply` writes, by provider id: `spec` rendered with its values, which must give the
+/// resources of the placeholder render `rendered`.
+fn value_render(
+    provider: &dyn Provider,
+    spec: &AgentSpec,
+    host: &HostInfo,
+    rendered: &[Resource],
+) -> escadre_provider::Result<HashMap<String, String>> {
+    let with = provider.render(spec, host)?;
+    let same_ids =
+        with.len() == rendered.len() && with.iter().zip(rendered).all(|(a, b)| a.id == b.id);
+    if !same_ids {
+        return Err(Error::Message(format!(
+            "{} renders different resources once secret values are set",
+            provider.name()
+        )));
+    }
+    Ok(with.into_iter().map(|r| (r.id, r.content)).collect())
+}
+
+/// Whether `actual` is `desired` with its placeholders (for `vars`) replaced by values: the
+/// literal pieces around them unchanged, each value a non-empty run of value characters
+/// (M4 spec §6.3). One anchored match, each value as short as it can be.
+fn matches_pattern(actual: &str, desired: &str, vars: &[String]) -> bool {
+    let placeholders: Vec<Secret> = vars.iter().map(|n| Secret::placeholder(n)).collect();
+    let mut pieces: Vec<&str> = Vec::new();
+    let mut rest = desired;
+    loop {
+        let next = placeholders
+            .iter()
+            .filter_map(|p| rest.find(p.expose()).map(|at| (at, p.expose().len())))
+            .min();
+        let Some((at, len)) = next else {
+            pieces.push(rest);
+            break;
+        };
+        pieces.push(&rest[..at]);
+        rest = &rest[at + len..];
+    }
+    matches_pieces(actual, &pieces)
+}
+
+fn matches_pieces(actual: &str, pieces: &[&str]) -> bool {
+    let Some((first, rest)) = pieces.split_first() else {
+        return actual.is_empty();
+    };
+    let Some(after) = actual.strip_prefix(first) else {
+        return false;
+    };
+    if rest.is_empty() {
+        return after.is_empty();
+    }
+    // A value: the shortest run of value characters that lets the rest match.
+    for (i, c) in after.char_indices() {
+        if !value_char(c) {
+            return false;
+        }
+        if matches_pieces(&after[i + c.len_utf8()..], rest) {
+            return true;
+        }
+    }
+    false
 }
 
 /// Deletes every resource `record` holds except the files `keep` still renders, through its
@@ -686,6 +965,7 @@ fn destroy(
         rights: Vec::new(),
         resources,
         next_rights: None,
+        next_listens: Vec::new(),
         replaces: Vec::new(),
     })
 }

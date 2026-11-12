@@ -15,6 +15,7 @@ fn change(agent: &str, provider: &str, action: AgentAction) -> AgentChange {
         resources: vec![],
         next_rights: None,
         replaces: vec![],
+        ..Default::default()
     }
 }
 
@@ -34,6 +35,7 @@ fn resource(label: &str, action: ResourceAction, outside: Option<Outside>) -> Re
         action,
         outside,
         content: None,
+        ..Default::default()
     }
 }
 

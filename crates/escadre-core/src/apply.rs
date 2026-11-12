@@ -99,6 +99,45 @@ fn remove(
     provider.remove(id, &ctx)
 }
 
+/// What state records for a written resource: the hash of its placeholder render, names only.
+fn recorded(resource: &ResourceChange, hosts: &dyn Hosts) -> ResourceState {
+    let reached = resource.host.as_deref().and_then(|key| hosts.host(key));
+    ResourceState {
+        label: resource.label.clone(),
+        host: resource.host.clone(),
+        user: reached.and_then(|h| h.user.clone()),
+        port: reached.and_then(|h| h.port),
+        channel: resource.channel.clone(),
+        bot: resource.bot.clone(),
+        vars: resource.vars.clone(),
+        hash: hash_content(resource.content.as_deref().unwrap_or_default()),
+    }
+}
+
+/// Writes `resource` on its host: its value render when it holds values, which a plan made
+/// for `apply` always has.
+fn write(resource: &ResourceChange, provider: &dyn Provider, hosts: &dyn Hosts) -> Result<()> {
+    let content = match (&resource.values, resource.vars.is_empty()) {
+        (Some(values), _) => values.clone(),
+        (None, true) => resource.content.clone().unwrap_or_default(),
+        (None, false) => {
+            return Err(Error::Message(format!(
+                "can't write {} without the values of {}",
+                resource.label,
+                resource.vars.join(", ")
+            )));
+        }
+    };
+    let (ctx, id) = reach(resource, provider, hosts)?;
+    let to_write = Resource {
+        id: id.to_string(),
+        label: resource.label.clone(),
+        content,
+        channel: resource.channel.clone(),
+    };
+    provider.write(&to_write, &ctx)
+}
+
 /// The context of the host `resource` lives on, and its id as the provider knows it.
 fn reach<'h, 'r>(
     resource: &'r ResourceChange,
@@ -180,17 +219,7 @@ fn apply_change(
     let replaced = |id: &String| change.replaces.contains(id);
     resources.retain(|id, _| !replaced(id));
     for resource in &written {
-        let reached = resource.host.as_deref().and_then(|key| hosts.host(key));
-        resources.insert(
-            resource.id.clone(),
-            ResourceState {
-                label: resource.label.clone(),
-                host: resource.host.clone(),
-                user: reached.and_then(|h| h.user.clone()),
-                port: reached.and_then(|h| h.port),
-                hash: hash_content(resource.content.as_deref().unwrap_or_default()),
-            },
-        );
+        resources.insert(resource.id.clone(), recorded(resource, hosts));
     }
     // An id another agent recorded (in either of its records) is taken over in the same save, so
     // no two agents record it.
@@ -208,6 +237,7 @@ fn apply_change(
             provider: change.provider.clone(),
             target: change.target.clone(),
             rights,
+            listens: change.next_listens.clone(),
             resources,
             retiring,
         },
@@ -216,15 +246,7 @@ fn apply_change(
 
     // 2. Write.
     for resource in &written {
-        let (ctx, id) = reach(resource, provider.as_ref(), hosts)?;
-        let content = resource.content.clone().unwrap_or_default();
-        let to_write = Resource {
-            channel: None,
-            id: id.to_string(),
-            label: resource.label.clone(),
-            content,
-        };
-        provider.write(&to_write, &ctx)?;
+        write(resource, provider.as_ref(), hosts)?;
         wrote.insert(reached_place(hosts, resource.host.as_deref(), &resource.id));
     }
 

@@ -168,6 +168,7 @@ fn keeps_a_host_failure_as_is_and_names_the_agent() {
         action: ResourceAction::Create,
         outside: None,
         content: Some("Review.\n".into()),
+        ..Default::default()
     };
     let plan = Plan {
         changes: vec![AgentChange {
@@ -183,6 +184,7 @@ fn keeps_a_host_failure_as_is_and_names_the_agent() {
             ],
             next_rights: Some(RightsState::default()),
             replaces: vec![],
+            ..Default::default()
         }],
         stale_hashes: vec![],
     };
@@ -265,6 +267,7 @@ fn reports_an_unreachable_host_once_in_drift() {
                 user: None,
                 port: None,
                 hash: "sha256-x".into(),
+                ..Default::default()
             },
         );
     }
@@ -277,6 +280,7 @@ fn reports_an_unreachable_host_once_in_drift() {
             rights: RightsState::default(),
             resources,
             retiring: None,
+            ..Default::default()
         },
     );
     let out = detect_drift(&state, &resolver([provider]), &MemoryHosts::new(&[]));
@@ -358,9 +362,11 @@ fn never_removes_a_file_the_same_apply_wrote_whatever_the_records_say() {
                     user: None,
                     port: Some(2222),
                     hash: hash_content("Review.\n"),
+                    ..Default::default()
                 },
             },
             retiring: None,
+            ..Default::default()
         },
     );
     // What a plan trusting that port would do: write through the new key, remove through the old.
@@ -371,6 +377,7 @@ fn never_removes_a_file_the_same_apply_wrote_whatever_the_records_say() {
         action,
         outside: None,
         content: content.map(Into::into),
+        ..Default::default()
     };
     let plan = Plan {
         changes: vec![AgentChange {
@@ -391,6 +398,7 @@ fn never_removes_a_file_the_same_apply_wrote_whatever_the_records_say() {
             ],
             next_rights: Some(RightsState::default()),
             replaces: vec![],
+            ..Default::default()
         }],
         stale_hashes: vec![],
     };

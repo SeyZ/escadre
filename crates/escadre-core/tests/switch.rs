@@ -489,6 +489,7 @@ fn refuses_ids_the_retiring_provider_doesnt_manage() {
         user: None,
         port: None,
         hash: hash_content("x\n"),
+        ..Default::default()
     };
     // A hand-edited state file: the old record names a file claude-code never writes.
     state.agents["reviewer"].retiring = Some(RetiringState {
@@ -802,9 +803,11 @@ fn never_removes_a_file_the_new_provider_wrote_whatever_the_old_record_says() {
                     user: None,
                     port: Some(2222),
                     hash: hash_content("Review.\n"),
+                    ..Default::default()
                 },
             },
             retiring: None,
+            ..Default::default()
         },
     );
     // What a plan trusting that port would do: write with the new provider through the new key,
@@ -819,6 +822,7 @@ fn never_removes_a_file_the_new_provider_wrote_whatever_the_old_record_says() {
         resources: vec![resource],
         next_rights: (action != AgentAction::Destroy).then(RightsState::default),
         replaces: vec![],
+        ..Default::default()
     };
     let resource =
         |id: &str, host: &str, action: ResourceAction, content: Option<&str>| ResourceChange {
@@ -828,6 +832,7 @@ fn never_removes_a_file_the_new_provider_wrote_whatever_the_old_record_says() {
             action,
             outside: None,
             content: content.map(Into::into),
+            ..Default::default()
         };
     let plan = Plan {
         changes: vec![

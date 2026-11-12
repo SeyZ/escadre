@@ -328,6 +328,7 @@ pub fn state_for(agents: &[ResolvedAgent], fs: &MemoryFs) -> State {
                     user: None,
                     port: None,
                     hash: hash_content(&r.content),
+                    ..Default::default()
                 },
             );
         }
@@ -339,6 +340,7 @@ pub fn state_for(agents: &[ResolvedAgent], fs: &MemoryFs) -> State {
                 rights: RightsState::from_rights(&agent.spec.rights),
                 resources,
                 retiring: None,
+                ..Default::default()
             },
         );
     }

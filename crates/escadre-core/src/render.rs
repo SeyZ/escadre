@@ -94,6 +94,21 @@ pub fn render_plan(plan: &Plan, color: bool, config_name: &str) -> String {
                     Some(Outside::Deleted) => {
                         format!("  {}", dim(color, "(deleted outside Escadre)"))
                     }
+                    Some(Outside::Secret) => {
+                        format!("  {}", dim(color, "(secret value differs)"))
+                    }
+                    Some(Outside::Unchecked) => {
+                        let verb = if resource.unset.len() == 1 {
+                            "isn't"
+                        } else {
+                            "aren't"
+                        };
+                        let names = resource.unset.join(", ");
+                        format!(
+                            "  {}",
+                            dim(color, &format!("(not checked: {names} {verb} set)"))
+                        )
+                    }
                     None => String::new(),
                 };
                 out.push_str(&format!(

@@ -33,8 +33,9 @@ pub use load::{
     RawTool, config_not_found, find_config, load_config,
 };
 pub use plan::{
-    AgentAction, AgentChange, Level, Outside, Plan, PlanOutput, ResourceAction, ResourceChange,
-    RightsChange, Sign, StaleHash, Summary, compute_plan, diff_rights,
+    AgentAction, AgentChange, Level, Outside, Plan, PlanInputs, PlanOutput, ResourceAction,
+    ResourceChange, RightsChange, Sign, StaleHash, Summary, compute_plan, compute_plan_with,
+    diff_rights,
 };
 pub use render::{
     Columns, plan_columns, render_apply_line, render_apply_summary, render_plan, render_valid,
@@ -49,7 +50,7 @@ pub use ssh::{
     SpawnSsh, SshFs, SshOutput, SshRunner, shell_quote, ssh_args, ssh_context, ssh_exit_args,
 };
 pub use state::{
-    AgentState, ResourceState, RetiringState, RightsState, State, hash_content, read_state,
-    write_state,
+    AgentState, Released, ResourceState, RetiringState, RightsState, State, hash_content,
+    read_state, write_state,
 };
 pub use targets::{BadHost, Host, ResolvedTarget, parse_host};
