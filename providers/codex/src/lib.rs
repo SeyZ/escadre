@@ -4,9 +4,12 @@
 #![forbid(unsafe_code)]
 
 mod config;
+mod inspect;
 mod rights;
 mod toml;
 mod tools;
+
+use std::collections::BTreeMap;
 
 use escadre_provider::{
     AgentSpec, Diagnostic, Error, HostInfo, Provider, ProviderContext, Resource, Result,
@@ -78,26 +81,30 @@ impl Provider for Codex {
                     "codex/relative-home",
                     format!("CODEX_HOME should be an absolute path (found {dir})"),
                 )
-                .with_fix("set CODEX_HOME to an absolute path, or unset it"),
+                .with_fix("set CODEX_HOME to an absolute path, or unset it")
+                .with_agent(name)
+                .with_path(vec!["agents".into(), name.into()]),
             );
-        } else if let Some(workspace) = &agent.workspace {
-            let path = format!("{}/config.toml", codex_home(&ctx.host()));
+            return Ok(found);
+        }
+        if let Some(workspace) = &agent.workspace {
+            let path = format!("{}/config.toml", codex_home(&ctx.home, &ctx.env));
             // A config that doesn't parse is left to `read`, which fails with the parser's message.
             if let Some(text) = ctx.fs.read(&path)? {
                 if let Err(Error::Diagnostic(refused)) =
                     editable(&text, workspace, &tilde(&path, &ctx.home))
                 {
-                    found.push(*refused);
+                    found.push(
+                        (*refused)
+                            .with_agent(name)
+                            .with_path(vec!["agents".into(), name.into()]),
+                    );
+                    return Ok(found);
                 }
             }
         }
-        Ok(found
-            .into_iter()
-            .map(|d| {
-                d.with_agent(name)
-                    .with_path(vec!["agents".into(), name.into()])
-            })
-            .collect())
+        // Now run the full inspect checks
+        inspect::inspect(agent, ctx)
     }
 
     fn render(&self, agent: &AgentSpec, host: &HostInfo) -> Result<Vec<Resource>> {
@@ -127,7 +134,7 @@ impl Provider for Codex {
                 ));
             }
         }
-        let codex = codex_home(host);
+        let codex = codex_home(&host.home, &host.env);
         resources.push(Resource {
             id: format!(
                 "file:{codex}/config.toml#projects:{}",
@@ -381,7 +388,7 @@ fn percent_decode(encoded: &str) -> Option<String> {
 }
 
 /// `path` without empty and `.` segments.
-fn normalize_path(path: &str) -> String {
+pub(crate) fn normalize_path(path: &str) -> String {
     let segments: Vec<&str> = path
         .split('/')
         .filter(|segment| !matches!(*segment, "" | "."))
@@ -394,11 +401,11 @@ fn normalize_path(path: &str) -> String {
     }
 }
 
-/// `$CODEX_HOME`, normalized, when it's set and not empty, else `<home>/.codex`.
-fn codex_home(host: &HostInfo) -> String {
-    match host.env.get("CODEX_HOME").filter(|dir| !dir.is_empty()) {
+/// `$CODEX_HOME` when it's set and not empty, else `<home>/.codex`.
+pub(crate) fn codex_home(home: &str, env: &BTreeMap<String, String>) -> String {
+    match env.get("CODEX_HOME").filter(|dir| !dir.is_empty()) {
         Some(dir) => normalize_path(dir.trim_end_matches('/')),
-        None => format!("{}/.codex", host.home.trim_end_matches('/')),
+        None => format!("{}/.codex", home.trim_end_matches('/')),
     }
 }
 
