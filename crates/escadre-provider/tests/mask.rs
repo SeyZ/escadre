@@ -38,12 +38,7 @@ fn breaks_ties_by_variable_name() {
     let v = values(&[("ZED", "abcdefgh"), ("ALPHA", "abcdefgh")]);
     assert_eq!(mask("abcdefgh", &v), "${ALPHA}");
     let v = values(&[("Y", "abcdefgh"), ("X", "ghijklmn")]);
-    assert_eq!(
-        mask("abcdefghijklmn", &v),
-        "${X}ijklmn"
-            .replace("${X}ijklmn", "${Y}hijklmn")
-            .replace("${Y}hijklmn", &mask("abcdefghijklmn", &v))
-    );
+    assert_eq!(mask("abcdefghijklmn", &v), "abcdef${X}");
 }
 
 #[test]

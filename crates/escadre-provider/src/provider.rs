@@ -52,8 +52,8 @@ impl ProviderContext<'_> {
 
 pub trait Provider: Send + Sync {
     fn name(&self) -> &str;
-    /// Environment variables this provider reads from `ctx.env`. `ctx.env` holds only these,
-    /// when they are set on the host (this machine included).
+    /// Environment variables this provider reads. The names returned here will be available
+    /// in `ctx.env` when set on the host.
     fn env(&self) -> Vec<String> {
         Vec::new()
     }
@@ -84,7 +84,7 @@ pub trait Provider: Send + Sync {
     fn materializes(&self, _agent: &AgentSpec) -> Vec<String> {
         Vec::new()
     }
-    /// Host variables whose presence (never value) `inspect` needs, in `ctx.env_present`.
+    /// Host variables whose presence (never value) `inspect` needs to check.
     fn env_presence(&self) -> Vec<String> {
         Vec::new()
     }
