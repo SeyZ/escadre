@@ -7,6 +7,7 @@ use escadre_provider::{
 };
 use serde_json::{Map, Value, json};
 
+use crate::check;
 use crate::paths::{config_file, tilde};
 
 pub const AGENTS_MD_HEADER: &str = "<!-- Managed by Escadre. Edit escadre.yaml instead. -->\n\n";
@@ -19,12 +20,6 @@ pub fn render(agent: &AgentSpec, host: &HostInfo) -> Result<Vec<Resource>> {
             "openclaw needs a workspace",
         ))
     })?;
-    // Only key ids hold a `#`, so a workspace file's id could never be told from one.
-    if workspace.contains('#') {
-        return Err(Error::Message(
-            "openclaw can't use a workspace path that contains #".into(),
-        ));
-    }
     let config = config_file(&host.home, &host.env).map_err(|variable| {
         Error::from(
             Diagnostic::error(
@@ -37,11 +32,19 @@ pub fn render(agent: &AgentSpec, host: &HostInfo) -> Result<Vec<Resource>> {
         )
     })?;
     let shown = tilde(&config, &host.home);
-    let file = |label: String, content: String| Resource {
-        id: format!("file:{workspace}/{label}"),
-        label,
-        content,
-        channel: None,
+    // Only key ids hold a `#` (`target`): a workspace file whose id would hold one is refused, never
+    // written, with `check`'s diagnostic for it.
+    let file = |label: String, content: String, refused: &dyn Fn() -> Diagnostic| {
+        let id = format!("file:{workspace}/{label}");
+        if id.contains('#') {
+            return Err(Error::from(refused()));
+        }
+        Ok(Resource {
+            id,
+            label,
+            content,
+            channel: None,
+        })
     };
     let key = |segments: Vec<Segment>, content: Value, channel: Option<&str>| -> Result<Resource> {
         let at = Pointer(segments);
@@ -64,13 +67,15 @@ pub fn render(agent: &AgentSpec, host: &HostInfo) -> Result<Vec<Resource>> {
     let mut resources = vec![file(
         "AGENTS.md".into(),
         format!("{AGENTS_MD_HEADER}{}\n", agent.role.trim_end_matches('\n')),
-    )];
-    for skill in &agent.skills {
+        &|| check::workspace_hash(name),
+    )?];
+    for (index, skill) in agent.skills.iter().enumerate() {
         for skill_file in &skill.files {
             resources.push(file(
                 format!("skills/{}/{}", skill.name, skill_file.path),
                 skill_file.content.clone(),
-            ));
+                &|| check::skill_hash(name, index, skill, skill_file),
+            )?);
         }
     }
     let mut entry = Map::new();

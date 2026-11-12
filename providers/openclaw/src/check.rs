@@ -1,6 +1,6 @@
 //! `check` (M4 spec §7.7): what `openclaw` can't express yet fails `validate`.
 
-use escadre_provider::{AgentSpec, Diagnostic, PathSegment, Right};
+use escadre_provider::{AgentSpec, Diagnostic, PathSegment, Right, SkillFile, SkillSpec};
 
 pub fn check(agent: &AgentSpec) -> Vec<Diagnostic> {
     let name = agent.name.as_str();
@@ -101,7 +101,50 @@ pub fn check(agent: &AgentSpec) -> Vec<Diagnostic> {
             &["skills"],
         );
     }
+    // Only key ids hold a `#`, so a workspace file whose path holds one couldn't be told from a key.
+    if agent.workspace.as_deref().is_some_and(|w| w.contains('#')) {
+        found.push(workspace_hash(name));
+    }
+    for (index, skill) in agent.skills.iter().enumerate() {
+        let hashed = skill
+            .files
+            .iter()
+            .find(|file| skill.name.contains('#') || file.path.contains('#'));
+        if let Some(file) = hashed {
+            found.push(skill_hash(name, index, skill, file));
+        }
+    }
     found
+}
+
+/// The workspace path holds a `#`. `render` refuses with it too.
+pub fn workspace_hash(name: &str) -> Diagnostic {
+    Diagnostic::error(
+        "openclaw/workspace-hash",
+        "openclaw can't use a workspace path that contains #",
+    )
+    .with_fix(format!("move {name} to a folder without # in its path"))
+    .with_agent(name)
+    .with_path(vec!["agents".into(), name.into(), "workspace".into()])
+}
+
+/// The skill's name or the path of `file` in it holds a `#`. `render` refuses with it too.
+pub fn skill_hash(name: &str, index: usize, skill: &SkillSpec, file: &SkillFile) -> Diagnostic {
+    Diagnostic::error(
+        "openclaw/skill-hash",
+        format!(
+            "openclaw can't use a skill path that contains #: {}/{}",
+            skill.name, file.path
+        ),
+    )
+    .with_fix("rename it without #")
+    .with_agent(name)
+    .with_path(vec![
+        "agents".into(),
+        name.into(),
+        "skills".into(),
+        index.into(),
+    ])
 }
 
 fn is_builtin(right: &Right) -> bool {

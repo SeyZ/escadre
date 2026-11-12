@@ -2,6 +2,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Mutex;
 
 use escadre_openclaw::OpenClaw;
+use escadre_provider::kit::json_keys;
 use escadre_provider::testing::{Case, MemoryFs, Mode, conformance};
 use escadre_provider::{
     AgentSpec, Budget, BuiltinRight, Capabilities, ChangeAction, ChannelKind, ChannelSpec,
@@ -559,6 +560,114 @@ fn removes_its_keys_and_gives_your_file_back() {
     assert_eq!(fs.ops().len(), 6);
 }
 
+/// Your own setup, in JSON5: an account and a binding Escadre doesn't manage.
+const YOURS: &str = r#"// Mine, not Escadre's.
+{
+  gateway: { port: 18789 },
+  agents: {
+    ownership: "explicit",
+    entries: { main: { workspace: "/home/me/openclaw-main" } },
+  },
+  channels: {
+    slack: {
+      accounts: {
+        work: { botToken: "${WORK_BOT_TOKEN}", appToken: "${WORK_APP_TOKEN}" },
+      },
+    },
+  },
+  bindings: [
+    { agentId: "main", match: { channel: "slack", accountId: "work" } },
+  ],
+}
+"#;
+
+const YOURS_AND_ESCADRES: &str = r#"{
+  "gateway": {
+    "port": 18789
+  },
+  "agents": {
+    "ownership": "explicit",
+    "entries": {
+      "main": {
+        "workspace": "/home/me/openclaw-main"
+      },
+      "support": {
+        "contextInjection": "always",
+        "model": "anthropic/claude-opus-4-6",
+        "workspace": "/home/me/agents/support"
+      }
+    }
+  },
+  "channels": {
+    "slack": {
+      "accounts": {
+        "work": {
+          "botToken": "${WORK_BOT_TOKEN}",
+          "appToken": "${WORK_APP_TOKEN}"
+        },
+        "support": {
+          "appToken": "xapp-1-example",
+          "botToken": "xoxb-1-example"
+        }
+      }
+    },
+    "telegram": {
+      "accounts": {
+        "alerts": {
+          "botToken": "123456:example-token"
+        }
+      }
+    }
+  },
+  "bindings": [
+    {
+      "agentId": "support",
+      "comment": "escadre:alerts",
+      "match": {
+        "accountId": "alerts",
+        "channel": "telegram"
+      }
+    },
+    {
+      "agentId": "support",
+      "comment": "escadre:support",
+      "match": {
+        "accountId": "support",
+        "channel": "slack"
+      }
+    },
+    {
+      "agentId": "main",
+      "match": {
+        "channel": "slack",
+        "accountId": "work"
+      }
+    }
+  ]
+}
+"#;
+
+#[test]
+fn keeps_your_own_accounts_and_bindings() {
+    let fs = MemoryFs::new();
+    fs.set(C, YOURS);
+    let resources = render(&listening(&VALUES));
+    for resource in &resources {
+        OpenClaw.write(resource, &ctx(&fs)).unwrap();
+    }
+    // Yours stay as they are; Escadre's bindings go first, its account after yours.
+    assert_eq!(fs.files()[C], YOURS_AND_ESCADRES);
+    for i in [5, 4, 3, 2, 1] {
+        OpenClaw.remove(&resources[i].id, &ctx(&fs)).unwrap();
+    }
+    // Your values come back; comments and JSON5 syntax don't survive a write (M4 spec §5).
+    let values = |text: &str| {
+        let doc = json_keys::parse(Some(text), json_keys::Syntax::Json5).unwrap();
+        json_keys::canonical(&serde_json::Value::Object(doc))
+    };
+    assert_eq!(values(&fs.files()[C]), values(YOURS));
+}
+
 /// Records where each removal stops pruning.
 #[derive(Default)]
 struct Prunes {
@@ -689,18 +798,80 @@ fn owns_only_the_ids_it_renders() {
     );
 }
 
+/// Agents whose workspace files would have a `#` in their path, each with its `check` rows.
+fn hashed() -> Vec<(AgentSpec, Vec<Row>)> {
+    let skill_hash = |path: &str, index: &str| {
+        row(
+            "openclaw/skill-hash",
+            &format!("openclaw can't use a skill path that contains #: {path}"),
+            "rename it without #",
+            &format!("agents.support.skills.{index}"),
+        )
+    };
+    let experimental = row(
+        "openclaw/experimental",
+        "openclaw support for workspace skills is experimental",
+        "check that support lists its skills after apply",
+        "agents.support.skills",
+    );
+    let file = |path: &str| SkillFile {
+        path: path.into(),
+        content: "x\n".into(),
+    };
+    vec![
+        (
+            AgentSpec {
+                workspace: Some("/home/me/agents/a#b".into()),
+                ..base()
+            },
+            vec![row(
+                "openclaw/workspace-hash",
+                "openclaw can't use a workspace path that contains #",
+                "move support to a folder without # in its path",
+                "agents.support.workspace",
+            )],
+        ),
+        // A skill folder, every file of it, reported once.
+        (
+            AgentSpec {
+                skills: vec![
+                    skill(),
+                    SkillSpec {
+                        name: "triage#2".into(),
+                        ..skill()
+                    },
+                ],
+                ..base()
+            },
+            vec![experimental.clone(), skill_hash("triage#2/SKILL.md", "1")],
+        ),
+        // A file inside a skill: its id would read as the key agents.entries.support of a JSON
+        // file `W/skills/triage/a`.
+        (
+            AgentSpec {
+                skills: vec![SkillSpec {
+                    name: "triage".into(),
+                    files: vec![
+                        file("SKILL.md"),
+                        file("a#/agents/entries/support"),
+                        file("b#c"),
+                    ],
+                }],
+                ..base()
+            },
+            vec![
+                experimental,
+                skill_hash("triage/a#/agents/entries/support", "0"),
+            ],
+        ),
+    ]
+}
+
 #[test]
 fn refuses_a_hash_in_its_paths() {
-    let agent = AgentSpec {
-        workspace: Some("/home/me/agents/a#b".into()),
-        ..base()
-    };
-    assert_eq!(
-        OpenClaw.render(&agent, &host(&[])),
-        Err(Error::Message(
-            "openclaw can't use a workspace path that contains #".into()
-        ))
-    );
+    for (agent, rows) in hashed() {
+        assert_eq!(codes(&agent), rows, "{:?}", agent.workspace);
+    }
     assert_eq!(
         OpenClaw.render(
             &base(),
@@ -711,6 +882,23 @@ fn refuses_a_hash_in_its_paths() {
                 .into()
         ))
     );
+}
+
+#[test]
+fn never_renders_a_workspace_file_whose_path_holds_a_hash() {
+    for (agent, _) in hashed() {
+        let fs = MemoryFs::new();
+        let rendered = OpenClaw.render(&agent, &host(&[]));
+        for resource in rendered.iter().flatten() {
+            OpenClaw.write(resource, &ctx(&fs)).unwrap();
+        }
+        assert!(fs.ops().is_empty(), "{:?}", fs.ops());
+        let refused = OpenClaw
+            .check(&agent)
+            .into_iter()
+            .find(Diagnostic::is_error);
+        assert_eq!(rendered, Err(Error::from(refused.unwrap())));
+    }
 }
 
 #[test]
@@ -755,7 +943,10 @@ fn tells_you_how_to_free_a_key_someone_else_wrote() {
     }
 }
 
-fn codes(agent: &AgentSpec) -> Vec<(String, String, Option<String>, String)> {
+/// A `check` diagnostic: code, message, fix and dotted path.
+type Row = (String, String, Option<String>, String);
+
+fn codes(agent: &AgentSpec) -> Vec<Row> {
     OpenClaw
         .check(agent)
         .into_iter()
@@ -774,12 +965,7 @@ fn codes(agent: &AgentSpec) -> Vec<(String, String, Option<String>, String)> {
         .collect()
 }
 
-fn row(
-    code: &str,
-    message: &str,
-    fix: &str,
-    path: &str,
-) -> (String, String, Option<String>, String) {
+fn row(code: &str, message: &str, fix: &str, path: &str) -> Row {
     (code.into(), message.into(), Some(fix.into()), path.into())
 }
 
