@@ -20,6 +20,7 @@ fn agent() -> AgentSpec {
         tools: vec![],
         rights: Rights::default(),
         budget: None,
+        ..Default::default()
     }
 }
 

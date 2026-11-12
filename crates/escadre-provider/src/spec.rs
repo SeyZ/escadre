@@ -1,5 +1,10 @@
+use std::collections::BTreeMap;
+use std::fmt;
+
 use indexmap::IndexMap;
 use serde::{Deserialize, Serialize};
+
+use crate::{ChannelSpec, Secret};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum BuiltinRight {
@@ -133,7 +138,7 @@ pub struct Budget {
     pub period: String,
 }
 
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct AgentSpec {
     pub name: String,
@@ -151,12 +156,40 @@ pub struct AgentSpec {
     pub rights: Rights,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub budget: Option<Budget>,
+    /// The channels the agent listens to, in `listens` order.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub channels: Vec<ChannelSpec>,
+    /// Exactly the names `Provider::materializes` returned for this agent: values when resolved,
+    /// placeholders otherwise. Empty while `check` and `materializes` run.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub vars: BTreeMap<String, Secret>,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+/// `Debug` shows the content's length only: it may hold secret values.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Resource {
     pub id: String,
     pub label: String,
     pub content: String,
+    /// This resource binds the agent to that channel (a "channel resource").
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub channel: Option<String>,
+}
+
+impl fmt::Debug for Resource {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        struct Bytes(usize);
+        impl fmt::Debug for Bytes {
+            fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                write!(f, "<{} bytes>", self.0)
+            }
+        }
+        f.debug_struct("Resource")
+            .field("id", &self.id)
+            .field("label", &self.label)
+            .field("content", &Bytes(self.content.len()))
+            .field("channel", &self.channel)
+            .finish()
+    }
 }

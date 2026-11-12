@@ -120,12 +120,14 @@ impl Provider for FakeProvider {
             return Ok(f(agent, host));
         }
         let mut resources = vec![Resource {
+            channel: None,
             id: format!("mem:/{}/role", agent.name),
             label: "role".into(),
             content: agent.role.clone(),
         }];
         for skill in &agent.skills {
             resources.push(Resource {
+                channel: None,
                 id: format!("mem:/{}/skills/{}", agent.name, skill.name),
                 label: format!("skills/{}", skill.name),
                 content: skill.files.iter().map(|f| f.content.as_str()).collect(),
@@ -205,6 +207,7 @@ pub fn spec(name: &str) -> AgentSpec {
         tools: vec![],
         rights: Rights::default(),
         budget: None,
+        ..Default::default()
     }
 }
 
@@ -255,6 +258,7 @@ pub fn state_for(agents: &[ResolvedAgent], fs: &MemoryFs) -> State {
 pub fn fakes() -> (Arc<dyn Provider>, Arc<dyn Provider>) {
     let fake2 = fake().named("fake2").with_render(|a| {
         vec![Resource {
+            channel: None,
             id: format!("mem2:/{}/role", a.name),
             label: "role".into(),
             content: a.role.clone(),
@@ -269,6 +273,7 @@ pub fn by_workspace() -> Arc<dyn Provider> {
     fake()
         .with_render(|a| {
             vec![Resource {
+                channel: None,
                 id: format!("mem:{}/role", a.workspace.as_deref().unwrap_or("")),
                 label: "role".into(),
                 content: a.role.clone(),
@@ -321,7 +326,7 @@ impl Hosts for MemoryHosts {
     fn context(
         &self,
         host: Option<&str>,
-        _env_keys: &[&str],
+        _env_keys: &[String],
     ) -> escadre_provider::Result<ProviderContext<'_>> {
         let Some(key) = host else {
             return Ok(ctx_for(&self.fs));
@@ -367,6 +372,7 @@ pub fn in_workspace() -> Arc<dyn Provider> {
     fake()
         .with_render(|a| {
             vec![Resource {
+                channel: None,
                 id: format!("mem:{}/role", a.workspace.clone().unwrap_or_default()),
                 label: "role".into(),
                 content: a.role.clone(),

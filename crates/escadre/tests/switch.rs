@@ -40,6 +40,7 @@ fn reviewer(provider: &Arc<dyn Provider>) -> ResolvedAgent {
             deny: vec![Right::Builtin(BuiltinRight::Shell)],
         },
         budget: None,
+        ..Default::default()
     };
     let host = HostInfo {
         home: "/home/test".into(),

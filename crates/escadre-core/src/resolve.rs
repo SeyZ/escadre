@@ -502,6 +502,7 @@ impl<'a> Resolver<'a> {
             tools,
             rights,
             budget,
+            ..AgentSpec::default()
         };
 
         let check_diagnostics = provider.check(&spec);

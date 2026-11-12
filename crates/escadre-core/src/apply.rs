@@ -106,7 +106,7 @@ fn reach<'h, 'r>(
     hosts: &'h dyn Hosts,
 ) -> Result<(ProviderContext<'h>, &'r str)> {
     let host = resource.host.as_deref();
-    let ctx = hosts.context(host, provider.env())?;
+    let ctx = hosts.context(host, &provider.env())?;
     Ok((ctx, provider_id(host, &resource.id)))
 }
 
@@ -217,14 +217,14 @@ fn apply_change(
     // 2. Write.
     for resource in &written {
         let (ctx, id) = reach(resource, provider.as_ref(), hosts)?;
-        provider.write(
-            &Resource {
-                id: id.to_string(),
-                label: resource.label.clone(),
-                content: resource.content.clone().unwrap_or_default(),
-            },
-            &ctx,
-        )?;
+        let content = resource.content.clone().unwrap_or_default();
+        let to_write = Resource {
+            channel: None,
+            id: id.to_string(),
+            label: resource.label.clone(),
+            content,
+        };
+        provider.write(&to_write, &ctx)?;
         wrote.insert(reached_place(hosts, resource.host.as_deref(), &resource.id));
     }
 

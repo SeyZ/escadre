@@ -524,6 +524,7 @@ fn in_workspace_as(provider: FakeProvider, scheme: &'static str) -> Arc<dyn Prov
     provider
         .with_render(move |a| {
             vec![Resource {
+                channel: None,
                 id: format!("{scheme}{}/role", a.workspace.clone().unwrap_or_default()),
                 label: "role".into(),
                 content: a.role.clone(),
@@ -623,7 +624,7 @@ impl Hosts for Reaching<'_> {
     fn context(
         &self,
         host: Option<&str>,
-        env_keys: &[&str],
+        env_keys: &[String],
     ) -> escadre_provider::Result<ProviderContext<'_>> {
         self.0.context(host, env_keys)
     }

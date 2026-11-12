@@ -2,7 +2,16 @@ use std::collections::BTreeMap;
 
 use serde::{Deserialize, Serialize};
 
-use crate::{AgentSpec, Diagnostic, Resource, Result};
+use crate::{AgentSpec, Capabilities, Diagnostic, Resource, Result};
+
+/// What an applied change did to an agent, for `Provider::gateway_hint`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ChangeAction {
+    Create,
+    Update,
+    Destroy,
+}
 
 /// Where providers read and write. Paths are absolute posix paths.
 pub trait FileSystem: Send + Sync {
@@ -43,10 +52,10 @@ impl ProviderContext<'_> {
 
 pub trait Provider: Send + Sync {
     fn name(&self) -> &str;
-    /// Environment variables this provider reads from `ctx.env`. On a remote host, `ctx.env`
-    /// holds only these, when they are set there.
-    fn env(&self) -> &[&str] {
-        &[]
+    /// Environment variables this provider reads from `ctx.env`. `ctx.env` holds only these,
+    /// when they are set on the host (this machine included).
+    fn env(&self) -> Vec<String> {
+        Vec::new()
     }
     /// Static checks, no I/O.
     fn check(&self, agent: &AgentSpec) -> Vec<Diagnostic>;
@@ -66,4 +75,30 @@ pub trait Provider: Send + Sync {
     fn read(&self, id: &str, ctx: &ProviderContext) -> Result<Option<String>>;
     fn write(&self, resource: &Resource, ctx: &ProviderContext) -> Result<()>;
     fn remove(&self, id: &str, ctx: &ProviderContext) -> Result<()>;
+    /// What this provider can enforce. The default has no channels.
+    fn capabilities(&self) -> Capabilities {
+        Capabilities::default()
+    }
+    /// Variables whose values this provider writes to the host for `agent`, in first-use order.
+    /// Only names the agent's channels or tools reference.
+    fn materializes(&self, _agent: &AgentSpec) -> Vec<String> {
+        Vec::new()
+    }
+    /// Host variables whose presence (never value) `inspect` needs, in `ctx.env_present`.
+    fn env_presence(&self) -> Vec<String> {
+        Vec::new()
+    }
+    /// How to name what serves the agent's channels, e.g. `the OpenClaw gateway`. `None`:
+    /// `the <provider> gateway for <agent>`.
+    fn gateway_name(&self, _agent: &str) -> Option<String> {
+        None
+    }
+    /// One line printed after an applied change of an agent with channels.
+    fn gateway_hint(&self, _agent: &str, _action: ChangeAction) -> Option<String> {
+        None
+    }
+    /// The fix of `resource/unmanaged` for this resource; `None` keeps M1's.
+    fn unmanaged_fix(&self, _agent: &AgentSpec, _resource: &Resource) -> Option<String> {
+        None
+    }
 }

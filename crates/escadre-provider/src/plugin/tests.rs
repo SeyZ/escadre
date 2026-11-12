@@ -31,6 +31,7 @@ impl Provider for Echo {
         }
         let ws = agent.workspace.clone().unwrap_or_else(|| host.home.clone());
         Ok(vec![Resource {
+            channel: None,
             id: format!("{ws}/AGENT.md"),
             label: "AGENT.md".into(),
             content: agent.role.clone(),
@@ -58,6 +59,7 @@ fn agent(role: &str) -> AgentSpec {
         tools: vec![],
         rights: Rights::default(),
         budget: None,
+        ..Default::default()
     }
 }
 
@@ -144,6 +146,7 @@ fn answers_the_plugins_file_system_requests() {
     let provider = ExternalProvider::connect("echo", input, Box::new(output.clone())).unwrap();
     let fs = MemoryFs::new();
     let resource = Resource {
+        channel: None,
         id: "/w/AGENT.md".into(),
         label: "AGENT.md".into(),
         content: "x".into(),

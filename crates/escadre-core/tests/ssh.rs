@@ -122,7 +122,11 @@ fn reads_the_remote_home_and_only_the_declared_variables_in_one_invocation() {
             .with_env("ci-1.internal", "OTHER", "x"),
     );
     let fs = SshFs::new(ci1(), run.clone(), None);
-    let ctx = ssh_context(&fs, &["CLAUDE_CONFIG_DIR", "MULTI", "UNSET_ONE", "bad-key"]).unwrap();
+    let ctx = ssh_context(
+        &fs,
+        &["CLAUDE_CONFIG_DIR", "MULTI", "UNSET_ONE", "bad-key"].map(String::from),
+    )
+    .unwrap();
     let home = home_of(root.path(), "ci-1.internal");
     assert_eq!(ctx.home, home.to_string_lossy());
     assert_eq!(

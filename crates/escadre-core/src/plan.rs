@@ -308,7 +308,7 @@ pub fn compute_plan(
 
         for host in placements(agent) {
             let key = host.map(|h| h.key.as_str());
-            let ctx = match hosts.context(key, agent.provider.env()) {
+            let ctx = match hosts.context(key, &agent.provider.env()) {
                 Ok(ctx) => ctx,
                 Err(error) => {
                     agent_diags.push(failed(error, name, key));
@@ -416,7 +416,7 @@ pub fn compute_plan(
 
         for placement in placements_list {
             let key = placement.host.map(|h| h.key.as_str());
-            let ctx = match hosts.context(key, agent.provider.env()) {
+            let ctx = match hosts.context(key, &agent.provider.env()) {
                 Ok(ctx) => ctx,
                 Err(error) => {
                     diagnostics.push(failed(error, name, key));

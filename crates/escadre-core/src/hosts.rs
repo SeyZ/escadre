@@ -13,7 +13,7 @@ use crate::targets::{Host, ResolvedTarget, parse_host};
 pub trait Hosts {
     /// The context of `host` (a host key; `None` is this machine). On a remote host, `env` holds
     /// only the `env_keys` that are set there.
-    fn context(&self, host: Option<&str>, env_keys: &[&str]) -> Result<ProviderContext<'_>>;
+    fn context(&self, host: Option<&str>, env_keys: &[String]) -> Result<ProviderContext<'_>>;
 
     /// How the remote host `key` is reached, when this knows it.
     fn host(&self, _key: &str) -> Option<&Host> {
@@ -23,7 +23,7 @@ pub trait Hosts {
 
 /// A bare context is this machine only, as in M1.
 impl Hosts for ProviderContext<'_> {
-    fn context(&self, host: Option<&str>, _env_keys: &[&str]) -> Result<ProviderContext<'_>> {
+    fn context(&self, host: Option<&str>, _env_keys: &[String]) -> Result<ProviderContext<'_>> {
         match host {
             None => Ok(ProviderContext {
                 fs: self.fs,
@@ -78,7 +78,7 @@ impl<'a> HostPool<'a> {
 }
 
 impl Hosts for HostPool<'_> {
-    fn context(&self, host: Option<&str>, env_keys: &[&str]) -> Result<ProviderContext<'_>> {
+    fn context(&self, host: Option<&str>, env_keys: &[String]) -> Result<ProviderContext<'_>> {
         let Some(key) = host else {
             return self.local.context(None, env_keys);
         };
@@ -89,10 +89,7 @@ impl Hosts for HostPool<'_> {
             .contexts
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        let cache_key = (
-            key.to_string(),
-            env_keys.iter().map(|k| k.to_string()).collect(),
-        );
+        let cache_key = (key.to_string(), env_keys.to_vec());
         let (home, env) = contexts
             .entry(cache_key)
             .or_insert_with(|| ssh_context(fs, env_keys).map(|ctx| (ctx.home, ctx.env)))

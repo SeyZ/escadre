@@ -25,8 +25,8 @@ impl Provider for Codex {
         "codex"
     }
 
-    fn env(&self) -> &[&str] {
-        &["CODEX_HOME"]
+    fn env(&self) -> Vec<String> {
+        vec!["CODEX_HOME".into()]
     }
 
     fn check(&self, agent: &AgentSpec) -> Vec<Diagnostic> {
@@ -115,6 +115,7 @@ impl Provider for Codex {
             ))
         })?;
         let file = |label: String, content: String| Resource {
+            channel: None,
             id: format!("file:{workspace}/{label}"),
             label,
             content,
@@ -136,6 +137,7 @@ impl Provider for Codex {
         }
         let codex = codex_home(&host.home, &host.env);
         resources.push(Resource {
+            channel: None,
             id: format!(
                 "file:{codex}/config.toml#projects:{}",
                 percent_encode(workspace)

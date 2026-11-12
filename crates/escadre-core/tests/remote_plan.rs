@@ -63,6 +63,7 @@ fn creates_the_agent_on_every_host_with_tilde_expanded_on_each() {
     let provider = common::fake()
         .with_render(|a| {
             vec![escadre_provider::Resource {
+                channel: None,
                 id: format!("mem:{}/role", a.workspace.clone().unwrap()),
                 label: "role".into(),
                 content: a.role.clone(),
@@ -772,6 +773,7 @@ fn renders_each_host_for_its_own_home_and_environment() {
         .with_host_render(|a, host| {
             let dir = host.env.get("FAKE_DIR").unwrap_or(&host.home);
             vec![Resource {
+                channel: None,
                 id: format!("mem:{dir}/{}", a.name),
                 label: "role".into(),
                 content: a.role.clone(),

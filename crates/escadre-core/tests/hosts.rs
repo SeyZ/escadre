@@ -51,7 +51,9 @@ fn gives_this_machine_its_own_context() {
     let (fs, root) = (MemoryFs::new(), TempDir::new().unwrap());
     let run = Arc::new(FakeSsh::new(root.path()));
     let hosts = pool(&fs, run.clone(), &["ci-1.internal"]);
-    let ctx = hosts.context(None, &["CLAUDE_CONFIG_DIR"]).unwrap();
+    let ctx = hosts
+        .context(None, &["CLAUDE_CONFIG_DIR".to_string()])
+        .unwrap();
     assert_eq!(ctx.home, "/home/test");
     assert_eq!(ctx.env.get("LOCAL_ONLY").map(String::as_str), Some("1"));
     assert!(run.calls().is_empty());
@@ -69,7 +71,7 @@ fn creates_each_remote_context_once() {
     let hosts = pool(&fs, run.clone(), &["ci-1.internal", "ci-2.internal"]);
     for _ in 0..2 {
         let ctx = hosts
-            .context(Some("ci-1.internal"), &["CLAUDE_CONFIG_DIR"])
+            .context(Some("ci-1.internal"), &["CLAUDE_CONFIG_DIR".to_string()])
             .unwrap();
         assert_eq!(
             ctx.home,

@@ -55,7 +55,7 @@ pub fn detect_drift(
         for (id, resource) in &recorded.resources {
             let host = resource.host.as_deref();
             let read = hosts
-                .context(host, provider.env())
+                .context(host, &provider.env())
                 .and_then(|ctx| provider.read(provider_id(host, id), &ctx));
             let kind = match read {
                 Ok(None) => DriftKind::Deleted,

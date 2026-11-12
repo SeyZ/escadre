@@ -192,6 +192,7 @@ mod tests {
         fn render(&self, agent: &AgentSpec, host: &HostInfo) -> Result<Vec<Resource>> {
             let n = self.renders.fetch_add(1, Ordering::SeqCst);
             let file = |id: &str, label: &str, content: String| Resource {
+                channel: None,
                 id: id.into(),
                 label: label.into(),
                 content,
@@ -246,6 +247,7 @@ mod tests {
             tools: vec![],
             rights: Rights::default(),
             budget: None,
+            ..Default::default()
         }
     }
 

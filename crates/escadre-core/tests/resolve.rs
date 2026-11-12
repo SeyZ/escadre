@@ -129,6 +129,7 @@ agents:
                 currency: "usd".into(),
                 period: "month".into()
             }),
+            ..Default::default()
         }
     );
     let labels: Vec<&str> = out.agents[0]
@@ -319,6 +320,7 @@ fn passes_provider_diagnostics_through() {
 fn rejects_two_agents_writing_the_same_resource() {
     let provider = fake().with_render(|a| {
         vec![Resource {
+            channel: None,
             id: "mem:/shared".into(),
             label: "shared".into(),
             content: a.name.clone(),
@@ -508,6 +510,7 @@ fn reports_an_unreadable_skill_file() {
 fn renders_local_agents_for_this_machine() {
     let provider = fake().with_host_render(|a, host| {
         vec![Resource {
+            channel: None,
             id: format!("mem:{}/{}", host.home, a.name),
             label: host.env.get("FAKE_DIR").cloned().unwrap_or_default(),
             content: a.role.clone(),
@@ -524,6 +527,7 @@ fn renders_local_agents_for_this_machine() {
     assert_eq!(
         out.agents[0].resources,
         vec![Resource {
+            channel: None,
             id: "mem:/home/me/reviewer".into(),
             label: "/opt/fake".into(),
             content: "Review pull requests.\n".into(),

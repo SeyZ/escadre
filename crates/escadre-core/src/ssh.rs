@@ -313,7 +313,7 @@ impl FileSystem for SshFs {
 
 /// The context of `fs`'s host, from one invocation: `$HOME`, then each key of `env_keys` that is
 /// set there, NUL-separated. Keys that aren't `^[A-Z_][A-Z0-9_]*$` are never sent.
-pub fn ssh_context<'a>(fs: &'a SshFs, env_keys: &[&str]) -> Result<ProviderContext<'a>> {
+pub fn ssh_context<'a>(fs: &'a SshFs, env_keys: &[String]) -> Result<ProviderContext<'a>> {
     let mut command = String::from(r#"printf '%s\0' "$HOME""#);
     for key in env_keys.iter().filter(|key| is_variable_name(key)) {
         command.push_str(&format!(
