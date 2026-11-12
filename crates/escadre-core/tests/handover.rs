@@ -74,6 +74,7 @@ pub const VALUES: &[(&str, &str)] = &[
     ("SLACK_BOT_TOKEN", "xoxb-1-example"),
     ("SLACK_APP_TOKEN", "xapp-1-example"),
     ("ALERTS_BOT_TOKEN", "123456:example-token"),
+    ("PAGER_BOT_TOKEN", "654321:example-token"),
 ];
 
 impl Fleet {
@@ -684,7 +685,98 @@ fn stops_the_plan_for_an_agent_whose_provider_cant_give_its_hint() {
         false,
     );
     assert_eq!(out.diagnostics, vec![failed]);
+    assert_eq!(
+        out.channel_diagnostics,
+        vec![],
+        "no warning about a handover the plan left out"
+    );
     assert_eq!(changed(&out), [("other", "fake", AgentAction::Create)]);
+}
+
+#[test]
+fn drops_the_warnings_of_a_handover_that_left_the_plan() {
+    let mut fleet = Fleet::new(MemoryHosts::new(&[]));
+    fleet.apply(&format!(
+        "{CHANNELS}agents:\n{}",
+        agent("support", "bots", "support, alerts")
+    ));
+    // support releases one bot and hands the other over; oncall's provider can't give its hint.
+    fleet.providers = vec![
+        bots("bots").arc(),
+        bots("relay").failing("gateway_hint").arc(),
+        fake().arc(),
+    ];
+    let out = fleet.plan(
+        &format!(
+            "{CHANNELS}agents:\n{}{}{OTHER}",
+            agent("support", "bots", ""),
+            agent("oncall", "relay", "alerts")
+        ),
+        false,
+    );
+    assert_eq!(
+        out.diagnostics,
+        vec![Diagnostic::error("provider/failed", "the gateway is gone").with_agent("oncall")]
+    );
+    assert_eq!(
+        out.channel_diagnostics,
+        vec![],
+        "no restart or handover warning for changes the plan left out"
+    );
+    assert_eq!(changed(&out), [("other", "fake", AgentAction::Create)]);
+}
+
+#[test]
+fn leaves_out_the_new_holder_of_a_bot_its_holder_cant_release() {
+    // The holder's provider is gone, so its destroy can't release the bot.
+    let mut fleet = Fleet::new(MemoryHosts::new(&[]));
+    fleet.apply(&format!(
+        "{CHANNELS}agents:\n{}",
+        agent("support", "bots", "support, alerts")
+    ));
+    fleet.providers = vec![bots("relay").arc(), fake().arc()];
+    let out = fleet.plan(
+        &format!(
+            "{CHANNELS}agents:\n{}{OTHER}",
+            agent("oncall", "relay", "alerts")
+        ),
+        false,
+    );
+    assert_eq!(changed(&out), [("other", "fake", AgentAction::Create)]);
+    assert_eq!(
+        shown(&out.diagnostics),
+        [
+            "provider/unavailable | provider \"bots\" isn't available for support | install escadre-provider-bots, or remove support from .escadre/state.json | -"
+        ]
+    );
+    assert_eq!(out.channel_diagnostics, vec![]);
+}
+
+#[test]
+fn leaves_out_the_release_of_a_bot_its_new_holder_cant_bind() {
+    // The new holder's file isn't Escadre's, so it can't bind the bot support releases.
+    let mut fleet = Fleet::new(MemoryHosts::new(&[]));
+    fleet.apply(&format!(
+        "{CHANNELS}agents:\n{}",
+        agent("support", "bots", "support, alerts")
+    ));
+    fleet.hosts.fs.set("mem:/home/test/oncall/role", "mine\n");
+    let out = fleet.plan(
+        &format!(
+            "{CHANNELS}agents:\n{}{}{OTHER}",
+            agent("support", "bots", "support"),
+            agent("oncall", "relay", "alerts")
+        ),
+        false,
+    );
+    assert_eq!(changed(&out), [("other", "fake", AgentAction::Create)]);
+    assert_eq!(
+        shown(&out.diagnostics),
+        [
+            "resource/unmanaged | role already exists and isn't managed by Escadre | remove it, or point oncall at an empty workspace | -"
+        ]
+    );
+    assert_eq!(out.channel_diagnostics, vec![]);
 }
 
 #[test]
@@ -701,8 +793,13 @@ fn refuses_an_account_you_named_like_a_channel_and_never_overwrites_it() {
         .hosts
         .fs
         .set("mem:/home/test/bots#/alerts", "agent=mine\n");
+    // Another agent writes its own account into the same file, so applying the plan writes there.
     let out = fleet.plan(
-        &format!("{CHANNELS}agents:\n{}", agent("support", "bots", "alerts")),
+        &format!(
+            "{CHANNELS}agents:\n{}{}",
+            agent("support", "bots", "alerts"),
+            agent("helper", "bots", "support")
+        ),
         false,
     );
     assert_eq!(
@@ -712,7 +809,7 @@ fn refuses_an_account_you_named_like_a_channel_and_never_overwrites_it() {
         ]
     );
     assert_eq!(out.channel_diagnostics, vec![]);
-    assert_eq!(changed(&out), []);
+    assert_eq!(changed(&out), [("helper", "bots", AgentAction::Create)]);
     apply_plan(
         &out.plan,
         &fleet.state,
@@ -723,11 +820,15 @@ fn refuses_an_account_you_named_like_a_channel_and_never_overwrites_it() {
     )
     .unwrap();
     assert_eq!(
-        fleet.hosts.fs.files().into_iter().collect::<Vec<_>>(),
-        [(
-            "mem:/home/test/bots#/alerts".to_string(),
-            "agent=mine\n".to_string()
-        )]
+        fleet.hosts.fs.ops(),
+        [
+            "write mem:/home/test/helper/role",
+            "write mem:/home/test/bots#/support"
+        ]
+    );
+    assert_eq!(
+        fleet.hosts.fs.files()["mem:/home/test/bots#/alerts"],
+        "agent=mine\n"
     );
 }
 
@@ -801,6 +902,142 @@ fn releases_every_bot_it_hands_over_even_into_the_same_file() {
     assert_eq!(
         deletes(&out, "support", "bots"),
         ["mem:/home/test/bots#/alerts"]
+    );
+}
+
+/// `CHANNELS` with `alerts` on another bot, and its old bot behind a new channel, `pager`.
+const SWAPPED: &str = "channels:\n  support:\n    type: slack\n    token: ${SLACK_BOT_TOKEN}\n    app_token: ${SLACK_APP_TOKEN}\n  alerts:\n    type: telegram\n    token: ${PAGER_BOT_TOKEN}\n  pager:\n    type: telegram\n    token: ${ALERTS_BOT_TOKEN}\n";
+
+/// The bot behind each channel resource the changes of `agent` create (`+`), update (`~`) or
+/// delete (`-`), in order.
+fn bots_of(out: &PlanOutput, agent: &str) -> Vec<String> {
+    out.plan
+        .changes
+        .iter()
+        .filter(|c| c.agent == agent)
+        .flat_map(|c| &c.resources)
+        .filter_map(|r| {
+            let sign = match r.action {
+                ResourceAction::Create => "+",
+                ResourceAction::Update => "~",
+                ResourceAction::Delete => "-",
+            };
+            r.bot.as_ref().map(|bot| format!("{sign} {} {bot}", r.id))
+        })
+        .collect()
+}
+
+#[test]
+fn releases_the_old_bot_of_a_channel_that_changes_bot_in_either_config_order() {
+    for oncall_first in [false, true] {
+        let mut fleet = Fleet::new(MemoryHosts::new(&[]));
+        fleet.apply(&format!(
+            "{CHANNELS}agents:\n{}{}",
+            agent("support", "bots", "alerts"),
+            agent("oncall", "bots", "")
+        ));
+        let (support, oncall) = (
+            agent("support", "bots", "alerts"),
+            agent("oncall", "bots", "pager"),
+        );
+        let agents = if oncall_first {
+            format!("{oncall}{support}")
+        } else {
+            format!("{support}{oncall}")
+        };
+        let yaml = format!("{SWAPPED}agents:\n{agents}");
+        let out = fleet.plan(&yaml, false);
+        assert_eq!(out.diagnostics, vec![]);
+        assert_eq!(
+            shown(&out.channel_diagnostics),
+            [
+                "channel/handover | the bot behind pager (ALERTS_BOT_TOKEN) is held by support on bots | stop the bots gateway for support, then run escadre apply --handover | 9:3"
+            ]
+        );
+        // support gives the old bot up, then binds the new one: never an update in place, which
+        // would leave the old bot bound to support while oncall binds it.
+        assert_eq!(
+            bots_of(&out, "support"),
+            [
+                "+ mem:/home/test/bots#/alerts PAGER_BOT_TOKEN",
+                "- mem:/home/test/bots#/alerts ALERTS_BOT_TOKEN"
+            ]
+        );
+        assert_eq!(
+            bots_of(&out, "oncall"),
+            ["+ mem:/home/test/bots#/pager ALERTS_BOT_TOKEN"]
+        );
+        let support_lines =
+            "  ~ support  bots  update\n      + bots (alerts)\n      - bots (alerts)\n";
+        let oncall_lines = "  ~ oncall   bots  update\n      + listens  pager  (handover from support on bots)\n      + bots (pager)\n";
+        let expected = if oncall_first {
+            format!("\n{oncall_lines}{support_lines}\n  2 to update\n")
+        } else {
+            format!("\n{support_lines}{oncall_lines}\n  2 to update\n")
+        };
+        assert_eq!(text(&out), expected);
+        // Applied, state records each channel with its new bot, and nothing is left to do.
+        fleet.apply(&yaml);
+        let recorded = |agent: &str, id: &str| {
+            fleet.state.agents[agent].resources[id]
+                .bot
+                .clone()
+                .unwrap_or_default()
+        };
+        assert_eq!(
+            [
+                recorded("support", "mem:/home/test/bots#/alerts"),
+                recorded("oncall", "mem:/home/test/bots#/pager")
+            ],
+            ["PAGER_BOT_TOKEN", "ALERTS_BOT_TOKEN"]
+        );
+        let again = fleet.plan(&yaml, true);
+        assert_eq!(again.diagnostics, vec![]);
+        assert_eq!(again.channel_diagnostics, vec![]);
+        assert_eq!(
+            text(&again),
+            "\n  No changes. Your agents match escadre.yaml.\n"
+        );
+    }
+}
+
+#[test]
+fn releases_the_old_bot_of_a_channel_whose_token_changes() {
+    let mut fleet = Fleet::new(MemoryHosts::new(&[]));
+    fleet.apply(&format!(
+        "{CHANNELS}agents:\n{}",
+        agent("support", "bots", "alerts")
+    ));
+    let swapped = CHANNELS.replace("${ALERTS_BOT_TOKEN}", "${PAGER_BOT_TOKEN}");
+    let out = fleet.plan(
+        &format!("{swapped}agents:\n{}", agent("support", "bots", "alerts")),
+        true,
+    );
+    assert_eq!(
+        text(&out),
+        "\n  ~ support  bots  update\n      + bots (alerts)\n      - bots (alerts)\n\n  1 to update\n"
+    );
+    // The release names the bot and channel its tombstone records, so giving that bot out again
+    // later is a handover.
+    assert_eq!(
+        bots_of(&out, "support"),
+        [
+            "+ mem:/home/test/bots#/alerts PAGER_BOT_TOKEN",
+            "- mem:/home/test/bots#/alerts ALERTS_BOT_TOKEN"
+        ]
+    );
+    let released = out.plan.changes[0]
+        .resources
+        .iter()
+        .find(|r| r.action == ResourceAction::Delete)
+        .and_then(|r| r.channel.as_deref());
+    assert_eq!(released, Some("alerts"));
+    // support still answers on alerts once its gateway restarts, with the new bot.
+    assert_eq!(
+        shown(&out.channel_diagnostics),
+        [
+            "channel/restart | support's gateway keeps the old settings of alerts until it restarts | restart the bots gateway for support right after apply | 6:3"
+        ]
     );
 }
 

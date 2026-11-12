@@ -273,13 +273,14 @@ fn apply_change(
         wrote.insert(reached_place(hosts, resource.host.as_deref(), &resource.id));
     }
 
-    // 3. Remove, then forget (a remove `wrote` skips is forgotten too).
+    // 3. Remove, then forget (a remove `wrote` skips is forgotten too), except a record this
+    //    change just made under the same id: a channel bound to another bot.
     if removed().next().is_some() {
         for resource in removed() {
             remove(resource, provider.as_ref(), hosts, wrote)?;
         }
         if let Some(agent) = state.agents.get_mut(&change.agent) {
-            for resource in removed() {
+            for resource in removed().filter(|r| !written.iter().any(|w| w.id == r.id)) {
                 agent.resources.shift_remove(&resource.id);
             }
         }

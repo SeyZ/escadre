@@ -469,6 +469,8 @@ pub fn compute_plan_with(
     let mut agent_diagnostics: HashMap<&str, Vec<Diagnostic>> = HashMap::new();
     // The rendered resources for each agent and placement, so the main loop doesn't render again.
     let mut placements_map: HashMap<&str, Vec<Placement>> = HashMap::new();
+    // Agents an error keeps out of the plan, in whole or in part.
+    let mut blocked_agents: HashSet<String> = HashSet::new();
 
     // One pass: inspect and render each placement, record what it renders, buffer diagnostics.
     for agent in agents {
@@ -572,6 +574,7 @@ pub fn compute_plan_with(
             if !agent_diags.is_empty() {
                 agent_diagnostics.insert(name, agent_diags);
             }
+            blocked_agents.insert(name.to_string());
             continue;
         }
         if !placements_list.is_empty() {
@@ -615,6 +618,7 @@ pub fn compute_plan_with(
         let previous = state.agents.get(name);
         if let Some(d) = previous.and_then(|p| switch_in_progress(name, p, provider)) {
             diagnostics.push(d);
+            blocked_agents.insert(name.clone());
             continue;
         }
         if let Some(d) = previous.and_then(|p| switch_model(&agent.spec, &p.provider, providers)) {
@@ -628,6 +632,8 @@ pub fn compute_plan_with(
         let next_rights = RightsState::from_rights(&agent.spec.rights);
         let mut resources = Vec::new();
         let mut replaces = Vec::new();
+        // Channel resources whose channel has another bot now: released, then created again.
+        let mut rebound: HashSet<String> = HashSet::new();
         let mut blocked = false;
 
         let Some(placements_list) = placements_map.get(name.as_str()) else {
@@ -776,6 +782,19 @@ pub fn compute_plan_with(
                         continue;
                     }
                 };
+                // Its channel has another bot now, and the host doesn't hold it already (a
+                // variable renamed, its value kept, was refreshed above). Updating it in place
+                // would leave the old bot bound here while another agent binds it, so the old
+                // bot is released first, then the new one is bound.
+                let (action, outside) = if recorded.is_some_and(|r| {
+                    r.channel.is_some() && resource.channel.is_some() && r.bot != bot
+                }) {
+                    rebound.insert(id.clone());
+                    not_checked.clear();
+                    (ResourceAction::Create, None)
+                } else {
+                    (action, outside)
+                };
                 if let Some(ids) = replaced {
                     for id in ids {
                         if !replaces.iter().any(|r| r == id) {
@@ -804,16 +823,18 @@ pub fn compute_plan_with(
         }
         if let Some(record) = same_provider {
             for (id, recorded) in record.resources {
-                if !desired.kept_by(name, provider, id, recorded) {
+                if rebound.contains(id) || !desired.kept_by(name, provider, id, recorded) {
                     resources.push(deleted(id, recorded));
                 }
             }
         }
         if blocked {
+            blocked_agents.insert(name.clone());
             continue;
         }
         if let Err(d) = refuse_foreign(agent.provider.as_ref(), name, &resources) {
             diagnostics.push(*d);
+            blocked_agents.insert(name.clone());
             continue;
         }
 
@@ -824,6 +845,7 @@ pub fn compute_plan_with(
                 Ok(change) => after_create.push(change),
                 Err(d) => {
                     diagnostics.push(*d);
+                    blocked_agents.insert(name.clone());
                     continue;
                 }
             }
@@ -894,7 +916,10 @@ pub fn compute_plan_with(
         for record in previous.records().rev() {
             match destroy(name, record, false, &desired, providers) {
                 Ok(change) => changes.push(change),
-                Err(d) => diagnostics.push(*d),
+                Err(d) => {
+                    diagnostics.push(*d);
+                    blocked_agents.insert(name.clone());
+                }
             }
         }
     }
@@ -903,6 +928,9 @@ pub fn compute_plan_with(
     // provider that fails to name its gateway or give its hint stops the plan for that agent.
     let mut stopped: HashSet<String> = HashSet::new();
     let mut handovers: Vec<(Wanted, Known)> = Vec::new();
+    // Handover and restart warnings, each with the agent whose change it is about: it goes when
+    // that agent's changes leave the plan.
+    let mut warnings: Vec<(String, Diagnostic)> = Vec::new();
     for wanted in wanted {
         let Some(found) = known(&wanted.bot, &held, state) else {
             continue;
@@ -917,7 +945,7 @@ pub fn compute_plan_with(
             providers,
             inputs.refuse_handovers,
         ) {
-            Ok(d) => channel_diagnostics.push(d),
+            Ok(d) => warnings.push((wanted.holder.agent.clone(), d)),
             Err(error) => {
                 diagnostics.push(failed(error, &found.holder.agent, None));
                 stopped.insert(found.holder.agent.clone());
@@ -948,7 +976,7 @@ pub fn compute_plan_with(
         });
         match hinted {
             Ok((found, hint)) => {
-                channel_diagnostics.extend(found);
+                warnings.extend(found.into_iter().map(|d| (change.agent.clone(), d)));
                 change.hint = hint;
             }
             Err(error) => {
@@ -957,13 +985,31 @@ pub fn compute_plan_with(
             }
         }
     }
-    // A handover goes ahead on both sides or on neither, so no bot is left with two holders.
+    // A handover goes ahead on both sides or on neither, so no bot is left with two holders: when
+    // an error stops or blocks either side, the other leaves the plan too. A blocked agent's
+    // handovers were never planned, but its channels still tie it to whoever holds their bots.
+    let mut pairs: Vec<[String; 2]> = handovers
+        .iter()
+        .map(|(wanted, found)| [wanted.holder.agent.clone(), found.holder.agent.clone()])
+        .collect();
+    for agent in agents
+        .iter()
+        .filter(|a| blocked_agents.contains(&a.spec.name))
+    {
+        for channel in &agent.spec.channels {
+            if let Some(found) = known(channel.bot(), &held, state) {
+                pairs.push([agent.spec.name.clone(), found.holder.agent]);
+            }
+        }
+    }
     loop {
         let before = stopped.len();
-        for (wanted, found) in &handovers {
-            let pair = [&wanted.holder.agent, &found.holder.agent];
-            if pair.iter().any(|agent| stopped.contains(*agent)) {
-                stopped.extend(pair.map(String::clone));
+        for pair in &pairs {
+            if pair
+                .iter()
+                .any(|agent| stopped.contains(agent) || blocked_agents.contains(agent))
+            {
+                stopped.extend(pair.iter().cloned());
             }
         }
         if stopped.len() == before {
@@ -971,6 +1017,12 @@ pub fn compute_plan_with(
         }
     }
     changes.retain(|c| !stopped.contains(&c.agent));
+    channel_diagnostics.extend(
+        warnings
+            .into_iter()
+            .filter(|(agent, _)| !stopped.contains(agent))
+            .map(|(_, d)| d),
+    );
     if let Some(config) = inputs.config {
         for d in &mut channel_diagnostics {
             if d.location.is_none() && !d.path.is_empty() {
@@ -1126,13 +1178,19 @@ fn restarts(
         if handed {
             continue;
         }
-        // Released: the change removes every resource of that channel its record holds.
-        let released = record.is_none_or(|r| {
-            r.resources
-                .iter()
-                .filter(|(_, recorded)| recorded.channel.as_deref() == Some(channel))
-                .all(|(id, _)| removed(id))
-        });
+        // Released: the change removes every resource of that channel its record holds, and
+        // writes none (a channel bound to another bot keeps answering, on that bot).
+        let rewritten = change
+            .resources
+            .iter()
+            .any(|r| r.channel.as_deref() == Some(channel) && r.content.is_some());
+        let released = !rewritten
+            && record.is_none_or(|r| {
+                r.resources
+                    .iter()
+                    .filter(|(_, recorded)| recorded.channel.as_deref() == Some(channel))
+                    .all(|(id, _)| removed(id))
+            });
         let message = if released {
             format!("{agent}'s gateway keeps answering on {channel} until it restarts")
         } else {
