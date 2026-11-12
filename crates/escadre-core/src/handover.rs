@@ -137,27 +137,28 @@ pub(crate) fn holders(state: &State) -> (HashMap<String, Holder>, Vec<Diagnostic
     (found, problems)
 }
 
-/// The bot's holder in state, else its tombstone.
+/// The bot's tombstone, else its holder in state. Both only exist when an apply failed after it
+/// released the bot and recorded the new holder, but before it wrote the binding: the tombstone
+/// wins, so the next apply asks for `--handover` again.
 pub(crate) fn known(bot: &str, holders: &HashMap<String, Holder>, state: &State) -> Option<Known> {
-    if let Some(holder) = holders.get(bot) {
+    if let Some(tombstone) = state.released.iter().find(|r| r.bot == bot) {
+        let mut files = tombstone.files.clone();
+        files.sort();
         return Some(Known {
-            holder: holder.clone(),
-            released: false,
+            holder: Holder {
+                agent: tombstone.agent.clone(),
+                provider: tombstone.provider.clone(),
+                target: tombstone.target.clone(),
+                host: tombstone.host.clone(),
+                channel: tombstone.channel.clone(),
+                files,
+            },
+            released: true,
         });
     }
-    let tombstone = state.released.iter().find(|r| r.bot == bot)?;
-    let mut files = tombstone.files.clone();
-    files.sort();
-    Some(Known {
-        holder: Holder {
-            agent: tombstone.agent.clone(),
-            provider: tombstone.provider.clone(),
-            target: tombstone.target.clone(),
-            host: tombstone.host.clone(),
-            channel: tombstone.channel.clone(),
-            files,
-        },
-        released: true,
+    holders.get(bot).map(|holder| Known {
+        holder: holder.clone(),
+        released: false,
     })
 }
 

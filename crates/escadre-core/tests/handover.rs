@@ -11,27 +11,34 @@ use common::{
 };
 use escadre_core::{
     AgentAction, LoadedConfig, PlanInputs, PlanOutput, Released, ResourceAction, State, apply_plan,
-    compute_plan_with, load_config, render_plan, resolve_config,
+    compute_plan_with, load_config, read_state, render_plan, resolve_config,
 };
 use escadre_provider::{Diagnostic, Location, Provider, Resource};
 use tempfile::TempDir;
 
-/// A channel provider whose channel resources sit in one file per host (`$BOTS_FILE`, else
-/// `~/bots`), keyed by channel name, like OpenClaw's accounts: `mem:<file>#/<channel>`.
+/// A channel provider named `name` whose channel resources sit in one file per host
+/// (`$BOTS_FILE`, else `~/<name>`), keyed by channel name, like OpenClaw's accounts:
+/// `mem:<file>#/<channel>`. Its other resource is the role, `mem:~/<agent>/<name>.md`.
 pub fn bots(name: &str) -> FakeProvider {
+    bots_writing(name, name)
+}
+
+/// `bots(name)`, writing the files `bots(files)` writes.
+pub fn bots_writing(name: &str, files: &str) -> FakeProvider {
+    let files = files.to_string();
     fake()
         .named(name)
         .with_capabilities(every_channel_feature())
         .materializing()
         .reading(&["BOTS_FILE"])
-        .with_host_render(|agent, host| {
+        .with_host_render(move |agent, host| {
             let file = host
                 .env
                 .get("BOTS_FILE")
                 .cloned()
-                .unwrap_or_else(|| format!("{}/bots", host.home));
+                .unwrap_or_else(|| format!("{}/{files}", host.home));
             let mut resources = vec![Resource {
-                id: format!("mem:{}/{}/role", host.home, agent.name),
+                id: format!("mem:{}/{}/{files}.md", host.home, agent.name),
                 label: "role".into(),
                 content: agent.role.clone(),
                 channel: None,
@@ -343,7 +350,7 @@ fn applied_files() -> Vec<(String, String)> {
             "agent=support\nALERTS_BOT_TOKEN=123456:example-token\n".into(),
         ),
         (
-            "mem:/home/ci-1.internal/support/role".into(),
+            "mem:/home/ci-1.internal/support/bots.md".into(),
             "Answer.\n".into(),
         ),
     ]
@@ -369,7 +376,10 @@ fn remembers_a_bot_an_earlier_apply_released() {
         }],
         ..State::empty()
     };
-    for gone in ["mem:/home/test/bots#/alerts", "mem:/home/test/support/role"] {
+    for gone in [
+        "mem:/home/test/bots#/alerts",
+        "mem:/home/test/support/bots.md",
+    ] {
         fleet.hosts.fs.delete(gone);
     }
     let out = fleet.plan(
@@ -518,7 +528,7 @@ fn still_refuses_a_bot_file_no_record_holds() {
     ));
     // The bot's resource is on disk, but no record holds it.
     fleet.state = State::empty();
-    fleet.hosts.fs.delete("mem:/home/test/support/role");
+    fleet.hosts.fs.delete("mem:/home/test/support/bots.md");
     let out = fleet.plan(
         &format!("{CHANNELS}agents:\n{}", agent("oncall", "bots", "alerts")),
         false,
@@ -760,7 +770,10 @@ fn leaves_out_the_release_of_a_bot_its_new_holder_cant_bind() {
         "{CHANNELS}agents:\n{}",
         agent("support", "bots", "support, alerts")
     ));
-    fleet.hosts.fs.set("mem:/home/test/oncall/role", "mine\n");
+    fleet
+        .hosts
+        .fs
+        .set("mem:/home/test/oncall/relay.md", "mine\n");
     let out = fleet.plan(
         &format!(
             "{CHANNELS}agents:\n{}{}{OTHER}",
@@ -822,7 +835,7 @@ fn refuses_an_account_you_named_like_a_channel_and_never_overwrites_it() {
     assert_eq!(
         fleet.hosts.fs.ops(),
         [
-            "write mem:/home/test/helper/role",
+            "write mem:/home/test/helper/bots.md",
             "write mem:/home/test/bots#/support"
         ]
     );
@@ -876,7 +889,10 @@ fn releases_every_bot_it_hands_over_even_into_the_same_file() {
     );
     assert_eq!(
         deletes(&out, "support", "bots"),
-        ["mem:/home/test/support/role", "mem:/home/test/bots#/alerts"]
+        [
+            "mem:/home/test/support/bots.md",
+            "mem:/home/test/bots#/alerts"
+        ]
     );
     assert_eq!(
         text(&out).lines().nth(2),
@@ -884,6 +900,7 @@ fn releases_every_bot_it_hands_over_even_into_the_same_file() {
     );
     // To another provider writing the same files: the destroy after create releases the bot, and
     // keeps the role relay writes there too (M1's rename rule holds for files without channels).
+    fleet.providers[1] = bots_writing("relay", "bots").arc();
     let out = fleet.plan(
         &format!(
             "{CHANNELS}agents:\n{}{}",
@@ -903,6 +920,22 @@ fn releases_every_bot_it_hands_over_even_into_the_same_file() {
         deletes(&out, "support", "bots"),
         ["mem:/home/test/bots#/alerts"]
     );
+    // Applied, the binding goes before relay writes it again.
+    let before = fleet.hosts.fs.ops().len();
+    fleet.apply(&format!(
+        "{CHANNELS}agents:\n{}{}",
+        agent("support", "relay", "alerts"),
+        agent("oncall", "bots", "")
+    ));
+    assert_eq!(
+        fleet.hosts.fs.ops()[before..],
+        [
+            "write mem:/home/test/support/bots.md",
+            "remove mem:/home/test/bots#/alerts",
+            "write mem:/home/test/bots#/alerts"
+        ]
+    );
+    assert_eq!(fleet.state.released, vec![]);
 }
 
 /// `CHANNELS` with `alerts` on another bot, and its old bot behind a new channel, `pager`.
@@ -1092,4 +1125,752 @@ fn shows_an_update_that_only_changes_listens_but_not_a_reorder() {
         "\n  ~ support  bots  update\n      + listens  alerts\n\n  1 to update\n"
     );
     assert_eq!(out.channel_diagnostics, vec![]);
+}
+
+/// The Telegram bot's value, and the value of the bot `SWAPPED` gives `alerts`.
+const ALERTS: &str = "123456:example-token";
+const PAGER: &str = "654321:example-token";
+
+/// The files on disk that hold `value`: never more than one.
+fn bound_to(fleet: &Fleet, value: &str) -> Vec<String> {
+    fleet
+        .hosts
+        .fs
+        .files()
+        .into_iter()
+        .filter(|(_, content)| content.contains(value))
+        .map(|(path, _)| path)
+        .collect()
+}
+
+fn bound_to_alerts(fleet: &Fleet) -> Vec<String> {
+    bound_to(fleet, ALERTS)
+}
+
+impl Fleet {
+    /// The same files on `hosts`, which no longer fail, like the next run after a failed apply.
+    fn recover(&mut self, hosts: MemoryHosts) {
+        let files = self.hosts.fs.files();
+        self.hosts = hosts;
+        for (path, content) in files {
+            self.hosts.fs.set(&path, &content);
+        }
+    }
+
+    /// Applies `yaml`, which must fail, with every value set and handovers acknowledged, keeps
+    /// what the failed run saved, and returns the error.
+    fn fail(&mut self, yaml: &str) -> Diagnostic {
+        let out = self.plan(yaml, false);
+        let error = apply_plan(
+            &out.plan,
+            &self.state,
+            self.dir.path(),
+            &resolver(self.providers.clone()),
+            &self.hosts,
+            &mut |_| {},
+        )
+        .unwrap_err();
+        self.state = read_state(self.dir.path()).unwrap();
+        error.into_diagnostic("apply/failed")
+    }
+}
+
+/// The bots `fleet`'s tombstones name, in order.
+fn tombstones(fleet: &Fleet) -> Vec<&str> {
+    fleet
+        .state
+        .released
+        .iter()
+        .map(|r| r.bot.as_str())
+        .collect()
+}
+
+/// `support` on `bots`, as the first apply of each test records it.
+fn released_by_support(bot: &str, channel: &str) -> Released {
+    Released {
+        bot: bot.into(),
+        channel: channel.into(),
+        agent: "support".into(),
+        provider: "bots".into(),
+        target: None,
+        host: None,
+        files: vec!["mem:/home/test/bots".into()],
+    }
+}
+
+#[test]
+fn releases_the_bot_before_binding_it_whatever_the_config_order() {
+    for oncall_first in [false, true] {
+        let mut fleet = Fleet::new(MemoryHosts::new(&[]));
+        fleet.apply(&format!(
+            "{CHANNELS}agents:\n{}{}",
+            agent("support", "bots", "support, alerts"),
+            agent("oncall", "bots", "")
+        ));
+        let (support, oncall) = (
+            agent("support", "bots", "support"),
+            agent("oncall", "bots", "alerts"),
+        );
+        let agents = if oncall_first {
+            format!("{oncall}{support}")
+        } else {
+            format!("{support}{oncall}")
+        };
+        let before = fleet.hosts.fs.ops().len();
+        fleet.apply(&format!("{CHANNELS}agents:\n{agents}"));
+        assert_eq!(
+            fleet.hosts.fs.ops()[before..],
+            [
+                "remove mem:/home/test/bots#/alerts",
+                "write mem:/home/test/bots#/alerts"
+            ]
+        );
+        assert_eq!(
+            fleet.hosts.fs.files()["mem:/home/test/bots#/alerts"],
+            "agent=oncall\nALERTS_BOT_TOKEN=123456:example-token\n"
+        );
+        assert_eq!(fleet.state.agents["support"].listens, ["support"]);
+        assert_eq!(
+            fleet.state.agents["oncall"].resources["mem:/home/test/bots#/alerts"]
+                .bot
+                .as_deref(),
+            Some("ALERTS_BOT_TOKEN")
+        );
+        assert_eq!(
+            fleet.state.released,
+            vec![],
+            "a completed move leaves no tombstone"
+        );
+    }
+}
+
+const SWITCH_FROM: &str =
+    "  support:\n    provider: bots\n    role: ./role.md\n    listens: [support, alerts]\n";
+const SWITCH_TO: &str =
+    "  support:\n    provider: relay\n    role: ./role.md\n    listens: [alerts]\n";
+
+#[test]
+fn runs_a_switch_as_new_files_releases_bindings_then_old_files() {
+    let mut fleet = Fleet::new(MemoryHosts::new(&[]));
+    fleet.apply(&format!("{CHANNELS}agents:\n{SWITCH_FROM}"));
+    let before = fleet.hosts.fs.ops().len();
+    let out = fleet.plan(&format!("{CHANNELS}agents:\n{SWITCH_TO}"), false);
+    let mut printed = Vec::new();
+    fleet.state = apply_plan(
+        &out.plan,
+        &fleet.state,
+        fleet.dir.path(),
+        &resolver(fleet.providers.clone()),
+        &fleet.hosts,
+        &mut |c| printed.push(format!("{} {}", c.agent, c.provider)),
+    )
+    .unwrap();
+    assert_eq!(
+        fleet.hosts.fs.ops()[before..],
+        [
+            "write mem:/home/test/support/relay.md",
+            "remove mem:/home/test/bots#/alerts",
+            "remove mem:/home/test/bots#/support",
+            "write mem:/home/test/relay#/alerts",
+            "remove mem:/home/test/support/bots.md",
+        ]
+    );
+    assert_eq!(printed, ["support relay", "support bots"]);
+    assert_eq!(fleet.state.agents["support"].retiring, None);
+    assert_eq!(
+        fleet.state.released,
+        vec![released_by_support("SLACK_BOT_TOKEN", "support")]
+    );
+}
+
+#[test]
+fn leaves_a_tombstone_when_a_destroy_releases_a_bot_and_asks_again_to_rebind() {
+    let mut fleet = Fleet::new(MemoryHosts::new(&[]));
+    fleet.apply(&format!(
+        "{CHANNELS}agents:\n{}",
+        agent("support", "bots", "alerts")
+    ));
+    let before = fleet.hosts.fs.ops().len();
+    let out = compute_plan_with(
+        &[],
+        &fleet.state,
+        &resolver(fleet.providers.clone()),
+        &fleet.hosts,
+        &PlanInputs::default(),
+    );
+    assert_eq!(
+        shown(&out.channel_diagnostics),
+        [
+            "channel/restart | support's gateway keeps answering on alerts until it restarts | restart the bots gateway for support right after apply | -"
+        ]
+    );
+    fleet.state = apply_plan(
+        &out.plan,
+        &fleet.state,
+        fleet.dir.path(),
+        &resolver(fleet.providers.clone()),
+        &fleet.hosts,
+        &mut |_| {},
+    )
+    .unwrap();
+    assert_eq!(
+        fleet.hosts.fs.ops()[before..],
+        [
+            "remove mem:/home/test/bots#/alerts",
+            "remove mem:/home/test/support/bots.md"
+        ]
+    );
+    assert_eq!(fleet.state.agents.len(), 0);
+    assert_eq!(
+        fleet.state.released,
+        vec![released_by_support("ALERTS_BOT_TOKEN", "alerts")]
+    );
+    let rebind = format!("{CHANNELS}agents:\n{}", agent("oncall", "relay", "alerts"));
+    let refused = fleet.plan(&rebind, true);
+    assert_eq!(
+        shown(&refused.channel_diagnostics),
+        [
+            "channel/handover | the bot behind alerts (ALERTS_BOT_TOKEN) is held by support on bots, removed earlier | stop the bots gateway for support, then run escadre apply --handover | 6:3"
+        ]
+    );
+    assert!(refused.channel_diagnostics[0].is_error());
+    fleet.apply(&rebind);
+    assert_eq!(fleet.state.released, vec![]);
+}
+
+#[test]
+fn leaves_a_tombstone_for_every_release_and_asks_again_to_rebind() {
+    // What support does with the Telegram bot, the config that gives it to oncall afterwards,
+    // and where that config defines its channel.
+    let cases = [
+        (
+            "stops listening",
+            format!("{CHANNELS}agents:\n{}", agent("support", "bots", "")),
+            format!(
+                "{CHANNELS}agents:\n{}{}",
+                agent("support", "bots", ""),
+                agent("oncall", "relay", "alerts")
+            ),
+            ("alerts", "6:3"),
+        ),
+        (
+            "is destroyed",
+            format!("{CHANNELS}agents:\n{OTHER}"),
+            format!(
+                "{CHANNELS}agents:\n{OTHER}{}",
+                agent("oncall", "relay", "alerts")
+            ),
+            ("alerts", "6:3"),
+        ),
+        (
+            "changes bot",
+            format!("{SWAPPED}agents:\n{}", agent("support", "bots", "alerts")),
+            format!(
+                "{SWAPPED}agents:\n{}{}",
+                agent("support", "bots", "alerts"),
+                agent("oncall", "relay", "pager")
+            ),
+            ("pager", "9:3"),
+        ),
+    ];
+    for (case, release, rebind, (channel, at)) in cases {
+        let mut fleet = Fleet::new(MemoryHosts::new(&[]));
+        fleet.apply(&format!(
+            "{CHANNELS}agents:\n{}",
+            agent("support", "bots", "alerts")
+        ));
+        fleet.apply(&release);
+        assert_eq!(
+            fleet.state.released,
+            vec![released_by_support("ALERTS_BOT_TOKEN", "alerts")],
+            "support {case}"
+        );
+        assert_eq!(bound_to_alerts(&fleet), Vec::<String>::new(), "{case}");
+        let refused = fleet.plan(&rebind, true);
+        assert_eq!(
+            shown(&refused.channel_diagnostics),
+            [format!(
+                "channel/handover | the bot behind {channel} (ALERTS_BOT_TOKEN) is held by support on bots, removed earlier | stop the bots gateway for support, then run escadre apply --handover | {at}"
+            )],
+            "support {case}"
+        );
+        assert!(refused.channel_diagnostics[0].is_error(), "{case}");
+        fleet.apply(&rebind);
+        assert_eq!(fleet.state.released, vec![], "{case}");
+        assert_eq!(
+            bound_to_alerts(&fleet),
+            [format!("mem:/home/test/relay#/{channel}")],
+            "{case}"
+        );
+    }
+}
+
+/// A channel provider laid out like OpenClaw: per channel, an account that holds its secrets
+/// (`mem:~/links#/accounts/<channel>`) and a binding that holds none
+/// (`mem:~/links#/bindings/<channel>`), in that order.
+fn links() -> FakeProvider {
+    fake()
+        .named("links")
+        .with_capabilities(every_channel_feature())
+        .materializing()
+        .with_host_render(|agent, host| {
+            let file = format!("mem:{}/links", host.home);
+            let mut resources = vec![Resource {
+                id: format!("mem:{}/{}/links.md", host.home, agent.name),
+                label: "role".into(),
+                content: agent.role.clone(),
+                channel: None,
+            }];
+            for channel in &agent.channels {
+                let name = channel.name();
+                let mut account = String::new();
+                for var in channel.secret_vars() {
+                    let value = agent.vars.get(var).map_or("", |v| v.expose());
+                    account.push_str(&format!("{var}={value}\n"));
+                }
+                resources.push(Resource {
+                    id: format!("{file}#/accounts/{name}"),
+                    label: format!("links (accounts.{name})"),
+                    content: account,
+                    channel: Some(name.to_string()),
+                });
+                resources.push(Resource {
+                    id: format!("{file}#/bindings/{name}"),
+                    label: format!("links (bindings: {name})"),
+                    content: format!("agent={}\n", agent.name),
+                    channel: Some(name.to_string()),
+                });
+            }
+            resources
+        })
+}
+
+#[test]
+fn records_the_new_bot_of_a_binding_without_secrets_before_releasing_the_old_one() {
+    let mut fleet = Fleet::new(MemoryHosts::new(&[]));
+    fleet.providers.push(links().arc());
+    fleet.apply(&format!(
+        "{CHANNELS}agents:\n{}",
+        agent("support", "links", "alerts")
+    ));
+    let swapped = format!("{SWAPPED}agents:\n{}", agent("support", "links", "alerts"));
+    let out = fleet.plan(&swapped, false);
+    // The account holds the token: released, then bound again. The binding holds none, so it's
+    // already what the config wants: only its record learns the new bot.
+    assert_eq!(
+        bots_of(&out, "support"),
+        [
+            "+ mem:/home/test/links#/accounts/alerts PAGER_BOT_TOKEN",
+            "- mem:/home/test/links#/accounts/alerts ALERTS_BOT_TOKEN"
+        ]
+    );
+    let refreshed: Vec<(&str, Option<&str>)> = out
+        .plan
+        .stale_hashes
+        .iter()
+        .map(|s| (s.id.as_str(), s.bot.as_deref()))
+        .collect();
+    assert_eq!(
+        refreshed,
+        [(
+            "mem:/home/test/links#/bindings/alerts",
+            Some("PAGER_BOT_TOKEN")
+        )]
+    );
+    fleet.apply(&swapped);
+    assert_eq!(
+        fleet.state.released,
+        vec![Released {
+            provider: "links".into(),
+            files: vec!["mem:/home/test/links".into()],
+            ..released_by_support("ALERTS_BOT_TOKEN", "alerts")
+        }]
+    );
+    // So giving the old bot to another agent is a handover.
+    let rebind = format!(
+        "{SWAPPED}agents:\n{}{}",
+        agent("support", "links", "alerts"),
+        agent("oncall", "links", "pager")
+    );
+    let refused = fleet.plan(&rebind, true);
+    assert_eq!(
+        shown(&refused.channel_diagnostics),
+        [
+            "channel/handover | the bot behind pager (ALERTS_BOT_TOKEN) is held by support on links, removed earlier | stop the links gateway for support, then run escadre apply --handover | 9:3"
+        ]
+    );
+}
+
+#[test]
+fn never_binds_a_bot_to_two_agents_whichever_step_fails() {
+    // alerts moves to another bot while its old bot goes to oncall, behind pager.
+    let start = format!(
+        "{CHANNELS}agents:\n{}{}",
+        agent("support", "bots", "alerts"),
+        agent("oncall", "bots", "")
+    );
+    let fresh = || {
+        let mut fleet = Fleet::new(MemoryHosts::new(&[]));
+        fleet.apply(&start);
+        fleet
+    };
+    for oncall_first in [false, true] {
+        let (support, oncall) = (
+            agent("support", "bots", "alerts"),
+            agent("oncall", "bots", "pager"),
+        );
+        let yaml = if oncall_first {
+            format!("{SWAPPED}agents:\n{oncall}{support}")
+        } else {
+            format!("{SWAPPED}agents:\n{support}{oncall}")
+        };
+        let mut fleet = fresh();
+        let before = fleet.hosts.fs.ops().len();
+        fleet.apply(&yaml);
+        let ops = fleet.hosts.fs.ops()[before..].to_vec();
+        let mut bindings = [
+            "write mem:/home/test/bots#/alerts",
+            "write mem:/home/test/bots#/pager",
+        ];
+        if oncall_first {
+            bindings.reverse();
+        }
+        // support's old binding goes before either binding is written.
+        assert_eq!(ops[0], "remove mem:/home/test/bots#/alerts");
+        assert_eq!(ops[1..], bindings);
+        // Stopped right before each step, the bots are bound to one agent or none, and the next
+        // apply finishes the job.
+        for op in &ops {
+            let mut fleet = fresh();
+            let (kind, path) = op.split_once(' ').unwrap();
+            fleet.hosts.fs.fail_on(path, kind);
+            assert_eq!(fleet.fail(&yaml).message, format!("can't {op}"));
+            for value in [ALERTS, PAGER] {
+                assert!(bound_to(&fleet, value).len() <= 1, "failed at {op}");
+            }
+            fleet.recover(MemoryHosts::new(&[]));
+            fleet.apply(&yaml);
+            assert_eq!(
+                (bound_to(&fleet, ALERTS), bound_to(&fleet, PAGER)),
+                (
+                    vec!["mem:/home/test/bots#/pager".to_string()],
+                    vec!["mem:/home/test/bots#/alerts".to_string()]
+                ),
+                "failed at {op}"
+            );
+            assert_eq!(fleet.state.released, vec![], "failed at {op}");
+            let again = fleet.plan(&yaml, true);
+            assert_eq!(again.channel_diagnostics, vec![], "failed at {op}");
+            assert_eq!(
+                text(&again),
+                "\n  No changes. Your agents match escadre.yaml.\n",
+                "failed at {op}"
+            );
+        }
+    }
+}
+
+#[test]
+fn prints_each_change_once_its_channel_work_is_done() {
+    let mut fleet = Fleet::new(MemoryHosts::new(&[]));
+    fleet.apply(&format!(
+        "{CHANNELS}agents:\n{}{}",
+        agent("support", "bots", "alerts"),
+        agent("gone", "bots", "")
+    ));
+    let out = fleet.plan(
+        &format!(
+            "{CHANNELS}agents:\n{}{}",
+            agent("support", "bots", "alerts, support"),
+            agent("plain", "bots", "")
+        ),
+        false,
+    );
+    let mut printed = Vec::new();
+    apply_plan(
+        &out.plan,
+        &fleet.state,
+        fleet.dir.path(),
+        &resolver(fleet.providers.clone()),
+        &fleet.hosts,
+        &mut |c| printed.push(c.agent.clone()),
+    )
+    .unwrap();
+    assert_eq!(printed, ["plain", "support", "gone"]);
+}
+
+#[test]
+fn recovers_from_a_failure_while_writing_the_new_agents_files() {
+    let mut fleet = Fleet::new(MemoryHosts::new(&[]));
+    fleet.apply(&format!("{CHANNELS}agents:\n{SWITCH_FROM}"));
+    fleet
+        .hosts
+        .fs
+        .fail_on("mem:/home/test/support/relay.md", "write");
+    let error = fleet.fail(&format!("{CHANNELS}agents:\n{SWITCH_TO}"));
+    assert_eq!(
+        (
+            error.code.as_str(),
+            error.message.as_str(),
+            error.agent.as_deref()
+        ),
+        (
+            "apply/failed",
+            "can't write mem:/home/test/support/relay.md",
+            Some("support")
+        )
+    );
+    let recorded = &fleet.state.agents["support"];
+    assert_eq!(
+        (
+            recorded.provider.as_str(),
+            recorded.retiring.as_ref().unwrap().provider.as_str()
+        ),
+        ("relay", "bots")
+    );
+    assert_eq!(bound_to_alerts(&fleet), ["mem:/home/test/bots#/alerts"]);
+    fleet.recover(MemoryHosts::new(&[]));
+    let out = fleet.plan(&format!("{CHANNELS}agents:\n{SWITCH_TO}"), false);
+    assert_eq!(out.diagnostics, vec![]);
+    assert_eq!(
+        text(&out),
+        "\n  ~ support  relay  update\n      ~ listens  alerts  (handover from support on bots)\n      ~ role  (deleted outside Escadre)\n      + bots (alerts)\n  - support  bots   destroy (after create)\n\n  1 to update, 1 to destroy\n"
+    );
+    fleet.apply(&format!("{CHANNELS}agents:\n{SWITCH_TO}"));
+    assert_eq!(fleet.state.agents["support"].retiring, None);
+    assert_eq!(bound_to_alerts(&fleet), ["mem:/home/test/relay#/alerts"]);
+}
+
+#[test]
+fn recovers_from_a_failure_while_releasing_the_old_binding() {
+    let mut fleet = Fleet::new(MemoryHosts::new(&[]));
+    fleet.apply(&format!("{CHANNELS}agents:\n{SWITCH_FROM}"));
+    fleet
+        .hosts
+        .fs
+        .fail_on("mem:/home/test/bots#/support", "remove");
+    let error = fleet.fail(&format!("{CHANNELS}agents:\n{SWITCH_TO}"));
+    assert_eq!(error.message, "can't remove mem:/home/test/bots#/support");
+    // The first release went through and left its tombstone; the bot that failed is still held.
+    let retiring = fleet.state.agents["support"].retiring.as_ref().unwrap();
+    assert!(
+        !retiring
+            .resources
+            .contains_key("mem:/home/test/bots#/alerts")
+    );
+    assert!(
+        retiring
+            .resources
+            .contains_key("mem:/home/test/bots#/support")
+    );
+    assert_eq!(tombstones(&fleet), ["ALERTS_BOT_TOKEN"]);
+    assert_eq!(bound_to_alerts(&fleet), Vec::<String>::new());
+    fleet.recover(MemoryHosts::new(&[]));
+    let out = fleet.plan(&format!("{CHANNELS}agents:\n{SWITCH_TO}"), false);
+    assert_eq!(out.diagnostics, vec![]);
+    assert_eq!(
+        shown(&out.channel_diagnostics),
+        [
+            "channel/restart | support's gateway keeps answering on support until it restarts | restart the bots gateway for support right after apply | 2:3",
+            "channel/handover | the bot behind alerts (ALERTS_BOT_TOKEN) is held by support on bots, removed earlier | stop the bots gateway for support, then run escadre apply --handover | 6:3",
+        ]
+    );
+    fleet.apply(&format!("{CHANNELS}agents:\n{SWITCH_TO}"));
+    assert!(
+        !fleet
+            .hosts
+            .fs
+            .files()
+            .contains_key("mem:/home/test/bots#/support")
+    );
+    assert_eq!(bound_to_alerts(&fleet), ["mem:/home/test/relay#/alerts"]);
+}
+
+#[test]
+fn keeps_the_tombstone_after_a_failure_while_binding() {
+    let mut fleet = Fleet::new(MemoryHosts::new(&[]));
+    fleet.apply(&format!("{CHANNELS}agents:\n{SWITCH_FROM}"));
+    fleet
+        .hosts
+        .fs
+        .fail_on("mem:/home/test/relay#/alerts", "write");
+    let error = fleet.fail(&format!("{CHANNELS}agents:\n{SWITCH_TO}"));
+    assert_eq!(error.message, "can't write mem:/home/test/relay#/alerts");
+    assert_eq!(tombstones(&fleet), ["ALERTS_BOT_TOKEN", "SLACK_BOT_TOKEN"]);
+    // Bound to none, never to two.
+    assert_eq!(bound_to_alerts(&fleet), Vec::<String>::new());
+    fleet.recover(MemoryHosts::new(&[]));
+    let out = fleet.plan(&format!("{CHANNELS}agents:\n{SWITCH_TO}"), true);
+    assert_eq!(out.diagnostics, vec![]);
+    assert_eq!(
+        shown(&out.channel_diagnostics),
+        [
+            "channel/handover | the bot behind alerts (ALERTS_BOT_TOKEN) is held by support on bots, removed earlier | stop the bots gateway for support, then run escadre apply --handover | 6:3"
+        ]
+    );
+    assert_eq!(
+        text(&out),
+        "\n  ~ support  relay  update\n      ~ listens  alerts  (handover from support on bots, removed earlier)\n      ~ bots (alerts)  (deleted outside Escadre)\n  - support  bots   destroy (after create)\n\n  1 to update, 1 to destroy\n"
+    );
+}
+
+#[test]
+fn resumes_or_swaps_after_a_failure_while_removing_the_old_files() {
+    let mut fleet = Fleet::new(MemoryHosts::new(&[]));
+    fleet.apply(&format!("{CHANNELS}agents:\n{SWITCH_FROM}"));
+    fleet
+        .hosts
+        .fs
+        .fail_on("mem:/home/test/support/bots.md", "remove");
+    let error = fleet.fail(&format!("{CHANNELS}agents:\n{SWITCH_TO}"));
+    assert_eq!(error.message, "can't remove mem:/home/test/support/bots.md");
+    assert_eq!(bound_to_alerts(&fleet), ["mem:/home/test/relay#/alerts"]);
+    fleet.recover(MemoryHosts::new(&[]));
+    // Resumed: only the old file is left to remove, and no bot changes hands again (no
+    // `state/channel-held-twice` either: the old record holds no bot any more).
+    let out = fleet.plan(&format!("{CHANNELS}agents:\n{SWITCH_TO}"), true);
+    assert_eq!(out.diagnostics, vec![]);
+    assert_eq!(out.channel_diagnostics, vec![]);
+    assert_eq!(
+        text(&out),
+        "\n  - support  bots  destroy (after create)\n\n  1 to destroy\n"
+    );
+    // Switching back swaps the two records. The bot relay holds changes hands again; the one the
+    // first run released goes back to the placement that held it, which isn't a handover.
+    let back = fleet.plan(&format!("{CHANNELS}agents:\n{SWITCH_FROM}"), false);
+    assert_eq!(back.diagnostics, vec![]);
+    assert_eq!(
+        text(&back).lines().take(4).collect::<Vec<_>>().join("\n"),
+        "\n  ~ support  bots   update\n      + listens  support\n      ~ listens  alerts  (handover from support on relay)"
+    );
+    // A third provider waits for that switch to finish.
+    fleet.providers.push(bots("third").arc());
+    let third = fleet.plan(
+        &format!("{CHANNELS}agents:\n{}", SWITCH_TO.replace("relay", "third")),
+        false,
+    );
+    assert_eq!(
+        shown(&third.diagnostics),
+        [
+            "state/switch-in-progress | support is still switching from bots to relay | set provider: relay (or bots) and apply to finish that switch first | -"
+        ]
+    );
+    // Finishing it removes what's left of the old record.
+    fleet.apply(&format!("{CHANNELS}agents:\n{SWITCH_TO}"));
+    assert_eq!(fleet.state.agents["support"].retiring, None);
+    assert!(
+        !fleet
+            .hosts
+            .fs
+            .files()
+            .contains_key("mem:/home/test/support/bots.md")
+    );
+}
+
+#[test]
+fn drops_the_tombstone_of_a_binding_written_before_a_failure() {
+    let mut fleet = Fleet::new(MemoryHosts::new(&[]));
+    fleet.apply(&format!("{CHANNELS}agents:\n{SWITCH_FROM}"));
+    let both = format!(
+        "{CHANNELS}agents:\n{}",
+        SWITCH_FROM.replace("bots", "relay")
+    );
+    // relay binds the Slack bot, then fails to bind the Telegram one.
+    fleet
+        .hosts
+        .fs
+        .fail_on("mem:/home/test/relay#/alerts", "write");
+    fleet.fail(&both);
+    assert!(
+        fleet
+            .hosts
+            .fs
+            .files()
+            .contains_key("mem:/home/test/relay#/support")
+    );
+    assert_eq!(tombstones(&fleet), ["ALERTS_BOT_TOKEN", "SLACK_BOT_TOKEN"]);
+    fleet.recover(MemoryHosts::new(&[]));
+    // Only the Telegram binding is left to write; once it is, neither bot has a tombstone.
+    fleet.apply(&both);
+    assert_eq!(fleet.state.released, vec![]);
+    let again = fleet.plan(&both, true);
+    assert_eq!(again.channel_diagnostics, vec![]);
+    assert_eq!(
+        text(&again),
+        "\n  No changes. Your agents match escadre.yaml.\n"
+    );
+}
+
+#[test]
+fn keeps_where_the_bot_was_in_its_tombstone_when_a_move_fails_while_binding() {
+    let mut fleet = Fleet::new(MemoryHosts::new(&["ci-1.internal"]));
+    fleet.apply(&format!(
+        "{CHANNELS}agents:\n{}",
+        agent("support", "bots", "alerts")
+    ));
+    let moved = on_ci("alerts", "");
+    fleet
+        .hosts
+        .fs
+        .fail_on("mem:/home/ci-1.internal/bots#/alerts", "write");
+    fleet.fail(&moved);
+    assert_eq!(
+        fleet.state.released,
+        vec![released_by_support("ALERTS_BOT_TOKEN", "alerts")],
+        "this machine held it, not ci"
+    );
+    assert_eq!(bound_to_alerts(&fleet), Vec::<String>::new());
+    fleet.recover(MemoryHosts::new(&["ci-1.internal"]));
+    let out = fleet.plan(&moved, true);
+    assert_eq!(
+        shown(&out.channel_diagnostics),
+        [
+            "channel/handover | the bot behind alerts (ALERTS_BOT_TOKEN) is held by support on bots, removed earlier | stop the bots gateway for support, then run escadre apply --handover | 9:3"
+        ]
+    );
+    fleet.apply(&moved);
+    assert_eq!(
+        bound_to_alerts(&fleet),
+        ["mem:/home/ci-1.internal/bots#/alerts"]
+    );
+    assert_eq!(fleet.state.released, vec![]);
+}
+
+#[test]
+fn keeps_the_record_of_a_bot_another_key_takes_over_until_it_binds() {
+    // Two keys for one machine, whose bots file is one file.
+    let hosts = || {
+        MemoryHosts::new(&["ci-1.internal", "deploy@ci-1.internal"])
+            .with_env("ci-1.internal", "BOTS_FILE", "/srv/bots")
+            .with_env("deploy@ci-1.internal", "BOTS_FILE", "/srv/bots")
+    };
+    let on = |host: &str| {
+        format!(
+            "targets:\n  ci:\n    hosts: [{host}]\n{CHANNELS}agents:\n  support:\n    provider: bots\n    on: ci\n    role: ./role.md\n    listens: [alerts]\n"
+        )
+    };
+    let mut fleet = Fleet::new(hosts());
+    fleet.apply(&on("ci-1.internal"));
+    let moved = on("deploy@ci-1.internal");
+    fleet
+        .hosts
+        .fs
+        .fail_on("mem:/home/deploy@ci-1.internal/support/bots.md", "write");
+    fleet.fail(&moved);
+    // The binding's record under the old key waits for the write that replaces it.
+    let old = "ssh://ci-1.internal/mem:/srv/bots#/alerts";
+    assert!(fleet.state.agents["support"].resources.contains_key(old));
+    fleet.recover(hosts());
+    let out = fleet.plan(&moved, false);
+    assert_eq!(out.diagnostics, vec![], "the binding isn't unmanaged");
+    fleet.apply(&moved);
+    let recorded: Vec<&String> = fleet.state.agents["support"].resources.keys().collect();
+    assert_eq!(
+        recorded,
+        [
+            "ssh://deploy@ci-1.internal/mem:/home/deploy@ci-1.internal/support/bots.md",
+            "ssh://deploy@ci-1.internal/mem:/srv/bots#/alerts"
+        ]
+    );
+    assert_eq!(bound_to_alerts(&fleet), ["mem:/srv/bots#/alerts"]);
 }
