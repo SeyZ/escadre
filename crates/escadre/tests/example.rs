@@ -154,7 +154,10 @@ fn keeps_the_readme_provider_switch_true() {
         .assert()
         .code(1)
         .stdout("")
-        .stderr(readme_output(&readme, "Move `shell` from `deny` to `ask`"));
+        .stderr(readme_output(
+            &readme,
+            "If your Codex agent lists `shell` under `ask`",
+        ));
 
     assert!(readme.contains("| Claude Code | `@escadre/claude-code` | Available |"));
     assert!(readme.contains("| Codex | `@escadre/codex` | Available |"));

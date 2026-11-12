@@ -68,7 +68,7 @@ Role, skills, tools, rights and channels move with the agent. If a provider can'
     → remove budget, or move support to a provider that supports it
 ```
 
-Codex runs shell commands inside its sandbox without asking first. Move `shell` from `deny` to `ask` in the file above and the plan tells you that right doesn't translate:
+Codex runs shell commands inside its sandbox without asking first. If your Codex agent lists `shell` under `ask`, the plan says that right doesn't translate:
 
 ```
 $ npx escadre plan
