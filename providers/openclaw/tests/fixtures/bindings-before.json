@@ -1,0 +1,10 @@
+{
+  "agents": {
+    "ownership": "explicit"
+  },
+  "bindings": [
+    { "agentId": "main", "match": { "channel": "slack", "accountId": "support" } },
+    { "agentId": "support", "comment": "escadre:support", "match": { "accountId": "support", "channel": "slack" } },
+    { "agentId": "main", "match": { "channel": "telegram", "accountId": "alerts" } }
+  ]
+}

@@ -2,7 +2,8 @@ mod common;
 
 use common::write_fixture;
 use escadre_core::{
-    AgentState, ResourceState, RightsState, State, hash_content, read_state, write_state,
+    AgentState, Released, ResourceState, RetiringState, RightsState, State, hash_content,
+    read_state, write_state,
 };
 use escadre_provider::{Diagnostic, Error};
 use indexmap::IndexMap;
@@ -22,6 +23,7 @@ fn treats_a_missing_state_file_as_empty() {
     assert_eq!(
         State::empty(),
         State {
+            released: Vec::new(),
             version: 1,
             agents: IndexMap::new()
         }
@@ -40,6 +42,7 @@ fn round_trips_state_atomically() {
             user: None,
             port: None,
             hash: "sha256-x".into(),
+            ..Default::default()
         },
     );
     let mut agents = IndexMap::new();
@@ -55,9 +58,14 @@ fn round_trips_state_atomically() {
             },
             resources,
             retiring: None,
+            ..Default::default()
         },
     );
-    let state = State { version: 1, agents };
+    let state = State {
+        released: Vec::new(),
+        version: 1,
+        agents,
+    };
     write_state(dir.path(), &state).unwrap();
     assert_eq!(read_state(dir.path()), Ok(state));
     assert_eq!(
@@ -114,6 +122,7 @@ fn records_targets_and_hosts_and_reads_m1_state_unchanged() {
             user: None,
             port: None,
             hash: "sha256-x".into(),
+            ..Default::default()
         },
     );
     let mut agents = IndexMap::new();
@@ -125,9 +134,14 @@ fn records_targets_and_hosts_and_reads_m1_state_unchanged() {
             rights: RightsState::default(),
             resources,
             retiring: None,
+            ..Default::default()
         },
     );
-    let state = State { version: 1, agents };
+    let state = State {
+        released: Vec::new(),
+        version: 1,
+        agents,
+    };
     write_state(dir.path(), &state).unwrap();
     assert_eq!(
         std::fs::read_to_string(dir.path().join(".escadre/state.json")).unwrap(),
@@ -183,6 +197,7 @@ fn records_how_a_host_was_reached() {
             user: Some("deploy".into()),
             port: Some(2222),
             hash: "sha256-x".into(),
+            ..Default::default()
         },
     );
     let mut agents = IndexMap::new();
@@ -194,9 +209,14 @@ fn records_how_a_host_was_reached() {
             rights: RightsState::default(),
             resources,
             retiring: None,
+            ..Default::default()
         },
     );
-    let state = State { version: 1, agents };
+    let state = State {
+        released: Vec::new(),
+        version: 1,
+        agents,
+    };
     write_state(dir.path(), &state).unwrap();
     let written = std::fs::read_to_string(dir.path().join(".escadre/state.json")).unwrap();
     assert!(
@@ -204,6 +224,200 @@ fn records_how_a_host_was_reached() {
             "\"label\": \"CLAUDE.md\",\n          \"host\": \"ci-1.internal\",\n          \"user\": \"deploy\",\n          \"port\": 2222,\n          \"hash\": \"sha256-x\"\n"
         ),
         "{written}"
+    );
+    assert_eq!(read_state(dir.path()), Ok(state));
+}
+
+#[test]
+fn writes_an_m3_state_file_back_byte_for_byte() {
+    let m3 = r#"{
+  "version": 1,
+  "agents": {
+    "reviewer": {
+      "provider": "codex",
+      "target": "ci",
+      "rights": {
+        "allow": [
+          "shell"
+        ],
+        "ask": [],
+        "deny": []
+      },
+      "resources": {
+        "ssh://ci-1.internal/file:/home/deploy/AGENTS.md": {
+          "label": "AGENTS.md",
+          "host": "ci-1.internal",
+          "user": "deploy",
+          "port": 2222,
+          "hash": "sha256-x"
+        }
+      },
+      "retiring": {
+        "provider": "claude-code",
+        "target": "ci",
+        "resources": {
+          "ssh://ci-1.internal/file:/home/deploy/CLAUDE.md": {
+            "label": "CLAUDE.md",
+            "host": "ci-1.internal",
+            "hash": "sha256-y"
+          }
+        }
+      }
+    }
+  }
+}
+"#;
+    let dir = write_fixture(&[(".escadre/state.json", m3)]);
+    let read = read_state(dir.path()).unwrap();
+    let agent = &read.agents["reviewer"];
+    assert!(agent.listens.is_empty() && read.released.is_empty());
+    let retiring = agent.retiring.as_ref().unwrap();
+    for resource in agent.resources.values().chain(retiring.resources.values()) {
+        assert!(resource.channel.is_none() && resource.bot.is_none() && resource.vars.is_empty());
+    }
+    write_state(dir.path(), &read).unwrap();
+    assert_eq!(
+        std::fs::read_to_string(dir.path().join(".escadre/state.json")).unwrap(),
+        m3
+    );
+}
+
+#[test]
+fn records_channels_and_released_bots_by_name_in_order() {
+    let dir = write_fixture(&[]);
+    let bot = |host: Option<&str>, channel: &str, vars: &[&str], hash: &str| ResourceState {
+        label: format!("bots/{channel}"),
+        host: host.map(str::to_string),
+        user: host.map(|_| "deploy".to_string()),
+        port: host.map(|_| 2222),
+        channel: Some(channel.into()),
+        bot: Some(vars[0].into()),
+        vars: vars.iter().map(|v| v.to_string()).collect(),
+        hash: hash.into(),
+    };
+    let agent = AgentState {
+        provider: "openclaw".into(),
+        target: Some("ops".into()),
+        rights: RightsState::default(),
+        listens: vec!["support".into(), "alerts".into()],
+        resources: [(
+            "ssh://ops-1.internal/mem:/bots#support".to_string(),
+            bot(
+                Some("ops-1.internal"),
+                "support",
+                &["SLACK_BOT_TOKEN", "SLACK_APP_TOKEN"],
+                "sha256-x",
+            ),
+        )]
+        .into(),
+        retiring: Some(RetiringState {
+            provider: "hermes".into(),
+            target: None,
+            resources: [(
+                "mem:/hermes/.env".to_string(),
+                bot(None, "alerts", &["ALERTS_BOT_TOKEN"], "sha256-y"),
+            )]
+            .into(),
+        }),
+    };
+    let state = State {
+        version: 1,
+        agents: [("support".to_string(), agent)].into(),
+        released: vec![
+            Released {
+                bot: "HELP_BOT_TOKEN".into(),
+                channel: "help".into(),
+                agent: "helper".into(),
+                provider: "openclaw".into(),
+                target: None,
+                host: None,
+                files: vec!["mem:/bots".into()],
+            },
+            Released {
+                bot: "OLD_BOT_TOKEN".into(),
+                channel: "old".into(),
+                agent: "oncall".into(),
+                provider: "hermes".into(),
+                target: Some("ops".into()),
+                host: Some("ops-1.internal".into()),
+                files: vec!["mem:/hermes/.env".into(), "mem:/hermes/config".into()],
+            },
+        ],
+    };
+    write_state(dir.path(), &state).unwrap();
+    assert_eq!(
+        std::fs::read_to_string(dir.path().join(".escadre/state.json")).unwrap(),
+        r##"{
+  "version": 1,
+  "agents": {
+    "support": {
+      "provider": "openclaw",
+      "target": "ops",
+      "rights": {
+        "allow": [],
+        "ask": [],
+        "deny": []
+      },
+      "listens": [
+        "support",
+        "alerts"
+      ],
+      "resources": {
+        "ssh://ops-1.internal/mem:/bots#support": {
+          "label": "bots/support",
+          "host": "ops-1.internal",
+          "user": "deploy",
+          "port": 2222,
+          "channel": "support",
+          "bot": "SLACK_BOT_TOKEN",
+          "vars": [
+            "SLACK_BOT_TOKEN",
+            "SLACK_APP_TOKEN"
+          ],
+          "hash": "sha256-x"
+        }
+      },
+      "retiring": {
+        "provider": "hermes",
+        "resources": {
+          "mem:/hermes/.env": {
+            "label": "bots/alerts",
+            "channel": "alerts",
+            "bot": "ALERTS_BOT_TOKEN",
+            "vars": [
+              "ALERTS_BOT_TOKEN"
+            ],
+            "hash": "sha256-y"
+          }
+        }
+      }
+    }
+  },
+  "released": [
+    {
+      "bot": "HELP_BOT_TOKEN",
+      "channel": "help",
+      "agent": "helper",
+      "provider": "openclaw",
+      "files": [
+        "mem:/bots"
+      ]
+    },
+    {
+      "bot": "OLD_BOT_TOKEN",
+      "channel": "old",
+      "agent": "oncall",
+      "provider": "hermes",
+      "target": "ops",
+      "host": "ops-1.internal",
+      "files": [
+        "mem:/hermes/.env",
+        "mem:/hermes/config"
+      ]
+    }
+  ]
+}
+"##
     );
     assert_eq!(read_state(dir.path()), Ok(state));
 }

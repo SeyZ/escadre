@@ -1,8 +1,17 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use serde::{Deserialize, Serialize};
 
-use crate::{AgentSpec, Diagnostic, Resource, Result};
+use crate::{AgentSpec, Capabilities, Diagnostic, Error, Resource, Result};
+
+/// What an applied change did to an agent, for `Provider::gateway_hint`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ChangeAction {
+    Create,
+    Update,
+    Destroy,
+}
 
 /// Where providers read and write. Paths are absolute posix paths.
 pub trait FileSystem: Send + Sync {
@@ -13,6 +22,19 @@ pub trait FileSystem: Send + Sync {
     /// No-op when the file is missing. With `prune_up_to`, also deletes the parent
     /// directories that are left empty, stopping before `prune_up_to`, which is never removed.
     fn remove(&self, path: &str, prune_up_to: Option<&str>) -> Result<()>;
+    /// Like `write`, but the file is created with mode 600 and new parent directories with 700.
+    /// For files that hold secret values. A file system that can't do that refuses.
+    fn write_private(&self, path: &str, _content: &str) -> Result<()> {
+        Err(Error::Message(format!("can't write {path} privately here")))
+    }
+    /// True if a file or directory exists at `path`. Never reads it.
+    fn exists(&self, path: &str) -> Result<bool> {
+        Err(Error::Message(format!("can't check {path} here")))
+    }
+    /// Entry names of a directory, sorted by bytes; `None` if it isn't a directory.
+    fn list_dir(&self, path: &str) -> Result<Option<Vec<String>>> {
+        Err(Error::Message(format!("can't list {path} here")))
+    }
 }
 
 /// The machine an agent runs on, as `render` sees it: that user's home and environment.
@@ -27,8 +49,10 @@ pub struct ProviderContext<'a> {
     pub fs: &'a dyn FileSystem,
     /// Home directory of the user the agent runs as.
     pub home: String,
-    /// That user's environment, set variables only.
+    /// That user's environment: the provider's declared `env` keys that are set.
     pub env: BTreeMap<String, String>,
+    /// Names from the provider's `env_presence()` that are set on the host. Never values.
+    pub env_present: BTreeSet<String>,
 }
 
 impl ProviderContext<'_> {
@@ -43,10 +67,10 @@ impl ProviderContext<'_> {
 
 pub trait Provider: Send + Sync {
     fn name(&self) -> &str;
-    /// Environment variables this provider reads from `ctx.env`. On a remote host, `ctx.env`
-    /// holds only these, when they are set there.
-    fn env(&self) -> &[&str] {
-        &[]
+    /// Environment variables this provider reads. The names returned here will be available
+    /// in `ctx.env` when set on the host.
+    fn env(&self) -> Vec<String> {
+        Vec::new()
     }
     /// Static checks, no I/O.
     fn check(&self, agent: &AgentSpec) -> Vec<Diagnostic>;
@@ -66,4 +90,32 @@ pub trait Provider: Send + Sync {
     fn read(&self, id: &str, ctx: &ProviderContext) -> Result<Option<String>>;
     fn write(&self, resource: &Resource, ctx: &ProviderContext) -> Result<()>;
     fn remove(&self, id: &str, ctx: &ProviderContext) -> Result<()>;
+    /// What this provider can enforce. The default has no channels.
+    fn capabilities(&self) -> Capabilities {
+        Capabilities::default()
+    }
+    /// Variables whose values this provider writes to the host for `agent`, in first-use order.
+    /// Only names the agent's channels or tools reference.
+    fn materializes(&self, _agent: &AgentSpec) -> Vec<String> {
+        Vec::new()
+    }
+    /// Host variables whose presence (never value) `inspect` needs to check.
+    fn env_presence(&self) -> Vec<String> {
+        Vec::new()
+    }
+    /// How to name what serves the agent's channels, e.g. `the OpenClaw gateway`. `None`:
+    /// `the <provider> gateway for <agent>`. An error stops the plan before anything is written.
+    fn gateway_name(&self, _agent: &str) -> Result<Option<String>> {
+        Ok(None)
+    }
+    /// One line printed after an applied change of an agent with channels. An error stops the plan
+    /// before anything is written.
+    fn gateway_hint(&self, _agent: &str, _action: ChangeAction) -> Result<Option<String>> {
+        Ok(None)
+    }
+    /// The fix of `resource/unmanaged` for this resource; `None` keeps M1's. An error stops the
+    /// plan before anything is written.
+    fn unmanaged_fix(&self, _agent: &AgentSpec, _resource: &Resource) -> Result<Option<String>> {
+        Ok(None)
+    }
 }

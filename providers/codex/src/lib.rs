@@ -25,8 +25,8 @@ impl Provider for Codex {
         "codex"
     }
 
-    fn env(&self) -> &[&str] {
-        &["CODEX_HOME"]
+    fn env(&self) -> Vec<String> {
+        vec!["CODEX_HOME".into()]
     }
 
     fn check(&self, agent: &AgentSpec) -> Vec<Diagnostic> {
@@ -90,17 +90,16 @@ impl Provider for Codex {
         if let Some(workspace) = &agent.workspace {
             let path = format!("{}/config.toml", codex_home(&ctx.home, &ctx.env));
             // A config that doesn't parse is left to `read`, which fails with the line and column.
-            if let Some(text) = ctx.fs.read(&path)? {
-                if let Err(Error::Diagnostic(refused)) =
+            if let Some(text) = ctx.fs.read(&path)?
+                && let Err(Error::Diagnostic(refused)) =
                     editable(&text, workspace, &tilde(&path, &ctx.home))
-                {
-                    found.push(
-                        (*refused)
-                            .with_agent(name)
-                            .with_path(vec!["agents".into(), name.into()]),
-                    );
-                    return Ok(found);
-                }
+            {
+                found.push(
+                    (*refused)
+                        .with_agent(name)
+                        .with_path(vec!["agents".into(), name.into()]),
+                );
+                return Ok(found);
             }
         }
         // Now run the full inspect checks
@@ -115,6 +114,7 @@ impl Provider for Codex {
             ))
         })?;
         let file = |label: String, content: String| Resource {
+            channel: None,
             id: format!("file:{workspace}/{label}"),
             label,
             content,
@@ -136,6 +136,7 @@ impl Provider for Codex {
         }
         let codex = codex_home(&host.home, &host.env);
         resources.push(Resource {
+            channel: None,
             id: format!(
                 "file:{codex}/config.toml#projects:{}",
                 percent_encode(workspace)

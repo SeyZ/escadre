@@ -1,17 +1,21 @@
+use std::collections::BTreeMap;
+
 use escadre_provider::Diagnostic;
 use serde::Serialize;
 
-use crate::ansi::{red, yellow};
-use crate::hosts::{Hosts, dedupe_unreachable, display_label, provider_id};
-use crate::plan::unavailable;
+use crate::ansi::{dim, red, yellow};
+use crate::hosts::{Hosts, dedupe_unreachable, display_label, provider_context, provider_id};
+use crate::plan::{seen, unavailable};
 use crate::resolve::ProviderResolver;
-use crate::state::{State, hash_content};
+use crate::state::{State, hash_content, recorded_vars};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "lowercase")]
 pub enum DriftKind {
     Changed,
     Deleted,
+    /// It holds a value that isn't set, so it wasn't read (M4 spec §6.7).
+    Unchecked,
 }
 
 /// One `drift` entry of `--json` (M2 spec §6).
@@ -23,6 +27,9 @@ pub struct DriftItem {
     pub host: Option<String>,
     pub label: String,
     pub kind: DriftKind,
+    /// For `Unchecked`: the variables it holds that aren't set, in state order. Names only.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub unset: Vec<String>,
 }
 
 pub struct DriftOutput {
@@ -32,11 +39,25 @@ pub struct DriftOutput {
 
 /// Every resource in state whose content no longer matches its hash, whatever the config says
 /// (M1 spec §10), each read on the host state records for it. A pending switch's `retiring`
-/// record is left out: its files are about to be removed, not restored.
+/// record is left out: its files are about to be removed, not restored. So are the files a
+/// tombstone names: they were removed on purpose. Without values, as `detect_drift_with` with
+/// none.
 pub fn detect_drift(
     state: &State,
     providers: &dyn ProviderResolver,
     hosts: &dyn Hosts,
+) -> DriftOutput {
+    detect_drift_with(state, providers, hosts, &BTreeMap::new())
+}
+
+/// `detect_drift` for resources that hold values too (M4 spec §6.7): each is compared masked
+/// back to its placeholders with `values`, as `plan` does, or left unchecked, and never read,
+/// when one of the variables state records for it isn't in `values`.
+pub fn detect_drift_with(
+    state: &State,
+    providers: &dyn ProviderResolver,
+    hosts: &dyn Hosts,
+    values: &BTreeMap<String, String>,
 ) -> DriftOutput {
     let mut items = Vec::new();
     let mut diagnostics = Vec::new();
@@ -52,14 +73,35 @@ pub fn detect_drift(
                 continue;
             }
         };
+        let materialized = recorded_vars(&recorded.resources);
         for (id, resource) in &recorded.resources {
             let host = resource.host.as_deref();
-            let read = hosts
-                .context(host, provider.env())
+            let item = |kind, unset| DriftItem {
+                agent: agent.clone(),
+                host: resource.host.clone(),
+                label: resource.label.clone(),
+                kind,
+                unset,
+            };
+            let unset: Vec<String> = resource
+                .vars
+                .iter()
+                .filter(|name| !values.contains_key(*name))
+                .cloned()
+                .collect();
+            if !unset.is_empty() {
+                items.push(item(DriftKind::Unchecked, unset));
+                continue;
+            }
+            let read = provider_context(hosts, host, provider.as_ref(), &materialized)
                 .and_then(|ctx| provider.read(provider_id(host, id), &ctx));
             let kind = match read {
                 Ok(None) => DriftKind::Deleted,
-                Ok(Some(content)) if hash_content(&content) != resource.hash => DriftKind::Changed,
+                Ok(Some(content))
+                    if hash_content(&seen(&content, &resource.vars, values)) != resource.hash =>
+                {
+                    DriftKind::Changed
+                }
                 Ok(Some(_)) => continue,
                 Err(error) => {
                     let mut d = error.into_diagnostic("provider/failed").with_agent(agent);
@@ -70,19 +112,15 @@ pub fn detect_drift(
                     continue;
                 }
             };
-            items.push(DriftItem {
-                agent: agent.clone(),
-                host: resource.host.clone(),
-                label: resource.label.clone(),
-                kind,
-            });
+            items.push(item(kind, Vec::new()));
         }
     }
     dedupe_unreachable(&mut diagnostics);
     DriftOutput { items, diagnostics }
 }
 
-/// M1 spec §10; a remote resource is labeled `<host key>:<label>` (M2 spec §5).
+/// M1 spec §10; a remote resource is labeled `<host key>:<label>` (M2 spec §5). A resource that
+/// wasn't checked gets M4 spec §6.7's `?` line and the summary says so.
 pub fn render_drift(items: &[DriftItem], color: bool) -> String {
     if items.is_empty() {
         return "\n  No drift. Everything matches the last apply.\n".to_string();
@@ -99,22 +137,38 @@ pub fn render_drift(items: &[DriftItem], color: bool) -> String {
     let label_width = labels.iter().map(|l| l.chars().count()).max().unwrap_or(0);
     let mut out = String::from("\n");
     for (item, label) in items.iter().zip(&labels) {
-        let (symbol, word) = match item.kind {
-            DriftKind::Changed => (yellow(color, "~"), "changed"),
-            DriftKind::Deleted => (red(color, "-"), "deleted"),
+        let (symbol, what) = match item.kind {
+            DriftKind::Changed => (yellow(color, "~"), "changed outside Escadre".to_string()),
+            DriftKind::Deleted => (red(color, "-"), "deleted outside Escadre".to_string()),
+            DriftKind::Unchecked => {
+                let verb = if item.unset.len() == 1 {
+                    "isn't"
+                } else {
+                    "aren't"
+                };
+                let names = item.unset.join(", ");
+                (dim(color, "?"), format!("not checked, {names} {verb} set"))
+            }
         };
         out.push_str(&format!(
-            "  {symbol} {:<agent_width$}  {label:<label_width$}  {word} outside Escadre\n",
+            "  {symbol} {:<agent_width$}  {label:<label_width$}  {what}\n",
             item.agent
         ));
     }
-    if items.len() == 1 {
-        out.push_str("\n  1 resource changed outside Escadre. Run escadre apply to restore it.\n");
-    } else {
-        out.push_str(&format!(
-            "\n  {} resources changed outside Escadre. Run escadre apply to restore them.\n",
-            items.len()
-        ));
+    let unchecked = items
+        .iter()
+        .filter(|i| i.kind == DriftKind::Unchecked)
+        .count();
+    let mut summary = match items.len() - unchecked {
+        0 => "No drift in what Escadre could check.".to_string(),
+        1 => "1 resource changed outside Escadre. Run escadre apply to restore it.".to_string(),
+        n => format!("{n} resources changed outside Escadre. Run escadre apply to restore them."),
+    };
+    match unchecked {
+        0 => {}
+        1 => summary.push_str(" 1 resource wasn't checked."),
+        n => summary.push_str(&format!(" {n} resources weren't checked.")),
     }
+    out.push_str(&format!("\n  {summary}\n"));
     out
 }

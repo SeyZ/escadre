@@ -1,0 +1,9 @@
+{
+  "agents": {
+    "ownership": "explicit"
+  },
+  "bindings": [
+    { "agentId": "main", "match": { "channel": "slack" } },
+    { "$include": "./more-bindings.json5" }
+  ]
+}

@@ -15,6 +15,7 @@ fn change(agent: &str, provider: &str, action: AgentAction) -> AgentChange {
         resources: vec![],
         next_rights: None,
         replaces: vec![],
+        ..Default::default()
     }
 }
 
@@ -34,6 +35,7 @@ fn resource(label: &str, action: ResourceAction, outside: Option<Outside>) -> Re
         action,
         outside,
         content: None,
+        ..Default::default()
     }
 }
 
@@ -148,6 +150,7 @@ fn renders_apply_progress_and_summary() {
 #[test]
 fn renders_drift() {
     let item = |agent: &str, label: &str, kind| DriftItem {
+        unset: Vec::new(),
         agent: agent.into(),
         host: None,
         label: label.into(),
@@ -280,6 +283,7 @@ fn dims_the_target() {
 #[test]
 fn renders_drift_on_hosts() {
     let item = |host: Option<&str>, label: &str, kind| DriftItem {
+        unset: Vec::new(),
         agent: "reviewer".into(),
         host: host.map(Into::into),
         label: label.into(),
@@ -324,6 +328,7 @@ fn serializes_changes_and_drift_for_json_output() {
         serde_json::json!({ "create": 2, "update": 1, "destroy": 1 })
     );
     let item = DriftItem {
+        unset: Vec::new(),
         agent: "reviewer".into(),
         host: None,
         label: ".mcp.json".into(),

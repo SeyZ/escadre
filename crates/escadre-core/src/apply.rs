@@ -1,22 +1,40 @@
 use std::collections::HashSet;
 use std::path::Path;
-use std::sync::Arc;
 
 use escadre_provider::{Diagnostic, Error, Provider, ProviderContext, Resource, Result};
 use indexmap::IndexMap;
 
-use crate::hosts::{Hosts, Place, provider_id, reached_place};
+use crate::handover::file_of;
+use crate::hosts::{Hosts, Place, display_label, provider_context, provider_id, reached_place};
 use crate::plan::{AgentAction, AgentChange, Plan, ResourceAction, ResourceChange, unavailable};
 use crate::resolve::ProviderResolver;
-use crate::state::{AgentState, ResourceState, RetiringState, State, hash_content, write_state};
+use crate::state::{
+    AgentState, Released, ResourceState, RetiringState, State, hash_content, write_state,
+};
 
-/// Runs `plan` in order (M1 spec §9). For a create or update: record the agent in state (a switch
-/// moves the old record under `retiring`) and save, write, then remove deleted resources and save
-/// again. For a destroy: remove, drop the record (the agent, or its `retiring` one), save.
-/// Each resource is reached on its own host. Calls `on_change` after each completed change.
-/// Returns the final state; on failure, the state on disk reflects every completed step. A failure
-/// on a host keeps its diagnostic (`ssh/...`, with the host); any other is `apply/failed`. Both
-/// carry the agent. No remove ever undoes a write of the same apply, whatever the records say.
+/// Runs `plan` in four phases (M4 spec §6.4), so a bot is never bound to two holders on disk:
+///
+/// 1. each create and update, in plan order: record the agent (a switch moves the old record
+///    under `retiring`) with its non-channel hashes and save, write its non-channel resources,
+///    then remove its deleted non-channel ones, dropping each and saving, unless it also releases
+///    channel resources;
+/// 2. every channel resource the plan drops, in plan order, each record's in reverse state order
+///    (a binding before its account), dropping each and saving, with a `released` tombstone for
+///    each bot its record no longer holds; then the deleted non-channel resources phase 1 left,
+///    so an agent's entry outlives its bindings (DECISIONS 53);
+/// 3. each create and update's channel resources: record, save, write, then drop the tombstones
+///    of the bots its record holds;
+/// 4. destroys, as M1: remove what's left, drop the record (the agent, or its `retiring` one).
+///
+/// Without channel resources, phases 2 and 3 are empty and the run is M1's. `on_change` runs
+/// after each completed change: in phase 1 for changes without channel work, after phase 3 for
+/// the others, in phase 4 for destroys. Each resource is reached on its own host, and state is
+/// saved after each step, so on failure the state on disk reflects every completed one. A
+/// failure on a host keeps its diagnostic (`ssh/...`, with the host); any other is
+/// `apply/failed`. Both carry the agent. No remove ever undoes a write of the same apply,
+/// whatever the records say. A plan that would write a resource without the values it holds is
+/// refused before anything is saved or written; stale records are refreshed before phase 1, so
+/// phase 2 knows which bot each one holds.
 pub fn apply_plan(
     plan: &Plan,
     state: &State,
@@ -25,6 +43,7 @@ pub fn apply_plan(
     hosts: &dyn Hosts,
     on_change: &mut dyn FnMut(&AgentChange),
 ) -> Result<State> {
+    refuse_missing_values(plan)?;
     let mut state = state.clone();
     for stale in &plan.stale_hashes {
         let Some(agent) = state.agents.get_mut(&stale.agent) else {
@@ -36,25 +55,77 @@ pub fn apply_plan(
             .filter_map(|r| r.get_mut(&stale.id))
         {
             recorded.hash = stale.hash.clone();
+            recorded.channel = stale.channel.clone();
+            recorded.bot = stale.bot.clone();
+            recorded.vars = stale.vars.clone();
         }
     }
     if refresh_connections(&mut state, hosts) || !plan.stale_hashes.is_empty() {
         write_state(state_dir, &state)?;
     }
-    let mut wrote = HashSet::new();
+    let mut run = Run {
+        started: state.clone(),
+        state,
+        state_dir,
+        providers,
+        hosts,
+        wrote: HashSet::new(),
+    };
+    let setups = || {
+        plan.changes
+            .iter()
+            .filter(|c| c.action != AgentAction::Destroy)
+    };
+    for change in setups() {
+        run.step(change, Run::setup)?;
+        if !has_channel_work(change) {
+            on_change(change);
+        }
+    }
     for change in &plan.changes {
-        apply_change(change, &mut state, state_dir, providers, hosts, &mut wrote).map_err(
-            |error| {
-                let d = match error {
-                    Error::Diagnostic(d) if d.host.is_some() => *d,
-                    error => Diagnostic::error("apply/failed", error.to_string()),
-                };
-                Error::from(d.with_agent(&change.agent))
-            },
-        )?;
+        if removed(change, true).next().is_some() {
+            run.step(change, Run::release)?;
+        }
+    }
+    for change in setups() {
+        if written(change, true).next().is_some() {
+            run.step(change, Run::bind)?;
+        }
+    }
+    for change in setups().filter(|c| has_channel_work(c)) {
         on_change(change);
     }
-    Ok(state)
+    for change in plan
+        .changes
+        .iter()
+        .filter(|c| c.action == AgentAction::Destroy)
+    {
+        run.step(change, Run::destroy)?;
+        on_change(change);
+    }
+    Ok(run.state)
+}
+
+/// Refuses a plan that would write a resource holding variables without their values (a plan
+/// made without them), before anything is saved or written (M4 spec §2.1).
+fn refuse_missing_values(plan: &Plan) -> Result<()> {
+    for change in &plan.changes {
+        let missing = change
+            .resources
+            .iter()
+            .find(|r| r.content.is_some() && !r.vars.is_empty() && r.values.is_none());
+        if let Some(resource) = missing {
+            let message = format!(
+                "can't write {} without the values of {}",
+                display_label(resource.host.as_deref(), &resource.label),
+                resource.vars.join(", ")
+            );
+            return Err(Diagnostic::error("apply/failed", message)
+                .with_agent(&change.agent)
+                .into());
+        }
+    }
+    Ok(())
 }
 
 /// Makes each remote record (a pending switch's included) remember how its host is reached now,
@@ -80,60 +151,323 @@ fn refresh_connections(state: &mut State, hosts: &dyn Hosts) -> bool {
     changed
 }
 
-/// Removes `resource`, unless this apply wrote its file (`wrote` holds the places of every
-/// write so far): that remove would undo the write.
-fn remove(
+/// What state records for a written resource: the hash of its placeholder render, names only.
+fn recorded(resource: &ResourceChange, hosts: &dyn Hosts) -> ResourceState {
+    let reached = resource.host.as_deref().and_then(|key| hosts.host(key));
+    ResourceState {
+        label: resource.label.clone(),
+        host: resource.host.clone(),
+        user: reached.and_then(|h| h.user.clone()),
+        port: reached.and_then(|h| h.port),
+        channel: resource.channel.clone(),
+        bot: resource.bot.clone(),
+        vars: resource.vars.clone(),
+        hash: hash_content(resource.content.as_deref().unwrap_or_default()),
+    }
+}
+
+/// Writes `resource`, of `change`, on its host: its value render when it holds values
+/// (`apply_plan` refused a plan without them), else its content.
+fn write(
+    change: &AgentChange,
     resource: &ResourceChange,
     provider: &dyn Provider,
     hosts: &dyn Hosts,
-    wrote: &HashSet<Place>,
 ) -> Result<()> {
-    if wrote.contains(&reached_place(
-        hosts,
-        resource.host.as_deref(),
-        &resource.id,
-    )) {
-        return Ok(());
-    }
-    let (ctx, id) = reach(resource, provider, hosts)?;
-    provider.remove(id, &ctx)
+    let content = resource
+        .values
+        .as_ref()
+        .or(resource.content.as_ref())
+        .cloned()
+        .unwrap_or_default();
+    let (ctx, id) = reach(change, resource, provider, hosts)?;
+    let to_write = Resource {
+        id: id.to_string(),
+        label: resource.label.clone(),
+        content,
+        channel: resource.channel.clone(),
+    };
+    provider.write(&to_write, &ctx)
 }
 
-/// The context of the host `resource` lives on, and its id as the provider knows it.
+/// The context of the host `resource`, of `change`, lives on, and its id as the provider knows it.
 fn reach<'h, 'r>(
+    change: &AgentChange,
     resource: &'r ResourceChange,
     provider: &dyn Provider,
     hosts: &'h dyn Hosts,
 ) -> Result<(ProviderContext<'h>, &'r str)> {
     let host = resource.host.as_deref();
-    let ctx = hosts.context(host, provider.env())?;
+    let ctx = provider_context(hosts, host, provider, &change.materialized)?;
     Ok((ctx, provider_id(host, &resource.id)))
 }
 
-fn apply_change(
-    change: &AgentChange,
-    state: &mut State,
-    state_dir: &Path,
-    providers: &dyn ProviderResolver,
-    hosts: &dyn Hosts,
-    wrote: &mut HashSet<Place>,
-) -> Result<()> {
-    let provider: Arc<dyn Provider> = providers
-        .resolve(&change.provider)?
-        .ok_or_else(|| Error::from(unavailable(&change.agent, &change.provider)))?;
-    let removed = || {
-        change
-            .resources
-            .iter()
-            .filter(|r| r.action == ResourceAction::Delete)
-    };
+fn has_channel_work(change: &AgentChange) -> bool {
+    change.resources.iter().any(|r| r.channel.is_some())
+}
 
-    if change.action == AgentAction::Destroy {
-        for resource in removed() {
-            remove(resource, provider.as_ref(), hosts, wrote)?;
+/// The resources `change` removes that are (`true`) or aren't (`false`) channel resources.
+fn removed(
+    change: &AgentChange,
+    channel: bool,
+) -> impl DoubleEndedIterator<Item = &ResourceChange> {
+    change
+        .resources
+        .iter()
+        .filter(move |r| r.action == ResourceAction::Delete && r.channel.is_some() == channel)
+}
+
+/// The resources `change` writes that are (`true`) or aren't (`false`) channel resources.
+fn written(change: &AgentChange, channel: bool) -> impl Iterator<Item = &ResourceChange> {
+    change
+        .resources
+        .iter()
+        .filter(move |r| r.content.is_some() && r.channel.is_some() == channel)
+}
+
+/// One apply in progress.
+struct Run<'a> {
+    state: State,
+    /// State as the apply found it: where each record's bots were held, before phase 1 records
+    /// a move.
+    started: State,
+    state_dir: &'a Path,
+    providers: &'a dyn ProviderResolver,
+    hosts: &'a dyn Hosts,
+    /// The places of every write so far.
+    wrote: HashSet<Place>,
+}
+
+impl Run<'_> {
+    /// Runs one phase of `change` with its provider, naming the agent on failure.
+    fn step(
+        &mut self,
+        change: &AgentChange,
+        phase: fn(&mut Self, &AgentChange, &dyn Provider) -> Result<()>,
+    ) -> Result<()> {
+        let outcome = self
+            .providers
+            .resolve(&change.provider)
+            .and_then(|found| {
+                found.ok_or_else(|| Error::from(unavailable(&change.agent, &change.provider)))
+            })
+            .and_then(|provider| phase(self, change, provider.as_ref()));
+        outcome.map_err(|error| {
+            let d = match error {
+                Error::Diagnostic(d) if d.host.is_some() => *d,
+                error => Diagnostic::error("apply/failed", error.to_string()),
+            };
+            Error::from(d.with_agent(&change.agent))
+        })
+    }
+
+    fn save(&self) -> Result<()> {
+        write_state(self.state_dir, &self.state)
+    }
+
+    /// The resources of the record `change` works on: its agent's own, or the `retiring` one of
+    /// that provider (a switch's destroy).
+    fn record(&mut self, change: &AgentChange) -> Option<&mut IndexMap<String, ResourceState>> {
+        let agent = self.state.agents.get_mut(&change.agent)?;
+        match &mut agent.retiring {
+            Some(retiring) if retiring.provider == change.provider => Some(&mut retiring.resources),
+            _ => (agent.provider == change.provider).then_some(&mut agent.resources),
         }
-        // Drop the record this destroyed: a pending switch's old one, or the agent's own.
-        if let Some(agent) = state.agents.get_mut(&change.agent) {
+    }
+
+    /// Records what `change` writes in this phase (its channel resources, or the others) in its
+    /// agent's record, dropping the records those writes replace (another key for the same
+    /// machine), and takes those ids from every other agent, so no two agents record one file.
+    /// The caller saves it all at once.
+    fn record_writes(&mut self, change: &AgentChange, channel: bool) {
+        let writes: Vec<&ResourceChange> = written(change, channel).collect();
+        let replaced = |id: &String, recorded: &ResourceState| {
+            recorded.channel.is_some() == channel && change.replaces.contains(id)
+        };
+        let hosts = self.hosts;
+        for (agent, entry) in self.state.agents.iter_mut() {
+            if agent == &change.agent {
+                entry.resources.retain(|id, r| !replaced(id, r));
+                for resource in &writes {
+                    entry
+                        .resources
+                        .insert(resource.id.clone(), recorded(resource, hosts));
+                }
+            } else {
+                for records in entry.all_resources_mut() {
+                    records.retain(|id, r| !replaced(id, r) && !writes.iter().any(|w| &w.id == id));
+                }
+            }
+        }
+    }
+
+    /// Writes what `change` writes in this phase, in render order.
+    fn write_all(
+        &mut self,
+        change: &AgentChange,
+        channel: bool,
+        provider: &dyn Provider,
+    ) -> Result<()> {
+        for resource in written(change, channel) {
+            write(change, resource, provider, self.hosts)?;
+            self.wrote.insert(reached_place(
+                self.hosts,
+                resource.host.as_deref(),
+                &resource.id,
+            ));
+        }
+        Ok(())
+    }
+
+    /// Removes `resource`, of `change`, unless this apply wrote its file: that remove would undo
+    /// the write.
+    fn remove(
+        &self,
+        change: &AgentChange,
+        resource: &ResourceChange,
+        provider: &dyn Provider,
+    ) -> Result<()> {
+        let place = reached_place(self.hosts, resource.host.as_deref(), &resource.id);
+        if self.wrote.contains(&place) {
+            return Ok(());
+        }
+        let (ctx, id) = reach(change, resource, provider, self.hosts)?;
+        provider.remove(id, &ctx)
+    }
+
+    /// Phase 1. Record first, so an interrupted write shows up as a change, never as an
+    /// unmanaged file. A switch keeps the old record under `retiring` until its destroy has
+    /// run; switching back to the retiring provider swaps the two.
+    fn setup(&mut self, change: &AgentChange, provider: &dyn Provider) -> Result<()> {
+        let (resources, retiring) = match self.state.agents.get(&change.agent) {
+            None => (IndexMap::new(), None),
+            Some(previous) if previous.provider == change.provider => {
+                (previous.resources.clone(), previous.retiring.clone())
+            }
+            Some(previous) => {
+                let back = previous
+                    .retiring
+                    .as_ref()
+                    .filter(|r| r.provider == change.provider);
+                let old = RetiringState {
+                    provider: previous.provider.clone(),
+                    target: previous.target.clone(),
+                    resources: previous.resources.clone(),
+                };
+                (
+                    back.map(|r| r.resources.clone()).unwrap_or_default(),
+                    Some(old),
+                )
+            }
+        };
+        self.state.agents.insert(
+            change.agent.clone(),
+            AgentState {
+                provider: change.provider.clone(),
+                target: change.target.clone(),
+                rights: change.next_rights.clone().unwrap_or_default(),
+                listens: change.next_listens.clone(),
+                resources,
+                retiring,
+            },
+        );
+        self.record_writes(change, false);
+        self.save()?;
+        self.write_all(change, false, provider)?;
+        if removed(change, true).next().is_none() {
+            self.remove_rest(change, provider)?;
+        }
+        Ok(())
+    }
+
+    /// The non-channel resources a create or update removes, in state order, dropping each and
+    /// saving. A remove `wrote` skips is forgotten too.
+    fn remove_rest(&mut self, change: &AgentChange, provider: &dyn Provider) -> Result<()> {
+        for resource in removed(change, false) {
+            self.remove(change, resource, provider)?;
+            if let Some(record) = self.record(change) {
+                record.shift_remove(&resource.id);
+            }
+            self.save()?;
+        }
+        Ok(())
+    }
+
+    /// Phase 2: the channel resources `change` drops, last recorded first. Once its record holds
+    /// none of a bot's resources, the bot gets a tombstone, saved with that removal, so a failure
+    /// later never forgets who held it. Then a create or update removes the rest of what it drops
+    /// (an agent's entry, its files), which phase 1 kept for after its bindings.
+    fn release(&mut self, change: &AgentChange, provider: &dyn Provider) -> Result<()> {
+        for resource in removed(change, true).rev() {
+            self.remove(change, resource, provider)?;
+            let mut still_held = false;
+            if let Some(record) = self.record(change) {
+                record.shift_remove(&resource.id);
+                still_held = record
+                    .values()
+                    .any(|r| r.bot.is_some() && r.bot == resource.bot);
+            }
+            if !still_held && let Some(tombstone) = self.tombstone(change, resource) {
+                self.state.released.retain(|r| r.bot != tombstone.bot);
+                self.state.released.push(tombstone);
+            }
+            self.save()?;
+        }
+        if change.action != AgentAction::Destroy {
+            self.remove_rest(change, provider)?;
+        }
+        Ok(())
+    }
+
+    /// Who held the bot of `resource` until `change` released it: the record as the apply found
+    /// it, and every file `change` takes the bot out of. `None` for a resource without a bot.
+    fn tombstone(&self, change: &AgentChange, resource: &ResourceChange) -> Option<Released> {
+        let (bot, channel) = (resource.bot.as_ref()?, resource.channel.as_ref()?);
+        let mut files: Vec<String> = removed(change, true)
+            .filter(|r| r.bot.as_ref() == Some(bot))
+            .map(|r| file_of(provider_id(r.host.as_deref(), &r.id)).to_string())
+            .collect();
+        files.sort();
+        files.dedup();
+        let target = self
+            .started
+            .agents
+            .get(&change.agent)
+            .and_then(|a| a.records().find(|r| r.provider == change.provider))
+            .map_or_else(|| change.target.clone(), |r| r.target.map(str::to_string));
+        Some(Released {
+            bot: bot.clone(),
+            channel: channel.clone(),
+            agent: change.agent.clone(),
+            provider: change.provider.clone(),
+            target,
+            host: resource.host.clone(),
+            files,
+        })
+    }
+
+    /// Phase 3: record, then write, the channel resources of a create or update. Every bot its
+    /// record holds is then bound, including one an earlier run wrote before it failed, so none
+    /// keeps a tombstone.
+    fn bind(&mut self, change: &AgentChange, provider: &dyn Provider) -> Result<()> {
+        self.record_writes(change, true);
+        self.save()?;
+        self.write_all(change, true, provider)?;
+        let held: Vec<String> = self
+            .record(change)
+            .map(|record| record.values().filter_map(|r| r.bot.clone()).collect())
+            .unwrap_or_default();
+        self.state.released.retain(|r| !held.contains(&r.bot));
+        self.save()
+    }
+
+    /// Phase 4: remove what's left of the record, then drop it: a pending switch's old record,
+    /// or the agent's own.
+    fn destroy(&mut self, change: &AgentChange, provider: &dyn Provider) -> Result<()> {
+        for resource in removed(change, false) {
+            self.remove(change, resource, provider)?;
+        }
+        if let Some(agent) = self.state.agents.get_mut(&change.agent) {
             if agent
                 .retiring
                 .as_ref()
@@ -141,104 +475,9 @@ fn apply_change(
             {
                 agent.retiring = None;
             } else if agent.provider == change.provider {
-                state.agents.shift_remove(&change.agent);
+                self.state.agents.shift_remove(&change.agent);
             }
         }
-        return write_state(state_dir, state);
+        self.save()
     }
-
-    // 1. Record first, so an interrupted write shows up as a change, never as an unmanaged file.
-    //    A switch keeps the old record under `retiring` until its destroy has run; switching back
-    //    to the retiring provider swaps the two.
-    let (mut resources, retiring) = match state.agents.get(&change.agent) {
-        None => (IndexMap::new(), None),
-        Some(previous) if previous.provider == change.provider => {
-            (previous.resources.clone(), previous.retiring.clone())
-        }
-        Some(previous) => {
-            let back = previous
-                .retiring
-                .as_ref()
-                .filter(|r| r.provider == change.provider);
-            let old = RetiringState {
-                provider: previous.provider.clone(),
-                target: previous.target.clone(),
-                resources: previous.resources.clone(),
-            };
-            (
-                back.map(|r| r.resources.clone()).unwrap_or_default(),
-                Some(old),
-            )
-        }
-    };
-    let written: Vec<&ResourceChange> = change
-        .resources
-        .iter()
-        .filter(|r| r.content.is_some())
-        .collect();
-    // A record under another key for a file written here goes in the same save, never with the file.
-    let replaced = |id: &String| change.replaces.contains(id);
-    resources.retain(|id, _| !replaced(id));
-    for resource in &written {
-        let reached = resource.host.as_deref().and_then(|key| hosts.host(key));
-        resources.insert(
-            resource.id.clone(),
-            ResourceState {
-                label: resource.label.clone(),
-                host: resource.host.clone(),
-                user: reached.and_then(|h| h.user.clone()),
-                port: reached.and_then(|h| h.port),
-                hash: hash_content(resource.content.as_deref().unwrap_or_default()),
-            },
-        );
-    }
-    // An id another agent recorded (in either of its records) is taken over in the same save, so
-    // no two agents record it.
-    for (agent, entry) in state.agents.iter_mut() {
-        if agent != &change.agent {
-            for recorded in entry.all_resources_mut() {
-                recorded.retain(|id, _| !written.iter().any(|r| &r.id == id) && !replaced(id));
-            }
-        }
-    }
-    let rights = change.next_rights.clone().unwrap_or_default();
-    state.agents.insert(
-        change.agent.clone(),
-        AgentState {
-            provider: change.provider.clone(),
-            target: change.target.clone(),
-            rights,
-            resources,
-            retiring,
-        },
-    );
-    write_state(state_dir, state)?;
-
-    // 2. Write.
-    for resource in &written {
-        let (ctx, id) = reach(resource, provider.as_ref(), hosts)?;
-        provider.write(
-            &Resource {
-                id: id.to_string(),
-                label: resource.label.clone(),
-                content: resource.content.clone().unwrap_or_default(),
-            },
-            &ctx,
-        )?;
-        wrote.insert(reached_place(hosts, resource.host.as_deref(), &resource.id));
-    }
-
-    // 3. Remove, then forget (a remove `wrote` skips is forgotten too).
-    if removed().next().is_some() {
-        for resource in removed() {
-            remove(resource, provider.as_ref(), hosts, wrote)?;
-        }
-        if let Some(agent) = state.agents.get_mut(&change.agent) {
-            for resource in removed() {
-                agent.resources.shift_remove(&resource.id);
-            }
-        }
-        write_state(state_dir, state)?;
-    }
-    Ok(())
 }

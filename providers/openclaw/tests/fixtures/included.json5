@@ -1,0 +1,12 @@
+// Split into pieces by hand.
+{
+  $include: "./base.json5",
+  agents: {
+    ownership: "explicit",
+    entries: { $include: "./agents.json5" },
+  },
+  channels: {
+    slack: { $include: "./slack.json5" },
+    discord: { $include: "./discord.json5" },
+  },
+}

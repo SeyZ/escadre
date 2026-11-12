@@ -3,10 +3,12 @@
 
 mod ansi;
 mod apply;
+mod channels;
 mod diagnostics;
 mod drift;
 mod fs;
 mod grammar;
+mod handover;
 mod hosts;
 mod load;
 mod paths;
@@ -15,6 +17,7 @@ mod render;
 mod resolve;
 mod rights;
 mod schema;
+mod secrets;
 mod ssh;
 mod state;
 mod targets;
@@ -22,31 +25,40 @@ mod yaml;
 
 pub use apply::apply_plan;
 pub use diagnostics::{format_diagnostic, has_errors};
-pub use drift::{DriftItem, DriftKind, DriftOutput, detect_drift, render_drift};
+pub use drift::{DriftItem, DriftKind, DriftOutput, detect_drift, detect_drift_with, render_drift};
 pub use fs::LocalFs;
 pub use grammar::is_name;
+pub use handover::Handover;
 pub use hosts::{HostPool, Hosts, display_label, known_hosts, located_id, provider_id};
 pub use load::{
-    LoadOutcome, LoadedConfig, RawAgent, RawConfig, RawRights, RawTarget, RawTool,
-    config_not_found, find_config, load_config,
+    LoadOutcome, LoadedConfig, RawAgent, RawChannel, RawConfig, RawId, RawRights, RawTarget,
+    RawTool, config_not_found, find_config, load_config,
 };
 pub use plan::{
-    AgentAction, AgentChange, Level, Outside, Plan, PlanOutput, ResourceAction, ResourceChange,
-    RightsChange, Sign, StaleHash, Summary, compute_plan, diff_rights,
+    AgentAction, AgentChange, Level, ListensChange, Outside, Plan, PlanInputs, PlanOutput,
+    ResourceAction, ResourceChange, RightsChange, Sign, StaleHash, Summary, compute_plan,
+    compute_plan_with, diff_rights,
 };
 pub use render::{
-    Columns, plan_columns, render_apply_line, render_apply_summary, render_plan, render_valid,
+    Columns, plan_columns, render_apply_line, render_apply_summary, render_hint, render_plan,
+    render_valid,
 };
 pub use resolve::{
-    ProviderResolver, Resolution, ResolvedAgent, resolve_config, strip_front_matter,
+    ProviderResolver, Resolution, ResolvedAgent, by_location, core_order, resolve_config,
+    strip_front_matter,
 };
 pub use rights::{format_right, parse_right};
 pub use schema::config_json_schema;
+pub use secrets::{
+    Secrets, ValueMode, Values, known_values, parse_dotenv, plan_texts, resolve_values,
+    values_of_names, written_names,
+};
 pub use ssh::{
-    SpawnSsh, SshFs, SshOutput, SshRunner, shell_quote, ssh_args, ssh_context, ssh_exit_args,
+    ShowLine, SpawnSsh, SshFs, SshOutput, SshRunner, shell_quote, ssh_args, ssh_context,
+    ssh_exit_args,
 };
 pub use state::{
-    AgentState, ResourceState, RetiringState, RightsState, State, hash_content, read_state,
-    write_state,
+    AgentState, Released, ResourceState, RetiringState, RightsState, State, hash_content,
+    read_state, write_state,
 };
 pub use targets::{BadHost, Host, ResolvedTarget, parse_host};

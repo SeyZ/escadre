@@ -11,18 +11,16 @@ pub fn inspect(agent: &AgentSpec, ctx: &ProviderContext) -> Vec<Diagnostic> {
             .with_path(vec!["agents".into(), name.into()])
     };
     let mut found = Vec::new();
-    if let Some(workspace) = &agent.workspace {
-        if let Ok(Some(_)) = ctx
+    if let Some(workspace) = &agent.workspace
+        && let Ok(Some(_)) = ctx
             .fs
             .read(&format!("{workspace}/.claude/settings.local.json"))
-        {
-            found.push(warn(
-                "claude-code/local-settings",
-                ".claude/settings.local.json overrides what Escadre writes in this workspace"
-                    .into(),
-                "delete it, or move its rules into escadre.yaml".into(),
-            ));
-        }
+    {
+        found.push(warn(
+            "claude-code/local-settings",
+            ".claude/settings.local.json overrides what Escadre writes in this workspace".into(),
+            "delete it, or move its rules into escadre.yaml".into(),
+        ));
     }
     let dir = match ctx.env.get("CLAUDE_CONFIG_DIR").filter(|d| !d.is_empty()) {
         Some(dir) => dir.trim_end_matches('/').to_string(),

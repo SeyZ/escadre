@@ -232,6 +232,7 @@ dependencies = [
  "escadre-claude-code",
  "escadre-codex",
  "escadre-core",
+ "escadre-openclaw",
  "escadre-provider",
  "predicates",
  "serde",
@@ -273,10 +274,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "escadre-openclaw"
+version = "0.1.0"
+dependencies = [
+ "escadre-provider",
+ "serde_json",
+]
+
+[[package]]
 name = "escadre-provider"
 version = "0.1.0"
 dependencies = [
  "indexmap",
+ "json5",
  "serde",
  "serde_json",
 ]
@@ -357,6 +367,16 @@ name = "itoa"
 version = "1.0.19"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "3bd1574e617a9a6c1f8f8181bd7e841e1f20e4277607ef28945765188d6284d4"
+
+[[package]]
+name = "json5"
+version = "1.3.7"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "0348cde6df2b507ba3c3753beba226baba8567af588d6568cdb9877f02c75b60"
+dependencies = [
+ "serde",
+ "ucd-trie",
+]
 
 [[package]]
 name = "libc"
@@ -663,6 +683,12 @@ name = "typenum"
 version = "1.20.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "b6f5e870be6c3b371b77fe0ee0bafb859fa4964b4404c27de1d380043c4dda20"
+
+[[package]]
+name = "ucd-trie"
+version = "0.1.7"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "2896d95c02a80c6d6a5d6e953d479f5ddf2dfdb6a244441010e373ac0fb88971"
 
 [[package]]
 name = "unicode-ident"

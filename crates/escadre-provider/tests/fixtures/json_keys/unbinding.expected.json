@@ -1,0 +1,22 @@
+{
+  "gateway": {
+    "port": 18789
+  },
+  "channels": {
+    "slack": {
+      "accounts": {
+        "support": {
+          "appToken": "xapp-1-example",
+          "botToken": "xoxb-1-example"
+        }
+      }
+    },
+    "telegram": {
+      "accounts": {
+        "ops": {
+          "tokenFile": "/home/me/ops.token"
+        }
+      }
+    }
+  }
+}

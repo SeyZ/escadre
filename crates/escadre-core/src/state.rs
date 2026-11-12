@@ -9,15 +9,37 @@ use sha2::{Digest, Sha256};
 pub struct State {
     pub version: u32,
     pub agents: IndexMap<String, AgentState>,
+    /// Bots an apply took off their holder and nobody holds since (M4 spec §6.2), names only.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub released: Vec<Released>,
 }
 
+/// A tombstone: who held a bot until an apply released it.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Released {
+    /// The token's variable name.
+    pub bot: String,
+    pub channel: String,
+    pub agent: String,
+    pub provider: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub host: Option<String>,
+    /// The files its channel resources lived in: their ids without the fragment.
+    pub files: Vec<String>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AgentState {
     pub provider: String,
     /// The target the agent was applied to; unset for this machine.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub target: Option<String>,
     pub rights: RightsState,
+    /// The channels it listens to, in config order.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub listens: Vec<String>,
     /// Located resource ids (see `located_id`) → label and hash, in the order they were recorded.
     pub resources: IndexMap<String, ResourceState>,
     /// The previous provider's record during a provider switch, kept until its
@@ -80,7 +102,7 @@ pub struct RightsState {
     pub deny: Vec<String>,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ResourceState {
     pub label: String,
     /// The host key of a remote resource; unset for this machine.
@@ -93,6 +115,16 @@ pub struct ResourceState {
     pub user: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub port: Option<u16>,
+    /// The channel a channel resource binds its agent to.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub channel: Option<String>,
+    /// That channel's bot: its token's variable name, never the value.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bot: Option<String>,
+    /// The materialized variables it holds, by name.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub vars: Vec<String>,
+    /// `sha256` of the placeholder render: nothing here derives from a value.
     pub hash: String,
 }
 
@@ -101,8 +133,20 @@ impl State {
         State {
             version: 1,
             agents: IndexMap::new(),
+            released: Vec::new(),
         }
     }
+}
+
+/// The materialized variables `resources` hold, by name, each once, in state order.
+pub(crate) fn recorded_vars(resources: &IndexMap<String, ResourceState>) -> Vec<String> {
+    let mut names: Vec<String> = Vec::new();
+    for name in resources.values().flat_map(|r| &r.vars) {
+        if !names.contains(name) {
+            names.push(name.clone());
+        }
+    }
+    names
 }
 
 /// `sha256-<lowercase hex>`.

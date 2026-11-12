@@ -1,0 +1,10 @@
+{
+  "channels": {
+    "slack": {
+      "accounts": {
+        "work": { "botToken": "${SLACK_BOT_TOKEN}" },
+        "support": { "botToken": "xoxb-2-other" }
+      }
+    }
+  }
+}

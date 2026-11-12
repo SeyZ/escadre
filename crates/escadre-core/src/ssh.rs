@@ -1,7 +1,7 @@
 //! The agentless SSH transport (M2 spec §4). Every operation is one `ssh` invocation running a
 //! POSIX `sh` command; nothing is copied to or left on the host except the managed files.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::OsString;
 use std::io::Write;
 use std::process::{Command, Stdio};
@@ -24,6 +24,12 @@ pub struct SshOutput {
 /// Runs `ssh` with `args`, writing `input` (or nothing) to its stdin, then closing it.
 pub trait SshRunner: Send + Sync {
     fn run(&self, args: &[String], input: Option<&str>) -> SshOutput;
+
+    /// What an error shows of `line`, a line the host wrote on stderr: the line itself unless
+    /// the runner masks it. Asked only for a line an error is about to quote.
+    fn show(&self, line: &str) -> String {
+        line.to_string()
+    }
 }
 
 impl<F> SshRunner for F
@@ -35,9 +41,14 @@ where
     }
 }
 
+/// How a runner shows a line a host wrote on stderr.
+pub type ShowLine = Arc<dyn Fn(&str) -> String + Send + Sync>;
+
 /// The system `ssh`, found on `PATH`.
 pub struct SpawnSsh {
     program: OsString,
+    hidden: Vec<String>,
+    show: Option<ShowLine>,
 }
 
 impl SpawnSsh {
@@ -45,7 +56,23 @@ impl SpawnSsh {
     pub fn new(program: impl Into<OsString>) -> SpawnSsh {
         SpawnSsh {
             program: program.into(),
+            hidden: Vec::new(),
+            show: None,
         }
+    }
+
+    /// Starts `ssh` without these variables in its environment, so a `SendEnv` line in your ssh
+    /// config can't forward a secret value.
+    pub fn without_env(mut self, names: Vec<String>) -> SpawnSsh {
+        self.hidden = names;
+        self
+    }
+
+    /// Shows what a host wrote on stderr through `show`, so an error never quotes a secret value
+    /// a host echoes back (M4 spec §2.4).
+    pub fn masking(mut self, show: ShowLine) -> SpawnSsh {
+        self.show = Some(show);
+        self
     }
 }
 
@@ -63,7 +90,11 @@ impl SshRunner for SpawnSsh {
             stdout: String::new(),
             stderr: format!("can't run ssh: {e}"),
         };
-        let mut child = match Command::new(&self.program)
+        let mut command = Command::new(&self.program);
+        for name in &self.hidden {
+            command.env_remove(name);
+        }
+        let mut child = match command
             .args(args)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
@@ -92,6 +123,13 @@ impl SshRunner for SpawnSsh {
                 stderr: String::from_utf8_lossy(&out.stderr).into_owned(),
             },
             Err(e) => failed(e),
+        }
+    }
+
+    fn show(&self, line: &str) -> String {
+        match &self.show {
+            Some(show) => show(line),
+            None => line.to_string(),
         }
     }
 }
@@ -222,7 +260,7 @@ impl SshFs {
             .find(|line| !line.is_empty())
             .map_or_else(
                 || format!("ssh exited with code {}", out.code),
-                str::to_string,
+                |line| self.run.show(line),
             );
         let key = &self.host.key;
         if out.code == 255 {
@@ -239,6 +277,30 @@ impl SshFs {
                 .with_host(key)
                 .into(),
         )
+    }
+
+    /// Writes a file atomically through a temp file, with optional mode 600 and directory 700.
+    fn replace(&self, path: &str, content: &str, private: bool) -> Result<()> {
+        let path = absolute(path)?;
+        let dir = match path.rsplit_once('/') {
+            Some(("", _)) | None => "/",
+            Some((dir, _)) => dir,
+        };
+        let p = shell_quote(path);
+        let temp = shell_quote(&format!("{path}.escadre-tmp"));
+        let error_msg = shell_quote(&format!("{path}: is a directory"));
+        let command = if private {
+            format!(
+                "if [ -d {p} ]; then echo {error_msg} >&2; exit 1; fi; umask 077 && mkdir -p {} && rm -f {temp} && (set -C && cat > {temp}) && mv -f {temp} {p} || {{ rm -f {temp}; exit 1; }}",
+                shell_quote(dir)
+            )
+        } else {
+            format!(
+                "if [ -d {p} ]; then echo {error_msg} >&2; exit 1; fi; mkdir -p {} && cat > {temp} && mv -f {temp} {p} || {{ rm -f {temp}; exit 1; }}",
+                shell_quote(dir)
+            )
+        };
+        self.exec(&command, Some(content), &[0]).map(|_| ())
     }
 }
 
@@ -282,18 +344,43 @@ impl FileSystem for SshFs {
     }
 
     fn write(&self, path: &str, content: &str) -> Result<()> {
-        let path = absolute(path)?;
-        let dir = match path.rsplit_once('/') {
-            Some(("", _)) | None => "/",
-            Some((dir, _)) => dir,
-        };
-        let p = shell_quote(path);
-        let temp = shell_quote(&format!("{path}.escadre-tmp"));
+        self.replace(path, content, false)
+    }
+
+    /// `umask 077` makes the file 600 and new directories 700; `set -C` makes the redirection
+    /// fail if something (a planted symlink) appears at the temp path after the `rm`.
+    fn write_private(&self, path: &str, content: &str) -> Result<()> {
+        self.replace(path, content, true)
+    }
+
+    fn exists(&self, path: &str) -> Result<bool> {
+        let p = shell_quote(absolute(path)?);
+        let out = self.exec(
+            &format!("if [ -e {p} ] || [ -L {p} ]; then exit 0; else exit 44; fi"),
+            None,
+            &[0, 44],
+        )?;
+        Ok(out.code == 0)
+    }
+
+    /// Names come back NUL-separated, hidden ones included, and are sorted here.
+    fn list_dir(&self, path: &str) -> Result<Option<Vec<String>>> {
+        let p = shell_quote(absolute(path)?);
         let command = format!(
-            "if [ -d {p} ]; then echo {p}': is a directory' >&2; exit 1; fi; mkdir -p {} && cat > {temp} && mv -f {temp} {p} || {{ rm -f {temp}; exit 1; }}",
-            shell_quote(dir)
+            r#"if [ -d {p} ] && [ -r {p} ]; then for f in {p}/* {p}/.[!.]* {p}/..?*; do [ -e "$f" ] || [ -L "$f" ] && printf '%s\0' "${{f##*/}}"; done; exit 0; else exit 44; fi"#
         );
-        self.exec(&command, Some(content), &[0]).map(|_| ())
+        let out = self.exec(&command, None, &[0, 44])?;
+        if out.code == 44 {
+            return Ok(None);
+        }
+        let mut names: Vec<String> = out
+            .stdout
+            .split('\0')
+            .filter(|name| !name.is_empty())
+            .map(str::to_string)
+            .collect();
+        names.sort();
+        Ok(Some(names))
     }
 
     fn remove(&self, path: &str, prune_up_to: Option<&str>) -> Result<()> {
@@ -311,13 +398,24 @@ impl FileSystem for SshFs {
     }
 }
 
-/// The context of `fs`'s host, from one invocation: `$HOME`, then each key of `env_keys` that is
-/// set there, NUL-separated. Keys that aren't `^[A-Z_][A-Z0-9_]*$` are never sent.
-pub fn ssh_context<'a>(fs: &'a SshFs, env_keys: &[&str]) -> Result<ProviderContext<'a>> {
+/// The context of `fs`'s host, from one invocation: `$HOME`, then `K=<value>` for each key of
+/// `env_keys` that is set there, then `?K` for each key of `presence_keys` that is set, so those
+/// values never cross the connection. NUL-separated. Keys that aren't `^[A-Z_][A-Z0-9_]*$` are
+/// never sent.
+pub fn ssh_context<'a>(
+    fs: &'a SshFs,
+    env_keys: &[String],
+    presence_keys: &[String],
+) -> Result<ProviderContext<'a>> {
     let mut command = String::from(r#"printf '%s\0' "$HOME""#);
     for key in env_keys.iter().filter(|key| is_variable_name(key)) {
         command.push_str(&format!(
             r#"; if [ "${{{key}+x}}" = x ]; then printf '%s\0' "{key}=${key}"; fi"#
+        ));
+    }
+    for key in presence_keys.iter().filter(|key| is_variable_name(key)) {
+        command.push_str(&format!(
+            r#"; if [ "${{{key}+x}}" = x ]; then printf '%s\0' '?{key}'; fi"#
         ));
     }
     let out = fs.exec(&command, None, &[0])?;
@@ -334,9 +432,19 @@ pub fn ssh_context<'a>(fs: &'a SshFs, env_keys: &[&str]) -> Result<ProviderConte
         .with_host(&fs.host.key)
         .into());
     }
-    let env: BTreeMap<String, String> = parts
-        .filter_map(|part| part.split_once('='))
-        .map(|(key, value)| (key.to_string(), value.to_string()))
-        .collect();
-    Ok(ProviderContext { fs, home, env })
+    let mut env = BTreeMap::new();
+    let mut env_present = BTreeSet::new();
+    for part in parts {
+        if let Some(key) = part.strip_prefix('?') {
+            env_present.insert(key.to_string());
+        } else if let Some((key, value)) = part.split_once('=') {
+            env.insert(key.to_string(), value.to_string());
+        }
+    }
+    Ok(ProviderContext {
+        fs,
+        home,
+        env,
+        env_present,
+    })
 }

@@ -29,7 +29,8 @@ use std::sync::Arc;
 
 use escadre_core::ProviderResolver;
 use escadre_provider::{
-    AgentSpec, Diagnostic, Error, FileSystem, HostInfo, Provider, ProviderContext, Resource, Result,
+    AgentSpec, Capabilities, ChangeAction, ChannelKind, ChannelSupport, ChannelTypeSupport,
+    Diagnostic, Error, FileSystem, HostInfo, Provider, ProviderContext, Resource, Result, Support,
 };
 
 pub use escadre_provider::testing::MemoryFs;
@@ -45,6 +46,14 @@ pub struct FakeProvider {
     render: Option<RenderHook>,
     fail_write_for: Option<String>,
     fail_remove_for: Option<String>,
+    env: Vec<String>,
+    capabilities: Capabilities,
+    materializes: bool,
+    materialized: Option<Vec<String>>,
+    unmanaged_fix: Option<String>,
+    gateway_name: Option<String>,
+    gateway_hint: Option<String>,
+    failing: Option<String>,
 }
 
 /// Named `fake`. Renders `mem:/<agent>/role` (the role) and one `mem:/<agent>/skills/<skill>` per skill
@@ -57,12 +66,85 @@ pub fn fake() -> FakeProvider {
         render: None,
         fail_write_for: None,
         fail_remove_for: None,
+        env: Vec::new(),
+        capabilities: Capabilities::default(),
+        materializes: false,
+        materialized: None,
+        unmanaged_fix: None,
+        gateway_name: None,
+        gateway_hint: None,
+        failing: None,
     }
+}
+
+/// Every channel feature at `Yes`, for Slack and Telegram.
+pub fn every_channel_feature() -> Capabilities {
+    let all = |kind| ChannelTypeSupport {
+        kind,
+        listen: Support::Yes,
+        places: Support::Yes,
+        users: Support::Yes,
+        dm_only: Support::Yes,
+    };
+    Capabilities {
+        channels: Some(ChannelSupport {
+            types: vec![all(ChannelKind::Slack), all(ChannelKind::Telegram)],
+        }),
+    }
+}
+
+/// `fake` with every channel feature, writing its channels' secrets: besides `mem:/<agent>/role`,
+/// each channel `c` renders `mem:/<agent>/channels/<c>` (marked with `c`), one `NAME=<value>`
+/// line per secret.
+pub fn listener() -> FakeProvider {
+    fake()
+        .with_capabilities(every_channel_feature())
+        .materializing()
 }
 
 impl FakeProvider {
     pub fn named(mut self, name: &str) -> Self {
         self.name = name.into();
+        self
+    }
+    pub fn with_capabilities(mut self, capabilities: Capabilities) -> Self {
+        self.capabilities = capabilities;
+        self
+    }
+    /// Materializes every channel secret, in `listens` order.
+    pub fn materializing(mut self) -> Self {
+        self.materializes = true;
+        self
+    }
+    /// The fix of `resource/unmanaged` for any of its resources.
+    pub fn with_unmanaged_fix(mut self, fix: &str) -> Self {
+        self.unmanaged_fix = Some(fix.into());
+        self
+    }
+    /// What serves its agents' channels, for every agent.
+    pub fn with_gateway_name(mut self, name: &str) -> Self {
+        self.gateway_name = Some(name.into());
+        self
+    }
+    /// The hint `apply` prints after each of its changes.
+    pub fn with_gateway_hint(mut self, hint: &str) -> Self {
+        self.gateway_hint = Some(hint.into());
+        self
+    }
+    /// `gateway_name` or `gateway_hint`, whichever `method` names, fails with "the gateway is
+    /// gone".
+    pub fn failing(mut self, method: &str) -> Self {
+        self.failing = Some(method.into());
+        self
+    }
+    /// Materializes exactly these names, whatever the agent references.
+    pub fn with_materialized(mut self, names: &[&str]) -> Self {
+        self.materialized = Some(names.iter().map(|n| n.to_string()).collect());
+        self
+    }
+    /// Declares the environment variables the provider reads.
+    pub fn reading(mut self, keys: &[&str]) -> Self {
+        self.env = keys.iter().map(|k| k.to_string()).collect();
         self
     }
     pub fn with_check(
@@ -112,6 +194,41 @@ impl Provider for FakeProvider {
     fn name(&self) -> &str {
         &self.name
     }
+    fn env(&self) -> Vec<String> {
+        self.env.clone()
+    }
+    fn capabilities(&self) -> Capabilities {
+        self.capabilities.clone()
+    }
+    fn unmanaged_fix(&self, _agent: &AgentSpec, _resource: &Resource) -> Result<Option<String>> {
+        Ok(self.unmanaged_fix.clone())
+    }
+    fn gateway_name(&self, _agent: &str) -> Result<Option<String>> {
+        if self.failing.as_deref() == Some("gateway_name") {
+            return Err(Error::Message("the gateway is gone".into()));
+        }
+        Ok(self.gateway_name.clone())
+    }
+    fn gateway_hint(&self, _agent: &str, _action: ChangeAction) -> Result<Option<String>> {
+        if self.failing.as_deref() == Some("gateway_hint") {
+            return Err(Error::Message("the gateway is gone".into()));
+        }
+        Ok(self.gateway_hint.clone())
+    }
+    fn materializes(&self, agent: &AgentSpec) -> Vec<String> {
+        if let Some(names) = &self.materialized {
+            return names.clone();
+        }
+        if !self.materializes {
+            return Vec::new();
+        }
+        agent
+            .channels
+            .iter()
+            .flat_map(|c| c.secret_vars())
+            .map(str::to_string)
+            .collect()
+    }
     fn check(&self, agent: &AgentSpec) -> Vec<Diagnostic> {
         self.check.as_ref().map_or_else(Vec::new, |f| f(agent))
     }
@@ -120,15 +237,33 @@ impl Provider for FakeProvider {
             return Ok(f(agent, host));
         }
         let mut resources = vec![Resource {
+            channel: None,
             id: format!("mem:/{}/role", agent.name),
             label: "role".into(),
             content: agent.role.clone(),
         }];
         for skill in &agent.skills {
             resources.push(Resource {
+                channel: None,
                 id: format!("mem:/{}/skills/{}", agent.name, skill.name),
                 label: format!("skills/{}", skill.name),
                 content: skill.files.iter().map(|f| f.content.as_str()).collect(),
+            });
+        }
+        for channel in &agent.channels {
+            let content = channel
+                .secret_vars()
+                .iter()
+                .map(|name| {
+                    let value = agent.vars.get(*name).map_or("", |v| v.expose());
+                    format!("{name}={value}\n")
+                })
+                .collect();
+            resources.push(Resource {
+                id: format!("mem:/{}/channels/{}", agent.name, channel.name()),
+                label: format!("channels/{}", channel.name()),
+                content,
+                channel: Some(channel.name().to_string()),
             });
         }
         Ok(resources)
@@ -140,18 +275,18 @@ impl Provider for FakeProvider {
         ctx.fs.read(id)
     }
     fn write(&self, resource: &Resource, ctx: &ProviderContext) -> Result<()> {
-        if let Some(agent) = &self.fail_write_for {
-            if resource.id.starts_with(&format!("mem:/{agent}/")) {
-                return Err(Error::Message("disk full".into()));
-            }
+        if let Some(agent) = &self.fail_write_for
+            && resource.id.starts_with(&format!("mem:/{agent}/"))
+        {
+            return Err(Error::Message("disk full".into()));
         }
         ctx.fs.write(&resource.id, &resource.content)
     }
     fn remove(&self, id: &str, ctx: &ProviderContext) -> Result<()> {
-        if let Some(agent) = &self.fail_remove_for {
-            if id.starts_with(&format!("mem:/{agent}/")) {
-                return Err(Error::Message("can't remove".into()));
-            }
+        if let Some(agent) = &self.fail_remove_for
+            && id.starts_with(&format!("mem:/{agent}/"))
+        {
+            return Err(Error::Message("can't remove".into()));
         }
         ctx.fs.remove(id, None)
     }
@@ -184,6 +319,7 @@ pub fn test_host() -> HostInfo {
 /// A context with a fake home and an empty environment.
 pub fn ctx_for(fs: &dyn FileSystem) -> ProviderContext<'_> {
     ProviderContext {
+        env_present: Default::default(),
         fs,
         home: "/home/test".into(),
         env: BTreeMap::new(),
@@ -205,6 +341,7 @@ pub fn spec(name: &str) -> AgentSpec {
         tools: vec![],
         rights: Rights::default(),
         budget: None,
+        ..Default::default()
     }
 }
 
@@ -212,6 +349,7 @@ pub fn spec(name: &str) -> AgentSpec {
 pub fn resolved(spec: AgentSpec, provider: &Arc<dyn Provider>) -> ResolvedAgent {
     let resources = provider.render(&spec, &test_host()).unwrap();
     ResolvedAgent {
+        materialized: Vec::new(),
         spec,
         provider: provider.clone(),
         resources,
@@ -234,6 +372,7 @@ pub fn state_for(agents: &[ResolvedAgent], fs: &MemoryFs) -> State {
                     user: None,
                     port: None,
                     hash: hash_content(&r.content),
+                    ..Default::default()
                 },
             );
         }
@@ -245,6 +384,7 @@ pub fn state_for(agents: &[ResolvedAgent], fs: &MemoryFs) -> State {
                 rights: RightsState::from_rights(&agent.spec.rights),
                 resources,
                 retiring: None,
+                ..Default::default()
             },
         );
     }
@@ -255,6 +395,7 @@ pub fn state_for(agents: &[ResolvedAgent], fs: &MemoryFs) -> State {
 pub fn fakes() -> (Arc<dyn Provider>, Arc<dyn Provider>) {
     let fake2 = fake().named("fake2").with_render(|a| {
         vec![Resource {
+            channel: None,
             id: format!("mem2:/{}/role", a.name),
             label: "role".into(),
             content: a.role.clone(),
@@ -269,6 +410,7 @@ pub fn by_workspace() -> Arc<dyn Provider> {
     fake()
         .with_render(|a| {
             vec![Resource {
+                channel: None,
                 id: format!("mem:{}/role", a.workspace.as_deref().unwrap_or("")),
                 label: "role".into(),
                 content: a.role.clone(),
@@ -317,11 +459,14 @@ impl MemoryHosts {
     }
 }
 
+/// Like a real host, a remote `env` holds only the `env_keys` its environment sets, and
+/// `env_present` the presence keys it sets.
 impl Hosts for MemoryHosts {
     fn context(
         &self,
         host: Option<&str>,
-        _env_keys: &[&str],
+        env_keys: &[String],
+        presence_keys: &[String],
     ) -> escadre_provider::Result<ProviderContext<'_>> {
         let Some(key) = host else {
             return Ok(ctx_for(&self.fs));
@@ -338,14 +483,23 @@ impl Hosts for MemoryHosts {
         if !self.hosts.iter().any(|h| h == key) {
             return Err(Error::Message(format!("{key} isn't a known host")));
         }
+        let env: BTreeMap<String, String> = self
+            .env
+            .iter()
+            .filter(|(h, _, _)| h == key)
+            .map(|(_, k, v)| (k.clone(), v.clone()))
+            .collect();
         Ok(ProviderContext {
             fs: &self.fs,
             home: format!("/home/{key}"),
-            env: self
-                .env
+            env_present: presence_keys
                 .iter()
-                .filter(|(h, _, _)| h == key)
-                .map(|(_, k, v)| (k.clone(), v.clone()))
+                .filter(|k| env.contains_key(*k))
+                .cloned()
+                .collect(),
+            env: env
+                .into_iter()
+                .filter(|(k, _)| env_keys.contains(k))
                 .collect(),
         })
     }
@@ -367,6 +521,7 @@ pub fn in_workspace() -> Arc<dyn Provider> {
     fake()
         .with_render(|a| {
             vec![Resource {
+                channel: None,
                 id: format!("mem:{}/role", a.workspace.clone().unwrap_or_default()),
                 label: "role".into(),
                 content: a.role.clone(),
@@ -384,6 +539,7 @@ pub fn on_target(
     let mut spec = spec(name);
     spec.workspace = Some(format!("~/agents/{name}"));
     ResolvedAgent {
+        materialized: Vec::new(),
         spec,
         provider: provider.clone(),
         resources: Vec::new(),

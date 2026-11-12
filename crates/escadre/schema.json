@@ -66,6 +66,85 @@
         "additionalProperties": false
       }
     },
+    "channels": {
+      "type": "object",
+      "additionalProperties": {
+        "oneOf": [
+          {
+            "type": "object",
+            "properties": {
+              "type": {
+                "const": "slack"
+              },
+              "token": {
+                "type": "string"
+              },
+              "app_token": {
+                "type": "string"
+              },
+              "channel": {
+                "type": "string"
+              },
+              "users": {
+                "type": "array",
+                "items": {
+                  "type": [
+                    "integer",
+                    "string"
+                  ]
+                }
+              },
+              "dm_only": {
+                "type": "boolean"
+              }
+            },
+            "required": [
+              "type",
+              "token",
+              "app_token"
+            ],
+            "additionalProperties": false
+          },
+          {
+            "type": "object",
+            "properties": {
+              "type": {
+                "const": "telegram"
+              },
+              "token": {
+                "type": "string"
+              },
+              "chats": {
+                "type": "array",
+                "items": {
+                  "type": [
+                    "integer",
+                    "string"
+                  ]
+                }
+              },
+              "users": {
+                "type": "array",
+                "items": {
+                  "type": [
+                    "integer",
+                    "string"
+                  ]
+                }
+              },
+              "dm_only": {
+                "type": "boolean"
+              }
+            },
+            "required": [
+              "type",
+              "token"
+            ],
+            "additionalProperties": false
+          }
+        ]
+      }
+    },
     "agents": {
       "type": "object",
       "additionalProperties": {
@@ -121,6 +200,12 @@
               }
             },
             "additionalProperties": false
+          },
+          "listens": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
           },
           "budget": {
             "type": "string"

@@ -1,0 +1,6 @@
+{
+  "gateway": {
+    "port": 18789
+      bind: "xoxb-1-example"
+  }
+}

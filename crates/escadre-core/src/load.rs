@@ -6,8 +6,8 @@ use serde::Deserialize;
 use serde_json::Value as Json;
 
 use crate::grammar::is_user;
-use crate::schema::{CONFIG, Shape};
-use crate::yaml::{self, Node, Pos, Value, YamlError};
+use crate::schema::{CONFIG, Field, Shape};
+use crate::yaml::{self, Key, Node, Pos, Value, YamlError};
 
 #[derive(Clone, Debug, Default, PartialEq, Deserialize)]
 pub struct RawConfig {
@@ -16,7 +16,40 @@ pub struct RawConfig {
     pub targets: IndexMap<String, RawTarget>,
     #[serde(default)]
     pub tools: IndexMap<String, RawTool>,
+    #[serde(default)]
+    pub channels: IndexMap<String, RawChannel>,
     pub agents: IndexMap<String, RawAgent>,
+}
+
+/// A channel as written. The shape check has already matched its keys to its `type`.
+#[derive(Clone, Debug, Default, PartialEq, Deserialize)]
+pub struct RawChannel {
+    #[serde(rename = "type")]
+    pub kind: String,
+    pub token: String,
+    pub app_token: Option<String>,
+    pub channel: Option<String>,
+    pub chats: Option<Vec<RawId>>,
+    pub users: Option<Vec<RawId>>,
+    pub dm_only: Option<bool>,
+}
+
+/// A channel, chat or user ID: YAML integers and strings both work.
+#[derive(Clone, Debug, PartialEq, Deserialize)]
+#[serde(untagged)]
+pub enum RawId {
+    Int(i64),
+    Str(String),
+}
+
+impl RawId {
+    /// The ID as text: an integer in decimal.
+    pub fn text(&self) -> String {
+        match self {
+            RawId::Int(n) => n.to_string(),
+            RawId::Str(s) => s.clone(),
+        }
+    }
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Deserialize)]
@@ -50,6 +83,9 @@ pub struct RawAgent {
     pub tools: Vec<String>,
     #[serde(default)]
     pub rights: RawRights,
+    /// Channel names, in order.
+    #[serde(default)]
+    pub listens: Vec<String>,
     pub budget: Option<String>,
 }
 
@@ -195,10 +231,10 @@ pub fn load_config(path: &Path, display_path: &str) -> LoadOutcome {
     if !diagnostics.is_empty() {
         for d in &mut diagnostics {
             d.location = Some(locate(&root, display_path, &d.path));
-            if let [PathSegment::Key(first), PathSegment::Key(agent), ..] = d.path.as_slice() {
-                if first == "agents" {
-                    d.agent = Some(agent.clone());
-                }
+            if let [PathSegment::Key(first), PathSegment::Key(agent), ..] = d.path.as_slice()
+                && first == "agents"
+            {
+                d.agent = Some(agent.clone());
             }
         }
         return LoadOutcome {
@@ -300,7 +336,10 @@ fn check(
         .with_path(path.to_vec())
     };
     match (shape, &node.value) {
-        (Shape::Int, Value::Int(_)) | (Shape::Str, Value::Str(_)) => {}
+        (Shape::Int, Value::Int(_))
+        | (Shape::Str, Value::Str(_))
+        | (Shape::Bool, Value::Bool(_))
+        | (Shape::Id, Value::Int(_) | Value::Str(_)) => {}
         (Shape::User, Value::Str(user)) if !is_user(user) => out.push(
             Diagnostic::error(
                 "config/invalid",
@@ -312,7 +351,7 @@ fn check(
             .with_path(path.clone()),
         ),
         (Shape::User, Value::Str(_)) => {}
-        (Shape::Int, Value::Float(_)) => out.push(
+        (Shape::Int | Shape::Id, Value::Float(_)) => out.push(
             Diagnostic::error(
                 "config/invalid",
                 format!("{} should be a whole number", dotted(path, file)),
@@ -320,6 +359,8 @@ fn check(
             .with_path(path.clone()),
         ),
         (Shape::Int, _) => out.push(wrong("a number", path)),
+        (Shape::Bool, _) => out.push(wrong("true or false", path)),
+        (Shape::Id, _) => out.push(wrong("a string or a number", path)),
         (Shape::Str | Shape::User, _) => out.push(wrong("a string", path)),
         (Shape::List(item), Value::Seq(items)) => {
             for (i, child) in items.iter().enumerate() {
@@ -336,38 +377,82 @@ fn check(
                 path.pop();
             }
         }
-        (Shape::Object(fields), Value::Map(entries)) => {
-            for (key, child) in entries {
-                path.push(PathSegment::Key(key.text.clone()));
-                match fields.iter().find(|f| f.key == key.text) {
-                    Some(field) => check(child, &field.shape, path, file, out),
-                    None => {
-                        let mut d = Diagnostic::error(
-                            "config/unknown-key",
-                            format!("unknown key \"{}\"", key.text),
-                        )
-                        .with_path(path.clone());
-                        if let Some(known) = closest(&key.text, fields.iter().map(|f| f.key)) {
-                            d = d.with_fix(format!("did you mean \"{known}\"?"));
-                        }
-                        out.push(d);
-                    }
-                }
-                path.pop();
-            }
-            for field in fields.iter().filter(|f| f.required) {
-                if !entries.iter().any(|(k, _)| k.text == field.key) {
+        (Shape::Union(union), Value::Map(entries)) => {
+            let tag = entries.iter().find(|(k, _)| k.text == union.tag);
+            let fields: &[Field] = match tag.map(|(_, node)| &node.value) {
+                None => {
                     out.push(
                         Diagnostic::error(
                             "config/missing-key",
-                            format!("{} is missing \"{}\"", dotted(path, file), field.key),
+                            format!("{} is missing \"{}\"", dotted(path, file), union.tag),
                         )
                         .with_path(path.clone()),
                     );
+                    return;
                 }
+                Some(Value::Str(kind)) => {
+                    match union.branches.iter().find(|(name, _)| name == kind) {
+                        Some((_, fields)) => fields,
+                        None => {
+                            let mut tag_path = path.clone();
+                            tag_path.push(PathSegment::Key(union.tag.into()));
+                            out.push((union.unknown)(kind).with_path(tag_path));
+                            return;
+                        }
+                    }
+                }
+                Some(_) => {
+                    let mut tag_path = path.clone();
+                    tag_path.push(PathSegment::Key(union.tag.into()));
+                    out.push(wrong("a string", &tag_path));
+                    return;
+                }
+            };
+            check_fields(entries, fields, path, file, out);
+        }
+        (Shape::Object(fields), Value::Map(entries)) => {
+            check_fields(entries, fields, path, file, out)
+        }
+        (Shape::MapOf(_) | Shape::Object(_) | Shape::Union(_), _) => out.push(wrong("a map", path)),
+    }
+}
+
+/// Each entry against its field (unknown keys get M1's "did you mean"), then the missing required keys.
+fn check_fields(
+    entries: &[(Key, Node)],
+    fields: &[Field],
+    path: &mut Vec<PathSegment>,
+    file: &str,
+    out: &mut Vec<Diagnostic>,
+) {
+    for (key, child) in entries {
+        path.push(PathSegment::Key(key.text.clone()));
+        match fields.iter().find(|f| f.key == key.text) {
+            Some(field) => check(child, &field.shape, path, file, out),
+            None => {
+                let mut d = Diagnostic::error(
+                    "config/unknown-key",
+                    format!("unknown key \"{}\"", key.text),
+                )
+                .with_path(path.clone());
+                if let Some(known) = closest(&key.text, fields.iter().map(|f| f.key)) {
+                    d = d.with_fix(format!("did you mean \"{known}\"?"));
+                }
+                out.push(d);
             }
         }
-        (Shape::MapOf(_) | Shape::Object(_), _) => out.push(wrong("a map", path)),
+        path.pop();
+    }
+    for field in fields.iter().filter(|f| f.required) {
+        if !entries.iter().any(|(k, _)| k.text == field.key) {
+            out.push(
+                Diagnostic::error(
+                    "config/missing-key",
+                    format!("{} is missing \"{}\"", dotted(path, file), field.key),
+                )
+                .with_path(path.clone()),
+            );
+        }
     }
 }
 

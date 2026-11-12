@@ -129,6 +129,7 @@ agents:
                 currency: "usd".into(),
                 period: "month".into()
             }),
+            ..Default::default()
         }
     );
     let labels: Vec<&str> = out.agents[0]
@@ -319,6 +320,7 @@ fn passes_provider_diagnostics_through() {
 fn rejects_two_agents_writing_the_same_resource() {
     let provider = fake().with_render(|a| {
         vec![Resource {
+            channel: None,
             id: "mem:/shared".into(),
             label: "shared".into(),
             content: a.name.clone(),
@@ -506,8 +508,10 @@ fn reports_an_unreadable_skill_file() {
 
 #[test]
 fn renders_local_agents_for_this_machine() {
-    let provider = fake().with_host_render(|a, host| {
+    let provider = fake().reading(&["FAKE_DIR"]).with_host_render(|a, host| {
+        assert!(!host.env.contains_key("SLACK_BOT_TOKEN"), "undeclared");
         vec![Resource {
+            channel: None,
             id: format!("mem:{}/{}", host.home, a.name),
             label: host.env.get("FAKE_DIR").cloned().unwrap_or_default(),
             content: a.role.clone(),
@@ -517,13 +521,20 @@ fn renders_local_agents_for_this_machine() {
     let loaded = load_config(&config_path(&dir), "escadre.yaml");
     let host = HostInfo {
         home: "/home/me".into(),
-        env: BTreeMap::from([("FAKE_DIR".to_string(), "/opt/fake".to_string())]),
+        env: BTreeMap::from([
+            ("FAKE_DIR".to_string(), "/opt/fake".to_string()),
+            (
+                "SLACK_BOT_TOKEN".to_string(),
+                "xoxb-canary-4f1d9c".to_string(),
+            ),
+        ]),
     };
     let out = resolve_config(&loaded.config.unwrap(), &resolver([provider.arc()]), &host);
     assert_eq!(out.diagnostics, vec![]);
     assert_eq!(
         out.agents[0].resources,
         vec![Resource {
+            channel: None,
             id: "mem:/home/me/reviewer".into(),
             label: "/opt/fake".into(),
             content: "Review pull requests.\n".into(),

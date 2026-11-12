@@ -1,0 +1,23 @@
+{
+  "agents": {
+    "ownership": "explicit"
+  },
+  "channels": {
+    "defaults": {
+      "groupPolicy": "open",
+      "historyLimit": 50
+    },
+    "slack": {
+      "botToken": "${MY_SLACK_TOKEN}",
+      "accounts": {},
+      "dmPolicy": "open",
+      "defaultAccount": "work"
+    },
+    "telegram": {
+      "accounts": {}
+    },
+    "discord": {
+      "token": "${DISCORD_TOKEN}"
+    }
+  }
+}

@@ -32,6 +32,7 @@ fn agent(allow: &[&str], ask: &[&str], deny: &[&str]) -> AgentSpec {
             deny: list(deny),
         },
         budget: None,
+        ..Default::default()
     }
 }
 

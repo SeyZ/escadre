@@ -2,18 +2,21 @@ use std::collections::BTreeMap;
 use std::ffi::OsString;
 use std::io::IsTerminal;
 use std::path::PathBuf;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 use clap::Parser;
 use escadre_core::{
-    HostPool, Hosts, LoadedConfig, LocalFs, ProviderResolver, ResolvedAgent, SpawnSsh, SshRunner,
-    State, apply_plan, compute_plan, config_not_found, detect_drift, find_config, has_errors,
-    known_hosts, load_config, plan_columns, read_state, resolve_config, ssh_exit_args,
+    DriftKind, HostPool, Hosts, LoadedConfig, LocalFs, PlanInputs, ProviderResolver, Resolution,
+    Secrets, SpawnSsh, SshRunner, State, ValueMode, Values, apply_plan, compute_plan_with,
+    config_not_found, core_order, detect_drift_with, find_config, has_errors, known_hosts,
+    known_values, load_config, plan_columns, plan_texts, read_state, resolve_config,
+    resolve_values, ssh_exit_args, values_of_names, written_names,
 };
 use escadre_provider::{Diagnostic, HostInfo, ProviderContext};
 
 use crate::cli::{Cli, Command};
 use crate::color::color_enabled;
+use crate::mask::{Masker, install_panic_hook};
 use crate::paths::{absolutize, display_path};
 use crate::prompt::confirm;
 use crate::providers::Providers;
@@ -32,16 +35,23 @@ pub fn main(args: impl IntoIterator<Item = OsString>) -> u8 {
     let env: BTreeMap<String, String> = std::env::vars_os()
         .filter_map(|(k, v)| Some((k.into_string().ok()?, v.into_string().ok()?)))
         .collect();
+    // One masker for stdout, stderr, the `--json` document, plugin stderr and panics, filled as
+    // soon as values are resolved (M4 spec §2.4).
+    let masker = Masker::default();
+    install_panic_hook(masker.clone(), Arc::new(Mutex::new(std::io::stderr())));
     let report = if cli.json {
-        Report::json(cli.command.name())
+        Report::json(cli.command.name(), masker.clone())
     } else {
-        Report::text(color_enabled(&env, std::io::stdout().is_terminal()))
+        let color = color_enabled(&env, std::io::stdout().is_terminal());
+        Report::text(color, masker.clone())
     };
-    let code = run(&cli, env, &report);
+    // Every plugin is stopped, and its stderr read to the end, when `run` returns: only then
+    // does the `--json` document get printed.
+    let code = run(&cli, env, &report, &masker);
     report.finish(code)
 }
 
-fn run(cli: &Cli, env: BTreeMap<String, String>, report: &Report) -> u8 {
+fn run(cli: &Cli, env: BTreeMap<String, String>, report: &Report, masker: &Masker) -> u8 {
     let cwd = match std::env::current_dir() {
         Ok(cwd) => cwd,
         Err(e) => {
@@ -75,48 +85,88 @@ fn run(cli: &Cli, env: BTreeMap<String, String>, report: &Report) -> u8 {
         home: home.to_string_lossy().into_owned(),
         env,
     };
-    let providers = Providers::new(std::env::var_os("PATH"));
+    // Secret values come from this process's environment, then `.env` (M4 spec §2.1).
+    let secrets = Arc::new(Secrets::new(host.env.clone(), &config));
+    let state = read_state(&config.dir);
+    // Read when the first plugin starts, so whatever one prints is masked whatever the command.
+    let known = || known_values(&config, state.as_ref().ok(), &secrets);
+    let providers = Providers::new(
+        std::env::var_os("PATH"),
+        report.plugin_stderr(),
+        masker.clone(),
+        Box::new(known),
+    );
     let resolution = resolve_config(&config, &providers, &host);
-    report.diagnostics(&resolution.diagnostics);
-    if has_errors(&resolution.diagnostics) {
-        return 1;
+    let checks = resolution.all_diagnostics();
+    // Without errors, `plan` and `apply` show these with the secret checks, in M4 spec §3's order.
+    let later =
+        matches!(cli.command, Command::Plan | Command::Apply { .. }) && !has_errors(&checks);
+    if !later {
+        report.diagnostics(&checks);
+        if has_errors(&checks) {
+            return 1;
+        }
     }
     if cli.command == Command::Validate {
         let names = resolution.agents.iter().map(|a| a.spec.name.clone());
         report.valid(&config.file_name(), names.collect());
         return 0;
     }
-    let state = match read_state(&config.dir) {
+    let state = match &state {
         Ok(state) => state,
-        Err(error) => return report.fail(error.into_diagnostic("state/invalid")),
+        Err(error) => {
+            if later {
+                report.diagnostics(&checks);
+            }
+            return report.fail(error.clone().into_diagnostic("state/invalid"));
+        }
     };
     // One master connection per host for the whole run, closed before exiting (M2 spec §4).
     let control_path = (host.env.get("ESCADRE_SSH_MULTIPLEX").map(String::as_str) != Some("0"))
         .then(|| format!("/tmp/escadre-{}-%C", std::process::id()));
-    let ssh: Arc<dyn SshRunner> = Arc::new(SpawnSsh::default());
+    // Every variable whose value Escadre could have written on a host (M4 spec §2.4): `ssh` starts
+    // without them, so a `SendEnv` line in your ssh config can't forward one, and what a host
+    // prints is masked with their values, found the first time a host's line is shown (`destroy`
+    // resolves none).
+    let names = written_names(&config, &resolution, state);
+    let shown = masker.clone();
+    let ssh: Arc<dyn SshRunner> = Arc::new(
+        SpawnSsh::default()
+            .without_env(names.clone())
+            .masking(Arc::new(move |line: &str| shown.apply_to_host_output(line))),
+    );
+    let found = secrets.clone();
+    masker.add_host_values_later(Box::new(move || values_of_names(&names, &found)));
+    // Every variable set here, by name: `env_present` reports names only, values ignored.
+    let present = std::env::vars_os()
+        .filter_map(|(key, _)| key.into_string().ok())
+        .collect();
     let local = ProviderContext {
         fs: &LocalFs,
         home: host.home,
         env: host.env,
+        env_present: present,
     };
     let hosts = HostPool::new(
         local,
-        known_hosts(&resolution.targets, &state),
+        known_hosts(&resolution.targets, state),
         ssh.clone(),
         control_path.clone(),
     );
+    let run = Run {
+        cli,
+        config: &config,
+        state,
+        providers: &providers,
+        hosts: &hosts,
+        report,
+        secrets: &secrets,
+        masker,
+    };
     let code = match cli.command {
-        Command::Drift => drift(&state, &providers, &hosts, report),
-        Command::Destroy => change(cli, &config, &[], &state, &providers, &hosts, report),
-        _ => change(
-            cli,
-            &config,
-            &resolution.agents,
-            &state,
-            &providers,
-            &hosts,
-            report,
-        ),
+        Command::Drift => run.drift(),
+        Command::Destroy => run.change(None),
+        _ => run.change(Some(&resolution)),
     };
     if let Some(control_path) = &control_path {
         for host in hosts.contacted() {
@@ -126,84 +176,148 @@ fn run(cli: &Cli, env: BTreeMap<String, String>, report: &Report) -> u8 {
     code
 }
 
-fn drift(
-    state: &State,
-    providers: &dyn ProviderResolver,
-    hosts: &dyn Hosts,
-    report: &Report,
-) -> u8 {
-    let out = detect_drift(state, providers, hosts);
-    report.diagnostics(&out.diagnostics);
-    if has_errors(&out.diagnostics) {
-        return 1;
-    }
-    report.drift(&out.items);
-    if out.items.is_empty() { 0 } else { 2 }
+/// What a command after `validate` works with.
+struct Run<'a> {
+    cli: &'a Cli,
+    config: &'a LoadedConfig,
+    state: &'a State,
+    providers: &'a dyn ProviderResolver,
+    hosts: &'a dyn Hosts,
+    report: &'a Report,
+    secrets: &'a Secrets,
+    masker: &'a Masker,
 }
 
-/// `plan`, `apply` and `destroy` (M1 spec §8, §9, §11).
-fn change(
-    cli: &Cli,
-    config: &LoadedConfig,
-    agents: &[ResolvedAgent],
-    state: &State,
-    providers: &dyn ProviderResolver,
-    hosts: &dyn Hosts,
-    report: &Report,
-) -> u8 {
-    let out = compute_plan(agents, state, providers, hosts);
-    report.diagnostics(&out.diagnostics);
-    if has_errors(&out.diagnostics) {
-        return 1;
-    }
-    report.plan(&out.plan, &config.file_name());
-    if cli.command == Command::Plan {
-        return 0;
-    }
-    // With no changes there's nothing to confirm or report, but the hashes of files that already
-    // match are still recorded.
-    let silent = out.plan.changes.is_empty();
-    let (verb, question) = match cli.command {
-        Command::Destroy => ("destroy", "  Destroy these agents? (y/N) "),
-        _ => ("apply", "  Apply these changes? (y/N) "),
-    };
-    if !cli.yes && !silent {
-        // `--json` never prompts, and neither does a pipe.
-        if report.is_json() || !(std::io::stdin().is_terminal() && std::io::stdout().is_terminal())
-        {
-            return report.fail(
-                Diagnostic::error(
-                    format!("{verb}/needs-confirmation"),
-                    format!("refusing to {verb} without confirmation"),
-                )
-                .with_fix(format!("run escadre {verb} --yes")),
-            );
+impl Run<'_> {
+    /// `drift` (M1 spec §10), through the values of the variables state records (M4 spec §6.7).
+    fn drift(&self) -> u8 {
+        let mut values = Values::default();
+        let broken = values.add_recorded(self.state, self.secrets);
+        self.masker.add(&values.values);
+        // A broken `.env` stops here: the values it holds aren't unset, they're unknown. So does a
+        // value that breaks a rule: it's set, so "isn't set" would be wrong.
+        let mut found = values.diagnostics;
+        found.extend(broken);
+        self.report.diagnostics(&found);
+        if has_errors(&found) {
+            return 1;
         }
-        report.out("\n");
-        let confirmed = confirm(
-            question,
-            &mut std::io::stdin().lock(),
-            &mut std::io::stdout(),
-        )
-        .unwrap_or(false);
-        if !confirmed {
-            report.out("  Nothing changed.\n");
+        let out = detect_drift_with(self.state, self.providers, self.hosts, &values.values);
+        self.report.diagnostics(&out.diagnostics);
+        if has_errors(&out.diagnostics) {
+            return 1;
+        }
+        self.report.drift(&out.items);
+        // Only what changed exits 2; a resource left unchecked doesn't.
+        let changed = out.items.iter().any(|i| i.kind != DriftKind::Unchecked);
+        if changed { 2 } else { 0 }
+    }
+
+    /// `plan`, `apply` and, without a resolution, `destroy` (M1 spec §8, §9, §11, M4 spec §6).
+    fn change(&self, resolution: Option<&Resolution>) -> u8 {
+        let (cli, config, state, report) = (self.cli, self.config, self.state, self.report);
+        let apply = matches!(cli.command, Command::Apply { .. });
+        let handover = matches!(cli.command, Command::Apply { handover: true });
+        // `destroy` never reads values: it only removes.
+        let mut values = Values::default();
+        let (agents, mut core, mut checks) = match resolution {
+            Some(r) => {
+                let mode = if apply {
+                    ValueMode::Apply
+                } else {
+                    ValueMode::Plan
+                };
+                values = resolve_values(r, config, self.secrets, mode);
+                // Quietly: no agent in the config asks for these, and one that breaks a rule is
+                // just not used.
+                let _ = values.add_recorded(state, self.secrets);
+                (
+                    r.agents.as_slice(),
+                    r.channel_diagnostics.clone(),
+                    r.diagnostics.clone(),
+                )
+            }
+            None => (&[][..], Vec::new(), Vec::new()),
+        };
+        self.masker.add(&values.values);
+        core.extend(values.diagnostics.iter().cloned());
+        let inputs = PlanInputs {
+            values: values.values.clone(),
+            refuse_handovers: apply && !handover,
+            for_apply: apply,
+            config: Some(config),
+        };
+        let out = compute_plan_with(agents, state, self.providers, self.hosts, &inputs);
+        core.extend(out.channel_diagnostics.iter().cloned());
+        if let Some(r) = resolution {
+            // The recorded values are masked with too, so they're checked like the others.
+            let texts = plan_texts(config, r, &out.plan, state);
+            core.extend(values.collisions(texts.iter().map(String::as_str), config));
+        }
+        let mut found = core_order(core, &config.display_path);
+        found.append(&mut checks);
+        found.extend(out.diagnostics.iter().cloned());
+        report.diagnostics(&found);
+        // Never applied with an error, whoever found it: a provider failing to name its gateway
+        // or give its hint or fix included.
+        if has_errors(&found) {
+            return 1;
+        }
+        report.plan(&out.plan, &config.file_name());
+        if cli.command == Command::Plan {
             return 0;
         }
-    }
-    if !silent {
-        report.applying();
-    }
-    let columns = plan_columns(&out.plan);
-    let result = apply_plan(&out.plan, state, &config.dir, providers, hosts, &mut |c| {
-        report.applied(c, &columns)
-    });
-    match result {
-        Ok(_) if silent => 0,
-        Ok(_) => {
-            report.done(&out.plan);
-            0
+        // With no changes there's nothing to confirm or report, but the hashes of files that
+        // already match are still recorded.
+        let silent = out.plan.changes.is_empty();
+        let (verb, question) = match cli.command {
+            Command::Destroy => ("destroy", "  Destroy these agents? (y/N) "),
+            _ => ("apply", "  Apply these changes? (y/N) "),
+        };
+        if !cli.yes && !silent {
+            // `--json` never prompts, and neither does a pipe.
+            if report.is_json()
+                || !(std::io::stdin().is_terminal() && std::io::stdout().is_terminal())
+            {
+                return report.fail(
+                    Diagnostic::error(
+                        format!("{verb}/needs-confirmation"),
+                        format!("refusing to {verb} without confirmation"),
+                    )
+                    .with_fix(format!("run escadre {verb} --yes")),
+                );
+            }
+            report.out("\n");
+            let confirmed = confirm(
+                question,
+                &mut std::io::stdin().lock(),
+                &mut std::io::stdout(),
+            )
+            .unwrap_or(false);
+            if !confirmed {
+                report.out("  Nothing changed.\n");
+                return 0;
+            }
         }
-        Err(error) => report.fail(error.into_diagnostic("apply/failed")),
+        if !silent {
+            report.applying();
+        }
+        let columns = plan_columns(&out.plan);
+        let result = apply_plan(
+            &out.plan,
+            state,
+            &config.dir,
+            self.providers,
+            self.hosts,
+            &mut |c| report.applied(c, &columns),
+        );
+        match result {
+            Ok(_) if silent => 0,
+            Ok(_) => {
+                report.done(&out.plan);
+                0
+            }
+            Err(error) => report.fail(error.into_diagnostic("apply/failed")),
+        }
     }
 }

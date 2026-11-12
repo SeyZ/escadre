@@ -1,35 +1,58 @@
 use std::collections::HashMap;
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, Once};
 
 use escadre_claude_code::ClaudeCode;
 use escadre_codex::Codex;
 use escadre_core::{ProviderResolver, is_name};
-use escadre_provider::plugin::ExternalProvider;
-use escadre_provider::{Provider, Result};
+use escadre_openclaw::OpenClaw;
+use escadre_provider::plugin::{ExternalProvider, SpawnError, StderrSink};
+use escadre_provider::{
+    AgentSpec, Capabilities, ChangeAction, ChannelTypeSupport, Diagnostic, Error, HostInfo,
+    Location, PathSegment, Provider, ProviderContext, Resource, Result, Support,
+};
+
+use crate::mask::Masker;
 
 /// What resolving a name gave, kept so each plugin starts at most once.
 type Outcome = Result<Option<Arc<dyn Provider>>>;
 
 /// Built-in providers first, then `escadre-provider-<name>` executables on `PATH`, each started at most once.
-pub struct Providers {
+pub struct Providers<'a> {
     builtins: Vec<Arc<dyn Provider>>,
     path: Option<OsString>,
     started: Mutex<HashMap<String, Outcome>>,
+    /// Where plugins' stderr lines go.
+    stderr: StderrSink,
+    /// What plugins' words are masked with.
+    masker: Masker,
+    /// Every value Escadre could know, given to `masker` right before the first plugin starts,
+    /// and never read when none does.
+    known: Box<dyn Fn() -> Vec<(String, String)> + 'a>,
+    knows: Once,
 }
 
-impl Providers {
-    pub fn new(path: Option<OsString>) -> Self {
+impl<'a> Providers<'a> {
+    pub fn new(
+        path: Option<OsString>,
+        stderr: StderrSink,
+        masker: Masker,
+        known: Box<dyn Fn() -> Vec<(String, String)> + 'a>,
+    ) -> Self {
         Providers {
-            builtins: vec![Arc::new(ClaudeCode), Arc::new(Codex)],
+            builtins: vec![Arc::new(ClaudeCode), Arc::new(Codex), Arc::new(OpenClaw)],
             path,
             started: Mutex::new(HashMap::new()),
+            stderr,
+            masker,
+            known,
+            knows: Once::new(),
         }
     }
 }
 
-impl ProviderResolver for Providers {
+impl ProviderResolver for Providers<'_> {
     fn builtins(&self) -> Vec<String> {
         self.builtins.iter().map(|p| p.name().to_string()).collect()
     }
@@ -46,12 +69,193 @@ impl ProviderResolver for Providers {
             return outcome.clone();
         }
         let outcome = match find_plugin(name, self.path.as_deref()) {
-            Some(program) => ExternalProvider::spawn(name, &program)
-                .map(|p| Some(Arc::new(p) as Arc<dyn Provider>)),
+            Some(program) => {
+                self.knows
+                    .call_once(|| self.masker.add_known(&(self.known)()));
+                let masker = self.masker.clone();
+                ExternalProvider::spawn(name, &program, self.path.as_deref(), self.stderr.clone())
+                    .map(|plugin| Some(Arc::new(Masked { plugin, masker }) as Arc<dyn Provider>))
+                    .map_err(|error| match error {
+                        // Escadre's own words about a program that never ran.
+                        SpawnError::Start(error) => error,
+                        SpawnError::Handshake(error) => masked_error(&self.masker, error),
+                    })
+            }
             None => Ok(None),
         };
         started.insert(name.to_string(), outcome.clone());
         outcome
+    }
+}
+
+/// A plugin whose words reach Escadre masked with every value it knows (M4 spec §2.4): every
+/// string it gives Escadre to print. Never its ids or contents, which Escadre uses.
+struct Masked {
+    plugin: ExternalProvider,
+    masker: Masker,
+}
+
+impl Masked {
+    fn words(&self, text: &str) -> String {
+        self.masker.apply_to_plugin_output(text)
+    }
+
+    /// `text` as it is when it's one of Escadre's own names (`own`), else masked like any word.
+    fn unless_own(&self, text: String, own: bool) -> String {
+        if own { text } else { self.words(&text) }
+    }
+
+    fn diagnostics(&self, found: Vec<Diagnostic>) -> Vec<Diagnostic> {
+        found
+            .into_iter()
+            .map(|d| masked_diagnostic(&self.masker, d))
+            .collect()
+    }
+
+    fn result<T>(&self, result: Result<T>) -> Result<T> {
+        result.map_err(|error| masked_error(&self.masker, error))
+    }
+
+    fn text(&self, result: Result<Option<String>>) -> Result<Option<String>> {
+        self.result(result).map(|text| text.map(|t| self.words(&t)))
+    }
+}
+
+/// `d` with every field Escadre prints masked. Taken apart field by field, so a new one can't be
+/// left out.
+fn masked_diagnostic(masker: &Masker, d: Diagnostic) -> Diagnostic {
+    let words = |text: String| masker.apply_to_plugin_output(&text);
+    let Diagnostic {
+        severity,
+        code,
+        message,
+        fix,
+        agent,
+        host,
+        path,
+        location,
+    } = d;
+    let path = path
+        .into_iter()
+        .map(|segment| match segment {
+            PathSegment::Key(key) => PathSegment::Key(words(key)),
+            PathSegment::Index(index) => PathSegment::Index(index),
+        })
+        .collect();
+    let location = location.map(|Location { file, line, col }| Location {
+        file: words(file),
+        line,
+        col,
+    });
+    Diagnostic {
+        severity,
+        code: words(code),
+        message: words(message),
+        fix: fix.map(words),
+        agent: agent.map(words),
+        host: host.map(words),
+        path,
+        location,
+    }
+}
+
+fn masked_error(masker: &Masker, error: Error) -> Error {
+    match error {
+        Error::Diagnostic(d) => Error::Diagnostic(Box::new(masked_diagnostic(masker, *d))),
+        Error::Message(message) => Error::Message(masker.apply_to_plugin_output(&message)),
+    }
+}
+
+impl Provider for Masked {
+    fn name(&self) -> &str {
+        self.plugin.name()
+    }
+    fn env(&self) -> Vec<String> {
+        self.plugin.env()
+    }
+    fn check(&self, agent: &AgentSpec) -> Vec<Diagnostic> {
+        self.diagnostics(self.plugin.check(agent))
+    }
+    /// Labels are printed, and so is a channel the agent doesn't listen to (in Escadre's error
+    /// about it); ids, contents and the agent's own channels are Escadre's to use, never masked.
+    fn render(&self, agent: &AgentSpec, host: &HostInfo) -> Result<Vec<Resource>> {
+        let resources = self.result(self.plugin.render(agent, host))?;
+        let listened = |channel: &str| agent.channels.iter().any(|c| c.name() == channel);
+        Ok(resources
+            .into_iter()
+            .map(|resource| {
+                let channel = resource.channel.map(|channel| {
+                    let own = listened(&channel);
+                    self.unless_own(channel, own)
+                });
+                Resource {
+                    label: self.words(&resource.label),
+                    channel,
+                    ..resource
+                }
+            })
+            .collect())
+    }
+    fn inspect(&self, agent: &AgentSpec, ctx: &ProviderContext) -> Result<Vec<Diagnostic>> {
+        self.result(self.plugin.inspect(agent, ctx))
+            .map(|found| self.diagnostics(found))
+    }
+    fn owns(&self, id: &str) -> bool {
+        self.plugin.owns(id)
+    }
+    fn read(&self, id: &str, ctx: &ProviderContext) -> Result<Option<String>> {
+        self.result(self.plugin.read(id, ctx))
+    }
+    fn write(&self, resource: &Resource, ctx: &ProviderContext) -> Result<()> {
+        self.result(self.plugin.write(resource, ctx))
+    }
+    fn remove(&self, id: &str, ctx: &ProviderContext) -> Result<()> {
+        self.result(self.plugin.remove(id, ctx))
+    }
+    /// The noun phrase of each experimental feature is printed in its warning.
+    fn capabilities(&self) -> Capabilities {
+        let mut capabilities = self.plugin.capabilities();
+        let types = capabilities.channels.iter_mut().flat_map(|c| &mut c.types);
+        for ChannelTypeSupport {
+            kind: _,
+            listen,
+            places,
+            users,
+            dm_only,
+        } in types
+        {
+            for support in [listen, places, users, dm_only] {
+                if let Support::Experimental { feature } = support {
+                    *feature = self.words(feature);
+                }
+            }
+        }
+        capabilities
+    }
+    /// A name the agent doesn't reference is printed in Escadre's error about it; the agent's own
+    /// names are Escadre's to use, never masked.
+    fn materializes(&self, agent: &AgentSpec) -> Vec<String> {
+        let referenced = agent.referenced_variables();
+        self.plugin
+            .materializes(agent)
+            .into_iter()
+            .map(|name| {
+                let own = referenced.contains(&name);
+                self.unless_own(name, own)
+            })
+            .collect()
+    }
+    fn env_presence(&self) -> Vec<String> {
+        self.plugin.env_presence()
+    }
+    fn gateway_name(&self, agent: &str) -> Result<Option<String>> {
+        self.text(self.plugin.gateway_name(agent))
+    }
+    fn gateway_hint(&self, agent: &str, action: ChangeAction) -> Result<Option<String>> {
+        self.text(self.plugin.gateway_hint(agent, action))
+    }
+    fn unmanaged_fix(&self, agent: &AgentSpec, resource: &Resource) -> Result<Option<String>> {
+        self.text(self.plugin.unmanaged_fix(agent, resource))
     }
 }
 

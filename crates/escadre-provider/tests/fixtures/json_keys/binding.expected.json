@@ -1,0 +1,22 @@
+{
+  "agents": {
+    "ownership": "explicit"
+  },
+  "bindings": [
+    {
+      "agentId": "support",
+      "comment": "escadre:support",
+      "match": {
+        "accountId": "support",
+        "channel": "slack"
+      }
+    },
+    {
+      "agentId": "main",
+      "match": {
+        "channel": "slack",
+        "accountId": "work"
+      }
+    }
+  ]
+}

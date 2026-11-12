@@ -733,3 +733,159 @@ fn keeps_the_files_when_the_entry_changes_after_a_port_change_and_a_role_edit() 
         .code(0)
         .stdout("\n  No drift. Everything matches the last apply.\n");
 }
+
+/// An `openclaw` agent on `ops` listening to a Slack channel whose app token variable is
+/// `app`, so the provider materializes both of its tokens.
+fn openclaw_on_a_host(app: &str) -> String {
+    format!(
+        "targets:\n  ops:\n    hosts: [ops-1.internal]\nchannels:\n  support:\n    type: slack\n    token: ${{SLACK_BOT_TOKEN}}\n    app_token: ${{{app}}}\nagents:\n  support:\n    provider: openclaw\n    on: ops\n    workspace: ~/agents/support\n    role: ./reviewer.md\n    listens: [support]\n"
+    )
+}
+
+#[test]
+fn starts_ssh_without_the_variables_whose_values_it_handles() {
+    let f = Fleet::new(&openclaw_on_a_host("SLACK_APP_TOKEN"));
+    let config = f.home("ops-1.internal").join(".openclaw/openclaw.json");
+    std::fs::create_dir_all(config.parent().unwrap()).unwrap();
+    std::fs::write(
+        &config,
+        "{\n  \"agents\": {\n    \"ownership\": \"explicit\"\n  }\n}\n",
+    )
+    .unwrap();
+    let values = [
+        ("SLACK_BOT_TOKEN", "xoxb-canary-4f1d9c"),
+        ("SLACK_APP_TOKEN", "xapp-canary-77ab01"),
+        ("SUPPORT_APP_TOKEN", "xapp-canary-support-1"),
+    ];
+    let run = |args: &[&str], set: &[(&str, &str)]| {
+        f.escadre()
+            .envs(set.iter().copied())
+            .env("UNRELATED_SETTING", "1")
+            .args(args)
+            .assert()
+            .code(0);
+    };
+    run(&["apply", "--yes"], &values[..2]);
+    assert!(
+        std::fs::read_to_string(&config)
+            .unwrap()
+            .contains("xoxb-canary-4f1d9c")
+    );
+    // Renamed: state alone still records SLACK_APP_TOKEN, and plan resolves it to read the host.
+    f.configure(&openclaw_on_a_host("SUPPORT_APP_TOKEN"));
+    run(&["plan"], &values);
+    let names = f.ssh_env();
+    assert!(names.iter().any(|n| n == "UNRELATED_SETTING"), "{names:?}");
+    for (name, _) in values {
+        assert!(!names.iter().any(|n| n == name), "ssh got {name}");
+    }
+}
+
+#[test]
+fn starts_ssh_without_the_bots_tombstones_name() {
+    let f = Fleet::new(&openclaw_on_a_host("SLACK_APP_TOKEN"));
+    let config = f.home("ops-1.internal").join(".openclaw/openclaw.json");
+    std::fs::create_dir_all(config.parent().unwrap()).unwrap();
+    std::fs::write(
+        &config,
+        "{\n  \"agents\": {\n    \"ownership\": \"explicit\"\n  }\n}\n",
+    )
+    .unwrap();
+    let tokens = [
+        ("SLACK_BOT_TOKEN", "xoxb-canary-4f1d9c"),
+        ("SLACK_APP_TOKEN", "xapp-canary-77ab01"),
+    ];
+    let run = |args: &[&str]| {
+        f.escadre()
+            .envs(tokens)
+            .env("UNRELATED_SETTING", "1")
+            .args(args)
+            .assert()
+            .code(0);
+    };
+    run(&["apply", "--yes"]);
+    // The agent stops listening and the channel leaves escadre.yaml: only the tombstone of the
+    // released bot names SLACK_BOT_TOKEN now.
+    f.configure("targets:\n  ops:\n    hosts: [ops-1.internal]\nagents:\n  support:\n    provider: openclaw\n    on: ops\n    workspace: ~/agents/support\n    role: ./reviewer.md\n");
+    run(&["apply", "--yes"]);
+    let state: serde_json::Value =
+        serde_json::from_str(&f.project.read(".escadre/state.json")).unwrap();
+    assert_eq!(state["released"][0]["bot"], "SLACK_BOT_TOKEN");
+    std::fs::remove_file(f.root.path().join("env.log")).unwrap();
+    run(&["plan"]);
+    let names = f.ssh_env();
+    assert!(names.iter().any(|n| n == "UNRELATED_SETTING"), "{names:?}");
+    assert!(
+        !names.iter().any(|n| n == "SLACK_BOT_TOKEN"),
+        "ssh got SLACK_BOT_TOKEN"
+    );
+}
+
+#[test]
+fn starts_ssh_without_the_token_of_a_channel_nobody_listens_to() {
+    let f = Fleet::new(&openclaw_on_a_host("SLACK_APP_TOKEN").replace(
+        "agents:\n",
+        "  idle:\n    type: telegram\n    token: ${IDLE_BOT_TOKEN}\nagents:\n",
+    ));
+    let config = f.home("ops-1.internal").join(".openclaw/openclaw.json");
+    std::fs::create_dir_all(config.parent().unwrap()).unwrap();
+    std::fs::write(
+        &config,
+        "{\n  \"agents\": {\n    \"ownership\": \"explicit\"\n  }\n}\n",
+    )
+    .unwrap();
+    f.escadre()
+        .env("SLACK_BOT_TOKEN", "xoxb-canary-4f1d9c")
+        .env("SLACK_APP_TOKEN", "xapp-canary-77ab01")
+        .env("IDLE_BOT_TOKEN", "123456:idle-canary")
+        .env("UNRELATED_SETTING", "1")
+        .arg("plan")
+        .assert()
+        .code(0);
+    let names = f.ssh_env();
+    assert!(names.iter().any(|n| n == "UNRELATED_SETTING"), "{names:?}");
+    assert!(
+        !names.iter().any(|n| n == "IDLE_BOT_TOKEN"),
+        "ssh got IDLE_BOT_TOKEN"
+    );
+}
+
+#[test]
+fn reaches_no_host_without_the_fake_ssh() {
+    // `Project` alone puts no fake `ssh` on `PATH`: the one it has refuses to run.
+    let p = common::project_with(
+        "targets:\n  ops:\n    hosts: [ops-1.internal]\nagents:\n  reviewer:\n    provider: claude-code\n    on: ops\n    workspace: ~/ws\n    role: ./reviewer.md\n",
+    );
+    p.escadre()
+        .arg("plan")
+        .assert()
+        .code(1)
+        .stdout("")
+        .stderr("  ✕ reviewer on ops-1.internal: can't reach ops-1.internal: ssh: tests reach hosts only through the fake ssh\n    → check that ssh ops-1.internal works without a password prompt\n");
+}
+
+#[cfg(unix)]
+#[test]
+fn reads_no_env_file_for_what_a_host_prints_of_a_tool_variable() {
+    // Only a tool names GITHUB_TOKEN, and claude-code writes it as `${GITHUB_TOKEN}`: no value of
+    // it is ever on a host, so what the host prints isn't masked with it and `.env` stays shut.
+    let f = Fleet::new(&format!(
+        "{}targets:\n  ci:\n    hosts: [down.internal]\nagents:\n{}    tools: [github]\n",
+        common::TOOLS,
+        REMOTE.replace("    rights:\n      allow: [files.read]\n", "")
+    ));
+    // Reading this `.env` would wait forever for a writer.
+    let made = std::process::Command::new("/usr/bin/mkfifo")
+        .arg(f.project.path(".env"))
+        .status()
+        .unwrap();
+    assert!(made.success());
+    f.escadre()
+        .env_remove("GITHUB_TOKEN")
+        .arg("plan")
+        .timeout(std::time::Duration::from_secs(20))
+        .assert()
+        .code(1)
+        .stdout("")
+        .stderr("  ✕ reviewer on down.internal: can't reach down.internal: ssh: connect to host down.internal port 22: Connection refused\n    → check that ssh down.internal works without a password prompt\n");
+}

@@ -1,0 +1,13 @@
+{
+  "agents": {
+    "ownership": "explicit"
+  },
+  "bindings": [
+    { "agentId": "support", "comment": "escadre:support", "match": { "accountId": "support", "channel": "slack" } },
+    { "agentId": "main", "match": { "channel": "slack" } },
+    { "type": "acp", "agentId": "coder", "match": { "channel": "telegram", "accountId": "*" } },
+    { "agentId": "main", "comment": "mine", "match": { "channel": "slack", "accountId": "support", "peer": { "kind": "direct", "id": "U024BE7LH" } } },
+    { "agentId": "main", "match": { "channel": "slack", "accountId": "work" } },
+    { "agentId": "main", "match": { "channel": "discord" } }
+  ]
+}

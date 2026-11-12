@@ -34,6 +34,7 @@ impl Provider for Example {
             .as_deref()
             .ok_or_else(|| Error::Message("example needs a workspace".into()))?;
         Ok(vec![Resource {
+            channel: None,
             id: format!("file:{workspace}/AGENT.md"),
             label: "AGENT.md".into(),
             content: agent.role.clone(),

@@ -13,12 +13,16 @@ use indexmap::IndexMap;
 use tempfile::TempDir;
 
 fn pool<'a>(fs: &'a MemoryFs, run: Arc<FakeSsh>, hosts: &[&str]) -> HostPool<'a> {
-    let mut env = BTreeMap::new();
-    env.insert("LOCAL_ONLY".to_string(), "1".to_string());
+    let env = BTreeMap::from([
+        ("LOCAL_ONLY".to_string(), "1".to_string()),
+        ("CLAUDE_CONFIG_DIR".to_string(), "/opt/claude".to_string()),
+    ]);
+    // A variable whose value isn't UTF-8 is known by name only.
     let local = ProviderContext {
         fs,
         home: "/home/test".into(),
         env,
+        env_present: ["ODD_VALUE".to_string()].into(),
     };
     let hosts = hosts
         .iter()
@@ -47,13 +51,37 @@ fn locates_remote_ids_and_keeps_local_ones() {
 }
 
 #[test]
-fn gives_this_machine_its_own_context() {
+fn gives_this_machine_its_own_context_with_only_the_declared_variables() {
     let (fs, root) = (MemoryFs::new(), TempDir::new().unwrap());
     let run = Arc::new(FakeSsh::new(root.path()));
     let hosts = pool(&fs, run.clone(), &["ci-1.internal"]);
-    let ctx = hosts.context(None, &["CLAUDE_CONFIG_DIR"]).unwrap();
+    let ctx = hosts
+        .context(None, &["CLAUDE_CONFIG_DIR".to_string()], &[])
+        .unwrap();
     assert_eq!(ctx.home, "/home/test");
-    assert_eq!(ctx.env.get("LOCAL_ONLY").map(String::as_str), Some("1"));
+    assert_eq!(
+        ctx.env,
+        BTreeMap::from([("CLAUDE_CONFIG_DIR".to_string(), "/opt/claude".to_string())])
+    );
+    let declared = hosts
+        .context(
+            None,
+            &["LOCAL_ONLY".to_string()],
+            &[
+                "CLAUDE_CONFIG_DIR".to_string(),
+                "ODD_VALUE".to_string(),
+                "UNSET".to_string(),
+            ],
+        )
+        .unwrap();
+    assert_eq!(
+        declared.env,
+        BTreeMap::from([("LOCAL_ONLY".to_string(), "1".to_string())])
+    );
+    assert_eq!(
+        declared.env_present.into_iter().collect::<Vec<_>>(),
+        ["CLAUDE_CONFIG_DIR", "ODD_VALUE"]
+    );
     assert!(run.calls().is_empty());
     assert!(hosts.contacted().is_empty());
 }
@@ -69,7 +97,11 @@ fn creates_each_remote_context_once() {
     let hosts = pool(&fs, run.clone(), &["ci-1.internal", "ci-2.internal"]);
     for _ in 0..2 {
         let ctx = hosts
-            .context(Some("ci-1.internal"), &["CLAUDE_CONFIG_DIR"])
+            .context(
+                Some("ci-1.internal"),
+                &["CLAUDE_CONFIG_DIR".to_string()],
+                &[],
+            )
             .unwrap();
         assert_eq!(
             ctx.home,
@@ -86,11 +118,34 @@ fn creates_each_remote_context_once() {
 }
 
 #[test]
+fn asks_each_host_which_presence_keys_it_sets_once_per_set_of_keys() {
+    let (fs, root) = (MemoryFs::new(), TempDir::new().unwrap());
+    let run = Arc::new(FakeSsh::new(root.path()).with_env("ci-1.internal", "SLACK_SOCKET", "1"));
+    let hosts = pool(&fs, run.clone(), &["ci-1.internal"]);
+    let keys = ["SLACK_SOCKET".to_string(), "UNSET".to_string()];
+    for _ in 0..2 {
+        let ctx = hosts.context(Some("ci-1.internal"), &[], &keys).unwrap();
+        assert_eq!(
+            ctx.env_present.into_iter().collect::<Vec<_>>(),
+            ["SLACK_SOCKET"]
+        );
+        assert_eq!(ctx.env, BTreeMap::new(), "a name, never its value");
+    }
+    assert_eq!(run.calls().len(), 1);
+    // Other presence keys are another question for the host.
+    let other = hosts
+        .context(Some("ci-1.internal"), &[], &["UNSET".to_string()])
+        .unwrap();
+    assert!(other.env_present.is_empty());
+    assert_eq!(run.calls().len(), 2);
+}
+
+#[test]
 fn remembers_an_unreachable_host() {
     let (fs, root) = (MemoryFs::new(), TempDir::new().unwrap());
     let run = Arc::new(FakeSsh::new(root.path()));
     let hosts = pool(&fs, run.clone(), &["down.internal"]);
-    let unreachable = || match hosts.context(Some("down.internal"), &[]) {
+    let unreachable = || match hosts.context(Some("down.internal"), &[], &[]) {
         Err(Error::Diagnostic(d)) => *d,
         other => panic!("expected a diagnostic, got {:?}", other.map(|c| c.home)),
     };
@@ -110,9 +165,9 @@ fn remembers_an_unreachable_host() {
 fn a_bare_context_is_this_machine_only() {
     let fs = MemoryFs::new();
     let ctx = ctx_for(&fs);
-    assert_eq!(ctx.context(None, &[]).unwrap().home, "/home/test");
+    assert_eq!(ctx.context(None, &[], &[]).unwrap().home, "/home/test");
     assert_eq!(
-        ctx.context(Some("ci-1.internal"), &[]).map(|c| c.home),
+        ctx.context(Some("ci-1.internal"), &[], &[]).map(|c| c.home),
         Err(Error::Message("ci-1.internal isn't a known host".into()))
     );
 }
@@ -148,6 +203,7 @@ fn knows_the_hosts_of_targets_then_the_hosts_in_state() {
                 user: None,
                 port: None,
                 hash: "sha256-x".into(),
+                ..Default::default()
             },
         );
     }
@@ -159,6 +215,7 @@ fn knows_the_hosts_of_targets_then_the_hosts_in_state() {
             user: Some("deploy".into()),
             port: Some(2222),
             hash: "sha256-x".into(),
+            ..Default::default()
         },
     );
     resources.insert(
@@ -169,6 +226,7 @@ fn knows_the_hosts_of_targets_then_the_hosts_in_state() {
             user: None,
             port: None,
             hash: "sha256-x".into(),
+            ..Default::default()
         },
     );
     let mut state = State::empty();
@@ -180,6 +238,7 @@ fn knows_the_hosts_of_targets_then_the_hosts_in_state() {
             rights: RightsState::default(),
             resources,
             retiring: None,
+            ..Default::default()
         },
     );
     assert_eq!(
@@ -210,6 +269,7 @@ fn knows_the_hosts_of_a_pending_switch() {
             user: Some("deploy".into()),
             port: Some(2222),
             hash: "sha256-x".into(),
+            ..Default::default()
         },
     );
     let mut state = State::empty();
@@ -225,6 +285,7 @@ fn knows_the_hosts_of_a_pending_switch() {
                 target: Some("gone".into()),
                 resources: old,
             }),
+            ..Default::default()
         },
     );
     assert_eq!(

@@ -2,11 +2,14 @@ use std::collections::BTreeMap;
 use std::io::{BufReader, Cursor, Read, Write};
 use std::sync::mpsc::{Receiver, Sender, channel};
 use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 use super::{ExternalProvider, serve_io};
-use crate::testing::MemoryFs;
+use crate::testing::{MemoryFs, Mode};
 use crate::{
-    AgentSpec, Diagnostic, Error, HostInfo, Provider, ProviderContext, Resource, Result, Rights,
+    AgentSpec, Capabilities, ChangeAction, ChannelKind, ChannelSpec, ChannelSupport,
+    ChannelTypeSupport, Diagnostic, Error, HostInfo, Provider, ProviderContext, Resource, Result,
+    Rights, Support,
 };
 
 /// Renders `<workspace>/AGENT.md` (`<home>/AGENT.md` without a workspace) with the role and keeps
@@ -31,6 +34,7 @@ impl Provider for Echo {
         }
         let ws = agent.workspace.clone().unwrap_or_else(|| host.home.clone());
         Ok(vec![Resource {
+            channel: None,
             id: format!("{ws}/AGENT.md"),
             label: "AGENT.md".into(),
             content: agent.role.clone(),
@@ -58,6 +62,7 @@ fn agent(role: &str) -> AgentSpec {
         tools: vec![],
         rights: Rights::default(),
         budget: None,
+        ..Default::default()
     }
 }
 
@@ -70,6 +75,7 @@ fn host() -> HostInfo {
 
 fn ctx(fs: &MemoryFs) -> ProviderContext<'_> {
     ProviderContext {
+        env_present: Default::default(),
         fs,
         home: "/home/test".into(),
         env: BTreeMap::new(),
@@ -144,6 +150,7 @@ fn answers_the_plugins_file_system_requests() {
     let provider = ExternalProvider::connect("echo", input, Box::new(output.clone())).unwrap();
     let fs = MemoryFs::new();
     let resource = Resource {
+        channel: None,
         id: "/w/AGENT.md".into(),
         label: "AGENT.md".into(),
         content: "x".into(),
@@ -347,4 +354,584 @@ fn round_trips_through_serve_and_external_provider() {
     assert_eq!(fs.ops(), ["write /w/AGENT.md", "remove /w/AGENT.md"]);
     drop(provider);
     assert_eq!(plugin.join().unwrap(), Ok(()));
+}
+
+/// A provider with channels: it declares everything M4 adds, writes privately, and reports what
+/// `exists` and `list_dir` see.
+struct Gateway;
+
+impl Provider for Gateway {
+    fn name(&self) -> &str {
+        "gateway"
+    }
+    fn env(&self) -> Vec<String> {
+        vec!["GATEWAY_HOME".into()]
+    }
+    fn env_presence(&self) -> Vec<String> {
+        vec!["GATEWAY_TOKEN".into()]
+    }
+    fn capabilities(&self) -> Capabilities {
+        Capabilities {
+            channels: Some(ChannelSupport {
+                types: vec![ChannelTypeSupport {
+                    kind: ChannelKind::Telegram,
+                    listen: Support::Yes,
+                    places: Support::No,
+                    users: Support::Required,
+                    dm_only: Support::No,
+                }],
+            }),
+        }
+    }
+    fn materializes(&self, agent: &AgentSpec) -> Vec<String> {
+        agent
+            .channels
+            .iter()
+            .flat_map(|c| c.secret_vars())
+            .map(String::from)
+            .collect()
+    }
+    fn gateway_name(&self, agent: &str) -> Result<Option<String>> {
+        Ok(Some(format!("the gateway for {agent}")))
+    }
+    fn gateway_hint(&self, _agent: &str, action: ChangeAction) -> Result<Option<String>> {
+        Ok((action != ChangeAction::Destroy).then(|| "restart the gateway".to_string()))
+    }
+    fn unmanaged_fix(&self, _agent: &AgentSpec, resource: &Resource) -> Result<Option<String>> {
+        Ok(Some(format!("remove {}", resource.label)))
+    }
+    fn check(&self, _agent: &AgentSpec) -> Vec<Diagnostic> {
+        Vec::new()
+    }
+    fn render(&self, _agent: &AgentSpec, _host: &HostInfo) -> Result<Vec<Resource>> {
+        Ok(Vec::new())
+    }
+    fn inspect(&self, _agent: &AgentSpec, ctx: &ProviderContext) -> Result<Vec<Diagnostic>> {
+        let seen = format!(
+            "exists {}, lists {:?}, present {:?}",
+            ctx.fs.exists("/h/.gateway")?,
+            ctx.fs.list_dir("/h")?,
+            ctx.env_present
+        );
+        Ok(vec![Diagnostic::warning("gateway/seen", seen)])
+    }
+    fn read(&self, id: &str, ctx: &ProviderContext) -> Result<Option<String>> {
+        ctx.fs.read(id)
+    }
+    fn write(&self, resource: &Resource, ctx: &ProviderContext) -> Result<()> {
+        ctx.fs.write_private(&resource.id, &resource.content)
+    }
+    fn remove(&self, id: &str, ctx: &ProviderContext) -> Result<()> {
+        ctx.fs.remove(id, None)
+    }
+}
+
+fn listening(name: &str) -> AgentSpec {
+    let mut spec = agent("x");
+    spec.name = name.into();
+    spec.provider = "gateway".into();
+    spec.channels = vec![ChannelSpec::Telegram {
+        name: "alerts".into(),
+        token: "ALERTS_BOT_TOKEN".into(),
+        chats: vec![],
+        users: vec!["123456789".into()],
+        dm_only: false,
+    }];
+    spec
+}
+
+const GATEWAY_HELLO: &str = r#"{"jsonrpc":"2.0","id":1,"result":{"name":"gateway","protocol":1,"capabilities":{"channels":{"types":[{"kind":"telegram","listen":{"level":"yes"},"places":{"level":"no"},"users":{"level":"required"},"dmOnly":{"level":"no"}}]}},"env":["GATEWAY_HOME"],"envPresence":["GATEWAY_TOKEN"]}}"#;
+const LISTENING_JSON: &str = r#"{"name":"support","provider":"gateway","workspace":"/w","role":"x","skills":[],"tools":[],"rights":{"allow":[],"ask":[],"deny":[]},"channels":[{"type":"telegram","name":"alerts","token":"ALERTS_BOT_TOKEN","users":["123456789"]}]}"#;
+
+#[test]
+fn declares_capabilities_and_variables_in_initialize() {
+    let output = Shared::default();
+    let initialize = r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocol":1}}"#;
+    serve_io(&Gateway, script(&[initialize]), output.clone()).unwrap();
+    assert_eq!(output.lines(), [GATEWAY_HELLO]);
+}
+
+#[test]
+fn serves_what_m4_adds_to_the_protocol() {
+    let output = Shared::default();
+    let resource = r#"{"id":"file:/h/.gateway/config.json#/accounts/alerts","label":"~/.gateway/config.json (accounts.alerts)","content":"{}","channel":"alerts"}"#;
+    let requests = [
+        format!(r#"{{"jsonrpc":"2.0","id":2,"method":"materializes","params":{{"agent":{LISTENING_JSON}}}}}"#),
+        r#"{"jsonrpc":"2.0","id":3,"method":"gatewayName","params":{"agent":"support"}}"#.to_string(),
+        r#"{"jsonrpc":"2.0","id":4,"method":"gatewayHint","params":{"agent":"support","action":"destroy"}}"#.to_string(),
+        format!(r#"{{"jsonrpc":"2.0","id":5,"method":"unmanagedFix","params":{{"agent":{LISTENING_JSON},"resource":{resource}}}}}"#),
+    ];
+    let lines: Vec<&str> = requests.iter().map(String::as_str).collect();
+    serve_io(&Gateway, script(&lines), output.clone()).unwrap();
+    assert_eq!(
+        output.lines(),
+        [
+            r#"{"jsonrpc":"2.0","id":2,"result":{"names":["ALERTS_BOT_TOKEN"]}}"#,
+            r#"{"jsonrpc":"2.0","id":3,"result":{"name":"the gateway for support"}}"#,
+            r#"{"jsonrpc":"2.0","id":4,"result":{"hint":null}}"#,
+            r#"{"jsonrpc":"2.0","id":5,"result":{"fix":"remove ~/.gateway/config.json (accounts.alerts)"}}"#,
+        ]
+    );
+}
+
+#[test]
+fn asks_the_plugin_what_it_declares() {
+    let output = Shared::default();
+    let input = script(&[
+        GATEWAY_HELLO,
+        r#"{"jsonrpc":"2.0","id":2,"result":{"names":["ALERTS_BOT_TOKEN"]}}"#,
+        r#"{"jsonrpc":"2.0","id":3,"result":{"name":"the gateway for support"}}"#,
+        r#"{"jsonrpc":"2.0","id":4,"result":{"hint":"restart the gateway"}}"#,
+        r#"{"jsonrpc":"2.0","id":5,"result":{"fix":null}}"#,
+    ]);
+    let provider = ExternalProvider::connect("gateway", input, Box::new(output.clone())).unwrap();
+    assert_eq!(provider.capabilities(), Gateway.capabilities());
+    assert_eq!(provider.env(), ["GATEWAY_HOME"]);
+    assert_eq!(provider.env_presence(), ["GATEWAY_TOKEN"]);
+    let resource = Resource {
+        id: "file:/w/a".into(),
+        label: "a".into(),
+        content: String::new(),
+        channel: None,
+    };
+    let spec = listening("support");
+    assert_eq!(provider.materializes(&spec), ["ALERTS_BOT_TOKEN"]);
+    assert_eq!(
+        provider.gateway_name("support"),
+        Ok(Some("the gateway for support".into()))
+    );
+    assert_eq!(
+        provider.gateway_hint("support", ChangeAction::Update),
+        Ok(Some("restart the gateway".into()))
+    );
+    assert_eq!(provider.unmanaged_fix(&spec, &resource), Ok(None));
+    assert_eq!(
+        output.lines()[1..4],
+        [
+            format!(r#"{{"jsonrpc":"2.0","id":2,"method":"materializes","params":{{"agent":{LISTENING_JSON}}}}}"#),
+            r#"{"jsonrpc":"2.0","id":3,"method":"gatewayName","params":{"agent":"support"}}"#.to_string(),
+            r#"{"jsonrpc":"2.0","id":4,"method":"gatewayHint","params":{"agent":"support","action":"update"}}"#.to_string(),
+        ]
+    );
+}
+
+#[test]
+fn uses_the_defaults_with_a_plugin_that_predates_them() {
+    let missing = |id: u64| {
+        format!(
+            r#"{{"jsonrpc":"2.0","id":{id},"error":{{"code":-32601,"message":"unknown method"}}}}"#
+        )
+    };
+    let lines = [
+        HELLO.to_string(),
+        missing(2),
+        missing(3),
+        missing(4),
+        missing(5),
+    ];
+    let lines: Vec<&str> = lines.iter().map(String::as_str).collect();
+    let provider =
+        ExternalProvider::connect("echo", script(&lines), Box::new(Shared::default())).unwrap();
+    let resource = Resource {
+        id: "/w/AGENT.md".into(),
+        label: "AGENT.md".into(),
+        content: String::new(),
+        channel: None,
+    };
+    assert_eq!(provider.capabilities(), Capabilities::default());
+    assert!(provider.env().is_empty() && provider.env_presence().is_empty());
+    assert!(provider.materializes(&agent("x")).is_empty());
+    assert_eq!(provider.gateway_name("a"), Ok(None));
+    assert_eq!(provider.gateway_hint("a", ChangeAction::Create), Ok(None));
+    assert_eq!(provider.unmanaged_fix(&agent("x"), &resource), Ok(None));
+}
+
+#[test]
+fn sends_the_names_of_present_variables_with_host_requests() {
+    let output = Shared::default();
+    let input = script(&[
+        HELLO,
+        r#"{"jsonrpc":"2.0","id":2,"result":{"content":null}}"#,
+    ]);
+    let provider = ExternalProvider::connect("echo", input, Box::new(output.clone())).unwrap();
+    let fs = MemoryFs::new();
+    let mut ctx = ctx(&fs);
+    ctx.env_present.insert("GATEWAY_TOKEN".into());
+    assert_eq!(provider.read("/w/AGENT.md", &ctx), Ok(None));
+    assert_eq!(
+        output.lines()[1],
+        r#"{"jsonrpc":"2.0","id":2,"method":"read","params":{"id":"/w/AGENT.md","home":"/home/test","env":{},"envPresent":["GATEWAY_TOKEN"]}}"#
+    );
+}
+
+#[test]
+fn answers_private_writes_and_directory_questions() {
+    let output = Shared::default();
+    let input = script(&[
+        HELLO,
+        r#"{"jsonrpc":"2.0","id":7,"method":"fs/writePrivate","params":{"path":"/h/.gateway/config.json","content":"{}"}}"#,
+        r#"{"jsonrpc":"2.0","id":8,"method":"fs/exists","params":{"path":"/h/.gateway"}}"#,
+        r#"{"jsonrpc":"2.0","id":9,"method":"fs/listDir","params":{"path":"/h"}}"#,
+        r#"{"jsonrpc":"2.0","id":10,"method":"fs/listDir","params":{"path":"/h/.gateway/config.json"}}"#,
+        r#"{"jsonrpc":"2.0","id":2,"result":{}}"#,
+    ]);
+    let provider = ExternalProvider::connect("echo", input, Box::new(output.clone())).unwrap();
+    let fs = MemoryFs::new();
+    let resource = Resource {
+        id: "/h/.gateway/config.json".into(),
+        label: "config.json".into(),
+        content: "{}".into(),
+        channel: None,
+    };
+    provider.write(&resource, &ctx(&fs)).unwrap();
+    assert_eq!(fs.mode("/h/.gateway/config.json"), Some(Mode::Private));
+    assert_eq!(
+        output.lines()[2..],
+        [
+            r#"{"jsonrpc":"2.0","id":7,"result":{}}"#,
+            r#"{"jsonrpc":"2.0","id":8,"result":{"exists":true}}"#,
+            r#"{"jsonrpc":"2.0","id":9,"result":{"entries":[".gateway"]}}"#,
+            r#"{"jsonrpc":"2.0","id":10,"result":{"entries":null}}"#,
+        ]
+    );
+}
+
+#[test]
+fn round_trips_m4_requests_through_serve_and_external_provider() {
+    let (plugin_reads, core_writes) = pipe();
+    let (core_reads, plugin_writes) = pipe();
+    let plugin =
+        std::thread::spawn(move || serve_io(&Gateway, BufReader::new(plugin_reads), plugin_writes));
+    let provider = ExternalProvider::connect(
+        "gateway",
+        Box::new(BufReader::new(core_reads)),
+        Box::new(core_writes),
+    )
+    .unwrap();
+    let fs = MemoryFs::new();
+    fs.set_dir("/h/.gateway");
+    let mut ctx = ctx(&fs);
+    ctx.env_present.insert("GATEWAY_TOKEN".into());
+    let spec = listening("support");
+    assert_eq!(provider.materializes(&spec), ["ALERTS_BOT_TOKEN"]);
+    assert_eq!(
+        provider.inspect(&spec, &ctx),
+        Ok(vec![Diagnostic::warning(
+            "gateway/seen",
+            r#"exists true, lists Some([".gateway"]), present {"GATEWAY_TOKEN"}"#
+        )])
+    );
+    let resource = Resource {
+        id: "/h/.gateway/config.json".into(),
+        label: "config.json".into(),
+        content: "{}".into(),
+        channel: Some("alerts".into()),
+    };
+    provider.write(&resource, &ctx).unwrap();
+    assert_eq!(fs.mode("/h/.gateway/config.json"), Some(Mode::Private));
+    drop(provider);
+    assert_eq!(plugin.join().unwrap(), Ok(()));
+}
+
+#[test]
+fn hands_each_stderr_line_to_the_sink() {
+    let dir = tempfile_dir();
+    let program = dir.join("escadre-provider-noisy");
+    std::fs::write(
+        &program,
+        "#!/bin/sh\necho 'starting with xoxb-canary-4f1d9c' >&2\nread line\nprintf '%s\\n' '{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"name\":\"noisy\",\"protocol\":1}}'\nprintf 'last line' >&2\n",
+    )
+    .unwrap();
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    let lines = Arc::new(Mutex::new(Vec::new()));
+    let sink = {
+        let lines = lines.clone();
+        Arc::new(move |line: &str| lines.lock().unwrap().push(line.to_string()))
+    };
+    let provider = ExternalProvider::spawn("noisy", &program, Some(dir.as_os_str()), sink).unwrap();
+    drop(provider);
+    assert_eq!(
+        *lines.lock().unwrap(),
+        ["starting with xoxb-canary-4f1d9c", "last line"]
+    );
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+/// A fresh directory under the system temp dir (the crate has no tempfile dependency).
+fn tempfile_dir() -> std::path::PathBuf {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    static NEXT: AtomicUsize = AtomicUsize::new(0);
+    let dir = std::env::temp_dir().join(format!(
+        "escadre-plugin-test-{}-{}",
+        std::process::id(),
+        NEXT.fetch_add(1, Ordering::SeqCst)
+    ));
+    std::fs::create_dir_all(&dir).unwrap();
+    dir
+}
+
+#[test]
+fn starts_plugins_with_only_path() {
+    let dir = tempfile_dir();
+    let program = dir.join("escadre-provider-envtest");
+    std::fs::write(
+        &program,
+        "#!/bin/sh\nprintf '%s %s %s\\n' \"${HOME-unset}\" \"${CARGO_MANIFEST_DIR-unset}\" \"${PATH:+path}\" >&2\nread line\nprintf '%s\\n' '{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"name\":\"envtest\",\"protocol\":1}}'\n",
+    )
+    .unwrap();
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    let lines = Arc::new(Mutex::new(Vec::new()));
+    let sink = {
+        let lines = lines.clone();
+        Arc::new(move |line: &str| lines.lock().unwrap().push(line.to_string()))
+    };
+    let path = Some(dir.as_os_str());
+    let provider = ExternalProvider::spawn("envtest", &program, path, sink).unwrap();
+    drop(provider);
+    assert_eq!(*lines.lock().unwrap(), ["unset unset path"]);
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+/// `script` as an executable `escadre-provider-<name>` in `dir`.
+fn sh_plugin(dir: &std::path::Path, name: &str, script: &str) -> std::path::PathBuf {
+    use std::os::unix::fs::PermissionsExt;
+    let program = dir.join(format!("escadre-provider-{name}"));
+    std::fs::write(&program, script).unwrap();
+    std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o755)).unwrap();
+    program
+}
+
+/// A plugin that answers `initialize` as `name`, then runs `after`. Its `PATH` is its own dir
+/// only, so every program it runs is named by its full path.
+fn answering(name: &str, after: &str) -> String {
+    format!(
+        "#!/bin/sh\nread line\nprintf '%s\\n' '{{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{{\"name\":\"{name}\",\"protocol\":1}}}}'\n{after}\n"
+    )
+}
+
+#[test]
+fn bounds_plugin_shutdown_time() {
+    let dir = tempfile_dir();
+    let sink = Arc::new(|_: &str| {});
+    let path = Some(dir.as_os_str());
+    // Its child keeps stderr open for 30 s after the plugin exits: Escadre waits 500 ms for it.
+    let held = "/bin/sleep 30 &";
+    let program = sh_plugin(
+        &dir,
+        "sleeper",
+        &format!("{held}\n{}", answering("sleeper", "")),
+    );
+    let start = Instant::now();
+    let provider = ExternalProvider::spawn("sleeper", &program, path, sink.clone()).unwrap();
+    drop(provider);
+    let took = start.elapsed();
+    assert!(
+        took >= Duration::from_millis(500) && took < Duration::from_secs(10),
+        "drop took {took:?}"
+    );
+
+    // The same when the handshake fails.
+    let program = sh_plugin(
+        &dir,
+        "badname",
+        &format!("{held}\n{}", answering("wrong", "")),
+    );
+    let start = Instant::now();
+    let _ = ExternalProvider::spawn("badname", &program, path, sink);
+    let took = start.elapsed();
+    assert!(
+        took >= Duration::from_millis(500) && took < Duration::from_secs(10),
+        "the failed start took {took:?}"
+    );
+
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+#[test]
+fn stops_a_plugin_that_never_exits_within_its_bound() {
+    let dir = tempfile_dir();
+    let pid = dir.join("pid");
+    // After its answer it becomes a 30 s sleep, whatever happens to its stdin.
+    let program = sh_plugin(
+        &dir,
+        "stuck",
+        &answering(
+            "stuck",
+            &format!("echo $$ > '{}'\nexec /bin/sleep 30", pid.display()),
+        ),
+    );
+    let sink = Arc::new(|_: &str| {});
+    let start = Instant::now();
+    let provider = ExternalProvider::spawn("stuck", &program, Some(dir.as_os_str()), sink).unwrap();
+    drop(provider);
+    // Two seconds to exit, then killed; well under the 30 s it would take, even on a loaded machine.
+    let took = start.elapsed();
+    assert!(
+        took >= Duration::from_secs(2) && took < Duration::from_secs(10),
+        "drop took {took:?}"
+    );
+    let pid = std::fs::read_to_string(&pid).unwrap();
+    let alive = std::process::Command::new("/bin/sh")
+        .arg("-c")
+        .arg(format!("kill -0 {} 2>/dev/null", pid.trim()))
+        .status()
+        .unwrap();
+    assert!(!alive.success(), "the plugin still runs");
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+#[test]
+fn fails_render_after_materializes_error() {
+    let output = Shared::default();
+    // -32603 (invalid params) from materializes.
+    let input = script(&[
+        HELLO,
+        r#"{"jsonrpc":"2.0","id":2,"error":{"code":-32603,"message":"invalid params"}}"#,
+    ]);
+    let provider = ExternalProvider::connect("echo", input, Box::new(output.clone())).unwrap();
+    let spec = agent("test");
+    assert_eq!(provider.materializes(&spec), Vec::<String>::new());
+    let err = provider.render(&spec, &host()).unwrap_err();
+    assert!(
+        matches!(err, Error::Message(ref m) if m.contains("invalid params")),
+        "expected materializes error, got {err:?}"
+    );
+}
+
+#[test]
+fn fails_render_after_malformed_materializes_result() {
+    let output = Shared::default();
+    // Malformed result (names should be an array, not a string).
+    let input = script(&[HELLO, r#"{"jsonrpc":"2.0","id":2,"result":{"names":"X"}}"#]);
+    let provider = ExternalProvider::connect("echo", input, Box::new(output.clone())).unwrap();
+    let spec = agent("test");
+    assert_eq!(provider.materializes(&spec), Vec::<String>::new());
+    let err = provider.render(&spec, &host()).unwrap_err();
+    assert!(
+        matches!(err, Error::Message(ref m) if m.contains("invalid materializes result")),
+        "expected decode error, got {err:?}"
+    );
+}
+
+#[test]
+fn fails_gateway_name_on_non_32601_error() {
+    let output = Shared::default();
+    // -32603 (invalid params) from gatewayName.
+    let input = script(&[
+        HELLO,
+        r#"{"jsonrpc":"2.0","id":2,"error":{"code":-32603,"message":"invalid params"}}"#,
+    ]);
+    let provider = ExternalProvider::connect("echo", input, Box::new(output.clone())).unwrap();
+    let err = provider.gateway_name("test").unwrap_err();
+    assert!(
+        is_failed(&err, "gatewayName"),
+        "expected gatewayName error, got {err:?}"
+    );
+}
+
+#[test]
+fn fails_gateway_name_on_malformed_result() {
+    let output = Shared::default();
+    // Malformed result (name should be a string or null, not an array).
+    let input = script(&[HELLO, r#"{"jsonrpc":"2.0","id":2,"result":{"name":["X"]}}"#]);
+    let provider = ExternalProvider::connect("echo", input, Box::new(output.clone())).unwrap();
+    let err = provider.gateway_name("test").unwrap_err();
+    assert!(
+        is_failed(&err, "gatewayName"),
+        "expected decode error, got {err:?}"
+    );
+}
+
+#[test]
+fn fails_gateway_hint_on_non_32601_error() {
+    let output = Shared::default();
+    // -32603 (invalid params) from gatewayHint.
+    let input = script(&[
+        HELLO,
+        r#"{"jsonrpc":"2.0","id":2,"error":{"code":-32603,"message":"invalid params"}}"#,
+    ]);
+    let provider = ExternalProvider::connect("echo", input, Box::new(output.clone())).unwrap();
+    let err = provider
+        .gateway_hint("test", ChangeAction::Create)
+        .unwrap_err();
+    assert!(
+        is_failed(&err, "gatewayHint"),
+        "expected gatewayHint error, got {err:?}"
+    );
+}
+
+#[test]
+fn fails_gateway_hint_on_malformed_result() {
+    let output = Shared::default();
+    // Malformed result (hint should be a string or null, not an array).
+    let input = script(&[HELLO, r#"{"jsonrpc":"2.0","id":2,"result":{"hint":["X"]}}"#]);
+    let provider = ExternalProvider::connect("echo", input, Box::new(output.clone())).unwrap();
+    let err = provider
+        .gateway_hint("test", ChangeAction::Create)
+        .unwrap_err();
+    assert!(
+        is_failed(&err, "gatewayHint"),
+        "expected decode error, got {err:?}"
+    );
+}
+
+#[test]
+fn fails_unmanaged_fix_on_non_32601_error() {
+    let output = Shared::default();
+    // -32603 (invalid params) from unmanagedFix.
+    let input = script(&[
+        HELLO,
+        r#"{"jsonrpc":"2.0","id":2,"error":{"code":-32603,"message":"invalid params"}}"#,
+    ]);
+    let provider = ExternalProvider::connect("echo", input, Box::new(output.clone())).unwrap();
+    let resource = Resource {
+        id: "/w/AGENT.md".into(),
+        label: "AGENT.md".into(),
+        content: String::new(),
+        channel: None,
+    };
+    let err = provider
+        .unmanaged_fix(&agent("test"), &resource)
+        .unwrap_err();
+    assert!(
+        is_failed(&err, "unmanagedFix"),
+        "expected unmanagedFix error, got {err:?}"
+    );
+}
+
+#[test]
+fn fails_unmanaged_fix_on_malformed_result() {
+    let output = Shared::default();
+    // Malformed result (fix should be a string or null, not an array).
+    let input = script(&[HELLO, r#"{"jsonrpc":"2.0","id":2,"result":{"fix":["X"]}}"#]);
+    let provider = ExternalProvider::connect("echo", input, Box::new(output.clone())).unwrap();
+    let resource = Resource {
+        id: "/w/AGENT.md".into(),
+        label: "AGENT.md".into(),
+        content: String::new(),
+        channel: None,
+    };
+    let err = provider
+        .unmanaged_fix(&agent("test"), &resource)
+        .unwrap_err();
+    assert!(
+        is_failed(&err, "unmanagedFix"),
+        "expected decode error, got {err:?}"
+    );
+}
+
+/// A `provider/failed` diagnostic that names the plugin and the method and echoes nothing.
+fn is_failed(err: &Error, method: &str) -> bool {
+    matches!(err, Error::Diagnostic(d)
+        if d.code == "provider/failed"
+            && d.message.contains("escadre-provider-echo")
+            && d.message.contains(method)
+            && !d.message.contains("invalid params")
+            && !d.message.contains('X'))
 }

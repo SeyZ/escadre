@@ -1,0 +1,25 @@
+{
+  "agents": {
+    "ownership": "explicit"
+  },
+  "channels": {
+    "slack": {
+      "accounts": {
+        "support": { "appToken": "xapp-1-example", "botToken": "xoxb-1-example" },
+        "work": { "botToken": "xoxb-1-example" },
+        "legacy": { "appToken": "${SLACK_APP_TOKEN}" },
+        "ref": { "botToken": { "source": "env", "id": "WORK_BOT" } },
+        "renamed": { "appToken": "xapp-1-example", "botToken": "xoxb-1-example" },
+        "other": { "botToken": "xoxb-2-other" }
+      }
+    },
+    "telegram": {
+      "accounts": {
+        "ops": { "tokenFile": "/home/me/ops.token" }
+      }
+    }
+  },
+  "bindings": [
+    { "agentId": "help", "comment": "escadre:renamed", "match": { "accountId": "renamed", "channel": "slack" } }
+  ]
+}

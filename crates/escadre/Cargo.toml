@@ -11,6 +11,7 @@ repository.workspace = true
 clap.workspace = true
 escadre-claude-code.workspace = true
 escadre-codex.workspace = true
+escadre-openclaw.workspace = true
 escadre-core.workspace = true
 escadre-provider.workspace = true
 serde.workspace = true

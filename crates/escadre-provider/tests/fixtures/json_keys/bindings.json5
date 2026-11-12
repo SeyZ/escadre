@@ -1,0 +1,7 @@
+{
+  "agents": { "ownership": "explicit" },
+  /* yours: the work account goes to main */
+  "bindings": [
+    { agentId: "main", match: { channel: "slack", accountId: "work" } },
+  ],
+}

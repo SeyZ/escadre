@@ -1,9 +1,9 @@
 //! Where resources live: this machine, or one host of a target (M2 spec §5).
 
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::sync::{Arc, Mutex};
 
-use escadre_provider::{Diagnostic, Error, ProviderContext, Result};
+use escadre_provider::{Diagnostic, Error, Provider, ProviderContext, Result};
 
 use crate::ssh::{SshFs, SshRunner, ssh_context};
 use crate::state::State;
@@ -11,9 +11,14 @@ use crate::targets::{Host, ResolvedTarget, parse_host};
 
 /// Gives each placement its `ProviderContext`.
 pub trait Hosts {
-    /// The context of `host` (a host key; `None` is this machine). On a remote host, `env` holds
-    /// only the `env_keys` that are set there.
-    fn context(&self, host: Option<&str>, env_keys: &[&str]) -> Result<ProviderContext<'_>>;
+    /// The context of `host` (a host key; `None` is this machine). `env` holds only the
+    /// `env_keys` that are set there, and `env_present` the `presence_keys` that are set.
+    fn context(
+        &self,
+        host: Option<&str>,
+        env_keys: &[String],
+        presence_keys: &[String],
+    ) -> Result<ProviderContext<'_>>;
 
     /// How the remote host `key` is reached, when this knows it.
     fn host(&self, _key: &str) -> Option<&Host> {
@@ -21,25 +26,61 @@ pub trait Hosts {
     }
 }
 
-/// A bare context is this machine only, as in M1.
+/// The context `provider` works in on `host` (a host key; `None` is this machine) for an agent
+/// whose materialized variables are `materialized`. Locally those names are Escadre's own inputs,
+/// not this machine's settings, so `env_present` leaves them out (M4 spec §4.5). Plan, apply and
+/// drift all reach a host through here, so a provider sees one presence set in every call.
+pub(crate) fn provider_context<'h>(
+    hosts: &'h dyn Hosts,
+    host: Option<&str>,
+    provider: &dyn Provider,
+    materialized: &[String],
+) -> Result<ProviderContext<'h>> {
+    let mut ctx = hosts.context(host, &provider.env(), &provider.env_presence())?;
+    if host.is_none() {
+        ctx.env_present.retain(|name| !materialized.contains(name));
+    }
+    Ok(ctx)
+}
+
+/// A bare context is this machine only, as in M1. Its `env` holds this machine's variables and
+/// its `env_present` the names of any others that are set (values that aren't UTF-8); both are
+/// filtered to the keys a provider declares.
 impl Hosts for ProviderContext<'_> {
-    fn context(&self, host: Option<&str>, _env_keys: &[&str]) -> Result<ProviderContext<'_>> {
+    fn context(
+        &self,
+        host: Option<&str>,
+        env_keys: &[String],
+        presence_keys: &[String],
+    ) -> Result<ProviderContext<'_>> {
         match host {
             None => Ok(ProviderContext {
                 fs: self.fs,
                 home: self.home.clone(),
-                env: self.env.clone(),
+                env: self
+                    .env
+                    .iter()
+                    .filter(|(key, _)| env_keys.contains(key))
+                    .map(|(key, value)| (key.clone(), value.clone()))
+                    .collect(),
+                env_present: presence_keys
+                    .iter()
+                    .filter(|key| self.env.contains_key(*key) || self.env_present.contains(*key))
+                    .cloned()
+                    .collect(),
             }),
             Some(key) => Err(Error::Message(format!("{key} isn't a known host"))),
         }
     }
 }
 
-/// Each remote host's `$HOME` and declared environment, by host key and environment keys.
-type Contexts = HashMap<(String, Vec<String>), Result<(String, BTreeMap<String, String>)>>;
+/// What one `ssh_context` invocation found: `$HOME`, the declared variables, the present names.
+type Found = (String, BTreeMap<String, String>, BTreeSet<String>);
+/// Each remote host's context, by host key, environment keys and presence keys.
+type Contexts = HashMap<(String, Vec<String>, Vec<String>), Result<Found>>;
 
 /// This machine and every host a command may reach. Each remote context is created once (one
-/// `ssh` invocation per host and set of environment keys) and reused.
+/// `ssh` invocation per host, set of environment keys and set of presence keys) and reused.
 pub struct HostPool<'a> {
     local: ProviderContext<'a>,
     remotes: Vec<SshFs>,
@@ -78,9 +119,14 @@ impl<'a> HostPool<'a> {
 }
 
 impl Hosts for HostPool<'_> {
-    fn context(&self, host: Option<&str>, env_keys: &[&str]) -> Result<ProviderContext<'_>> {
+    fn context(
+        &self,
+        host: Option<&str>,
+        env_keys: &[String],
+        presence_keys: &[String],
+    ) -> Result<ProviderContext<'_>> {
         let Some(key) = host else {
-            return self.local.context(None, env_keys);
+            return self.local.context(None, env_keys, presence_keys);
         };
         let fs = self
             .remote(key)
@@ -89,15 +135,20 @@ impl Hosts for HostPool<'_> {
             .contexts
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        let cache_key = (
-            key.to_string(),
-            env_keys.iter().map(|k| k.to_string()).collect(),
-        );
-        let (home, env) = contexts
+        let cache_key = (key.to_string(), env_keys.to_vec(), presence_keys.to_vec());
+        let (home, env, env_present) = contexts
             .entry(cache_key)
-            .or_insert_with(|| ssh_context(fs, env_keys).map(|ctx| (ctx.home, ctx.env)))
+            .or_insert_with(|| {
+                ssh_context(fs, env_keys, presence_keys)
+                    .map(|ctx| (ctx.home, ctx.env, ctx.env_present))
+            })
             .clone()?;
-        Ok(ProviderContext { fs, home, env })
+        Ok(ProviderContext {
+            fs,
+            home,
+            env,
+            env_present,
+        })
     }
 
     fn host(&self, key: &str) -> Option<&Host> {

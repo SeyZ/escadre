@@ -28,6 +28,7 @@ fn base() -> AgentSpec {
             ..Rights::default()
         },
         budget: None,
+        ..Default::default()
     }
 }
 
@@ -64,6 +65,7 @@ fn ctx<'a>(fs: &'a dyn FileSystem) -> ProviderContext<'a> {
 fn ctx_on<'a>(fs: &'a dyn FileSystem, env: &[(&str, &str)]) -> ProviderContext<'a> {
     let host = host(env);
     ProviderContext {
+        env_present: Default::default(),
         fs,
         home: host.home,
         env: host.env,
@@ -73,6 +75,7 @@ fn ctx_on<'a>(fs: &'a dyn FileSystem, env: &[(&str, &str)]) -> ProviderContext<'
 /// The trust table of `base()`, as `render` gives it.
 fn trust() -> Resource {
     Resource {
+        channel: None,
         id: TRUST_ID.into(),
         label: "~/.codex/config.toml (trust)".into(),
         content: TRUST.into(),
@@ -204,6 +207,7 @@ fn renders_instructions_config_skills_and_trust() {
         ..base()
     };
     let file = |label: &str, content: &str| Resource {
+        channel: None,
         id: format!("file:{WS}/{label}"),
         label: label.into(),
         content: content.into(),
@@ -723,6 +727,7 @@ fn refuses_foreign_ids() {
     ] {
         let refused = Some(Error::Message(format!("codex doesn't manage {id}")));
         let resource = Resource {
+            channel: None,
             id: id.clone(),
             label: "x".into(),
             content: "x".into(),

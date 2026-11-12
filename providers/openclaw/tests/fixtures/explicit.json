@@ -1,0 +1,13 @@
+{
+  "gateway": {
+    "port": 18789
+  },
+  "agents": {
+    "ownership": "explicit",
+    "entries": {
+      "main": {
+        "workspace": "/home/me/openclaw-main"
+      }
+    }
+  }
+}

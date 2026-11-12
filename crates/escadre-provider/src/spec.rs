@@ -1,5 +1,10 @@
+use std::collections::BTreeMap;
+use std::fmt;
+
 use indexmap::IndexMap;
 use serde::{Deserialize, Serialize};
+
+use crate::{ChannelSpec, Secret};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum BuiltinRight {
@@ -133,7 +138,7 @@ pub struct Budget {
     pub period: String,
 }
 
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct AgentSpec {
     pub name: String,
@@ -151,12 +156,79 @@ pub struct AgentSpec {
     pub rights: Rights,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub budget: Option<Budget>,
+    /// The channels the agent listens to, in `listens` order.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub channels: Vec<ChannelSpec>,
+    /// Exactly the names `Provider::materializes` returned for this agent: values when resolved,
+    /// placeholders otherwise. Empty while `check` and `materializes` run.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub vars: BTreeMap<String, Secret>,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+impl AgentSpec {
+    /// Every variable the agent's channels and tools name: channel secrets (token, then app token,
+    /// in `listens` order), then each `${NAME}` in its tools, in order, each name once.
+    pub fn referenced_variables(&self) -> Vec<String> {
+        let mut names: Vec<String> = Vec::new();
+        let mut add = |name: &str| {
+            if !names.iter().any(|n| n == name) {
+                names.push(name.to_string());
+            }
+        };
+        for channel in &self.channels {
+            channel.secret_vars().into_iter().for_each(&mut add);
+        }
+        for tool in &self.tools {
+            let values: Vec<&str> = match tool {
+                ToolSpec::Stdio {
+                    command, args, env, ..
+                } => std::iter::once(command.as_str())
+                    .chain(args.iter().map(String::as_str))
+                    .chain(env.values().map(String::as_str))
+                    .collect(),
+                ToolSpec::Http { url, headers, .. } => std::iter::once(url.as_str())
+                    .chain(headers.values().map(String::as_str))
+                    .collect(),
+            };
+            for value in values {
+                let mut rest = value;
+                while let Some(start) = rest.find("${") {
+                    let after = &rest[start + 2..];
+                    let Some(end) = after.find('}') else { break };
+                    add(&after[..end]);
+                    rest = &after[end + 1..];
+                }
+            }
+        }
+        names
+    }
+}
+
+/// `Debug` shows the content's length only: it may hold secret values.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Resource {
     pub id: String,
     pub label: String,
     pub content: String,
+    /// This resource binds the agent to that channel (a "channel resource").
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub channel: Option<String>,
+}
+
+impl fmt::Debug for Resource {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        struct Bytes(usize);
+        impl fmt::Debug for Bytes {
+            fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                write!(f, "<{} bytes>", self.0)
+            }
+        }
+        f.debug_struct("Resource")
+            .field("id", &self.id)
+            .field("label", &self.label)
+            .field("content", &Bytes(self.content.len()))
+            .field("channel", &self.channel)
+            .finish()
+    }
 }

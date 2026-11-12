@@ -40,12 +40,14 @@ fn reviewer(provider: &Arc<dyn Provider>) -> ResolvedAgent {
             deny: vec![Right::Builtin(BuiltinRight::Shell)],
         },
         budget: None,
+        ..Default::default()
     };
     let host = HostInfo {
         home: "/home/test".into(),
         env: BTreeMap::new(),
     };
     ResolvedAgent {
+        materialized: Vec::new(),
         resources: provider.render(&spec, &host).unwrap(),
         spec,
         provider: provider.clone(),
@@ -63,6 +65,7 @@ fn writes_every_new_file_before_removing_any_old_one_both_ways() {
     let codex: Arc<dyn Provider> = Arc::new(Codex);
     let providers = Builtins(vec![claude.clone(), codex.clone()]);
     let ctx = ProviderContext {
+        env_present: Default::default(),
         fs: &fs,
         home: "/home/test".into(),
         env: BTreeMap::new(),

@@ -17,8 +17,8 @@ impl Provider for ClaudeCode {
         "claude-code"
     }
 
-    fn env(&self) -> &[&str] {
-        &["CLAUDE_CONFIG_DIR"]
+    fn env(&self) -> Vec<String> {
+        vec!["CLAUDE_CONFIG_DIR".into()]
     }
 
     fn check(&self, agent: &AgentSpec) -> Vec<Diagnostic> {

@@ -62,6 +62,7 @@ fn agent(
             deny: deny.iter().map(|r| mcp(r)).collect(),
         },
         budget: None,
+        ..Default::default()
     }
 }
 

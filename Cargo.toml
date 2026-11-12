@@ -5,13 +5,14 @@ members = [
     "crates/escadre-core",
     "providers/claude-code",
     "providers/codex",
+    "providers/openclaw",
     "crates/escadre",
 ]
 
 [workspace.package]
 version = "0.1.0"
 edition = "2024"
-rust-version = "1.85"
+rust-version = "1.88"
 license = "MIT"
 repository = "https://github.com/escadre/escadre"
 
@@ -20,7 +21,9 @@ escadre-provider = { path = "crates/escadre-provider", version = "0.1.0" }
 escadre-core = { path = "crates/escadre-core", version = "0.1.0" }
 escadre-claude-code = { path = "providers/claude-code", version = "0.1.0" }
 escadre-codex = { path = "providers/codex", version = "0.1.0" }
+escadre-openclaw = { path = "providers/openclaw", version = "0.1.0" }
 indexmap = { version = "2", features = ["serde"] }
+json5 = "1"
 serde = { version = "1", features = ["derive"] }
 serde_json = { version = "1", features = ["preserve_order"] }
 saphyr-parser = "0.3"

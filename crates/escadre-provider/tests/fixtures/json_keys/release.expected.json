@@ -1,0 +1,24 @@
+{
+  "gateway": {
+    "port": 18789
+  },
+  "channels": {
+    "telegram": {
+      "accounts": {
+        "ops": {
+          "tokenFile": "/home/me/ops.token"
+        }
+      }
+    }
+  },
+  "bindings": [
+    {
+      "agentId": "support",
+      "comment": "escadre:support",
+      "match": {
+        "accountId": "support",
+        "channel": "slack"
+      }
+    }
+  ]
+}

@@ -148,7 +148,7 @@ fn flags_unknown_keys_and_suggests_the_closest_one() {
         ]
     );
     assert_eq!(
-        load(&format!("channels: {{}}\n{BASE}")).diagnostics[0].fix,
+        load(&format!("teams: {{}}\n{BASE}")).diagnostics[0].fix,
         None
     );
 }
@@ -240,7 +240,7 @@ fn exports_a_strict_json_schema() {
     assert_eq!(schema["additionalProperties"], false);
     assert_eq!(schema["required"], serde_json::json!(["agents"]));
     let keys: Vec<&String> = schema["properties"].as_object().unwrap().keys().collect();
-    assert_eq!(keys, ["version", "targets", "tools", "agents"]);
+    assert_eq!(keys, ["version", "targets", "tools", "channels", "agents"]);
     assert_eq!(
         schema["properties"]["agents"]["additionalProperties"]["additionalProperties"],
         false
@@ -258,7 +258,10 @@ fn orders_targets_and_the_on_key_in_the_schema() {
             .cloned()
             .collect()
     };
-    assert_eq!(keys(&schema), ["version", "targets", "tools", "agents"]);
+    assert_eq!(
+        keys(&schema),
+        ["version", "targets", "tools", "channels", "agents"]
+    );
     let target = &schema["properties"]["targets"]["additionalProperties"];
     assert_eq!(keys(target), ["hosts", "user", "port", "identity"]);
     assert_eq!(target["required"], serde_json::json!(["hosts"]));
@@ -319,4 +322,175 @@ fn suggests_target_keys_and_checks_target_types() {
     let on = load(&format!("{BASE}    on: 3\n")).diagnostics;
     assert_eq!(on[0].message, "agents.reviewer.on should be a string");
     assert_eq!(on[0].agent.as_deref(), Some("reviewer"));
+}
+
+const CHANNELS: &str = "channels:\n  support:\n    type: slack\n    token: ${SLACK_BOT_TOKEN}\n    app_token: ${SLACK_APP_TOKEN}\n    channel: C0123456789\n    users: [U024BE7LH]\n  alerts:\n    type: telegram\n    token: ${ALERTS_BOT_TOKEN}\n    chats: [-1001234567890, \"-1009876543210\"]\n    users: [123456789]\n    dm_only: false\n";
+
+#[test]
+fn reads_channels_and_what_each_agent_listens_to() {
+    let out = load(&format!("{CHANNELS}{BASE}    listens: [support, alerts]\n"));
+    assert_eq!(out.diagnostics, vec![]);
+    let config = out.config.unwrap();
+    let names: Vec<&String> = config.raw.channels.keys().collect();
+    assert_eq!(names, ["support", "alerts"]);
+    let support = &config.raw.channels["support"];
+    assert_eq!(
+        (support.kind.as_str(), support.token.as_str()),
+        ("slack", "${SLACK_BOT_TOKEN}")
+    );
+    assert_eq!(support.app_token.as_deref(), Some("${SLACK_APP_TOKEN}"));
+    assert_eq!(support.channel.as_deref(), Some("C0123456789"));
+    let alerts = &config.raw.channels["alerts"];
+    let chats: Vec<String> = alerts.chats.iter().flatten().map(|id| id.text()).collect();
+    assert_eq!(chats, ["-1001234567890", "-1009876543210"]);
+    let users: Vec<String> = alerts.users.iter().flatten().map(|id| id.text()).collect();
+    assert_eq!(users, ["123456789"]);
+    assert_eq!(alerts.dm_only, Some(false));
+    assert_eq!(config.raw.agents["reviewer"].listens, ["support", "alerts"]);
+    assert!(load(BASE).config.unwrap().raw.channels.is_empty());
+}
+
+#[test]
+fn refuses_an_unknown_channel_type() {
+    let out = load(&format!(
+        "channels:\n  chat:\n    type: discord\n    token: ${{DISCORD_TOKEN}}\n    guild: x\n{BASE}"
+    ));
+    assert_eq!(
+        out.diagnostics,
+        vec![
+            Diagnostic::error("channel/unknown-type", "unknown channel type \"discord\"")
+                .with_fix("use slack or telegram")
+                .with_path(vec!["channels".into(), "chat".into(), "type".into()])
+                .with_location(at(3, 5))
+        ]
+    );
+}
+
+#[test]
+fn allows_only_the_keys_of_the_channels_type() {
+    let out = load(&format!(
+        "channels:\n  alerts:\n    type: telegram\n    token: ${{ALERTS_BOT_TOKEN}}\n    app_token: ${{X}}\n    dmonly: true\n  support:\n    type: slack\n    token: ${{SLACK_BOT_TOKEN}}\n    app_tokn: ${{SLACK_APP_TOKEN}}\n    chats: [1]\n{BASE}"
+    ));
+    let found: Vec<(&str, &str, Option<&str>, usize)> = out
+        .diagnostics
+        .iter()
+        .map(|d| {
+            (
+                d.code.as_str(),
+                d.message.as_str(),
+                d.fix.as_deref(),
+                d.location.as_ref().unwrap().line,
+            )
+        })
+        .collect();
+    assert_eq!(
+        found,
+        [
+            ("config/unknown-key", "unknown key \"app_token\"", None, 5),
+            (
+                "config/unknown-key",
+                "unknown key \"dmonly\"",
+                Some("did you mean \"dm_only\"?"),
+                6
+            ),
+            (
+                "config/unknown-key",
+                "unknown key \"app_tokn\"",
+                Some("did you mean \"app_token\"?"),
+                10
+            ),
+            ("config/unknown-key", "unknown key \"chats\"", None, 11),
+            (
+                "config/missing-key",
+                "channels.support is missing \"app_token\"",
+                None,
+                7
+            ),
+        ]
+    );
+}
+
+#[test]
+fn needs_a_type_and_values_of_the_right_kind() {
+    let out = load(&format!(
+        "channels:\n  support:\n    token: ${{SLACK_BOT_TOKEN}}\n  alerts:\n    type: telegram\n    token: ${{ALERTS_BOT_TOKEN}}\n    users: [1.5, true, \"x\"]\n    dm_only: \"yes\"\n  odd:\n    type: [slack]\n    token: x\n{BASE}    listens: support\n"
+    ));
+    let found: Vec<(&str, &str)> = out
+        .diagnostics
+        .iter()
+        .map(|d| (d.code.as_str(), d.message.as_str()))
+        .collect();
+    assert_eq!(
+        found,
+        [
+            ("config/missing-key", "channels.support is missing \"type\""),
+            (
+                "config/invalid",
+                "channels.alerts.users[0] should be a whole number"
+            ),
+            (
+                "config/wrong-type",
+                "channels.alerts.users[1] should be a string or a number"
+            ),
+            (
+                "config/wrong-type",
+                "channels.alerts.dm_only should be true or false"
+            ),
+            ("config/wrong-type", "channels.odd.type should be a string"),
+            (
+                "config/wrong-type",
+                "agents.reviewer.listens should be a list"
+            ),
+        ]
+    );
+}
+
+#[test]
+fn describes_channels_in_the_json_schema() {
+    let schema = config_json_schema();
+    let roots: Vec<&String> = schema["properties"].as_object().unwrap().keys().collect();
+    assert_eq!(roots, ["version", "targets", "tools", "channels", "agents"]);
+    let agent = &schema["properties"]["agents"]["additionalProperties"]["properties"];
+    let keys: Vec<&String> = agent.as_object().unwrap().keys().collect();
+    assert_eq!(
+        keys,
+        [
+            "provider",
+            "on",
+            "role",
+            "workspace",
+            "model",
+            "skills",
+            "tools",
+            "rights",
+            "listens",
+            "budget"
+        ]
+    );
+    let channel = &schema["properties"]["channels"]["additionalProperties"];
+    let slack = &channel["oneOf"][0];
+    assert_eq!(
+        slack["properties"]["type"],
+        serde_json::json!({ "const": "slack" })
+    );
+    let slack_keys: Vec<&String> = slack["properties"].as_object().unwrap().keys().collect();
+    assert_eq!(
+        slack_keys,
+        ["type", "token", "app_token", "channel", "users", "dm_only"]
+    );
+    assert_eq!(
+        slack["required"],
+        serde_json::json!(["type", "token", "app_token"])
+    );
+    assert_eq!(slack["additionalProperties"], false);
+    let telegram = &channel["oneOf"][1];
+    assert_eq!(telegram["properties"]["type"]["const"], "telegram");
+    assert_eq!(
+        telegram["properties"]["chats"],
+        serde_json::json!({ "type": "array", "items": { "type": ["integer", "string"] } })
+    );
+    assert_eq!(
+        telegram["properties"]["dm_only"],
+        serde_json::json!({ "type": "boolean" })
+    );
 }

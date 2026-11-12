@@ -1,11 +1,12 @@
-//! The checks every provider passes (M3 spec §2). Call [`conformance`] from a `#[test]`.
+//! The checks every provider passes (M3 spec §2, M4 spec §9). Call [`conformance`] from a `#[test]`.
 
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 
 use super::MemoryFs;
-use crate::{AgentSpec, HostInfo, Provider, ProviderContext};
+use crate::{AgentSpec, HostInfo, Provider, ProviderContext, Resource, Secret, mask, values_of};
 
-/// One agent to run the suite on, rendered for `host`.
+/// One agent to run the suite on, rendered for `host`. The suite gives it its own `vars`: a fake
+/// value for each name `materializes` returns.
 #[derive(Clone, Debug)]
 pub struct Case {
     pub name: String,
@@ -56,17 +57,39 @@ fn check_case(provider: &dyn Provider, case: &Case) -> Result<(), String> {
         fs: &fs,
         home: host.home.clone(),
         env: host.env.clone(),
+        env_present: BTreeSet::new(),
     };
-    let agent = &case.agent;
+    let mut bare = case.agent.clone();
+    bare.vars.clear();
+
+    // 8. `materializes` names only variables the agent references.
+    let names = provider.materializes(&bare);
+    let referenced = bare.referenced_variables();
+    if let Some(name) = names.iter().find(|n| !referenced.contains(n)) {
+        return Err(format!(
+            "rule 8, materializes {name}, which the agent doesn't reference"
+        ));
+    }
+    let with_vars = |value: &dyn Fn(usize, &str) -> Secret| {
+        let mut agent = bare.clone();
+        agent.vars = names
+            .iter()
+            .enumerate()
+            .map(|(i, name)| (name.clone(), value(i, name)))
+            .collect();
+        agent
+    };
+    let placeholders = with_vars(&|_, name| Secret::placeholder(name));
+    let agent = &with_vars(&|i, _| Secret::new(format!("conformance-value-{i}")));
 
     // 1. `render` is pure.
-    let render = || {
+    let render = |agent: &AgentSpec| {
         provider
             .render(agent, &host)
             .map_err(|e| format!("rule 1, render failed: {e}"))
     };
-    let resources = render()?;
-    if render()? != resources || !fs.ops().is_empty() {
+    let resources = render(agent)?;
+    if render(agent)? != resources || !fs.ops().is_empty() {
         return Err("rule 1, render must be pure".into());
     }
 
@@ -130,11 +153,79 @@ fn check_case(provider: &dyn Provider, case: &Case) -> Result<(), String> {
 
     // 6. `check` codes carry the provider's name.
     let prefix = format!("{}/", provider.name());
-    for d in provider.check(agent) {
+    for d in provider.check(&bare) {
         if !d.code.starts_with(&prefix) {
             return Err(format!(
                 "rule 6, check code {} doesn't start with {prefix}",
                 d.code
+            ));
+        }
+    }
+
+    check_channels(agent, &resources)?;
+    check_values(agent, &resources, &render(&placeholders)?)
+}
+
+/// 7. Every `channel` mark names a channel of the agent, and every channel has a marked resource.
+fn check_channels(agent: &AgentSpec, resources: &[Resource]) -> Result<(), String> {
+    for resource in resources {
+        if let Some(channel) = &resource.channel
+            && !agent.channels.iter().any(|c| c.name() == channel)
+        {
+            return Err(format!(
+                "rule 7, {} is marked with channel {channel}, which the agent doesn't listen to",
+                resource.id
+            ));
+        }
+    }
+    for channel in &agent.channels {
+        if !resources
+            .iter()
+            .any(|r| r.channel.as_deref() == Some(channel.name()))
+        {
+            return Err(format!(
+                "rule 7, no resource is marked with channel {}",
+                channel.name()
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// Rule 9: no value shows up in an id or a label. Rule 10: masking the value render gives the
+/// placeholder render, with the same resources, labels and channel marks.
+fn check_values(
+    agent: &AgentSpec,
+    resources: &[Resource],
+    placeholders: &[Resource],
+) -> Result<(), String> {
+    let values = values_of(&agent.vars);
+    for resource in resources {
+        if values
+            .values()
+            .any(|v| resource.id.contains(v.as_str()) || resource.label.contains(v.as_str()))
+        {
+            return Err(format!(
+                "rule 9, {} has a secret value in its id or label",
+                resource.id
+            ));
+        }
+    }
+    let ids = |list: &[Resource]| list.iter().map(|r| r.id.clone()).collect::<Vec<_>>();
+    if ids(resources) != ids(placeholders) {
+        return Err("rule 10, the value render has other ids than the placeholder render".into());
+    }
+    for (resource, placeholder) in resources.iter().zip(placeholders) {
+        if resource.label != placeholder.label || resource.channel != placeholder.channel {
+            return Err(format!(
+                "rule 10, {} has another label or channel mark in the placeholder render",
+                resource.id
+            ));
+        }
+        if mask(&resource.content, &values) != placeholder.content {
+            return Err(format!(
+                "rule 10, mask of {} isn't its placeholder render",
+                resource.id
             ));
         }
     }
@@ -146,7 +237,7 @@ mod tests {
     use std::sync::atomic::{AtomicUsize, Ordering};
 
     use super::*;
-    use crate::{Diagnostic, Error, Resource, Result, Rights};
+    use crate::{ChannelSpec, Diagnostic, Error, Result, Rights};
 
     #[derive(Clone, Copy, Debug, PartialEq)]
     enum Flaw {
@@ -160,9 +251,18 @@ mod tests {
         FailsSecondRemove,
         Lingers,
         ForeignCode,
+        ForeignChannel,
+        UnmarkedChannel,
+        ExtraVariable,
+        ValueInId,
+        Transforms,
+        OtherIds,
+        OtherLabel,
+        OtherMark,
     }
 
-    /// Renders `/w/A.md` (the role) and `/w/B.md` (the host's home), with one flaw.
+    /// Renders `/w/A.md` (the role), `/w/B.md` (the host's home) and `/w/<channel>.txt` (its bot
+    /// token) per channel, with one flaw.
     struct Sample {
         flaw: Flaw,
         renders: AtomicUsize,
@@ -192,11 +292,56 @@ mod tests {
         fn render(&self, agent: &AgentSpec, host: &HostInfo) -> Result<Vec<Resource>> {
             let n = self.renders.fetch_add(1, Ordering::SeqCst);
             let file = |id: &str, label: &str, content: String| Resource {
+                channel: None,
                 id: id.into(),
                 label: label.into(),
                 content,
             };
             let mut role = agent.role.clone();
+            let mut channels = Vec::new();
+            for channel in &agent.channels {
+                let secret = agent.vars.get(channel.bot());
+                let token = secret.map(|s| s.expose().to_string()).unwrap_or_default();
+                // The placeholder render, for the flaws that make it differ.
+                let placeholders = secret.is_some_and(Secret::is_placeholder);
+                let (id, content, mark) = match self.flaw {
+                    Flaw::OtherIds if placeholders => (
+                        format!("/w/{}.tmpl", channel.name()),
+                        token,
+                        Some(channel.name()),
+                    ),
+                    Flaw::OtherMark if placeholders => {
+                        (format!("/w/{}.txt", channel.name()), token, None)
+                    }
+                    Flaw::ValueInId => (format!("/w/{token}.txt"), token, Some(channel.name())),
+                    Flaw::Transforms => (
+                        format!("/w/{}.txt", channel.name()),
+                        token.to_uppercase(),
+                        Some(channel.name()),
+                    ),
+                    Flaw::ForeignChannel => (
+                        format!("/w/{}.txt", channel.name()),
+                        token,
+                        Some("elsewhere"),
+                    ),
+                    Flaw::UnmarkedChannel => (format!("/w/{}.txt", channel.name()), token, None),
+                    _ => (
+                        format!("/w/{}.txt", channel.name()),
+                        token,
+                        Some(channel.name()),
+                    ),
+                };
+                let label = match self.flaw {
+                    Flaw::OtherLabel if placeholders => format!("{} (pending)", channel.name()),
+                    _ => id.trim_start_matches("/w/").to_string(),
+                };
+                channels.push(Resource {
+                    id: id.clone(),
+                    label,
+                    content,
+                    channel: mark.map(str::to_string),
+                });
+            }
             if self.flaw == Flaw::Impure {
                 role.push_str(&n.to_string());
             }
@@ -205,10 +350,24 @@ mod tests {
                 Flaw::NoLabel => ("/w/B.md", ""),
                 _ => ("/w/B.md", "B.md"),
             };
-            Ok(vec![
+            let mut resources = vec![
                 file("/w/A.md", "A.md", role),
                 file(second, label, host.home.clone()),
-            ])
+            ];
+            resources.extend(channels);
+            Ok(resources)
+        }
+        fn materializes(&self, agent: &AgentSpec) -> Vec<String> {
+            let mut names: Vec<String> = agent
+                .channels
+                .iter()
+                .flat_map(|c| c.secret_vars())
+                .map(str::to_string)
+                .collect();
+            if self.flaw == Flaw::ExtraVariable {
+                names.push("OTHER_TOKEN".into());
+            }
+            names
         }
         fn read(&self, id: &str, ctx: &ProviderContext) -> Result<Option<String>> {
             let content = ctx.fs.read(id)?;
@@ -246,7 +405,20 @@ mod tests {
             tools: vec![],
             rights: Rights::default(),
             budget: None,
+            ..Default::default()
         }
+    }
+
+    fn listening() -> AgentSpec {
+        let mut agent = agent();
+        agent.channels = vec![ChannelSpec::Telegram {
+            name: "alerts".into(),
+            token: "ALERTS_BOT_TOKEN".into(),
+            chats: vec![],
+            users: vec![],
+            dm_only: false,
+        }];
+        agent
     }
 
     /// Two cases also show each gets a fresh file system: rule 1 finds no operations in the second.
@@ -259,6 +431,7 @@ mod tests {
         let cases = [
             Case::new("bare agent", agent()),
             Case::new("on another host", agent()).on(elsewhere),
+            Case::new("listening to a channel", listening()),
         ];
         assert_eq!(check_all(&sample(Flaw::None), &cases), Ok(()));
         conformance(&sample(Flaw::None), &cases);
@@ -296,6 +469,47 @@ mod tests {
             assert_eq!(
                 check_all(&sample(flaw), &[Case::new("bare agent", agent())]),
                 Err(format!("sample conformance, bare agent: {what}")),
+                "{flaw:?}"
+            );
+        }
+        let channel_failures = [
+            (
+                Flaw::ForeignChannel,
+                "rule 7, /w/alerts.txt is marked with channel elsewhere, which the agent doesn't listen to",
+            ),
+            (
+                Flaw::UnmarkedChannel,
+                "rule 7, no resource is marked with channel alerts",
+            ),
+            (
+                Flaw::ExtraVariable,
+                "rule 8, materializes OTHER_TOKEN, which the agent doesn't reference",
+            ),
+            (
+                Flaw::ValueInId,
+                "rule 9, /w/conformance-value-0.txt has a secret value in its id or label",
+            ),
+            (
+                Flaw::Transforms,
+                "rule 10, mask of /w/alerts.txt isn't its placeholder render",
+            ),
+            (
+                Flaw::OtherIds,
+                "rule 10, the value render has other ids than the placeholder render",
+            ),
+            (
+                Flaw::OtherLabel,
+                "rule 10, /w/alerts.txt has another label or channel mark in the placeholder render",
+            ),
+            (
+                Flaw::OtherMark,
+                "rule 10, /w/alerts.txt has another label or channel mark in the placeholder render",
+            ),
+        ];
+        for (flaw, what) in channel_failures {
+            assert_eq!(
+                check_all(&sample(flaw), &[Case::new("listening", listening())]),
+                Err(format!("sample conformance, listening: {what}")),
                 "{flaw:?}"
             );
         }

@@ -23,6 +23,7 @@ fn base() -> AgentSpec {
         tools: vec![],
         rights: Rights::default(),
         budget: None,
+        ..Default::default()
     }
 }
 
@@ -43,6 +44,7 @@ fn ctx<'a>(fs: &'a dyn FileSystem, env: &[(&str, &str)]) -> ProviderContext<'a> 
         .map(|(k, v)| (k.to_string(), v.to_string()))
         .collect();
     ProviderContext {
+        env_present: Default::default(),
         fs,
         home: "/home/me".into(),
         env,
@@ -124,12 +126,12 @@ fn renders_claude_md_and_a_locked_down_settings_file_for_a_bare_agent() {
     assert_eq!(
         ClaudeCode.render(&base(), &host()).unwrap(),
         vec![
-            Resource {
+            Resource { channel: None,
                 id: format!("file:{WS}/CLAUDE.md"),
                 label: "CLAUDE.md".into(),
                 content: "<!-- Managed by Escadre. Edit escadre.yaml instead. -->\n\nReview pull requests.\n".into(),
             },
-            Resource {
+            Resource { channel: None,
                 id: format!("file:{WS}/.claude/settings.json"),
                 label: ".claude/settings.json".into(),
                 content: json_file(json!({ "permissions": { "defaultMode": "default" } })),
@@ -243,6 +245,7 @@ fn renders_settings_mcp_servers_and_skills() {
     assert_eq!(
         resources[3],
         Resource {
+            channel: None,
             id: format!("file:{WS}/.claude/skills/code-review/SKILL.md"),
             label: ".claude/skills/code-review/SKILL.md".into(),
             content: "# Code review\n".into(),
@@ -348,6 +351,7 @@ fn reads_writes_and_removes_through_ctx_fs() {
     let fs = RecordingFs::default();
     let c = ctx(&fs, &[]);
     let resource = Resource {
+        channel: None,
         id: format!("file:{WS}/CLAUDE.md"),
         label: "CLAUDE.md".into(),
         content: "x".into(),
@@ -423,6 +427,7 @@ fn refuses_ids_it_doesnt_render() {
     ] {
         let refused = Some(Error::Message(format!("claude-code doesn't manage {id}")));
         let resource = Resource {
+            channel: None,
             id: id.into(),
             label: "x".into(),
             content: "x".into(),

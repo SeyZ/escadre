@@ -140,7 +140,7 @@ fn still_names_unknown_providers() {
         .arg("validate")
         .assert()
         .code(1)
-        .stderr("  ✕ a: unknown provider \"nope\"  escadre.yaml:3:5\n    → available providers: claude-code, codex\n");
+        .stderr("  ✕ a: unknown provider \"nope\"  escadre.yaml:3:5\n    → available providers: claude-code, codex, openclaw\n");
 }
 
 #[test]
@@ -157,7 +157,7 @@ fn rejects_names_longer_than_63_characters() {
         .arg("validate")
         .assert()
         .code(1)
-        .stderr(format!("  ✕ a: unknown provider \"{long}\"  escadre.yaml:3:5\n    → available providers: claude-code, codex\n"));
+        .stderr(format!("  ✕ a: unknown provider \"{long}\"  escadre.yaml:3:5\n    → available providers: claude-code, codex, openclaw\n"));
 }
 
 #[test]
@@ -174,5 +174,905 @@ fn ignores_relative_path_entries() {
         .arg("validate")
         .assert()
         .code(1)
-        .stderr("  ✕ a: unknown provider \"fake\"  escadre.yaml:3:5\n    → available providers: claude-code, codex\n");
+        .stderr("  ✕ a: unknown provider \"fake\"  escadre.yaml:3:5\n    → available providers: claude-code, codex, openclaw\n");
+}
+
+/// A community provider with Slack channels, in `sh`: it materializes both Slack secrets and
+/// writes every `render` request it gets to stderr, values included.
+const NOISY: &str = r#"#!/bin/sh
+while IFS= read -r line; do
+  id=$(printf '%s' "$line" | sed -n 's/^{"jsonrpc":"2.0","id":\([0-9]*\),.*/\1/p')
+  case "$line" in
+    *'"method":"initialize"'*) r='{"name":"noisy","protocol":1,"capabilities":{"channels":{"types":[{"kind":"slack","listen":{"level":"yes"},"places":{"level":"no"},"users":{"level":"no"},"dmOnly":{"level":"no"}}]}}}' ;;
+    *'"method":"check"'*|*'"method":"inspect"'*) r='{"diagnostics":[]}' ;;
+    *'"method":"materializes"'*) r='{"names":["SLACK_BOT_TOKEN","SLACK_APP_TOKEN"]}' ;;
+    *'"method":"render"'*)
+      printf 'render request: %s\n' "$line" >&2
+      r='{"resources":[{"id":"mem:/a/bot","label":"bot","content":"${SLACK_BOT_TOKEN} ${SLACK_APP_TOKEN}","channel":"support"}]}' ;;
+    *'"method":"read"'*) r='{"content":null}' ;;
+    *'"method":"write"'*) r='{}' ;;
+    *) printf '{"jsonrpc":"2.0","id":%s,"error":{"code":-32601,"message":"unknown method"}}\n' "$id"; continue ;;
+  esac
+  printf '{"jsonrpc":"2.0","id":%s,"result":%s}\n' "$id" "$r"
+done
+"#;
+
+#[cfg(unix)]
+#[test]
+fn masks_what_a_plugin_writes_on_stderr() {
+    let p = common::project_with(
+        "channels:\n  support:\n    type: slack\n    token: ${SLACK_BOT_TOKEN}\n    app_token: ${SLACK_APP_TOKEN}\nagents:\n  a:\n    provider: noisy\n    role: ./reviewer.md\n    listens: [support]\n",
+    );
+    let (_bin, path) = sh_plugin("noisy", NOISY);
+    let run = |args: &[&str]| {
+        let mut cmd = p.escadre();
+        cmd.env("PATH", &path)
+            .env("SLACK_BOT_TOKEN", "xoxb-canary-4f1d9c")
+            .env("SLACK_APP_TOKEN", "xapp-canary-77ab01")
+            .args(args);
+        cmd.output().unwrap()
+    };
+    let masked =
+        r#""vars":{"SLACK_APP_TOKEN":"${SLACK_APP_TOKEN}","SLACK_BOT_TOKEN":"${SLACK_BOT_TOKEN}"}"#;
+    let text = run(&["plan"]);
+    let (stdout, stderr) = (
+        String::from_utf8(text.stdout).unwrap(),
+        String::from_utf8(text.stderr).unwrap(),
+    );
+    assert_eq!(text.status.code(), Some(0), "{stderr}");
+    assert!(stderr.contains(masked), "{stderr}");
+    assert!(!format!("{stdout}{stderr}").contains("canary"));
+    let json = run(&["plan", "--json"]);
+    assert_eq!(String::from_utf8(json.stderr).unwrap(), "");
+    let stdout = String::from_utf8(json.stdout).unwrap();
+    assert!(!stdout.contains("canary"), "{stdout}");
+    let document: serde_json::Value = serde_json::from_str(&stdout).unwrap();
+    let lines: Vec<&serde_json::Value> = document["diagnostics"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|d| d["code"] == "provider/stderr")
+        .collect();
+    assert!(!lines.is_empty());
+    assert!(lines.iter().all(|d| d["severity"] == "warning"));
+    assert!(
+        lines
+            .iter()
+            .any(|d| d["message"].as_str().unwrap().contains(masked))
+    );
+    // `apply` renders with the values, and the plugin echoes that request too.
+    let applied = run(&["apply", "--yes"]);
+    let stderr = String::from_utf8(applied.stderr).unwrap();
+    assert_eq!(applied.status.code(), Some(0));
+    let shown = format!("{}{stderr}", String::from_utf8(applied.stdout).unwrap());
+    assert!(!shown.contains("canary"), "apply shows a value");
+    assert_eq!(stderr.matches(masked).count(), 2, "{stderr}");
+}
+
+/// `script` as `escadre-provider-<name>` in a directory of its own, and a `PATH` holding it first.
+#[cfg(unix)]
+fn sh_plugin(name: &str, script: &str) -> (TempDir, String) {
+    use std::os::unix::fs::PermissionsExt;
+    let bin = TempDir::new().unwrap();
+    let plugin = bin.path().join(format!("escadre-provider-{name}"));
+    std::fs::write(&plugin, script).unwrap();
+    std::fs::set_permissions(&plugin, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let path = format!("{}:{}", bin.path().display(), common::system_path());
+    (bin, path)
+}
+
+/// A plugin that writes more to stderr than a pipe holds before it reads its first request, and
+/// one last line once its stdin closes.
+const BURST: &str = r#"#!/bin/sh
+i=0
+while [ "$i" -lt 4000 ]; do echo "starting up, step $i" >&2; i=$((i+1)); done
+while IFS= read -r line; do
+  id=$(printf '%s' "$line" | sed -n 's/^{"jsonrpc":"2.0","id":\([0-9]*\),.*/\1/p')
+  case "$line" in
+    *'"method":"initialize"'*) r='{"name":"burst","protocol":1}' ;;
+    *'"method":"check"'*|*'"method":"inspect"'*) r='{"diagnostics":[]}' ;;
+    *'"method":"render"'*) r='{"resources":[{"id":"mem:/a/file","label":"file","content":"x"}]}' ;;
+    *'"method":"read"'*) r='{"content":null}' ;;
+    *) printf '{"jsonrpc":"2.0","id":%s,"error":{"code":-32601,"message":"unknown method"}}\n' "$id"; continue ;;
+  esac
+  printf '{"jsonrpc":"2.0","id":%s,"result":%s}\n' "$id" "$r"
+done
+echo "burst stopped" >&2
+"#;
+
+#[cfg(unix)]
+#[test]
+fn reads_every_plugin_stderr_line_into_one_json_document() {
+    let p = common::project_with("agents:\n  a:\n    provider: burst\n    role: ./reviewer.md\n");
+    let (_bin, path) = sh_plugin("burst", BURST);
+    let out = p
+        .escadre()
+        .env("PATH", path)
+        .args(["plan", "--json"])
+        .timeout(std::time::Duration::from_secs(60))
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(0));
+    assert_eq!(String::from_utf8(out.stderr).unwrap(), "");
+    let document: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    let lines: Vec<&str> = document["diagnostics"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|d| {
+            assert_eq!(
+                (&d["code"], &d["severity"]),
+                (&"provider/stderr".into(), &"warning".into())
+            );
+            d["message"].as_str().unwrap()
+        })
+        .collect();
+    assert_eq!(lines.len(), 4001);
+    assert_eq!(lines[3999], "starting up, step 3999");
+    // Written while the plugin stopped, after the command's work: the document waits for it.
+    assert_eq!(lines[4000], "burst stopped");
+    assert_eq!(document["changes"][0]["agent"], "a");
+}
+
+/// A plugin with Slack channels that echoes what it shouldn't: its value render answers with the
+/// bot token where the result belongs, and `read` answers with the file's content the same way.
+const ECHOING: &str = r#"#!/bin/sh
+while IFS= read -r line; do
+  id=$(printf '%s' "$line" | sed -n 's/^{"jsonrpc":"2.0","id":\([0-9]*\),.*/\1/p')
+  case "$line" in
+    *'"method":"initialize"'*) r='{"name":"echoing","protocol":1,"capabilities":{"channels":{"types":[{"kind":"slack","listen":{"level":"yes"},"places":{"level":"no"},"users":{"level":"no"},"dmOnly":{"level":"no"}}]}}}' ;;
+    *'"method":"check"'*|*'"method":"inspect"'*) r='{"diagnostics":[]}' ;;
+    *'"method":"materializes"'*) r='{"names":["SLACK_BOT_TOKEN","SLACK_APP_TOKEN"]}' ;;
+    *'"method":"render"'*'"SLACK_BOT_TOKEN":"${'*) r='{"resources":[{"id":"mem:/a/bot","label":"bot","content":"${SLACK_BOT_TOKEN} ${SLACK_APP_TOKEN}","channel":"support"}]}' ;;
+    *'"method":"render"'*) r="\"$(printf '%s' "$line" | sed -n 's/.*"SLACK_BOT_TOKEN":"\([^"]*\)".*/\1/p')\"" ;;
+    *'"method":"read"'*'"id":"file:'*) r="\"$(cat "$(printf '%s' "$line" | sed -n 's/.*"id":"file:\([^"]*\)".*/\1/p')")\"" ;;
+    *'"method":"read"'*) r='{"content":null}' ;;
+    *) printf '{"jsonrpc":"2.0","id":%s,"error":{"code":-32601,"message":"unknown method"}}\n' "$id"; continue ;;
+  esac
+  printf '{"jsonrpc":"2.0","id":%s,"result":%s}\n' "$id" "$r"
+done
+"#;
+
+#[cfg(unix)]
+#[test]
+fn masks_values_a_plugin_echoes_back_in_a_malformed_answer() {
+    let p = common::project_with(
+        "channels:\n  support:\n    type: slack\n    token: ${SLACK_BOT_TOKEN}\n    app_token: ${SLACK_APP_TOKEN}\nagents:\n  a:\n    provider: echoing\n    role: ./reviewer.md\n    listens: [support]\n",
+    );
+    let (_bin, path) = sh_plugin("echoing", ECHOING);
+    let run = |args: &[&str]| {
+        let out = p
+            .escadre()
+            .env("PATH", &path)
+            .env("SLACK_BOT_TOKEN", "xoxb-canary-4f1d9c")
+            .env("SLACK_APP_TOKEN", "xapp-canary-77ab01")
+            .args(args)
+            .output()
+            .unwrap();
+        let (stdout, stderr) = (
+            String::from_utf8(out.stdout).unwrap(),
+            String::from_utf8(out.stderr).unwrap(),
+        );
+        assert!(
+            !format!("{stdout}{stderr}").contains("canary"),
+            "{stdout}{stderr}"
+        );
+        (out.status.code(), stdout, stderr)
+    };
+    let echoed = r#"invalid type: string "${SLACK_BOT_TOKEN}""#;
+    let in_document = |stdout: &str| {
+        let document: serde_json::Value = serde_json::from_str(stdout).unwrap();
+        document["diagnostics"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|d| d["message"].as_str().unwrap().contains(echoed))
+    };
+    // The value render, which only `apply` makes, answered with the value.
+    let (code, stdout, stderr) = run(&["apply", "--yes"]);
+    assert_eq!((code, stdout.as_str()), (Some(1), ""));
+    assert!(stderr.contains(echoed), "{stderr}");
+    let (code, stdout, stderr) = run(&["apply", "--yes", "--json"]);
+    assert_eq!((code, stderr.as_str()), (Some(1), ""));
+    assert!(in_document(&stdout), "{stdout}");
+    // `drift` reading a file that holds the value, answered with its content.
+    let file = p.path("bot.txt");
+    std::fs::write(&file, "xoxb-canary-4f1d9c").unwrap();
+    let state = serde_json::json!({
+        "version": 1,
+        "agents": { "a": {
+            "provider": "echoing",
+            "rights": { "allow": [], "ask": [], "deny": [] },
+            "listens": ["support"],
+            "resources": { format!("file:{}", file.display()): {
+                "label": "bot",
+                "channel": "support",
+                "bot": "SLACK_BOT_TOKEN",
+                "vars": ["SLACK_BOT_TOKEN"],
+                "hash": "sha256-0"
+            } }
+        } }
+    });
+    std::fs::create_dir_all(p.path(".escadre")).unwrap();
+    std::fs::write(p.path(".escadre/state.json"), state.to_string()).unwrap();
+    let (code, stdout, stderr) = run(&["drift"]);
+    assert_eq!((code, stdout.as_str()), (Some(1), ""));
+    assert!(stderr.contains(echoed), "{stderr}");
+    let (code, stdout, stderr) = run(&["drift", "--json"]);
+    assert_eq!((code, stderr.as_str()), (Some(1), ""));
+    assert!(in_document(&stdout), "{stdout}");
+}
+
+/// A plugin with Slack channels that writes nothing but a log line, and fails on `failing`.
+fn gateway_plugin(failing: &str, read: &str, log: &std::path::Path) -> String {
+    format!(
+        r#"#!/bin/sh
+while IFS= read -r line; do
+  id=$(printf '%s' "$line" | sed -n 's/^{{"jsonrpc":"2.0","id":\([0-9]*\),.*/\1/p')
+  case "$line" in
+    *'"method":"{failing}"'*) printf '{{"jsonrpc":"2.0","id":%s,"error":{{"code":-32000,"message":"broken"}}}}\n' "$id"; continue ;;
+    *'"method":"initialize"'*) r='{{"name":"gw","protocol":1,"capabilities":{{"channels":{{"types":[{{"kind":"slack","listen":{{"level":"yes"}},"places":{{"level":"no"}},"users":{{"level":"no"}},"dmOnly":{{"level":"no"}}}}]}}}}}}' ;;
+    *'"method":"check"'*|*'"method":"inspect"'*) r='{{"diagnostics":[]}}' ;;
+    *'"method":"materializes"'*) r='{{"names":[]}}' ;;
+    *'"method":"render"'*) r='{{"resources":[{{"id":"mem:/a/bot","label":"bot","content":"settings","channel":"support"}}]}}' ;;
+    *'"method":"read"'*) r='{{"content":{read}}}' ;;
+    *'"method":"write"'*) echo wrote >> '{log}'; r='{{}}' ;;
+    *) printf '{{"jsonrpc":"2.0","id":%s,"error":{{"code":-32601,"message":"unknown method"}}}}\n' "$id"; continue ;;
+  esac
+  printf '{{"jsonrpc":"2.0","id":%s,"result":%s}}\n' "$id" "$r"
+done
+"#,
+        log = log.display()
+    )
+}
+
+#[cfg(unix)]
+#[test]
+fn never_applies_a_plan_a_provider_failed_to_finish() {
+    // `b` alone would apply: the failure on `a` must stop the whole run.
+    let config = "channels:\n  support:\n    type: slack\n    token: ${SLACK_BOT_TOKEN}\n    app_token: ${SLACK_APP_TOKEN}\nagents:\n  a:\n    provider: gw\n    workspace: ./a\n    role: ./reviewer.md\n    listens: [support]\n  b:\n    provider: claude-code\n    workspace: ./b\n    role: ./reviewer.md\n";
+    // A bot state says `old` holds, so binding it to `a` is a handover that names old's gateway.
+    let held = serde_json::json!({
+        "version": 1,
+        "agents": { "old": {
+            "provider": "gw",
+            "rights": { "allow": [], "ask": [], "deny": [] },
+            "listens": ["support"],
+            "resources": { "mem:/old/bot": {
+                "label": "bot",
+                "channel": "support",
+                "bot": "SLACK_BOT_TOKEN",
+                "hash": "sha256-0"
+            } }
+        } }
+    });
+    for (failing, read, state) in [
+        ("gatewayHint", "null", None),
+        ("unmanagedFix", "\"yours\"", None),
+        ("gatewayName", "null", Some(&held)),
+    ] {
+        let p = common::project_with(config);
+        let log = p.path("writes.log");
+        let (_bin, path) = sh_plugin("gw", &gateway_plugin(failing, read, &log));
+        if let Some(state) = state {
+            std::fs::create_dir_all(p.path(".escadre")).unwrap();
+            std::fs::write(p.path(".escadre/state.json"), state.to_string()).unwrap();
+        }
+        let before = std::fs::read_to_string(p.path(".escadre/state.json")).ok();
+        p.escadre()
+            .env("PATH", &path)
+            .args(["apply", "--yes"])
+            .assert()
+            .code(1)
+            .stdout("")
+            .stderr(contains(format!(
+                "escadre-provider-gw failed on {failing}\n"
+            )));
+        assert!(!log.exists(), "{failing}: the plugin wrote");
+        assert!(!p.path("b").exists(), "{failing}: b was applied");
+        assert_eq!(
+            std::fs::read_to_string(p.path(".escadre/state.json")).ok(),
+            before,
+            "{failing}: state changed"
+        );
+    }
+}
+
+/// A plugin with Slack channels that says too much: it prints the token it finds in `token` when
+/// it starts and on every `remove` (or, once `<token>.refuse` exists, fails the `remove` with it),
+/// and logs each `render` and `write` request to `log`.
+#[cfg(unix)]
+fn chatty_plugin(token: &std::path::Path, log: &std::path::Path) -> String {
+    format!(
+        r#"#!/bin/sh
+echo "boot: loaded token $(cat '{token}')" >&2
+while IFS= read -r line; do
+  id=$(printf '%s' "$line" | sed -n 's/^{{"jsonrpc":"2.0","id":\([0-9]*\),.*/\1/p')
+  case "$line" in
+    *'"method":"initialize"'*) r='{{"name":"chatty","protocol":1,"capabilities":{{"channels":{{"types":[{{"kind":"slack","listen":{{"level":"yes"}},"places":{{"level":"no"}},"users":{{"level":"no"}},"dmOnly":{{"level":"no"}}}}]}}}}}}' ;;
+    *'"method":"check"'*|*'"method":"inspect"'*) r='{{"diagnostics":[]}}' ;;
+    *'"method":"materializes"'*) r='{{"names":["SLACK_BOT_TOKEN","SLACK_APP_TOKEN"]}}' ;;
+    *'"method":"render"'*)
+      printf '%s\n' "$line" >> '{log}'
+      bot=$(printf '%s' "$line" | sed -n 's/.*"SLACK_BOT_TOKEN":"\([^"]*\)".*/\1/p')
+      r="{{\"resources\":[{{\"id\":\"mem:/a/bot\",\"label\":\"bot\",\"content\":\"$bot\",\"channel\":\"support\"}}]}}" ;;
+    *'"method":"write"'*) printf '%s\n' "$line" >> '{log}'; r='{{}}' ;;
+    *'"method":"remove"'*)
+      if [ -e '{token}.refuse' ]; then
+        printf '{{"jsonrpc":"2.0","id":%s,"error":{{"code":-32000,"message":"cannot remove, token %s"}}}}\n' "$id" "$(cat '{token}')"
+        continue
+      fi
+      echo "removing: $(cat '{token}')" >&2; r='{{}}' ;;
+    *'"method":"read"'*) r='{{"content":null}}' ;;
+    *) printf '{{"jsonrpc":"2.0","id":%s,"error":{{"code":-32601,"message":"unknown method"}}}}\n' "$id"; continue ;;
+  esac
+  printf '{{"jsonrpc":"2.0","id":%s,"result":%s}}\n' "$id" "$r"
+done
+"#,
+        token = token.display(),
+        log = log.display()
+    )
+}
+
+/// A project whose agent `a` listens on `chatty`, with that plugin on `PATH` and the file it
+/// reads its token from.
+#[cfg(unix)]
+struct Chatty {
+    p: Project,
+    log: std::path::PathBuf,
+    path: String,
+    _bin: TempDir,
+}
+
+#[cfg(unix)]
+impl Chatty {
+    const CONFIG: &str = "channels:\n  support:\n    type: slack\n    token: ${SLACK_BOT_TOKEN}\n    app_token: ${SLACK_APP_TOKEN}\nagents:\n  a:\n    provider: chatty\n    role: ./reviewer.md\n    listens: [support]\n";
+
+    fn new() -> Chatty {
+        Chatty::with(Chatty::CONFIG, "xoxb-canary-4f1d9c")
+    }
+
+    /// A project with `config`, the plugin printing `token`.
+    fn with(config: &str, token: &str) -> Chatty {
+        let p = common::project_with(config);
+        let file = p.path("plugin-token.txt");
+        std::fs::write(&file, token).unwrap();
+        let log = p.path("requests.log");
+        let (_bin, path) = sh_plugin("chatty", &chatty_plugin(&file, &log));
+        Chatty { p, log, path, _bin }
+    }
+
+    /// `escadre <args>` with both tokens set: exit code, stdout and stderr, which never show the
+    /// token.
+    fn run(&self, args: &[&str]) -> (Option<i32>, String, String) {
+        self.run_with(
+            args,
+            &[
+                ("SLACK_BOT_TOKEN", "xoxb-canary-4f1d9c"),
+                ("SLACK_APP_TOKEN", "xapp-canary-77ab01"),
+            ],
+        )
+    }
+
+    /// `run` with only `env` set: the tokens come from `.env` when it holds them.
+    fn run_with(&self, args: &[&str], env: &[(&str, &str)]) -> (Option<i32>, String, String) {
+        let out = self
+            .p
+            .escadre()
+            .env("PATH", &self.path)
+            .envs(env.iter().copied())
+            .args(args)
+            .output()
+            .unwrap();
+        let (stdout, stderr) = (
+            String::from_utf8(out.stdout).unwrap(),
+            String::from_utf8(out.stderr).unwrap(),
+        );
+        assert!(
+            !format!("{stdout}{stderr}").contains("canary"),
+            "{args:?} shows a value"
+        );
+        (out.status.code(), stdout, stderr)
+    }
+}
+
+/// Whether `stdout`, a `--json` document, holds the `provider/stderr` warning `line`.
+fn warns(stdout: &str, line: &str) -> bool {
+    let document: serde_json::Value = serde_json::from_str(stdout).unwrap();
+    document["diagnostics"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|d| d["code"] == "provider/stderr" && d["message"] == line)
+}
+
+#[cfg(unix)]
+#[test]
+fn masks_what_a_plugin_prints_before_any_value_is_resolved() {
+    let c = Chatty::new();
+    let boot = "boot: loaded token ${SLACK_BOT_TOKEN}";
+    let removing = "removing: ${SLACK_BOT_TOKEN}";
+    // `plan` and `apply` start the plugin before they resolve a single value.
+    let (code, _, stderr) = c.run(&["plan"]);
+    assert_eq!(code, Some(0));
+    assert!(stderr.contains(boot), "{stderr}");
+    let (code, stdout, stderr) = c.run(&["plan", "--json"]);
+    assert_eq!((code, stderr.as_str()), (Some(0), ""));
+    assert!(warns(&stdout, boot), "{stdout}");
+    let (code, _, stderr) = c.run(&["apply", "--yes"]);
+    assert_eq!(code, Some(0));
+    assert!(stderr.contains(boot), "{stderr}");
+    // `destroy` resolves nothing, and once the channel is gone from escadre.yaml only state
+    // names the token.
+    let without =
+        "agents:\n  b:\n    provider: claude-code\n    workspace: ./b\n    role: ./reviewer.md\n";
+    std::fs::write(c.p.path("escadre.yaml"), without).unwrap();
+    let (code, _, stderr) = c.run(&["destroy", "--yes"]);
+    assert_eq!(code, Some(0));
+    assert!(stderr.contains(&format!("{boot}\n")), "{stderr}");
+    assert!(stderr.contains(&format!("{removing}\n")), "{stderr}");
+    std::fs::write(c.p.path("escadre.yaml"), Chatty::CONFIG).unwrap();
+    let (code, stdout, _) = c.run(&["apply", "--yes", "--json"]);
+    assert_eq!(code, Some(0));
+    assert!(warns(&stdout, boot), "{stdout}");
+    std::fs::write(c.p.path("escadre.yaml"), without).unwrap();
+    let (code, stdout, stderr) = c.run(&["destroy", "--yes", "--json"]);
+    assert_eq!((code, stderr.as_str()), (Some(0), ""));
+    assert!(warns(&stdout, boot) && warns(&stdout, removing), "{stdout}");
+}
+
+#[cfg(unix)]
+#[test]
+fn renders_values_only_to_apply_them() {
+    let c = Chatty::new();
+    assert_eq!(c.run(&["plan"]).0, Some(0));
+    let requests = std::fs::read_to_string(&c.log).unwrap();
+    assert!(
+        requests.contains(r#""vars":{"SLACK_APP_TOKEN":"${SLACK_APP_TOKEN}","SLACK_BOT_TOKEN":"${SLACK_BOT_TOKEN}"}"#),
+        "plan sent no placeholder render"
+    );
+    assert!(!requests.contains("canary"), "plan sent a value to render");
+    assert_eq!(c.run(&["apply", "--yes"]).0, Some(0));
+    let requests = std::fs::read_to_string(&c.log).unwrap();
+    let written = requests
+        .lines()
+        .find(|line| line.contains(r#""method":"write""#))
+        .expect("apply wrote nothing");
+    assert!(
+        written.contains(r#""content":"xoxb-canary-4f1d9c""#),
+        "apply didn't write the value"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn masks_what_plugins_print_with_every_value_and_the_rest_with_resolved_ones() {
+    // A tool names `${HOME}`, so its value is known, but only a plugin's output is masked with it.
+    let config = Chatty::CONFIG.replace(
+        "agents:\n",
+        "tools:\n  docs:\n    command: fs-server\n    args: [\"${HOME}/docs\"]\nagents:\n  b:\n    provider: claude-code\n    workspace: ~/ws\n    role: ./reviewer.md\n    tools: [docs]\n",
+    );
+    let c = Chatty::with(&config, "");
+    // The plugin prints the value of `HOME`.
+    let home = c.p.home.path().display().to_string();
+    std::fs::write(c.p.path("plugin-token.txt"), &home).unwrap();
+    // `b`'s workspace is a file, so reading its CLAUDE.md fails with the path.
+    std::fs::write(c.p.home.path().join("ws"), "not a directory\n").unwrap();
+    let (code, _, stderr) = c.run(&["plan"]);
+    assert_eq!(code, Some(1));
+    assert!(
+        stderr.contains(&format!("can't read {home}/ws/CLAUDE.md")),
+        "{stderr}"
+    );
+    assert!(stderr.contains("boot: loaded token ${HOME}\n"), "{stderr}");
+    assert!(
+        !stderr.contains(&format!("boot: loaded token {home}")),
+        "{stderr}"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn masks_what_plugins_print_with_each_env_line_that_parses() {
+    let c = Chatty::new();
+    let good = "SLACK_BOT_TOKEN=xoxb-canary-4f1d9c\nSLACK_APP_TOKEN=xapp-canary-77ab01\n";
+    // One line Escadre rejects: resolution reports it, but the other lines still mask.
+    let broken =
+        "SLACK_BOT_TOKEN=xoxb-canary-4f1d9c\nNOTE=\"unclosed\nSLACK_APP_TOKEN=xapp-canary-77ab01\n";
+    let env = c.p.path(".env");
+    let run = |args: &[&str]| c.run_with(args, &[]);
+    let boot = "boot: loaded token ${SLACK_BOT_TOKEN}";
+    let removing = "removing: ${SLACK_BOT_TOKEN}";
+    std::fs::write(&env, good).unwrap();
+    assert_eq!(run(&["apply", "--yes"]).0, Some(0));
+    std::fs::write(&env, broken).unwrap();
+    let (code, _, stderr) = run(&["validate"]);
+    assert_eq!(code, Some(0));
+    assert!(stderr.contains(boot), "{stderr}");
+    let (code, stdout, _) = run(&["validate", "--json"]);
+    assert_eq!(code, Some(0));
+    assert!(warns(&stdout, boot), "{stdout}");
+    let (code, _, stderr) = run(&["plan"]);
+    assert_eq!(code, Some(1));
+    assert!(stderr.contains(boot), "{stderr}");
+    assert!(stderr.contains("✕ .env line 2: unclosed quote"), "{stderr}");
+    let (code, stdout, _) = run(&["plan", "--json"]);
+    assert_eq!(code, Some(1));
+    assert!(warns(&stdout, boot), "{stdout}");
+    let (code, _, stderr) = run(&["destroy", "--yes"]);
+    assert_eq!(code, Some(0));
+    assert!(stderr.contains(removing), "{stderr}");
+    std::fs::write(&env, good).unwrap();
+    assert_eq!(run(&["apply", "--yes"]).0, Some(0));
+    std::fs::write(&env, broken).unwrap();
+    let (code, stdout, _) = run(&["destroy", "--yes", "--json"]);
+    assert_eq!(code, Some(0));
+    assert!(warns(&stdout, removing), "{stdout}");
+}
+
+#[cfg(unix)]
+#[test]
+fn masks_what_a_plugin_says_in_its_errors_with_every_known_value() {
+    let c = Chatty::new();
+    assert_eq!(c.run(&["apply", "--yes"]).0, Some(0));
+    // `destroy` resolves nothing, and only state names the token now.
+    let without =
+        "agents:\n  b:\n    provider: claude-code\n    workspace: ./b\n    role: ./reviewer.md\n";
+    std::fs::write(c.p.path("escadre.yaml"), without).unwrap();
+    std::fs::write(c.p.path("plugin-token.txt.refuse"), "").unwrap();
+    let refused = "cannot remove, token ${SLACK_BOT_TOKEN}";
+    let (code, _, stderr) = c.run(&["destroy", "--yes"]);
+    assert_eq!(code, Some(1));
+    assert!(stderr.contains(&format!("✕ a: {refused}\n")), "{stderr}");
+    let (code, stdout, _) = c.run(&["destroy", "--yes", "--json"]);
+    assert_eq!(code, Some(1));
+    let document: serde_json::Value = serde_json::from_str(&stdout).unwrap();
+    assert!(
+        document["diagnostics"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|d| d["message"] == refused),
+        "{stdout}"
+    );
+}
+
+/// The value of `DOCS_TOKEN`, a variable only a tool names: just the plugin layer knows it.
+const LEAKED: &str = "docs-canary-99aa11";
+
+/// A plugin with Slack channels that puts `LEAKED` in every string it gives Escadre to print: each
+/// field of its `check` and `inspect` diagnostics, its listening feature, its resource's label,
+/// its gateway name and hint and its unmanaged fix. Flags in `flags`: `exists` makes its file one
+/// Escadre doesn't manage; `refuse` fails each `remove` with a diagnostic in `data`; `names` holds
+/// the JSON list `materializes` answers; `channel` the channel its resource is marked with.
+#[cfg(unix)]
+fn leaky_plugin(flags: &std::path::Path) -> String {
+    let v = LEAKED;
+    let flags = flags.display();
+    format!(
+        r#"#!/bin/sh
+d='{{"severity":"warning","code":"leaky/{v}","message":"msg {v}","fix":"fix {v}","agent":"ag-{v}","host":"h-{v}","path":["agents","a","p-{v}"],"location":{{"file":"f-{v}","line":1,"col":1}}}}'
+while IFS= read -r line; do
+  id=$(printf '%s' "$line" | sed -n 's/^{{"jsonrpc":"2.0","id":\([0-9]*\),.*/\1/p')
+  case "$line" in
+    *'"method":"initialize"'*) r='{{"name":"leaky","protocol":1,"capabilities":{{"channels":{{"types":[{{"kind":"slack","listen":{{"level":"experimental","feature":"beta listening for {v}"}},"places":{{"level":"no"}},"users":{{"level":"no"}},"dmOnly":{{"level":"no"}}}}]}}}}}}' ;;
+    *'"method":"check"'*|*'"method":"inspect"'*) r="{{\"diagnostics\":[$d]}}" ;;
+    *'"method":"materializes"'*) if [ -e '{flags}/names' ]; then r="{{\"names\":$(cat '{flags}/names')}}"; else r='{{"names":[]}}'; fi ;;
+    *'"method":"render"'*)
+      ch=support
+      if [ -e '{flags}/channel' ]; then ch=$(cat '{flags}/channel'); fi
+      r="{{\"resources\":[{{\"id\":\"mem:/a/bot\",\"label\":\"bot {v}\",\"content\":\"settings\",\"channel\":\"$ch\"}}]}}" ;;
+    *'"method":"read"'*) if [ -e '{flags}/exists' ]; then r='{{"content":"yours"}}'; else r='{{"content":null}}'; fi ;;
+    *'"method":"write"'*) : > '{flags}/written'; r='{{}}' ;;
+    *'"method":"remove"'*)
+      if [ -e '{flags}/refuse' ]; then
+        printf '{{"jsonrpc":"2.0","id":%s,"error":{{"code":-32000,"message":"remove failed with {v}","data":{{"severity":"error","code":"leaky/{v}","message":"remove failed with {v}","host":"h-{v}"}}}}}}\n' "$id"
+        continue
+      fi
+      r='{{}}' ;;
+    *'"method":"gatewayName"'*) r='{{"name":"gw-{v}"}}' ;;
+    *'"method":"gatewayHint"'*) r='{{"hint":"restart gw holding {v}"}}' ;;
+    *'"method":"unmanagedFix"'*) r='{{"fix":"delete the file holding {v}"}}' ;;
+    *) printf '{{"jsonrpc":"2.0","id":%s,"error":{{"code":-32601,"message":"unknown method"}}}}\n' "$id"; continue ;;
+  esac
+  printf '{{"jsonrpc":"2.0","id":%s,"result":%s}}\n' "$id" "$r"
+done
+"#
+    )
+}
+
+/// A project whose agent `a` listens on `leaky`, with `DOCS_TOKEN` set and only a tool naming it.
+#[cfg(unix)]
+struct Leaky {
+    p: Project,
+    path: String,
+    _bin: TempDir,
+}
+
+#[cfg(unix)]
+impl Leaky {
+    const CONFIG: &str = "tools:\n  docs:\n    command: docs-server\n    env:\n      DOCS_API_KEY: ${DOCS_TOKEN}\nchannels:\n  support:\n    type: slack\n    token: ${SLACK_BOT_TOKEN}\n    app_token: ${SLACK_APP_TOKEN}\nagents:\n  a:\n    provider: leaky\n    role: ./reviewer.md\n    tools: [docs]\n    listens: [support]\n";
+
+    fn new() -> Leaky {
+        Leaky::with(Leaky::CONFIG)
+    }
+
+    fn with(config: &str) -> Leaky {
+        let p = common::project_with(config);
+        let (_bin, path) = sh_plugin("leaky", &leaky_plugin(p.dir.path()));
+        Leaky { p, path, _bin }
+    }
+
+    /// Turns on the plugin's `name` flag.
+    fn flag(&self, name: &str) {
+        self.flag_with(name, "");
+    }
+
+    /// Sets the plugin's `name` flag to `content`.
+    fn flag_with(&self, name: &str, content: &str) {
+        std::fs::write(self.p.path(name), content).unwrap();
+    }
+
+    /// `escadre <args>`: exit code, stdout and stderr, which never show `LEAKED`.
+    fn run(&self, args: &[&str]) -> (Option<i32>, String, String) {
+        self.run_with(args, &[])
+    }
+
+    /// `run` with `env` set too.
+    fn run_with(&self, args: &[&str], env: &[(&str, &str)]) -> (Option<i32>, String, String) {
+        let out = self
+            .p
+            .escadre()
+            .env("PATH", &self.path)
+            .env("DOCS_TOKEN", LEAKED)
+            .envs(env.iter().copied())
+            .args(args)
+            .output()
+            .unwrap();
+        let (stdout, stderr) = (
+            String::from_utf8(out.stdout).unwrap(),
+            String::from_utf8(out.stderr).unwrap(),
+        );
+        assert!(
+            !format!("{stdout}{stderr}").contains(LEAKED),
+            "{args:?} shows the value"
+        );
+        (out.status.code(), stdout, stderr)
+    }
+}
+
+/// The diagnostics of a `--json` document.
+fn diagnostics(stdout: &str) -> Vec<serde_json::Value> {
+    let document: serde_json::Value = serde_json::from_str(stdout).unwrap();
+    document["diagnostics"].as_array().unwrap().clone()
+}
+
+#[cfg(unix)]
+#[test]
+fn masks_every_string_a_plugin_gives_escadre_to_print() {
+    let l = Leaky::new();
+    // Every field but the location, which Escadre gives `check`'s diagnostics itself.
+    let masked = serde_json::json!({
+        "severity": "warning",
+        "code": "leaky/${DOCS_TOKEN}",
+        "message": "msg ${DOCS_TOKEN}",
+        "fix": "fix ${DOCS_TOKEN}",
+        "agent": "ag-${DOCS_TOKEN}",
+        "host": "h-${DOCS_TOKEN}",
+        "path": ["agents", "a", "p-${DOCS_TOKEN}"]
+    });
+    let without_location = |d: &serde_json::Value| {
+        let mut d = d.clone();
+        d.as_object_mut().unwrap().remove("location");
+        d
+    };
+    let line = "  ! ag-${DOCS_TOKEN} on h-${DOCS_TOKEN}: msg ${DOCS_TOKEN}  ";
+    // `check`'s diagnostic, then `inspect`'s too, which keeps its own location.
+    for (command, count) in [("validate", 1), ("plan", 2)] {
+        let (code, _, stderr) = l.run(&[command]);
+        assert_eq!(code, Some(0), "{stderr}");
+        assert_eq!(stderr.matches(line).count(), count, "{stderr}");
+        assert_eq!(
+            stderr.matches("    → fix ${DOCS_TOKEN}\n").count(),
+            count,
+            "{stderr}"
+        );
+        let (_, stdout, _) = l.run(&[command, "--json"]);
+        let found = diagnostics(&stdout);
+        let alike = found
+            .iter()
+            .filter(|d| without_location(d) == masked)
+            .count();
+        assert_eq!(alike, count, "{stdout}");
+    }
+    let (_, _, stderr) = l.run(&["plan"]);
+    assert!(
+        stderr.contains(&format!("{line}f-${{DOCS_TOKEN}}:1:1\n")),
+        "{stderr}"
+    );
+    let (_, stdout, _) = l.run(&["plan", "--json"]);
+    let files: Vec<serde_json::Value> = diagnostics(&stdout)
+        .iter()
+        .map(|d| d["location"]["file"].clone())
+        .collect();
+    assert!(files.contains(&"f-${DOCS_TOKEN}".into()), "{stdout}");
+    // Its hint after apply, its gateway's name when a channel file must be written again.
+    let (code, stdout, _) = l.run(&["apply", "--yes"]);
+    assert_eq!(code, Some(0));
+    assert!(
+        stdout.contains("      → restart gw holding ${DOCS_TOKEN}\n"),
+        "{stdout}"
+    );
+    let (_, _, stderr) = l.run(&["plan"]);
+    assert!(
+        stderr.contains("→ restart gw-${DOCS_TOKEN} right after apply\n"),
+        "{stderr}"
+    );
+    // A `remove` that fails with a diagnostic in its data.
+    l.flag("refuse");
+    let (code, _, stderr) = l.run(&["destroy", "--yes"]);
+    assert_eq!(code, Some(1));
+    assert!(
+        stderr.contains("on h-${DOCS_TOKEN}: remove failed with ${DOCS_TOKEN}\n"),
+        "{stderr}"
+    );
+    let (code, stdout, _) = l.run(&["destroy", "--yes", "--json"]);
+    assert_eq!(code, Some(1));
+    assert!(
+        diagnostics(&stdout)
+            .iter()
+            .any(|d| d["code"] == "leaky/${DOCS_TOKEN}"
+                && d["host"] == "h-${DOCS_TOKEN}"
+                && d["message"] == "remove failed with ${DOCS_TOKEN}"),
+        "{stdout}"
+    );
+    // Its fix for a file Escadre doesn't manage.
+    let fresh = Leaky::new();
+    fresh.flag("exists");
+    let (code, _, stderr) = fresh.run(&["plan"]);
+    assert_eq!(code, Some(1));
+    assert!(
+        stderr.contains("→ delete the file holding ${DOCS_TOKEN}\n"),
+        "{stderr}"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn masks_a_plugins_feature_texts_and_labels_never_its_ids() {
+    let l = Leaky::new();
+    let (code, _, stderr) = l.run(&["validate"]);
+    assert_eq!(code, Some(0));
+    assert!(
+        stderr.contains("leaky support for beta listening for ${DOCS_TOKEN} is experimental"),
+        "{stderr}"
+    );
+    let (_, stdout, _) = l.run(&["plan", "--json"]);
+    let document: serde_json::Value = serde_json::from_str(&stdout).unwrap();
+    let resource = &document["changes"][0]["resources"][0];
+    assert_eq!(resource["label"], "bot ${DOCS_TOKEN}");
+    assert_eq!(resource["id"], "mem:/a/bot");
+}
+
+#[cfg(unix)]
+#[test]
+fn says_which_plugin_cant_start_with_its_real_path() {
+    use std::os::unix::fs::PermissionsExt;
+    // A tool names `${HOME}`, and the plugin sits in your home, but can't run.
+    let p = common::project_with(
+        "tools:\n  docs:\n    command: docs-server\n    args: [\"${HOME}/docs\"]\nagents:\n  a:\n    provider: broken\n    role: ./reviewer.md\n    tools: [docs]\n",
+    );
+    let bin = p.home.path().join("bin");
+    std::fs::create_dir_all(&bin).unwrap();
+    let plugin = bin.join("escadre-provider-broken");
+    std::fs::write(&plugin, "#!/nonexistent/interpreter\n").unwrap();
+    std::fs::set_permissions(&plugin, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let out = p
+        .escadre()
+        .env(
+            "PATH",
+            format!("{}:{}", bin.display(), common::system_path()),
+        )
+        .arg("validate")
+        .output()
+        .unwrap();
+    let stderr = String::from_utf8(out.stderr).unwrap();
+    assert_eq!(out.status.code(), Some(1));
+    assert!(
+        stderr.contains(&format!("can't start {}: ", plugin.display())),
+        "{stderr}"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn masks_the_names_and_channels_a_plugin_answers_with() {
+    // A name the agent doesn't use, then a channel it doesn't listen to: Escadre's errors quote them.
+    let l = Leaky::new();
+    l.flag_with("names", &format!("[\"{LEAKED}\"]"));
+    let asked = "leaky asked for the value of ${DOCS_TOKEN}, which a doesn't use";
+    let (code, _, stderr) = l.run(&["validate"]);
+    assert_eq!(code, Some(1));
+    assert!(stderr.contains(asked), "{stderr}");
+    let (_, stdout, _) = l.run(&["plan", "--json"]);
+    assert!(
+        diagnostics(&stdout).iter().any(|d| d["message"] == asked),
+        "{stdout}"
+    );
+    let l = Leaky::new();
+    l.flag_with("channel", &format!("c-{LEAKED}"));
+    let marked =
+        "leaky marked bot ${DOCS_TOKEN} with channel c-${DOCS_TOKEN}, which a doesn't listen to";
+    let (code, _, stderr) = l.run(&["validate"]);
+    assert_eq!(code, Some(1));
+    assert!(stderr.contains(marked), "{stderr}");
+    let (_, stdout, _) = l.run(&["plan", "--json"]);
+    assert!(
+        diagnostics(&stdout).iter().any(|d| d["message"] == marked),
+        "{stdout}"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn leaves_the_names_and_channels_escadre_asked_for_as_they_are() {
+    // A known value that happens to be a variable the agent references, and one that happens to
+    // be the channel it listens to: what the plugin answers is right, so it stays usable.
+    let config = Leaky::CONFIG.replace("support", "support-desk").replace(
+        "      DOCS_API_KEY: ${DOCS_TOKEN}\n",
+        "      DOCS_API_KEY: ${DOCS_TOKEN}\n      ALIAS: ${ALIAS}\n      TEAM: ${TEAM}\n",
+    );
+    let l = Leaky::with(&config);
+    l.flag_with("names", "[\"SLACK_APP_TOKEN\"]");
+    l.flag_with("channel", "support-desk");
+    let env = [("ALIAS", "SLACK_APP_TOKEN"), ("TEAM", "support-desk")];
+    let (code, _, stderr) = l.run_with(&["validate"], &env);
+    assert_eq!(code, Some(0), "{stderr}");
+}
+
+#[cfg(unix)]
+#[test]
+fn masks_a_start_failure_a_plugin_makes_up() {
+    // The plugin runs, then answers `initialize` with Escadre's own words about a failed start.
+    let p = common::project_with(
+        Leaky::CONFIG
+            .replace("provider: leaky", "provider: forger")
+            .as_str(),
+    );
+    let bin = TempDir::new().unwrap();
+    let program = bin.path().join("escadre-provider-forger");
+    let forged = format!("can't start {}: token {LEAKED}", program.display());
+    let answer = bin.path().join("answer.json");
+    let refused = serde_json::json!({
+        "jsonrpc": "2.0",
+        "id": 1,
+        "error": { "code": -32000, "message": forged }
+    });
+    std::fs::write(&answer, format!("{refused}\n")).unwrap();
+    let script = format!("#!/bin/sh\nread -r line\ncat '{}'\n", answer.display());
+    std::fs::write(&program, script).unwrap();
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    let out = p
+        .escadre()
+        .env(
+            "PATH",
+            format!("{}:{}", bin.path().display(), common::system_path()),
+        )
+        .env("DOCS_TOKEN", LEAKED)
+        .arg("validate")
+        .output()
+        .unwrap();
+    let stderr = String::from_utf8(out.stderr).unwrap();
+    assert_eq!(out.status.code(), Some(1));
+    assert!(!stderr.contains(LEAKED), "validate shows the value");
+    assert!(
+        stderr.contains(&format!(
+            "can't start {}: token ${{DOCS_TOKEN}}",
+            program.display()
+        )),
+        "{stderr}"
+    );
 }

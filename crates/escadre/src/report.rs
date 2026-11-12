@@ -1,19 +1,28 @@
 //! Where a command's output goes: M1's text (diagnostics on stderr, the rest on stdout), or with
-//! `--json` one document on stdout when the command ends (M2 spec §6).
+//! `--json` one document on stdout when the command ends (M2 spec §6). Every string goes through
+//! the masker first (M4 spec §2.4).
 
 use std::cell::RefCell;
 use std::io::Write;
+use std::sync::{Arc, Mutex, PoisonError};
 
 use escadre_core::{
     AgentAction, AgentChange, Columns, DriftItem, Plan, Summary, format_diagnostic, has_errors,
-    render_apply_line, render_apply_summary, render_drift, render_plan, render_valid,
+    render_apply_line, render_apply_summary, render_drift, render_hint, render_plan, render_valid,
 };
 use escadre_provider::Diagnostic;
+use escadre_provider::plugin::StderrSink;
 use serde::Serialize;
+
+use crate::mask::Masker;
 
 pub struct Report {
     pub color: bool,
     json: Option<RefCell<Document>>,
+    masker: Masker,
+    /// Plugin stderr lines turned into `provider/stderr` warnings under `--json`. Only the
+    /// plugins' reader threads and `finish` touch it, never across a call to a plugin.
+    pending: Arc<Mutex<Vec<Diagnostic>>>,
 }
 
 /// The `--json` document. Each optional part is there exactly when the text output would print it.
@@ -41,6 +50,9 @@ struct Applied {
     agent: String,
     provider: String,
     action: AgentAction,
+    /// The hint line's text after `→ `.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    hint: Option<String>,
 }
 
 /// Writes to stdout, ignoring a closed pipe.
@@ -51,12 +63,17 @@ fn stdout(text: &str) {
 }
 
 impl Report {
-    pub fn text(color: bool) -> Report {
-        Report { color, json: None }
+    pub fn text(color: bool, masker: Masker) -> Report {
+        Report {
+            color,
+            json: None,
+            masker,
+            pending: Arc::default(),
+        }
     }
 
     /// No color, nothing on stderr, one document for `command` at the end.
-    pub fn json(command: &'static str) -> Report {
+    pub fn json(command: &'static str, masker: Masker) -> Report {
         let document = Document {
             version: 1,
             command,
@@ -71,7 +88,28 @@ impl Report {
         Report {
             color: false,
             json: Some(RefCell::new(document)),
+            masker,
+            pending: Arc::default(),
         }
+    }
+
+    /// Where plugins' stderr lines go, masked with every known value: stderr, or `provider/stderr`
+    /// warnings with `--json`. It runs on each plugin's reader thread, so it never waits on
+    /// anything a plugin call holds.
+    pub fn plugin_stderr(&self) -> StderrSink {
+        let masker = self.masker.clone();
+        let pending = self.pending.clone();
+        let json = self.json.is_some();
+        Arc::new(move |line: &str| {
+            let line = masker.apply_to_plugin_output(line);
+            if json {
+                let mut pending = pending.lock().unwrap_or_else(PoisonError::into_inner);
+                pending.push(Diagnostic::warning("provider/stderr", line));
+            } else {
+                let mut stderr = std::io::stderr().lock();
+                let _ = writeln!(stderr, "{line}");
+            }
+        })
     }
 
     pub fn is_json(&self) -> bool {
@@ -89,7 +127,7 @@ impl Report {
         if self.json.is_some() {
             return;
         }
-        stdout(text);
+        stdout(&self.masker.apply(text));
     }
 
     /// Each diagnostic on stderr, or into the document.
@@ -100,7 +138,8 @@ impl Report {
         }
         let mut stderr = std::io::stderr().lock();
         for d in diagnostics {
-            let _ = writeln!(stderr, "{}", format_diagnostic(d, self.color));
+            let line = self.masker.apply(&format_diagnostic(d, self.color));
+            let _ = writeln!(stderr, "{line}");
         }
     }
 
@@ -130,16 +169,21 @@ impl Report {
         self.document(|d| d.applied = Some(Vec::new()));
     }
 
+    /// The `✓` line, then the provider's hint for an agent with channels (M4 spec §6.6).
     pub fn applied(&self, change: &AgentChange, columns: &Columns) {
         self.out(&format!(
             "{}\n",
             render_apply_line(change, columns, self.color)
         ));
+        if let Some(hint) = &change.hint {
+            self.out(&format!("{}\n", render_hint(hint, self.color)));
+        }
         self.document(|d| {
             d.applied.get_or_insert_with(Vec::new).push(Applied {
                 agent: change.agent.clone(),
                 provider: change.provider.clone(),
                 action: change.action,
+                hint: change.hint.clone(),
             })
         });
     }
@@ -154,15 +198,58 @@ impl Report {
         self.document(|d| d.drift = Some(items.to_vec()));
     }
 
-    /// Prints the document with `--json`, then returns `code`.
+    /// Prints the document with `--json`, plugin stderr lines last, then returns `code`. Call it
+    /// once every plugin has stopped, so their last lines are in.
     pub fn finish(self, code: u8) -> u8 {
         if let Some(document) = self.json {
             let mut document = document.into_inner();
+            let mut pending = self.pending.lock().unwrap_or_else(PoisonError::into_inner);
+            document.diagnostics.append(&mut pending);
             document.ok = !has_errors(&document.diagnostics);
             // Strings, integers and booleans always serialize.
-            let json = serde_json::to_string_pretty(&document).unwrap_or_default();
+            let mut value = serde_json::to_value(&document).unwrap_or_default();
+            mask_strings(&mut value, &self.masker);
+            let json = serde_json::to_string_pretty(&value).unwrap_or_default();
             stdout(&format!("{json}\n"));
         }
         code
+    }
+}
+
+/// Masks every string in `value`, never a key, so a value can't rewrite the document's shape.
+fn mask_strings(value: &mut serde_json::Value, masker: &Masker) {
+    match value {
+        serde_json::Value::String(text) => *text = masker.apply(text),
+        serde_json::Value::Array(items) => items.iter_mut().for_each(|v| mask_strings(v, masker)),
+        serde_json::Value::Object(fields) => {
+            fields.values_mut().for_each(|v| mask_strings(v, masker))
+        }
+        _ => {}
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::BTreeMap;
+
+    use super::*;
+
+    #[test]
+    fn turns_plugin_stderr_into_masked_warnings_with_json() {
+        let masker = Masker::default();
+        masker.add(&BTreeMap::from([(
+            "SLACK_BOT_TOKEN".to_string(),
+            "xoxb-canary-4f1d9c".to_string(),
+        )]));
+        let report = Report::json("plan", masker);
+        let sink = report.plugin_stderr();
+        sink("connecting with xoxb-canary-4f1d9c");
+        assert_eq!(
+            *report.pending.lock().unwrap(),
+            [Diagnostic::warning(
+                "provider/stderr",
+                "connecting with ${SLACK_BOT_TOKEN}"
+            )]
+        );
     }
 }

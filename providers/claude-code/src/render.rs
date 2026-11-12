@@ -24,17 +24,19 @@ pub fn render(agent: &AgentSpec) -> Result<Vec<Resource>> {
             .with_path(vec!["agents".into(), agent.name.clone().into()]),
         ))
     })?;
+    let file = |label: String, content: String| Resource {
+        channel: None,
+        id: format!("file:{workspace}/{label}"),
+        label,
+        content,
+    };
 
     let mut resources = Vec::new();
 
     // 1. CLAUDE.md
     let role = agent.role.trim_end_matches('\n');
     let claude_md = format!("<!-- Managed by Escadre. Edit escadre.yaml instead. -->\n\n{role}\n");
-    resources.push(Resource {
-        id: format!("file:{workspace}/CLAUDE.md"),
-        label: "CLAUDE.md".into(),
-        content: claude_md,
-    });
+    resources.push(file("CLAUDE.md".into(), claude_md));
 
     // 2. .claude/settings.json
     let mut settings = Map::new();
@@ -79,13 +81,12 @@ pub fn render(agent: &AgentSpec) -> Result<Vec<Resource>> {
             .collect();
         settings.insert("enabledMcpjsonServers".into(), Value::Array(enabled));
     }
-    resources.push(Resource {
-        id: format!("file:{workspace}/.claude/settings.json"),
-        label: ".claude/settings.json".into(),
-        content: serde_json::to_string_pretty(&Value::Object(settings))
+    resources.push(file(
+        ".claude/settings.json".into(),
+        serde_json::to_string_pretty(&Value::Object(settings))
             .map_err(|e| Error::Message(e.to_string()))?
             + "\n",
-    });
+    ));
 
     // 3. .mcp.json
     if !agent.tools.is_empty() {
@@ -130,26 +131,21 @@ pub fn render(agent: &AgentSpec) -> Result<Vec<Resource>> {
         }
         let mut mcp_json = Map::new();
         mcp_json.insert("mcpServers".into(), Value::Object(mcp_servers));
-        resources.push(Resource {
-            id: format!("file:{workspace}/.mcp.json"),
-            label: ".mcp.json".into(),
-            content: serde_json::to_string_pretty(&Value::Object(mcp_json))
+        resources.push(file(
+            ".mcp.json".into(),
+            serde_json::to_string_pretty(&Value::Object(mcp_json))
                 .map_err(|e| Error::Message(e.to_string()))?
                 + "\n",
-        });
+        ));
     }
 
     // 4. Skills
     for skill in &agent.skills {
-        for file in &skill.files {
-            resources.push(Resource {
-                id: format!(
-                    "file:{workspace}/.claude/skills/{}/{}",
-                    skill.name, file.path
-                ),
-                label: format!(".claude/skills/{}/{}", skill.name, file.path),
-                content: file.content.clone(),
-            });
+        for skill_file in &skill.files {
+            resources.push(file(
+                format!(".claude/skills/{}/{}", skill.name, skill_file.path),
+                skill_file.content.clone(),
+            ));
         }
     }
 
