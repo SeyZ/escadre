@@ -48,6 +48,8 @@ fn ctx<'a>(fs: &'a dyn FileSystem, env: &[(&str, &str)]) -> ProviderContext<'a> 
         fs,
         home: "/home/me".into(),
         env,
+        http: None,
+        account: None,
     }
 }
 
@@ -130,11 +132,13 @@ fn renders_claude_md_and_a_locked_down_settings_file_for_a_bare_agent() {
                 id: format!("file:{WS}/CLAUDE.md"),
                 label: "CLAUDE.md".into(),
                 content: "<!-- Managed by Escadre. Edit escadre.yaml instead. -->\n\nReview pull requests.\n".into(),
+                uploads: Vec::new(),
             },
             Resource { channel: None,
                 id: format!("file:{WS}/.claude/settings.json"),
                 label: ".claude/settings.json".into(),
                 content: json_file(json!({ "permissions": { "defaultMode": "default" } })),
+                uploads: Vec::new(),
             },
         ]
     );
@@ -249,6 +253,7 @@ fn renders_settings_mcp_servers_and_skills() {
             id: format!("file:{WS}/.claude/skills/code-review/SKILL.md"),
             label: ".claude/skills/code-review/SKILL.md".into(),
             content: "# Code review\n".into(),
+            uploads: Vec::new(),
         }
     );
 }
@@ -355,6 +360,7 @@ fn reads_writes_and_removes_through_ctx_fs() {
         id: format!("file:{WS}/CLAUDE.md"),
         label: "CLAUDE.md".into(),
         content: "x".into(),
+        uploads: Vec::new(),
     };
     ClaudeCode.write(&resource, &c).unwrap();
     assert_eq!(ClaudeCode.read(&resource.id, &c), Ok(Some("x".into())));
@@ -431,6 +437,7 @@ fn refuses_ids_it_doesnt_render() {
             id: id.into(),
             label: "x".into(),
             content: "x".into(),
+            uploads: Vec::new(),
         };
         assert_eq!(ClaudeCode.read(id, &c).err(), refused, "read {id}");
         assert_eq!(ClaudeCode.write(&resource, &c).err(), refused, "write {id}");

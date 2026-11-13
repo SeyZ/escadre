@@ -58,6 +58,8 @@ fn check_case(provider: &dyn Provider, case: &Case) -> Result<(), String> {
         home: host.home.clone(),
         env: host.env.clone(),
         env_present: BTreeSet::new(),
+        http: None,
+        account: None,
     };
     let mut bare = case.agent.clone();
     bare.vars.clear();
@@ -296,6 +298,7 @@ mod tests {
                 id: id.into(),
                 label: label.into(),
                 content,
+                uploads: Vec::new(),
             };
             let mut role = agent.role.clone();
             let mut channels = Vec::new();
@@ -340,6 +343,7 @@ mod tests {
                     label,
                     content,
                     channel: mark.map(str::to_string),
+                    uploads: Vec::new(),
                 });
             }
             if self.flaw == Flaw::Impure {

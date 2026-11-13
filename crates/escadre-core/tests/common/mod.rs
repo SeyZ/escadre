@@ -241,6 +241,7 @@ impl Provider for FakeProvider {
             id: format!("mem:/{}/role", agent.name),
             label: "role".into(),
             content: agent.role.clone(),
+            uploads: Vec::new(),
         }];
         for skill in &agent.skills {
             resources.push(Resource {
@@ -248,6 +249,7 @@ impl Provider for FakeProvider {
                 id: format!("mem:/{}/skills/{}", agent.name, skill.name),
                 label: format!("skills/{}", skill.name),
                 content: skill.files.iter().map(|f| f.content.as_str()).collect(),
+                uploads: Vec::new(),
             });
         }
         for channel in &agent.channels {
@@ -264,6 +266,7 @@ impl Provider for FakeProvider {
                 label: format!("channels/{}", channel.name()),
                 content,
                 channel: Some(channel.name().to_string()),
+                uploads: Vec::new(),
             });
         }
         Ok(resources)
@@ -323,6 +326,8 @@ pub fn ctx_for(fs: &dyn FileSystem) -> ProviderContext<'_> {
         fs,
         home: "/home/test".into(),
         env: BTreeMap::new(),
+        http: None,
+        account: None,
     }
 }
 
@@ -399,6 +404,7 @@ pub fn fakes() -> (Arc<dyn Provider>, Arc<dyn Provider>) {
             id: format!("mem2:/{}/role", a.name),
             label: "role".into(),
             content: a.role.clone(),
+            uploads: Vec::new(),
         }]
     });
     (fake().arc(), fake2.arc())
@@ -414,6 +420,7 @@ pub fn by_workspace() -> Arc<dyn Provider> {
                 id: format!("mem:{}/role", a.workspace.as_deref().unwrap_or("")),
                 label: "role".into(),
                 content: a.role.clone(),
+                uploads: Vec::new(),
             }]
         })
         .arc()
@@ -501,6 +508,8 @@ impl Hosts for MemoryHosts {
                 .into_iter()
                 .filter(|(k, _)| env_keys.contains(k))
                 .collect(),
+            http: None,
+            account: None,
         })
     }
 }
@@ -525,6 +534,7 @@ pub fn in_workspace() -> Arc<dyn Provider> {
                 id: format!("mem:{}/role", a.workspace.clone().unwrap_or_default()),
                 label: "role".into(),
                 content: a.role.clone(),
+                uploads: Vec::new(),
             }]
         })
         .arc()

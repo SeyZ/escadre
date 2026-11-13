@@ -2,6 +2,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use serde::{Deserialize, Serialize};
 
+use crate::http::HttpTransport;
 use crate::{AgentSpec, Capabilities, Diagnostic, Error, Resource, Result};
 
 /// What an applied change did to an agent, for `Provider::gateway_hint`.
@@ -45,6 +46,19 @@ pub struct HostInfo {
     pub env: BTreeMap<String, String>,
 }
 
+/// The account an API placement reaches (M6 spec §4.2): who holds its key, and where requests go.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Account {
+    /// `None`: the provider's default account.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target: Option<String>,
+    /// The variable holding the key, e.g. `PROD_ANTHROPIC_API_KEY`. Never its value.
+    pub key_var: String,
+    /// Effective, without a trailing `/`.
+    pub base_url: String,
+}
+
 pub struct ProviderContext<'a> {
     pub fs: &'a dyn FileSystem,
     /// Home directory of the user the agent runs as.
@@ -53,6 +67,10 @@ pub struct ProviderContext<'a> {
     pub env: BTreeMap<String, String>,
     /// Names from the provider's `env_presence()` that are set on the host. Never values.
     pub env_present: BTreeSet<String>,
+    /// M6: the account's transport, for API placements only; `None` in `plan` without the key.
+    pub http: Option<&'a dyn HttpTransport>,
+    /// M6: the account, for API placements only.
+    pub account: Option<Account>,
 }
 
 impl ProviderContext<'_> {
@@ -117,5 +135,19 @@ pub trait Provider: Send + Sync {
     /// plan before anything is written.
     fn unmanaged_fix(&self, _agent: &AgentSpec, _resource: &Resource) -> Result<Option<String>> {
         Ok(None)
+    }
+    /// One line printed after an applied change of any agent (M6 spec §3.7). Called after the
+    /// write, with the context of the agent's placement.
+    fn apply_note(
+        &self,
+        _agent: &str,
+        _action: ChangeAction,
+        _ctx: &ProviderContext,
+    ) -> Result<Option<String>> {
+        Ok(None)
+    }
+    /// Warnings from the last write or remove that succeeded anyway. Called after each change.
+    fn take_warnings(&self) -> Vec<Diagnostic> {
+        Vec::new()
     }
 }

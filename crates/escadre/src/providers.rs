@@ -263,6 +263,17 @@ impl Provider for Masked {
     fn unmanaged_fix(&self, agent: &AgentSpec, resource: &Resource) -> Result<Option<String>> {
         self.text(self.plugin.unmanaged_fix(agent, resource))
     }
+    fn apply_note(
+        &self,
+        agent: &str,
+        action: ChangeAction,
+        ctx: &ProviderContext,
+    ) -> Result<Option<String>> {
+        self.text(self.plugin.apply_note(agent, action, ctx))
+    }
+    fn take_warnings(&self) -> Vec<Diagnostic> {
+        self.diagnostics(self.plugin.take_warnings())
+    }
 }
 
 /// `escadre-provider-<name>` in the first `PATH` directory that has it as an executable file.
@@ -320,5 +331,44 @@ mod tests {
         assert_eq!(find_plugin("fake", Some(&path)), None, "relative path");
         let empty = std::ffi::OsString::from(":");
         assert_eq!(find_plugin("fake", Some(&empty)), None, "empty entry");
+    }
+
+    #[test]
+    fn masks_the_notes_and_warnings_a_plugin_gives() {
+        let leaked = "docs-canary-77bb22";
+        let answers = [
+            r#"{"jsonrpc":"2.0","id":1,"result":{"name":"leaky","protocol":1}}"#.to_string(),
+            format!(r#"{{"jsonrpc":"2.0","id":2,"result":{{"note":"ready with {leaked}"}}}}"#),
+            format!(
+                r#"{{"jsonrpc":"2.0","id":3,"result":{{"diagnostics":[{{"severity":"warning","code":"leaky/{leaked}","message":"kept {leaked}","fix":"drop {leaked}","agent":"ag-{leaked}"}}]}}}}"#
+            ),
+        ];
+        let input = std::io::Cursor::new(answers.map(|line| line + "\n").concat().into_bytes());
+        let plugin =
+            ExternalProvider::connect("leaky", Box::new(input), Box::new(std::io::sink())).unwrap();
+        let masker = Masker::default();
+        masker.add_known(&[("DOCS_TOKEN".into(), leaked.into())]);
+        let masked = Masked { plugin, masker };
+        let fs = escadre_provider::testing::MemoryFs::new();
+        let ctx = ProviderContext {
+            fs: &fs,
+            home: String::new(),
+            env: Default::default(),
+            env_present: Default::default(),
+            http: None,
+            account: None,
+        };
+        assert_eq!(
+            masked.apply_note("a", ChangeAction::Create, &ctx),
+            Ok(Some("ready with ${DOCS_TOKEN}".into()))
+        );
+        assert_eq!(
+            masked.take_warnings(),
+            [
+                Diagnostic::warning("leaky/${DOCS_TOKEN}", "kept ${DOCS_TOKEN}")
+                    .with_fix("drop ${DOCS_TOKEN}")
+                    .with_agent("ag-${DOCS_TOKEN}")
+            ]
+        );
     }
 }

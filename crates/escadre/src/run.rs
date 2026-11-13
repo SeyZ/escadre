@@ -146,6 +146,8 @@ fn run(cli: &Cli, env: BTreeMap<String, String>, report: &Report, masker: &Maske
         home: host.home,
         env: host.env,
         env_present: present,
+        http: None,
+        account: None,
     };
     let hosts = HostPool::new(
         local,

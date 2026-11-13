@@ -43,6 +43,7 @@ pub fn bots_writing(name: &str, files: &str) -> FakeProvider {
                 label: "role".into(),
                 content: agent.role.clone(),
                 channel: None,
+                uploads: Vec::new(),
             }];
             for channel in &agent.channels {
                 let mut content = format!("agent={}\n", agent.name);
@@ -58,6 +59,7 @@ pub fn bots_writing(name: &str, files: &str) -> FakeProvider {
                     label: format!("bots ({})", channel.name()),
                     content,
                     channel: Some(channel.name().to_string()),
+                    uploads: Vec::new(),
                 });
             }
             resources
@@ -1431,6 +1433,7 @@ fn links() -> FakeProvider {
                 label: "role".into(),
                 content: agent.role.clone(),
                 channel: None,
+                uploads: Vec::new(),
             }];
             for channel in &agent.channels {
                 let name = channel.name();
@@ -1444,6 +1447,7 @@ fn links() -> FakeProvider {
                     label: format!("links (accounts.{name})"),
                     content: account,
                     channel: Some(name.to_string()),
+                    uploads: Vec::new(),
                 });
                 let users = channel.users();
                 let bindings = if users.is_empty() {
@@ -1457,6 +1461,7 @@ fn links() -> FakeProvider {
                         label: format!("links (bindings: {binding})"),
                         content: format!("agent={}\n", agent.name),
                         channel: Some(name.to_string()),
+                        uploads: Vec::new(),
                     });
                 }
             }

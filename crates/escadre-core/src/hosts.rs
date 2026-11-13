@@ -68,6 +68,8 @@ impl Hosts for ProviderContext<'_> {
                     .filter(|key| self.env.contains_key(*key) || self.env_present.contains(*key))
                     .cloned()
                     .collect(),
+                http: None,
+                account: None,
             }),
             Some(key) => Err(Error::Message(format!("{key} isn't a known host"))),
         }
@@ -148,6 +150,8 @@ impl Hosts for HostPool<'_> {
             home,
             env,
             env_present,
+            http: None,
+            account: None,
         })
     }
 

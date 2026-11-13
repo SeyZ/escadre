@@ -23,6 +23,8 @@ fn pool<'a>(fs: &'a MemoryFs, run: Arc<FakeSsh>, hosts: &[&str]) -> HostPool<'a>
         home: "/home/test".into(),
         env,
         env_present: ["ODD_VALUE".to_string()].into(),
+        http: None,
+        account: None,
     };
     let hosts = hosts
         .iter()

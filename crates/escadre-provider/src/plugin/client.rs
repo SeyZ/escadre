@@ -18,12 +18,12 @@ use super::wire::{
     AgentNameParams, AgentParams, ContentResult, DiagnosticsResult, FixResult, FsRemoveParams,
     FsWriteParams, HintParams, HintResult, INVALID_PARAMS, IdParams, InitializeParams,
     InitializeResult, InspectParams, METHOD_NOT_FOUND, Message, NameResult, NamesResult,
-    PathParams, RenderParams, ResourcesResult, RpcError, UnmanagedFixParams, WriteParams, receive,
-    send,
+    NoteResult, PathParams, RenderParams, ResourcesResult, RpcError, UnmanagedFixParams,
+    WriteParams, receive, send,
 };
 use crate::{
     AgentSpec, Capabilities, ChangeAction, Diagnostic, Error, FileSystem, HostInfo, Provider,
-    ProviderContext, Resource, Result,
+    ProviderContext, Resource, Result, Severity,
 };
 
 /// Where a plugin's stderr goes, one line at a time, without its newline. Escadre masks each
@@ -199,8 +199,9 @@ impl ExternalProvider {
     }
 
     /// `call_new` for the optional methods whose answer decorates output (`gatewayName`,
-    /// `gatewayHint`, `unmanagedFix`): any failure but "method not found" stops the plan. The
-    /// diagnostic names the plugin and the method and never echoes what the plugin sent.
+    /// `gatewayHint`, `unmanagedFix`, `applyNote`, `takeWarnings`): any failure but "method not
+    /// found" is `provider/failed`, which stops the plan, or warns after a change that's done.
+    /// The diagnostic names the plugin and the method and never echoes what the plugin sent.
     fn optional<R: DeserializeOwned>(
         &self,
         method: &str,
@@ -525,6 +526,35 @@ impl Provider for ExternalProvider {
         match self.optional::<FixResult>("unmanagedFix", params)? {
             Some(result) => Ok(result.fix),
             None => Ok(None),
+        }
+    }
+
+    /// A plugin's note never depends on a context: plugins get no account (M6 spec §4.4).
+    fn apply_note(
+        &self,
+        agent: &str,
+        action: ChangeAction,
+        _ctx: &ProviderContext,
+    ) -> Result<Option<String>> {
+        let params = HintParams {
+            agent: agent.into(),
+            action,
+        };
+        match self.optional::<NoteResult>("applyNote", params)? {
+            Some(result) => Ok(result.note),
+            None => Ok(None),
+        }
+    }
+
+    /// The change these warnings follow is done, so failing to give them is a warning too.
+    fn take_warnings(&self) -> Vec<Diagnostic> {
+        match self.optional::<DiagnosticsResult>("takeWarnings", json!({})) {
+            Ok(Some(result)) => result.diagnostics,
+            Ok(None) => Vec::new(),
+            Err(error) => vec![Diagnostic {
+                severity: Severity::Warning,
+                ..error.into_diagnostic("provider/failed")
+            }],
         }
     }
 }

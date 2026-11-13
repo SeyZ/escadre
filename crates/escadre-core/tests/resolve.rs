@@ -324,6 +324,7 @@ fn rejects_two_agents_writing_the_same_resource() {
             id: "mem:/shared".into(),
             label: "shared".into(),
             content: a.name.clone(),
+            uploads: Vec::new(),
         }]
     });
     let yaml = format!("agents:\n  reviewer:\n{REVIEWER}  triager:\n{REVIEWER}");
@@ -515,6 +516,7 @@ fn renders_local_agents_for_this_machine() {
             id: format!("mem:{}/{}", host.home, a.name),
             label: host.env.get("FAKE_DIR").cloned().unwrap_or_default(),
             content: a.role.clone(),
+            uploads: Vec::new(),
         }]
     });
     let dir = write_config(&agents(REVIEWER), FILES);
@@ -538,6 +540,7 @@ fn renders_local_agents_for_this_machine() {
             id: "mem:/home/me/reviewer".into(),
             label: "/opt/fake".into(),
             content: "Review pull requests.\n".into(),
+            uploads: Vec::new(),
         }]
     );
 }

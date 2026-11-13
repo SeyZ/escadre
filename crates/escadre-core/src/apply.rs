@@ -186,6 +186,7 @@ fn write(
         label: resource.label.clone(),
         content,
         channel: resource.channel.clone(),
+        uploads: Vec::new(),
     };
     provider.write(&to_write, &ctx)
 }

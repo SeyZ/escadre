@@ -361,12 +361,14 @@ fn values_only() -> Arc<dyn Provider> {
                         .map(|n| format!("{}\n", a.vars[*n].expose()))
                         .collect(),
                     channel: Some(c.name().to_string()),
+                    uploads: Vec::new(),
                 });
                 resources.push(Resource {
                     id: format!("mem:/{}/routes/{}", a.name, c.name()),
                     label: format!("routes/{}", c.name()),
                     content: format!("{} answers {}\n", a.name, c.name()),
                     channel: Some(c.name().to_string()),
+                    uploads: Vec::new(),
                 });
             }
             resources
@@ -490,6 +492,7 @@ fn still_matches_a_placeholder_it_writes_as_it_is() {
                     a.vars["SLACK_BOT_TOKEN"].expose()
                 ),
                 channel: Some("support".into()),
+                uploads: Vec::new(),
             }]
         })
         .arc();
@@ -548,6 +551,7 @@ impl Provider for Looking {
             label: "c".into(),
             content: agent.vars.values().map(|v| v.expose()).collect(),
             channel: Some("support".into()),
+            uploads: Vec::new(),
         }])
     }
     fn inspect(&self, agent: &AgentSpec, ctx: &ProviderContext) -> Result<Vec<Diagnostic>> {
@@ -584,6 +588,8 @@ fn shows_inspect_the_values_it_has_and_hides_escadres_own_inputs() {
         home: "/home/test".into(),
         env: BTreeMap::from([("SLACK_BOT_TOKEN".to_string(), "xoxb-1-example".to_string())]),
         env_present: BTreeSet::from(["SLACK_SOCKET".to_string()]),
+        http: None,
+        account: None,
     };
     let inputs = values(&SET[..1]);
     let out = compute_plan_with(
@@ -670,6 +676,8 @@ fn shows_every_call_on_this_machine_the_same_names_present() {
         home: "/home/test".into(),
         env: BTreeMap::from([("SLACK_BOT_TOKEN".to_string(), "xoxb-1-example".to_string())]),
         env_present: BTreeSet::from(["SLACK_SOCKET".to_string()]),
+        http: None,
+        account: None,
     };
     let out = compute_plan_with(&agents, &State::empty(), &providers, &local, &values(SET));
     let state = apply_plan(
@@ -866,6 +874,7 @@ fn refuses_a_provider_whose_resources_change_with_the_values() {
                 label: "bot".into(),
                 content: String::new(),
                 channel: Some("support".into()),
+                uploads: Vec::new(),
             }]
         })
         .arc();
@@ -941,6 +950,7 @@ fn checks_what_a_provider_marks_on_each_host() {
                 label: "bot".into(),
                 content: String::new(),
                 channel: Some("elsewhere".into()),
+                uploads: Vec::new(),
             }]
         })
         .arc();
@@ -983,6 +993,7 @@ fn never_renders_values_for_a_plan() {
                 label: "bot".into(),
                 content: a.vars.values().map(|v| v.expose()).collect(),
                 channel: Some("support".into()),
+                uploads: Vec::new(),
             }]
         })
         .arc();

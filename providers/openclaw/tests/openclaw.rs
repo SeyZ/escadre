@@ -84,6 +84,8 @@ fn ctx(fs: &dyn FileSystem) -> ProviderContext<'_> {
         home: "/home/me".into(),
         env: BTreeMap::new(),
         env_present: BTreeSet::new(),
+        http: None,
+        account: None,
     }
 }
 
@@ -782,6 +784,7 @@ fn owns_only_the_ids_it_renders() {
             label: "x".into(),
             content: "{}".into(),
             channel: None,
+            uploads: Vec::new(),
         };
         assert!(!OpenClaw.owns(id), "{id}");
         assert!(OpenClaw.read(id, &ctx(&fs)).is_err(), "{id}");

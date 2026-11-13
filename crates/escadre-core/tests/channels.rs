@@ -486,6 +486,7 @@ fn gives_providers_the_channels_in_listens_order_and_placeholders_for_their_secr
                 label: "channels/alerts".into(),
                 content: "ALERTS_BOT_TOKEN=${ALERTS_BOT_TOKEN}\n".into(),
                 channel: Some("alerts".into()),
+                uploads: Vec::new(),
             },
             Resource {
                 id: "mem:/support/channels/support".into(),
@@ -493,6 +494,7 @@ fn gives_providers_the_channels_in_listens_order_and_placeholders_for_their_secr
                 content: "SLACK_BOT_TOKEN=${SLACK_BOT_TOKEN}\nSLACK_APP_TOKEN=${SLACK_APP_TOKEN}\n"
                     .into(),
                 channel: Some("support".into()),
+                uploads: Vec::new(),
             },
         ]
     );
@@ -512,6 +514,7 @@ fn flawed(materializes: &'static [&'static str], mark: Option<&'static str>) -> 
                 label: "x".into(),
                 content: String::new(),
                 channel: mark.map(str::to_string),
+                uploads: Vec::new(),
             }]
         })
         .with_materialized(materializes)

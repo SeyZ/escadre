@@ -529,6 +529,7 @@ fn in_workspace_as(provider: FakeProvider, scheme: &'static str) -> Arc<dyn Prov
                 id: format!("{scheme}{}/role", a.workspace.clone().unwrap_or_default()),
                 label: "role".into(),
                 content: a.role.clone(),
+                uploads: Vec::new(),
             }]
         })
         .arc()

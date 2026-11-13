@@ -44,6 +44,7 @@ pub fn render(agent: &AgentSpec, host: &HostInfo) -> Result<Vec<Resource>> {
             label,
             content,
             channel: None,
+            uploads: Vec::new(),
         })
     };
     let key = |segments: Vec<Segment>, content: Value, channel: Option<&str>| -> Result<Resource> {
@@ -60,6 +61,7 @@ pub fn render(agent: &AgentSpec, host: &HostInfo) -> Result<Vec<Resource>> {
             label,
             content: canonical(&content),
             channel: channel.map(str::to_string),
+            uploads: Vec::new(),
         })
     };
     let k = |s: &str| Segment::Key(s.to_string());

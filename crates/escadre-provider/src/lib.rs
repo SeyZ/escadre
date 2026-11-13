@@ -5,6 +5,7 @@ mod blocks;
 mod channels;
 mod diagnostic;
 mod error;
+pub mod http;
 pub mod kit;
 pub mod plugin;
 mod provider;
@@ -19,8 +20,9 @@ pub use channels::{
 };
 pub use diagnostic::{Diagnostic, Location, PathSegment, Severity};
 pub use error::{Error, Result};
-pub use provider::{ChangeAction, FileSystem, HostInfo, Provider, ProviderContext};
+pub use provider::{Account, ChangeAction, FileSystem, HostInfo, Provider, ProviderContext};
 pub use secret::{Secret, mask, values_of};
 pub use spec::{
     AgentSpec, Budget, BuiltinRight, Resource, Right, Rights, SkillFile, SkillSpec, ToolSpec,
+    Upload,
 };

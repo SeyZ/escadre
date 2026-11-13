@@ -69,6 +69,8 @@ fn ctx_on<'a>(fs: &'a dyn FileSystem, env: &[(&str, &str)]) -> ProviderContext<'
         fs,
         home: host.home,
         env: host.env,
+        http: None,
+        account: None,
     }
 }
 
@@ -79,6 +81,7 @@ fn trust() -> Resource {
         id: TRUST_ID.into(),
         label: "~/.codex/config.toml (trust)".into(),
         content: TRUST.into(),
+        uploads: Vec::new(),
     }
 }
 
@@ -211,6 +214,7 @@ fn renders_instructions_config_skills_and_trust() {
         id: format!("file:{WS}/{label}"),
         label: label.into(),
         content: content.into(),
+        uploads: Vec::new(),
     };
     assert_eq!(
         Codex.render(&agent, &host(&[])),
@@ -731,6 +735,7 @@ fn refuses_foreign_ids() {
             id: id.clone(),
             label: "x".into(),
             content: "x".into(),
+            uploads: Vec::new(),
         };
         assert_eq!(Codex.read(&id, &ctx(&fs)).err(), refused, "read {id}");
         assert_eq!(

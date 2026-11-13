@@ -70,6 +70,7 @@ fn creates_the_agent_on_every_host_with_tilde_expanded_on_each() {
                 id: format!("mem:{}/role", a.workspace.clone().unwrap()),
                 label: "role".into(),
                 content: a.role.clone(),
+                uploads: Vec::new(),
             }]
         })
         .with_inspect(|a| {
@@ -791,6 +792,7 @@ fn renders_each_host_for_its_own_home_and_environment() {
                 id: format!("mem:{dir}/{}", a.name),
                 label: "role".into(),
                 content: a.role.clone(),
+                uploads: Vec::new(),
             }]
         })
         .arc();

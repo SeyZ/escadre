@@ -10,11 +10,11 @@ use serde_json::{Value, json};
 
 use super::PROTOCOL;
 use super::wire::{
-    AgentNameParams, AgentParams, ContentResult, DiagnosticsResult, EntriesResult, ExistsResult,
-    FixResult, FsRemoveParams, FsWriteParams, HintParams, HintResult, INVALID_PARAMS, IdParams,
-    InitializeResult, InspectParams, METHOD_NOT_FOUND, Message, NameResult, NamesResult,
-    PathParams, RenderParams, ResourcesResult, RpcError, UnmanagedFixParams, WriteParams, receive,
-    send,
+    AgentNameParams, AgentParams, ContentResult, DiagnosticsResult, EntriesResult, Env,
+    ExistsResult, FixResult, FsRemoveParams, FsWriteParams, HintParams, HintResult, INVALID_PARAMS,
+    IdParams, InitializeResult, InspectParams, METHOD_NOT_FOUND, Message, NameResult, NamesResult,
+    NoteResult, PathParams, RenderParams, ResourcesResult, RpcError, UnmanagedFixParams,
+    WriteParams, receive, send,
 };
 use crate::{Capabilities, Error, FileSystem, HostInfo, Provider, ProviderContext, Result};
 
@@ -107,6 +107,8 @@ fn dispatch(
         home,
         env,
         env_present: env_present.into_iter().collect(),
+        http: None,
+        account: None,
     };
     match method {
         "initialize" => {
@@ -181,6 +183,19 @@ fn dispatch(
                 fix: provider.unmanaged_fix(&p.agent, &p.resource)?,
             })
         }
+        "applyNote" => {
+            let p: HintParams = parse(params)?;
+            to_value(NoteResult {
+                note: provider.apply_note(
+                    &p.agent,
+                    p.action,
+                    &ctx(String::new(), Env::new(), Vec::new()),
+                )?,
+            })
+        }
+        "takeWarnings" => to_value(DiagnosticsResult {
+            diagnostics: provider.take_warnings(),
+        }),
         other => Err(RpcError::new(
             METHOD_NOT_FOUND,
             format!("unknown method \"{other}\""),
