@@ -8,6 +8,7 @@ use std::sync::OnceLock;
 use escadre_provider::{ChannelKind, ChannelSpec, Diagnostic, Location, PathSegment};
 use indexmap::IndexMap;
 
+use crate::api::agent_account;
 use crate::channels::secret_key;
 use crate::grammar::{VariableForm, variable_form, variables_in};
 use crate::load::{LoadedConfig, RawTarget, RawTool};
@@ -152,13 +153,10 @@ pub fn config_keys(resolution: &Resolution, providers: &dyn ProviderResolver) ->
             continue;
         };
         let name = agent.spec.name.as_str();
-        let named = agent
-            .target
-            .as_ref()
-            .and_then(|t| Some((t.name.as_str(), t.api_key.clone()?)));
-        let (var, path) = match named {
-            Some((target, var)) => (var, target_key_path(target)),
-            None => (service.key_env.to_string(), provider_path(name)),
+        let (var, target) = agent_account(&service, agent.target.as_ref());
+        let path = match target {
+            Some(target) => target_key_path(target),
+            None => provider_path(name),
         };
         if !uses.iter().any(|u| u.var == var) {
             uses.push(KeyUse {

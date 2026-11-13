@@ -84,7 +84,9 @@ pub fn no_proxy(list: &str, host: &str) -> bool {
     })
 }
 
-/// `value` with the userinfo of its authority written `***`.
+/// `value` with the userinfo of its authority written `***`. The authority ends at the first `/`,
+/// so this is right only for values `tunnel` accepted, whose userinfo holds no `/`: for any
+/// other value, a password with a `/` in it would show.
 pub fn mask_userinfo(value: &str) -> String {
     let (scheme, rest) = match value.split_once("://") {
         Some((scheme, rest)) => (format!("{scheme}://"), rest),
@@ -98,48 +100,117 @@ pub fn mask_userinfo(value: &str) -> String {
     }
 }
 
+/// The host and port the proxy URL `value` names, when nothing in it can be read another way:
+/// an optional `<scheme>://`; an optional `<user>[:<password>]@` holding none of `/ ? # @ [ ]`;
+/// a host of letters, digits, `.`, `-` and `_`, or a bracketed IPv6 literal; an optional
+/// `:<port>` of digits; then at most a `/`. Otherwise `ureq` may reach another host or port than
+/// the one written, with the password in what it takes for a path.
+fn written_proxy(value: &str) -> Option<(&str, Option<u16>)> {
+    if value.contains(['?', '#']) || value.chars().any(|c| c.is_whitespace() || c.is_control()) {
+        return None;
+    }
+    let rest = value.split_once("://").map_or(value, |(_, rest)| rest);
+    let authority = rest.strip_suffix('/').unwrap_or(rest);
+    if authority.contains('/') {
+        return None;
+    }
+    let host_port = match authority.split_once('@') {
+        None => authority,
+        Some((user, host_port)) if !user.contains(['[', ']']) && !host_port.contains('@') => {
+            host_port
+        }
+        Some(_) => return None,
+    };
+    let (host, port) = match host_port.strip_prefix('[') {
+        Some(inner) => {
+            let ip = &inner[..inner.find(']')?];
+            let literal = ip
+                .chars()
+                .all(|c| c.is_ascii_hexdigit() || c == ':' || c == '.');
+            if ip.is_empty() || !literal {
+                return None;
+            }
+            host_port.split_at(ip.len() + 2)
+        }
+        None => {
+            let (host, port) = host_port.split_at(host_port.find(':').unwrap_or(host_port.len()));
+            let name = |b: u8| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b'_');
+            if host.is_empty() || !host.bytes().all(name) {
+                return None;
+            }
+            (host, port)
+        }
+    };
+    let port = match port.strip_prefix(':') {
+        None if port.is_empty() => None,
+        Some(digits) if !digits.is_empty() && digits.bytes().all(|b| b.is_ascii_digit()) => {
+            Some(digits.parse::<u16>().ok()?)
+        }
+        _ => return None,
+    };
+    Some((host, port))
+}
+
+/// The proxy `value` (from `var`) names, when Escadre sends the key through it: a `CONNECT` tunnel
+/// (`http://` or `https://`) that `ureq` reads as written. `Err` holds `api/proxy`'s message.
+fn tunnel(var: &str, value: &str) -> std::result::Result<ureq::Proxy, String> {
+    let unreadable = || format!("{var} isn't a proxy URL Escadre can read");
+    let proxy = ureq::Proxy::new(value).map_err(|_| unreadable())?;
+    if !matches!(
+        proxy.protocol(),
+        ureq::ProxyProtocol::Http | ureq::ProxyProtocol::Https
+    ) {
+        let scheme = value.split("://").next().unwrap_or_default();
+        return Err(format!(
+            "{var} uses {}, and Escadre sends the API key only through an http:// or https:// proxy tunnel",
+            scheme.to_ascii_lowercase()
+        ));
+    }
+    // What `ureq` reaches must be what was written, so the proxy shown is the proxy used. `ureq`
+    // 3.5 reads every value `written_proxy` accepts this way; the comparison keeps it so.
+    let (host, port) = written_proxy(value).ok_or_else(unreadable)?;
+    let same = proxy.host().eq_ignore_ascii_case(host) && port.is_none_or(|p| p == proxy.port());
+    if !same {
+        return Err(unreadable());
+    }
+    Ok(proxy)
+}
+
+/// While `ESCADRE_TEST_LOOPBACK_ONLY` is set, the only hosts a client reaches, base URL or proxy.
+fn is_loopback(host: &str) -> bool {
+    host == "127.0.0.1" || host == "[::1]"
+}
+
 impl Connector for UreqConnector {
-    /// `api/proxy` for a proxy that isn't a `CONNECT` tunnel; a message (shown as
-    /// `api/unreachable`) for any host but `127.0.0.1` and `[::1]` while
-    /// `ESCADRE_TEST_LOOPBACK_ONLY` is set, so tests can't reach a real API.
+    /// `api/proxy` for a proxy that isn't a `CONNECT` tunnel or that `ureq` could read another
+    /// way; a message (shown as `api/unreachable`) for any host, base URL or proxy, but
+    /// `127.0.0.1` and `[::1]` while `ESCADRE_TEST_LOOPBACK_ONLY` is set, so tests can't reach a
+    /// real API. Each is refused before anything connects.
     fn connect(&self, base_url: &str) -> Result<Box<dyn ApiClient>> {
         let host = host_of(base_url);
-        if self.first(&["ESCADRE_TEST_LOOPBACK_ONLY"]).is_some()
-            && host != "127.0.0.1"
-            && host != "[::1]"
-        {
-            return Err(Error::Message(
+        let loopback_only = self.first(&["ESCADRE_TEST_LOOPBACK_ONLY"]).is_some();
+        let off_loopback = || {
+            Error::Message(
                 "ESCADRE_TEST_LOOPBACK_ONLY is set, so only 127.0.0.1 and [::1] are reachable"
                     .into(),
-            ));
-        }
-        let refused = |message: String| {
-            Error::from(Diagnostic::error("api/proxy", message).with_fix(format!(
-                "use an http:// or https:// proxy, or add {host} to NO_PROXY"
-            )))
+            )
         };
+        if loopback_only && !is_loopback(host) {
+            return Err(off_loopback());
+        }
         let (proxy, shown) = match self.proxy_for(base_url) {
             None => (None, None),
-            Some((var, value)) => match ureq::Proxy::new(value) {
-                Ok(proxy)
-                    if matches!(
-                        proxy.protocol(),
-                        ureq::ProxyProtocol::Http | ureq::ProxyProtocol::Https
-                    ) =>
-                {
-                    (Some(proxy), Some(mask_userinfo(value)))
+            Some((var, value)) => {
+                let proxy = tunnel(var, value).map_err(|message| {
+                    Error::from(Diagnostic::error("api/proxy", message).with_fix(format!(
+                        "use an http:// or https:// proxy, or add {host} to NO_PROXY"
+                    )))
+                })?;
+                if loopback_only && !is_loopback(proxy.host()) {
+                    return Err(off_loopback());
                 }
-                Ok(_) => {
-                    let scheme = value.split("://").next().unwrap_or_default();
-                    return Err(refused(format!(
-                        "{var} uses {}, and Escadre sends the API key only through an http:// or https:// proxy tunnel",
-                        scheme.to_ascii_lowercase()
-                    )));
-                }
-                Err(_) => {
-                    return Err(refused(format!("{var} isn't a proxy URL Escadre can read")));
-                }
-            },
+                (Some(proxy), Some(mask_userinfo(value)))
+            }
         };
         let agent: ureq::Agent = ureq::Agent::config_builder()
             .proxy(proxy)
@@ -420,6 +491,195 @@ mod tests {
             connector(&[("ESCADRE_TEST_LOOPBACK_ONLY", "")])
                 .connect(API)
                 .is_ok()
+        );
+    }
+
+    #[test]
+    fn refuses_proxy_urls_ureq_could_read_another_way() {
+        let unreadable = Error::from(
+            Diagnostic::error(
+                "api/proxy",
+                "HTTPS_PROXY isn't a proxy URL Escadre can read",
+            )
+            .with_fix("use an http:// or https:// proxy, or add api.anthropic.com to NO_PROXY"),
+        );
+        // Each would reach another host or port than the one written, or drop its userinfo.
+        let refused = [
+            "http://user:pw-canary/1@proxy.corp:3128",
+            "http://us/er:pw-canary@proxy.corp:3128",
+            "user:pw-canary/1@proxy.corp:3128",
+            "http://user:pw-canary?1@proxy.corp:3128",
+            "http://user:pw-canary#1@proxy.corp:3128",
+            "http://user:pw-canary@1@proxy.corp:3128",
+            "http://user:pw-canary[1@proxy.corp:3128",
+            "http://user:pw-canary]1@proxy.corp:3128",
+            "http://user:pw-canary@proxy.corp:3128/path",
+            "http://user:pw-canary@proxy.corp:3128//",
+            "http://user:pw-canary@proxy.corp:3128/?a=1",
+            "http://user:pw-canary@proxy.corp:3128?a=1",
+            "http://user:pw-canary@proxy.corp:3128#top",
+            "http://user:pw-canary@proxy.corp:",
+            "http://user:pw-canary@proxy.corp:31a8",
+            "http://user:pw-canary@proxy.corp:99999",
+            "http://user:pw-canary@proxy.corp:3128:1",
+            "http://user:pw-canary@:3128",
+            "http://user:pw-canary@proxy corp:3128",
+            "http://user:pw-canary@[::1:3128",
+        ];
+        for (case, written) in refused.iter().enumerate() {
+            let error = connector(&[("HTTPS_PROXY", written)]).connect(API).err();
+            // Nothing but its index names a case: the cases hold the password.
+            assert!(
+                !format!("{error:?}").contains("pw-canary"),
+                "case {case} shows the password"
+            );
+            assert_eq!(error, Some(unreadable.clone()), "case {case}");
+        }
+        // Read as written, and shown without its userinfo.
+        for (case, (written, shown)) in [
+            (
+                "http://user:pw-canary@proxy.corp:3128/",
+                "http://***@proxy.corp:3128/",
+            ),
+            (
+                "https://us%2Fer:pw-canary%40@proxy.corp",
+                "https://***@proxy.corp",
+            ),
+            ("user:pw:canary@proxy_1.corp:3128", "***@proxy_1.corp:3128"),
+            (
+                "HTTP://user:pw-canary@Proxy.Corp:3128",
+                "HTTP://***@Proxy.Corp:3128",
+            ),
+            ("http://user:pw-canary@[::1]:3128", "http://***@[::1]:3128"),
+            ("http://127.0.0.1:3128", "http://127.0.0.1:3128"),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let client = connector(&[("HTTPS_PROXY", written)]).connect(API);
+            let proxy = client.ok().and_then(|c| c.proxy()).unwrap_or_default();
+            // Never compared with `assert_eq!`, which would print the password on a regression.
+            assert!(
+                !proxy.contains("canary"),
+                "accepted case {case} shows the password"
+            );
+            assert!(proxy == shown, "accepted case {case}");
+        }
+    }
+
+    #[test]
+    fn reaches_no_proxy_off_loopback_while_tests_ask_for_it() {
+        let refusal = Error::Message(
+            "ESCADRE_TEST_LOOPBACK_ONLY is set, so only 127.0.0.1 and [::1] are reachable".into(),
+        );
+        let through = |proxy: &str, no_proxy: &str| {
+            connector(&[
+                ("ESCADRE_TEST_LOOPBACK_ONLY", "1"),
+                ("HTTPS_PROXY", proxy),
+                ("NO_PROXY", no_proxy),
+            ])
+            .connect("https://127.0.0.1:8443")
+        };
+        for proxy in [
+            "http://proxy.corp:3128",
+            "proxy.corp",
+            "https://10.0.0.1:443",
+        ] {
+            assert_eq!(through(proxy, "").err(), Some(refusal.clone()), "{proxy}");
+        }
+        for proxy in ["http://127.0.0.1:3128", "http://[::1]:3128"] {
+            assert!(through(proxy, "").is_ok(), "{proxy}");
+        }
+        assert!(
+            through("http://proxy.corp:3128", "127.0.0.1").is_ok(),
+            "no proxy for a base URL NO_PROXY exempts"
+        );
+    }
+
+    /// Answers one `CONNECT` with `200`, then keeps the first bytes the client sends through the
+    /// tunnel and hangs up. Returns everything it received. A client that never came is a
+    /// connection that sends nothing: open one to stop the wait.
+    fn tunnel_once() -> (std::net::SocketAddr, std::thread::JoinHandle<Vec<u8>>) {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        let proxy = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            stream
+                .set_read_timeout(Some(std::time::Duration::from_secs(10)))
+                .unwrap();
+            let mut received = Vec::new();
+            let mut chunk = [0; 4096];
+            while !received.windows(4).any(|w| w == b"\r\n\r\n") {
+                let n = stream.read(&mut chunk).unwrap();
+                assert!(n > 0, "the client hung up before its CONNECT head ended");
+                received.extend_from_slice(&chunk[..n]);
+            }
+            let head = received.windows(4).position(|w| w == b"\r\n\r\n").unwrap() + 4;
+            stream
+                .write_all(b"HTTP/1.1 200 Connection established\r\n\r\n")
+                .unwrap();
+            // A TLS record header is 5 bytes.
+            while received.len() < head + 5 {
+                let n = stream.read(&mut chunk).unwrap();
+                assert!(n > 0, "the client sent nothing through the tunnel");
+                received.extend_from_slice(&chunk[..n]);
+            }
+            received
+        });
+        (address, proxy)
+    }
+
+    #[test]
+    fn tunnels_through_an_http_proxy_with_only_the_connect_head_in_clear() {
+        let (address, proxy) = tunnel_once();
+        let base = "https://127.0.0.1:9";
+        let client = connector(&[
+            ("HTTPS_PROXY", &format!("http://user:pw-canary@{address}")),
+            ("ESCADRE_TEST_LOOPBACK_ONLY", "1"),
+        ])
+        .connect(base)
+        .unwrap();
+        let sent = client.exchange(
+            Method::Get,
+            &format!("{base}/v1/agents"),
+            &[("authorization".into(), "Bearer sk-canary-tunnel".into())],
+            b"",
+        );
+        assert!(sent.is_err(), "the proxy hung up mid-handshake");
+        // Ends the proxy's wait if the client never came; harmless once it did.
+        let _ = std::net::TcpStream::connect(address);
+        let received = proxy.join().unwrap();
+        let end = received.windows(4).position(|w| w == b"\r\n\r\n").unwrap() + 4;
+        let head = String::from_utf8_lossy(&received[..end]).to_ascii_lowercase();
+        // Failures name what's wrong, never what crossed: the head holds the proxy's password.
+        assert!(
+            head.starts_with("connect 127.0.0.1:9 http/1.1\r\nhost: 127.0.0.1:9\r\n"),
+            "the tunnel goes to the base URL's host"
+        );
+        assert!(
+            head.contains("\r\nproxy-authorization: basic "),
+            "the proxy gets its own credentials"
+        );
+        let names: Vec<&str> = head
+            .lines()
+            .skip(1)
+            .filter_map(|line| line.split_once(':').map(|(name, _)| name))
+            .collect();
+        assert_eq!(
+            names,
+            [
+                "host",
+                "user-agent",
+                "proxy-connection",
+                "proxy-authorization"
+            ],
+            "the CONNECT head holds no other header"
+        );
+        assert_eq!(received[end], 0x16, "TLS starts right after the head");
+        let all = String::from_utf8_lossy(&received).to_ascii_lowercase();
+        assert!(
+            !all.contains("sk-canary") && !all.contains("bearer") && !all.contains("/v1/agents"),
+            "the request crossed the proxy in clear"
         );
     }
 

@@ -9,7 +9,7 @@ use escadre_provider::{
 };
 use serde::Serialize;
 
-use crate::api::{account_id, id_in_account};
+use crate::api::{account_id, agent_account, id_in_account};
 use crate::handover::{
     Handover, Holder, Known, Wanted, file_of, gateway, handover_diagnostic, holders, known,
 };
@@ -1500,11 +1500,7 @@ impl<'a> Spot<'a> {
 /// §3.1).
 fn placements<'a>(agent: &'a ResolvedAgent, providers: &dyn ProviderResolver) -> Vec<Spot<'a>> {
     if let Some(service) = providers.api_service(&agent.spec.provider) {
-        let var = agent
-            .target
-            .as_ref()
-            .and_then(|t| t.api_key.clone())
-            .unwrap_or_else(|| service.key_env.to_string());
+        let (var, _) = agent_account(&service, agent.target.as_ref());
         return vec![Spot::Account(var)];
     }
     match &agent.target {

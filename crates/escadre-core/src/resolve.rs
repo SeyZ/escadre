@@ -8,7 +8,7 @@ use escadre_provider::{
 };
 use indexmap::IndexMap;
 
-use crate::api::ApiService;
+use crate::api::{ApiService, agent_account};
 use crate::channels::{capability_diagnostics, check_channel, shared_variables};
 use crate::grammar::{
     RESERVED_TOOL_NAMES, VariableForm, is_name, malformed_variable, parse_budget, variable_form,
@@ -700,10 +700,7 @@ impl<'a> Resolver<'a> {
             _ => {}
         }
         if let Some(service) = &service {
-            let key = target
-                .as_ref()
-                .and_then(|t| t.api_key.clone())
-                .unwrap_or_else(|| service.key_env.to_string());
+            let (key, _) = agent_account(service, target.as_ref());
             match self.key_owners.iter().find(|(k, _)| *k == key) {
                 Some((_, owner)) if owner != name_of_provider => {
                     let d = Diagnostic::error(

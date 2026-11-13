@@ -11,6 +11,7 @@ use escadre_provider::{Account, Diagnostic, Error, FileSystem, ProviderContext, 
 
 use crate::resolve::{ProviderResolver, ResolvedAgent};
 use crate::state::State;
+use crate::targets::ResolvedTarget;
 
 /// How the key is sent.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -388,9 +389,21 @@ pub struct AccountUse {
     pub target: Option<String>,
 }
 
+/// The account an agent of `service` on `target` is in (M6 spec §3.1): the variable holding its
+/// key, its target's `api_key`, else the service's default, and the target naming that variable
+/// (`None` for the default account).
+pub(crate) fn agent_account<'a>(
+    service: &ApiService,
+    target: Option<&'a ResolvedTarget>,
+) -> (String, Option<&'a str>) {
+    match target.and_then(|t| Some((t.api_key.as_ref()?, t.name.as_str()))) {
+        Some((key_var, name)) => (key_var.clone(), Some(name)),
+        None => (service.key_env.to_string(), None),
+    }
+}
+
 /// Every account a command may reach: those of `agents` on API providers (config order), then
-/// those `state` records, each once. An agent's account is its target's `api_key` variable, else
-/// its service's default (M6 spec §3.1).
+/// those `state` records, each once.
 pub fn accounts_in_use(
     agents: &[ResolvedAgent],
     state: &State,
@@ -413,14 +426,8 @@ pub fn accounts_in_use(
         let Some(service) = providers.api_service(&agent.spec.provider) else {
             continue;
         };
-        let named = agent
-            .target
-            .as_ref()
-            .and_then(|t| Some((t.api_key.clone()?, t.name.clone())));
-        match named {
-            Some((key_var, target)) => add(service, key_var, Some(target)),
-            None => add(service, service.key_env.to_string(), None),
-        }
+        let (key_var, target) = agent_account(&service, agent.target.as_ref());
+        add(service, key_var, target.map(str::to_string));
     }
     for (provider, key_var, target) in state.accounts() {
         if let Some(service) = providers.api_service(&provider) {
