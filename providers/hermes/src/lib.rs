@@ -4,6 +4,7 @@
 #![forbid(unsafe_code)]
 
 mod check;
+mod inspect;
 mod paths;
 mod render;
 mod rights;
@@ -15,7 +16,7 @@ use escadre_provider::{
     Support, read_block, remove_block, write_block,
 };
 
-use crate::paths::{HERMES_HOME, is_name, is_profile};
+use crate::paths::{HERMES_HOME, is_name, is_profile, tilde};
 use crate::render::SETTINGS;
 use crate::rights::tool_variables;
 
@@ -41,10 +42,10 @@ impl Provider for Hermes {
         render::render(agent, host)
     }
 
-    /// What needs the values `apply` writes: two tool variables with one value (DECISIONS 55).
-    /// Reads nothing.
-    fn inspect(&self, agent: &AgentSpec, _ctx: &ProviderContext) -> Result<Vec<Diagnostic>> {
-        Ok(check::shared_values(agent))
+    /// M5 spec §8.3's rows, then two tool variables with one value (DECISIONS 55). Reads
+    /// through `ctx.fs` only and writes nothing.
+    fn inspect(&self, agent: &AgentSpec, ctx: &ProviderContext) -> Result<Vec<Diagnostic>> {
+        inspect::inspect(agent, ctx)
     }
 
     fn owns(&self, id: &str) -> bool {
@@ -63,6 +64,7 @@ impl Provider for Hermes {
         match target(&resource.id)? {
             Target::Block { path, name } => {
                 let text = ctx.fs.read(path)?;
+                refuse_duplicates(text.as_deref(), path, name, ctx)?;
                 let next = write_block(text.as_deref(), name, &resource.content, &BLOCK)?;
                 ctx.fs.write_private(path, &next)
             }
@@ -80,6 +82,7 @@ impl Provider for Hermes {
         let Some(text) = ctx.fs.read(path)? else {
             return Ok(());
         };
+        refuse_duplicates(Some(&text), path, name, ctx)?;
         match remove_block(Some(&text), name, &BLOCK)? {
             None => ctx.fs.remove(path, None),
             Some(rest) if rest != text => ctx.fs.write_private(path, &rest),
@@ -108,6 +111,10 @@ impl Provider for Hermes {
     /// `headers` values, in agent order, each name once.
     fn materializes(&self, agent: &AgentSpec) -> Vec<String> {
         materialized(agent)
+    }
+
+    fn env_presence(&self) -> Vec<String> {
+        inspect::PRESENCE.map(String::from).to_vec()
     }
 
     fn gateway_name(&self, agent: &str) -> Result<Option<String>> {
@@ -146,6 +153,29 @@ fn materialized(agent: &AgentSpec) -> Vec<String> {
         }
     }
     names
+}
+
+/// Refuses to edit a file that opens block `name` more than once (`hermes/duplicate-block`), even
+/// in a run that doesn't inspect the agent (a destroy, a switch to another provider): Escadre
+/// edits the first copy, and Hermes would read the lines of the last.
+fn refuse_duplicates(
+    text: Option<&str>,
+    path: &str,
+    name: &str,
+    ctx: &ProviderContext,
+) -> Result<()> {
+    let copies = text.map_or(0, |text| {
+        inspect::opened_blocks(text)
+            .filter(|block| *block == name)
+            .count()
+    });
+    if copies > 1 {
+        return Err(Error::from(inspect::duplicate_block(
+            &tilde(path, &ctx.home),
+            name,
+        )));
+    }
+    Ok(())
 }
 
 /// What a resource id names.

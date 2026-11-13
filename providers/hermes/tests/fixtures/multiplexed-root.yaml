@@ -1,0 +1,5 @@
+model:
+  default: "anthropic/claude-opus-4.6"
+multiplex_profiles: true
+profile_routes:
+  - support
