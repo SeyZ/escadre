@@ -939,7 +939,8 @@ fn owns_only_the_ids_it_renders() {
         "file:/home/me/.hermes/profiles/Support/SOUL.md",
         "file:/home/me/.hermes/profiles/support/../work/SOUL.md",
         "file://profiles/support/SOUL.md",
-        // Inside another profile.
+        // A profile as Hermes's root, as `render` refuses it: by its text, so with a `..` or
+        // nested deeper it would pass.
         "file:/home/me/.hermes/profiles/work/profiles/support/SOUL.md",
         "file:/home/me/.hermes/profiles/work/profiles/support/config.yaml#escadre:settings",
     ]
@@ -1312,5 +1313,50 @@ fn writes_only_what_the_spec_lists_in_the_profile() {
             "TELEGRAM_BOT_TOKEN",
             "TELEGRAM_ALLOWED_USERS"
         ]
+    );
+}
+
+#[test]
+fn reads_the_hermes_home_without_dots_or_doubled_slashes() {
+    let refused = |written: &str| match Hermes.render(&base(), &host(&[("HERMES_HOME", written)])) {
+        Err(Error::Diagnostic(d)) => (d.code.clone(), d.message.clone(), d.fix.clone()),
+        other => panic!("{written}: {other:?}"),
+    };
+    for written in [
+        "/home/me/.hermes/profiles/work/.",
+        "/home/me/.hermes//profiles/work",
+        "~/.hermes/profiles/./work/./",
+        "/home/me/./.hermes/profiles//work",
+    ] {
+        assert_eq!(
+            refused(written),
+            (
+                "hermes/home-is-profile".to_string(),
+                "HERMES_HOME on this host points at a profile (~/.hermes/profiles/work)"
+                    .to_string(),
+                Some("point it at Hermes's root (~/.hermes), or unset it".to_string())
+            ),
+            "{written}"
+        );
+    }
+    // Any other root is written the way Hermes reads it.
+    let soul = |written: &str| {
+        let soul = Hermes
+            .render(&base(), &host(&[("HERMES_HOME", written)]))
+            .unwrap()
+            .remove(0);
+        (soul.id, soul.label)
+    };
+    assert_eq!(
+        soul("/srv//hermes/./"),
+        (
+            "file:/srv/hermes/profiles/support/SOUL.md".into(),
+            "/srv/hermes/profiles/support/SOUL.md".into()
+        )
+    );
+    // `..` stays as written: only the file system can resolve it.
+    assert_eq!(
+        soul("/srv/x/../hermes").0,
+        "file:/srv/x/../hermes/profiles/support/SOUL.md"
     );
 }

@@ -20,9 +20,11 @@ pub struct Profile {
 }
 
 /// `agent`'s profile on the host whose home is `home`. `HERMES_HOME` is trimmed, blank counts as
-/// unset, and a leading `~` expands against `home`. Fails with `hermes/relative-home` when the
-/// root isn't absolute, and `hermes/home-is-profile` when `HERMES_HOME` ends in
-/// `/profiles/<name>`: Hermes anchors profiles to its root, not to the current `HERMES_HOME`.
+/// unset, and a leading `~` expands against `home`. The root is then read without its `.`
+/// segments and repeated or trailing `/`, which name the same directory. Fails with
+/// `hermes/relative-home` when the root isn't absolute, and `hermes/home-is-profile` when
+/// `HERMES_HOME` ends in `/profiles/<name>`: Hermes anchors profiles to its root, not to the
+/// current `HERMES_HOME`. A `..` segment stays as written: only the file system can resolve it.
 pub fn profile(
     agent: &str,
     home: &str,
@@ -52,10 +54,7 @@ pub fn profile(
             .with_fix("set it to an absolute path"),
         ));
     }
-    let root = match root.trim_end_matches('/') {
-        "" => "/".to_string(),
-        trimmed => trimmed.to_string(),
-    };
+    let root = normal(&root);
     if let (Some(_), Some(parent)) = (set, profiles_root(&root)) {
         return Err(fail(
             Diagnostic::error(
@@ -88,8 +87,9 @@ pub fn is_profile(dir: &str) -> bool {
 }
 
 /// A root `profile` can return, written as it precedes `/profiles/`: empty for `/`, otherwise
-/// absolute with no trailing `/`. Whatever `HERMES_HOME` holds, it's never itself a profile, unless
-/// it's a home's `.hermes`.
+/// absolute with no trailing `/`, and not `<x>/profiles/<name>` unless `<name>` is a home's
+/// `.hermes`. Like `profile`'s own check, this reads the text only, so it's no boundary between
+/// profiles: a root with a `..` segment, or one nested deeper in a profile, still passes.
 fn is_root(root: &str) -> bool {
     root.is_empty()
         || (root.starts_with('/')
@@ -105,6 +105,15 @@ pub fn is_name(s: &str) -> bool {
         && bytes
             .iter()
             .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || *b == b'-')
+}
+
+/// Absolute `path` without its `.` segments and repeated or trailing `/`. `..` stays.
+fn normal(path: &str) -> String {
+    let segments: Vec<&str> = path
+        .split('/')
+        .filter(|segment| !matches!(*segment, "" | "."))
+        .collect();
+    format!("/{}", segments.join("/"))
 }
 
 /// The root above `path` when `path` is `<root>/profiles/<name>`.
