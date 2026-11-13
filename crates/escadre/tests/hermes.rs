@@ -5,6 +5,7 @@ mod common;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 
+use common::sweep::{Canaries, Outcome, assert_no_canary, errors, match_the_last_apply};
 use common::{Fleet, Project, project_with, system_path};
 
 /// The §4.5 example.
@@ -68,9 +69,6 @@ fn hermes_project(config: &str) -> Project {
 fn mode(path: &Path) -> u32 {
     std::fs::metadata(path).unwrap().permissions().mode() & 0o777
 }
-
-/// A command's exit code, stdout and stderr.
-type Outcome = (Option<i32>, String, String);
 
 fn run(cmd: &mut assert_cmd::Command) -> Outcome {
     let out = cmd.output().unwrap();
@@ -254,15 +252,18 @@ fn applies_the_hermes_example_on_a_host() {
         "{stdout}"
     );
     let host_home = f.home("ops-1.internal").to_string_lossy().into_owned();
+    let profile = f.home("ops-1.internal").join(PROFILE);
+    let read = |name: &str| std::fs::read_to_string(profile.join(name)).unwrap();
     assert_eq!(
-        f.read("ops-1.internal", &format!("{PROFILE}/config.yaml")),
+        read("config.yaml"),
         config_yaml(&host_home, "ghp_example0000")
     );
+    assert_eq!(read(".env"), ENV_AFTER);
     assert_eq!(
-        f.read("ops-1.internal", &format!("{PROFILE}/.env")),
-        ENV_AFTER
+        read("SOUL.md"),
+        format!("<!-- Managed by Escadre. Edit escadre.yaml instead. -->\n\n{ROLE}")
     );
-    let profile = f.home("ops-1.internal").join(PROFILE);
+    assert_eq!(read("escadre-skills/triage/SKILL.md"), SKILL);
     for file in [
         "config.yaml",
         ".env",
@@ -271,24 +272,31 @@ fn applies_the_hermes_example_on_a_host() {
     ] {
         assert_eq!(mode(&profile.join(file)), 0o600, "{file}");
     }
-    assert_eq!(mode(&profile.join("escadre-skills/triage")), 0o700);
-    assert!(
-        !f.project
-            .home
-            .path()
-            .join(".hermes/profiles/support/SOUL.md")
-            .exists()
-    );
+    for dir in ["escadre-skills", "escadre-skills/triage"] {
+        assert_eq!(mode(&profile.join(dir)), 0o700, "{dir}");
+    }
+    // Nothing on this machine: the profile lives on the host only.
+    assert!(!f.project.home.path().join(".hermes").exists());
     escadre(&["drift"])
         .assert()
         .code(0)
         .stdout("\n  No drift. Everything matches the last apply.\n");
-    let (code, _, _) = run(&mut escadre(&["destroy", "--yes"]));
+    let (code, stdout, _) = run(&mut escadre(&["destroy", "--yes"]));
     assert_eq!(code, Some(0));
-    assert_eq!(
-        f.read("ops-1.internal", &format!("{PROFILE}/.env")),
-        KEY_LINE
+    assert!(
+        stdout.ends_with("  ✓ support  hermes  destroyed  on ops\n      → on ops-1.internal: stop the gateway you started with hermes -p support gateway\n\n  Done. 1 destroyed.\n"),
+        "{stdout}"
     );
+    // Your line is back; the profile and what Hermes keeps there stay.
+    assert_eq!(read(".env"), KEY_LINE);
+    for gone in ["config.yaml", "SOUL.md", "escadre-skills"] {
+        assert!(!profile.join(gone).exists(), "{gone}");
+    }
+    let state: serde_json::Value =
+        serde_json::from_str(&f.project.read(".escadre/state.json")).unwrap();
+    assert_eq!(state["released"][0]["bot"], "SLACK_BOT_TOKEN");
+    assert_eq!(state["released"][0]["host"], "ops-1.internal");
+    assert!(!f.project.home.path().join(".hermes").exists());
     assert!(!called.exists(), "Escadre ran hermes");
 }
 
@@ -361,20 +369,16 @@ const CANARIES: &[(&str, &str)] = &[
     ("GITHUB_TOKEN", "ghp_canary_5e8a3b0c"),
 ];
 
-fn assert_no_canary(what: &str, text: &str) {
-    for (_, value) in CANARIES {
-        assert!(!text.contains(value), "{what} shows {value}:\n{text}");
-    }
-}
-
-/// Every file under `dir`, relative to it, with its content.
+/// Every file under `dir`, relative to it, with its content. A directory, entry or file it can't
+/// read fails the test, so a secrets scan never counts one as holding nothing.
 fn files_under(dir: &Path) -> Vec<(String, String)> {
     let mut found = Vec::new();
     let mut stack = vec![dir.to_path_buf()];
     while let Some(next) = stack.pop() {
-        for entry in std::fs::read_dir(&next).unwrap().flatten() {
+        for entry in std::fs::read_dir(&next).unwrap() {
+            let entry = entry.unwrap();
             let path = entry.path();
-            if path.is_dir() {
+            if entry.file_type().unwrap().is_dir() {
                 stack.push(path);
             } else {
                 let relative = path
@@ -382,23 +386,14 @@ fn files_under(dir: &Path) -> Vec<(String, String)> {
                     .unwrap()
                     .to_string_lossy()
                     .into_owned();
-                found.push((relative, std::fs::read_to_string(&path).unwrap_or_default()));
+                let content = std::fs::read_to_string(&path)
+                    .unwrap_or_else(|e| panic!("can't read {relative}: {e}"));
+                found.push((relative, content));
             }
         }
     }
     found.sort();
     found
-}
-
-/// The messages of a `--json` document's errors.
-fn errors(document: &serde_json::Value) -> Vec<&str> {
-    document["diagnostics"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .filter(|d| d["severity"] == "error")
-        .map(|d| d["message"].as_str().unwrap())
-        .collect()
 }
 
 /// The §4.5 example with M4's canaries and a Telegram channel too (so a destroy's first write
@@ -409,8 +404,8 @@ struct Sweep {
     /// What `f` started with.
     config: String,
     remote: bool,
-    /// The canaries come from `.env`, not from the environment.
-    through_dotenv: bool,
+    /// Its canaries, from the environment or from `.env`.
+    canaries: Canaries,
     /// Where the tripwire `hermes` records a call.
     called: PathBuf,
 }
@@ -435,36 +430,20 @@ impl Sweep {
         let f = Fleet::new(&config);
         let called = tripwire_on(&f);
         sources(f.project.dir.path());
-        if through_dotenv {
-            let lines: String = CANARIES.iter().map(|(k, v)| format!("{k}={v}\n")).collect();
-            std::fs::write(f.project.path(".env"), lines).unwrap();
-        }
+        // From `.env`, `GITHUB_TOKEN` is also taken out of the environment, which sets a short one.
+        let canaries = Canaries::new(&f, CANARIES, through_dotenv);
         Sweep {
             f,
             config,
             remote,
-            through_dotenv,
+            canaries,
             called,
         }
     }
 
-    /// `escadre <args>`: exit code, stdout and stderr, which show no canary. With `--json`,
-    /// stdout is one document and stderr is empty.
+    /// `escadre <args>` with the canaries (`Canaries::run`).
     fn run(&self, args: &[&str]) -> Outcome {
-        let mut cmd = self.f.escadre();
-        if self.through_dotenv {
-            cmd.env_remove("GITHUB_TOKEN");
-        } else {
-            cmd.envs(CANARIES.iter().copied());
-        }
-        let (code, stdout, stderr) = run(cmd.args(args));
-        assert_no_canary(&format!("{args:?} stdout"), &stdout);
-        assert_no_canary(&format!("{args:?} stderr"), &stderr);
-        if args.contains(&"--json") {
-            assert_eq!(stderr, "", "{args:?}");
-            serde_json::from_str::<serde_json::Value>(&stdout).unwrap();
-        }
-        (code, stdout, stderr)
+        self.canaries.run(&self.f, args)
     }
 
     /// The home the agent's profile is in.
@@ -503,33 +482,11 @@ impl Sweep {
         ] {
             assert_eq!(mode(&home.join(&dir)), 0o700, "{dir}");
         }
-        assert_no_canary("state.json", &self.f.project.read(".escadre/state.json"));
-    }
-
-    /// `plan` and `drift` read the files that hold the values and find what apply wrote: `plan`
-    /// with every value set, `drift` with every resource checked.
-    fn match_the_last_apply(&self) {
-        let (code, stdout, stderr) = self.run(&["plan"]);
-        assert_eq!(code, Some(0));
-        assert_eq!(stdout, "\n  No changes. Your agents match escadre.yaml.\n");
-        assert!(!stderr.contains("isn't set"), "{stderr}");
-        let (code, stdout, _) = self.run(&["plan", "--json"]);
-        assert_eq!(code, Some(0));
-        let document: serde_json::Value = serde_json::from_str(&stdout).unwrap();
-        assert_eq!(document["changes"], serde_json::json!([]));
-        assert!(!stdout.contains("secret/unresolved"), "{stdout}");
-        let (code, stdout, _) = self.run(&["drift"]);
-        assert_eq!(
-            (code, stdout.as_str()),
-            (
-                Some(0),
-                "\n  No drift. Everything matches the last apply.\n"
-            )
+        assert_no_canary(
+            CANARIES,
+            "state.json",
+            &self.f.project.read(".escadre/state.json"),
         );
-        let (code, stdout, _) = self.run(&["drift", "--json"]);
-        assert_eq!(code, Some(0));
-        let document: serde_json::Value = serde_json::from_str(&stdout).unwrap();
-        assert_eq!(document["drift"], serde_json::json!([]));
     }
 
     /// `args` fail on `host`, which answers a write holding a token with its content, and the
@@ -585,17 +542,10 @@ impl Sweep {
         assert!(self.f.args_log().contains("echo.internal"));
     }
 
-    /// Neither state nor what `ssh` got holds a canary, and `hermes` never ran.
+    /// Neither state nor what `ssh` got holds a canary (`Canaries::assert_nothing_kept`), and
+    /// `hermes` never ran.
     fn assert_nothing_kept(&self) {
-        assert_no_canary("state.json", &self.f.project.read(".escadre/state.json"));
-        assert_no_canary("args.log", &self.f.args_log());
-        assert_no_canary("env.log", &self.f.env_log());
-        if self.remote {
-            assert!(self.f.args_log().contains("ops-1.internal"));
-            assert!(self.f.ssh_env().iter().any(|name| name == "HOME"));
-        } else {
-            assert_eq!(self.f.calls(), Vec::<String>::new());
-        }
+        self.canaries.assert_nothing_kept(&self.f, self.remote);
         assert!(!self.called.exists(), "Escadre ran hermes");
     }
 }
@@ -618,7 +568,7 @@ fn sweep(remote: bool) {
         }
         assert_eq!(s.run(&["apply", "--yes"]).0, Some(0));
         s.assert_values_written("support");
-        s.match_the_last_apply();
+        match_the_last_apply(&|args| s.run(args));
         if remote {
             s.fail_to_destroy_on_an_echoing_host();
         }
@@ -1089,14 +1039,22 @@ struct Flow {
     /// The write that fails on the host, and what the host was given to write before it.
     fail: usize,
     sent: &'static [&'static str],
-    /// The profile made read-only to fail the apply on this machine too, if any.
-    lock: Option<&'static str>,
+    /// The agent whose `.env` that write is.
+    failing: &'static str,
+    /// On this machine, the same write fails too, through that agent's profile made read-only:
+    /// only when no earlier write of the apply goes to that profile.
+    lock: bool,
 }
 
 impl Flow {
-    /// The change plans, applies (with `--handover` only if it hands a bot over) and converges.
-    /// An apply that fails partway through leaves no block that holds a bot twice, and the next
-    /// apply converges from there.
+    /// The change plans, applies (with `--handover` only if it hands a bot over) and converges,
+    /// ending with exactly the new blocks and tombstones. Before that, an apply that fails at
+    /// `failing`'s `.env` write is shown to leave the blocks and tombstones pinned for that point
+    /// (no block holding a bot twice), and the next apply converges from there. Over the fake
+    /// `ssh` that failure comes in every flow. On this machine it comes only with `lock`: a
+    /// rename or a type change rewrites one `.env` in phases 2 and 3, and a local write can't
+    /// fail the second without failing the first, so there the local run proves the end state
+    /// only.
     fn check(&self, remote: bool) {
         let site = Site::new(remote, &self.before);
         assert_eq!(site.run(&["apply", "--yes"]).0, Some(0));
@@ -1118,19 +1076,26 @@ impl Flow {
             assert_eq!(site.snapshot(), before, "nothing written");
             apply.push("--handover");
         }
-        let lock = self.lock.filter(|_| !remote);
-        if remote || lock.is_some() {
+        if remote || self.lock {
+            let agent = self.failing;
             if remote {
                 site.f.fail_write(HOST, self.fail);
-            }
-            if let Some(agent) = lock {
+            } else {
                 site.lock(agent, true);
             }
             let (code, _, stderr) = site.run(&apply);
-            if let Some(agent) = lock {
+            if !remote {
                 site.lock(agent, false);
             }
             assert_eq!(code, Some(1), "{stderr}");
+            // The apply stopped at that write, not before it.
+            let failed = if remote {
+                format!("  ✕ {agent} on {HOST}: command failed on {HOST}: disk full\n")
+            } else {
+                let env = site.home().join(format!(".hermes/profiles/{agent}/.env"));
+                format!("  ✕ {agent}: can't write {}: ", env.display())
+            };
+            assert!(stderr.contains(&failed), "{stderr}");
             if remote {
                 assert_eq!(site.f.writes(HOST), self.sent);
             }
@@ -1179,7 +1144,8 @@ fn stops_listening_to_a_channel_and_gives_its_block_back() {
         released: [&[], &["ALERTS_BOT_TOKEN"]],
         fail: 1,
         sent: &[],
-        lock: Some("support"),
+        failing: "support",
+        lock: true,
     };
     flow.check(false);
     flow.check(true);
@@ -1201,7 +1167,8 @@ fn renames_a_channel_only_with_handover() {
         released: [&["SLACK_BOT_TOKEN"], &[]],
         fail: 2,
         sent: &[KEY_LINE],
-        lock: None,
+        failing: "support",
+        lock: false,
     };
     flow.check(false);
     flow.check(true);
@@ -1223,7 +1190,8 @@ fn hands_a_bot_to_another_profile_only_with_handover() {
         released: [&["SLACK_BOT_TOKEN"], &[]],
         fail: 2,
         sent: &[KEY_LINE],
-        lock: Some("oncall"),
+        failing: "oncall",
+        lock: true,
     };
     flow.check(false);
     flow.check(true);
@@ -1247,7 +1215,8 @@ fn changes_a_channels_type_and_keeps_its_name() {
         released: [&["SLACK_BOT_TOKEN"], &["SLACK_BOT_TOKEN"]],
         fail: 2,
         sent: &[KEY_LINE],
-        lock: None,
+        failing: "support",
+        lock: false,
     };
     flow.check(false);
     flow.check(true);

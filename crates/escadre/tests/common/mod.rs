@@ -1,5 +1,7 @@
 #![allow(dead_code)]
 
+pub mod sweep;
+
 use std::path::Path;
 
 use assert_cmd::Command;
