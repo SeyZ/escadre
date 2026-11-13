@@ -902,10 +902,12 @@ fn check_front_matter(skill_md: &str) -> Check {
         .strip_prefix("---\n")
         .and_then(|rest| rest.split_once("\n---"))
         .map(|(front, _)| front);
+    // A key as YAML reads it: not indented (that's a nested mapping), maybe quoted, maybe spaced
+    // before its colon.
     let field = |key: &str| {
         front?.lines().find_map(|line| {
-            let value = line.strip_prefix(key)?.strip_prefix(':')?;
-            Some(unquote(value))
+            let (name, value) = line.split_once(':')?;
+            (!name.starts_with([' ', '\t']) && unquote(name) == key).then(|| unquote(value))
         })
     };
     let (Some(name), Some(description)) = (field("name"), field("description")) else {

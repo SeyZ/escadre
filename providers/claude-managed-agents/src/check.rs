@@ -4,14 +4,7 @@ use escadre_provider::{AgentSpec, BuiltinRight, Diagnostic, PathSegment, Right, 
 
 use crate::normalize_url;
 use crate::rights::{Setting, kept_tools, level, server_denied};
-use crate::skills::{display_name, front_matter};
-
-/// What a skill folder or file name can't hold: each goes up in a quoted `filename` parameter
-/// (M6 spec §5.7), so a quote, a backslash, a control character (C0, DEL, C1) or a line or
-/// paragraph separator could end it or start a header line there.
-fn unsafe_in_file_names(c: char) -> bool {
-    matches!(c, '"' | '\\' | '\u{2028}' | '\u{2029}') || c.is_control()
-}
+use crate::skills::{display_name, front_matter, uploadable};
 
 /// `^claude-[a-z0-9][a-z0-9.-]*$`.
 fn model_id(model: &str) -> bool {
@@ -344,21 +337,18 @@ pub fn check(agent: &AgentSpec) -> Vec<Diagnostic> {
     }
     // Each file goes up as `<skill>/<path>`, so the folder name counts too.
     for (i, skill) in agent.skills.iter().enumerate() {
-        if skill.name.contains(unsafe_in_file_names) {
+        if skill.name.contains('/') || !uploadable(&skill.name) {
+            let message = match skill.name.as_str() {
+                "" => "a skill has an empty folder name".to_string(),
+                name => format!("{name} has a folder name {p} can't upload"),
+            };
             push(
-                Diagnostic::error(
-                    format!("{p}/skill-path"),
-                    format!("{} has a folder name {p} can't upload", skill.name),
-                )
-                .with_fix("rename that skill's folder"),
+                Diagnostic::error(format!("{p}/skill-path"), message)
+                    .with_fix("rename that skill's folder"),
                 skill_at(i),
             );
         }
-        if let Some(file) = skill
-            .files
-            .iter()
-            .find(|f| f.path.contains(unsafe_in_file_names))
-        {
+        if let Some(file) = skill.files.iter().find(|f| !uploadable(&f.path)) {
             push(
                 Diagnostic::error(
                     format!("{p}/skill-path"),

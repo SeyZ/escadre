@@ -545,3 +545,56 @@ fn no_skill_name_can_inject_a_part_header() {
         }
     }
 }
+
+#[test]
+fn reads_front_matter_keys_as_the_fake_account_does() {
+    // `check` and the fake read quoted and spaced keys alike, so what passes `plan` uploads, and
+    // a name or description `check` refuses, the fake refuses too.
+    for (front, taken) in [
+        ("\"name\": cite-sources\n'description' : Cite.", true),
+        ("name : cite-sources\ndescription: Cite.", true),
+        ("\"name\": Cite Sources\ndescription: Cite.", false),
+        ("name: cite-sources\n'description': <b>Cite.</b>", false),
+    ] {
+        let agent = AgentSpec {
+            skills: vec![skill("cite-sources", &format!("---\n{front}\n---\n"))],
+            ..researcher()
+        };
+        let passes = !ClaudeManagedAgents
+            .check(&agent)
+            .iter()
+            .any(|d| d.is_error());
+        assert_eq!(passes, taken, "check: {front}");
+        let account = FakeAccount::new();
+        let label = display_name("researcher", &agent.skills[0]);
+        let (boundary, body) = multipart(&label, &hash(&agent.skills[0]), &render(&agent).uploads);
+        let response = account
+            .send(&HttpRequest {
+                method: Method::Post,
+                path: "/v1/skills".into(),
+                query: vec![],
+                headers: vec![
+                    ("anthropic-version".into(), ANTHROPIC_VERSION.into()),
+                    ("accept".into(), "application/json".into()),
+                    (
+                        "content-type".into(),
+                        format!("multipart/form-data; boundary={boundary}"),
+                    ),
+                ],
+                body,
+            })
+            .unwrap();
+        assert_eq!(response.status == 200, taken, "fake: {front}");
+    }
+}
+
+#[cfg(debug_assertions)]
+#[test]
+#[should_panic(expected = "multipart takes only the uploads render gives")]
+fn writes_only_names_render_accepts_into_a_body() {
+    let files = [Upload {
+        path: "x/a\"b.md".into(),
+        content: String::new(),
+    }];
+    multipart("escadre:a/x@sha256-0123", "0123", &files);
+}

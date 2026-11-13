@@ -5,7 +5,8 @@ mod common;
 use common::{SKILL_MD, mcp, path, researcher, skill, url_tool};
 use escadre_claude_managed_agents::ClaudeManagedAgents;
 use escadre_provider::{
-    AgentSpec, Budget, BuiltinRight, Diagnostic, Provider, Right, Rights, SkillFile, ToolSpec,
+    AgentSpec, Budget, BuiltinRight, Diagnostic, Error, HostInfo, Provider, Right, Rights,
+    SkillFile, ToolSpec,
 };
 use indexmap::IndexMap;
 
@@ -478,6 +479,87 @@ fn refuses_a_skill_folder_name_it_cant_upload() {
 }
 
 #[test]
+fn refuses_empty_and_dot_skill_paths() {
+    // `skills: ["/"]` names a folder without a name; a file path with an empty, `.` or `..`
+    // segment would go up as something other than `<skill>/<path>`.
+    let with = |folder: &str, file: &str| {
+        let mut s = skill(folder, SKILL_MD);
+        s.files.push(SkillFile {
+            path: file.into(),
+            content: String::new(),
+        });
+        s
+    };
+    let folders = ["", ".", "..", "a/b"];
+    let files = ["../up.md", "./here.md", "a//b.md", "/abs.md", "", "dir/"];
+    let mut skills: Vec<_> = folders.iter().map(|f| skill(f, SKILL_MD)).collect();
+    skills.extend(
+        files
+            .iter()
+            .enumerate()
+            .map(|(i, f)| with(&format!("f{i}"), f)),
+    );
+    let mut fine = with(".dotted", "..md");
+    fine.files.push(SkillFile {
+        path: ".hidden/a..b.md".into(),
+        content: String::new(),
+    });
+    skills.push(fine);
+    let agent = AgentSpec { skills, ..bare() };
+    let skill_path = |message: String, fix: &str, i: usize| {
+        error(
+            "skill-path",
+            &message,
+            Some(fix),
+            &["agents", "researcher", "skills", &i.to_string()],
+        )
+    };
+    let mut expected: Vec<Diagnostic> = folders
+        .iter()
+        .enumerate()
+        .map(|(i, f)| {
+            let message = match *f {
+                "" => "a skill has an empty folder name".to_string(),
+                f => format!("{f} has a folder name claude-managed-agents can't upload"),
+            };
+            skill_path(message, "rename that skill's folder", i)
+        })
+        .collect();
+    expected.extend(files.iter().enumerate().map(|(i, f)| {
+        skill_path(
+            format!("f{i} has a file name claude-managed-agents can't upload: {f}"),
+            "rename that file",
+            folders.len() + i,
+        )
+    }));
+    expected.push(warning(
+        "experimental",
+        "claude-managed-agents support for custom skills is experimental",
+        "after apply, check that researcher lists  in the account",
+        &["agents", "researcher", "skills"],
+    ));
+    assert_eq!(check(&agent), expected);
+    // `render` refuses them too, so no upload names one.
+    let render = |s: &escadre_provider::SkillSpec| {
+        ClaudeManagedAgents.render(
+            &AgentSpec {
+                skills: vec![s.clone()],
+                ..bare()
+            },
+            &HostInfo::default(),
+        )
+    };
+    let (refused, fine) = agent.skills.split_at(folders.len() + files.len());
+    for s in refused {
+        match render(s) {
+            Err(Error::Diagnostic(d)) => assert_eq!(d.code, "claude-managed-agents/skill-path"),
+            other => panic!("{:?} rendered: {}", s.name, other.is_ok()),
+        }
+    }
+    assert!(render(&fine[0]).is_ok());
+}
+
+#[test]
 fn refuses_control_characters_and_line_separators_in_skill_names() {
     let refused: Vec<char> = (0..0x20)
         .chain([0x7f])
@@ -528,6 +610,9 @@ fn refuses_front_matter_a_parser_could_read_two_ways() {
     let fronts = [
         "---\nname: good\nname: Bad Name\ndescription: Cite.\n---\n",
         "---\nname: good\ndescription: Cite.\ndescription: <b>Cite.</b>\n---\n",
+        "---\nname: good\nname : Bad Name\ndescription: Cite.\n---\n",
+        "---\nname: good\n\"name\": Bad Name\ndescription: Cite.\n---\n",
+        "---\nname: good\ndescription: Cite.\n'description': <b>Cite.</b>\n---\n",
         "---\nname: good\ndescription: Cite.\n----\n",
         "---\nname: good\ndescription: Cite.\n--- \n",
         "---\nname: good\ndescription: Cite.\n",
@@ -552,13 +637,26 @@ fn refuses_front_matter_a_parser_could_read_two_ways() {
         fronts.len() + 1,
         "and the experimental warning"
     );
-    let crlf = AgentSpec {
+    // Read the YAML way: a key may be quoted or spaced before its colon, and an indented one
+    // belongs to a nested mapping.
+    for front in [
+        "---\r\nname: good\r\ndescription: Cite.\r\n---\r\n",
+        "---\n\"name\": good\n'description' : Cite.\n---\n",
+        "---\nname : good\ndescription: Cite.\nmetadata:\n  name: other\n---\n",
+    ] {
+        let taken = AgentSpec {
+            skills: vec![skill("x", front)],
+            ..bare()
+        };
+        let codes: Vec<String> = check(&taken).into_iter().map(|d| d.code).collect();
+        assert_eq!(codes, ["claude-managed-agents/experimental"], "{front}");
+    }
+    let quoted = AgentSpec {
         skills: vec![skill(
             "x",
-            "---\r\nname: good\r\ndescription: Cite.\r\n---\r\n",
+            "---\n\"name\": Bad Name\ndescription: Cite.\n---\n",
         )],
         ..bare()
     };
-    let codes: Vec<String> = check(&crlf).into_iter().map(|d| d.code).collect();
-    assert_eq!(codes, ["claude-managed-agents/experimental"]);
+    assert_eq!(check(&quoted)[0].code, "claude-managed-agents/skill-name");
 }

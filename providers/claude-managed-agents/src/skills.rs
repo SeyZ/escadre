@@ -34,9 +34,25 @@ pub fn uploads(skills: &[SkillSpec]) -> Vec<Upload> {
         .collect()
 }
 
+/// Whether `path` can go up as the name of a skill file: posix segments that are neither empty,
+/// `.` nor `..`, and no character that could end the quoted `filename` parameter or start a header
+/// line there (M6 spec §5.7): `"`, `\`, a control character (C0, DEL, C1), U+2028 or U+2029.
+pub(crate) fn uploadable(path: &str) -> bool {
+    let unsafe_char = |c: char| matches!(c, '"' | '\\' | '\u{2028}' | '\u{2029}') || c.is_control();
+    !path.contains(unsafe_char) && path.split('/').all(|s| !matches!(s, "" | "." | ".."))
+}
+
 /// The boundary and body of a skill upload (M6 spec §5.7): `escadre-<h>`, extended with `-1`,
 /// `-2`... until no file holds it; a `display_name` part, then one `files[]` part per file.
+///
+/// File names are written as they are into a quoted `filename` parameter: pass only the uploads
+/// of a resource `render` gave, since `render` refuses every name that could break that header
+/// (`skill-path`). Debug builds assert it.
 pub fn multipart(display_name: &str, hash: &str, files: &[Upload]) -> (String, Vec<u8>) {
+    debug_assert!(
+        files.iter().all(|f| uploadable(&f.path)),
+        "multipart takes only the uploads render gives"
+    );
     let base = format!("escadre-{hash}");
     let mut boundary = base.clone();
     let mut n = 0;
@@ -74,7 +90,12 @@ pub fn front_matter(skill_md: &str) -> Option<(Option<String>, Option<String>)> 
         let Some((key, value)) = line.split_once(':') else {
             continue;
         };
-        let slot = match key {
+        // As YAML reads it: an indented key belongs to a nested mapping, and a key may be
+        // quoted, or spaced before its colon.
+        if key.starts_with([' ', '\t']) {
+            continue;
+        }
+        let slot = match unquoted(key) {
             "name" => &mut name,
             "description" => &mut description,
             _ => continue,
@@ -82,12 +103,16 @@ pub fn front_matter(skill_md: &str) -> Option<(Option<String>, Option<String>)> 
         if slot.is_some() {
             return None;
         }
-        let value = value.trim();
-        let value = ['"', '\'']
-            .iter()
-            .find_map(|q| value.strip_prefix(*q)?.strip_suffix(*q))
-            .unwrap_or(value);
-        *slot = Some(value.to_string());
+        *slot = Some(unquoted(value).to_string());
     }
     None
+}
+
+/// `text` trimmed, without one pair of matching quotes around it.
+fn unquoted(text: &str) -> &str {
+    let text = text.trim();
+    ['"', '\'']
+        .iter()
+        .find_map(|q| text.strip_prefix(*q)?.strip_suffix(*q))
+        .unwrap_or(text)
 }
