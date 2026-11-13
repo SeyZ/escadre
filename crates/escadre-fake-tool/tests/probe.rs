@@ -258,7 +258,8 @@ fn leaves_nothing_the_tool_started_behind() {
     let tools = Tools::new(&["claude", "openclaw"]);
     tools.mode("claude", "group");
     tools.mode("openclaw", "group sleep");
-    let probe = LocalProbe::new(Some(tools.search_path(""))).with_timeout(Duration::from_secs(1));
+    // Long enough for a freshly copied fake to start its helper, even under a loaded test run.
+    let probe = LocalProbe::new(Some(tools.search_path(""))).with_timeout(Duration::from_secs(3));
     for (name, output) in [
         (
             "claude",
@@ -267,20 +268,53 @@ fn leaves_nothing_the_tool_started_behind() {
         ("openclaw", VersionOutput::TimedOut),
     ] {
         let path = probe.which(name).unwrap().unwrap();
-        assert_eq!(probe.version(&path).unwrap(), output, "{name}");
+        let version = probe.version(&path);
+        // Killed before asserting, so a failure never leaves the helper behind.
         let helper = tools.helper(name);
         let gone = ends_soon(&helper);
         kill(&helper);
+        assert_eq!(version.unwrap(), output, "{name}");
         assert!(gone, "{name}'s helper outlived the probe");
     }
     tools.assert_only_version();
 }
 
 #[test]
+fn kills_the_group_with_the_system_kill_before_any_on_path() {
+    // Run through npx, PATH starts with node_modules/.bin directories, which may hold a `kill`.
+    let tools = Tools::new(&["claude"]);
+    tools.mode("claude", "group");
+    let early = TempDir::new().unwrap();
+    let ran = early.path().join("kill.ran");
+    let planted = early.path().join("kill");
+    std::fs::write(
+        &planted,
+        format!("#!/bin/sh\necho \"$@\" >> '{}'\n", ran.display()),
+    )
+    .unwrap();
+    std::fs::set_permissions(&planted, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let probe = LocalProbe::new(Some(
+        tools.search_path(&format!("{}:", early.path().display())),
+    ));
+    let path = probe.which("claude").unwrap().unwrap();
+    let version = probe.version(&path);
+    let helper = tools.helper("claude");
+    let gone = ends_soon(&helper);
+    kill(&helper);
+    assert_eq!(
+        version.unwrap(),
+        VersionOutput::Line("2.1.322 (Claude Code)".into())
+    );
+    assert!(gone, "the group kill didn't run");
+    assert!(!ran.exists(), "the kill on PATH ran");
+}
+
+#[test]
 fn stops_waiting_at_the_deadline_for_a_helper_that_keeps_stdout_open() {
     let tools = Tools::new(&["claude"]);
     tools.mode("claude", "escape");
-    let probe = LocalProbe::new(Some(tools.search_path(""))).with_timeout(Duration::from_secs(1));
+    // Long enough for a freshly copied fake to start its helper, even under a loaded test run.
+    let probe = LocalProbe::new(Some(tools.search_path(""))).with_timeout(Duration::from_secs(3));
     let path = probe.which("claude").unwrap().unwrap();
     let started = Instant::now();
     let output = probe.version(&path).unwrap();
@@ -290,7 +324,7 @@ fn stops_waiting_at_the_deadline_for_a_helper_that_keeps_stdout_open() {
     let escaped = running(&helper);
     kill(&helper);
     assert_eq!(output, VersionOutput::TimedOut);
-    assert!(took < Duration::from_secs(3), "{took:?}");
+    assert!(took < Duration::from_secs(5), "{took:?}");
     assert!(escaped, "the helper was outside the group kill's reach");
     assert!(ends_soon(&helper));
     tools.assert_only_version();
@@ -325,13 +359,15 @@ fn kills_the_group_with_a_kill_from_an_absolute_path() {
     tools.mode("claude", "group");
     let probe = LocalProbe::new(Some(tools.search_path(":.:")));
     let path = probe.which("claude").unwrap().unwrap();
-    assert_eq!(
-        probe.version(&path).unwrap(),
-        VersionOutput::Line("2.1.322 (Claude Code)".into())
-    );
+    let version = probe.version(&path);
+    // Killed before asserting, so a failure never leaves the helper behind.
     let helper = tools.helper("claude");
     let gone = ends_soon(&helper);
     kill(&helper);
+    assert_eq!(
+        version.unwrap(),
+        VersionOutput::Line("2.1.322 (Claude Code)".into())
+    );
     assert!(gone, "the group kill didn't run");
 }
 

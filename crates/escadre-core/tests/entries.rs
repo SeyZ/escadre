@@ -337,14 +337,20 @@ fn gives_up_on_a_host_that_doesnt_answer_in_time() {
 
 #[test]
 fn keeps_at_most_64_kib_of_what_ssh_prints() {
-    let out = SpawnSsh::new("/bin/sh")
-        .run_timed(
-            &["-c".into(), "yes | head -c 1000000; exit 3".into()],
-            None,
-            Duration::from_secs(5),
-        )
-        .unwrap();
-    assert_eq!((out.code, out.stdout.len()), (3, 64 * 1024));
+    let ssh = SpawnSsh::new("/bin/sh");
+    let run = |command: &str| {
+        let out = ssh
+            .run_timed(&["-c".into(), command.into()], None, Duration::from_secs(5))
+            .unwrap();
+        (out.code, out.stdout.len())
+    };
+    assert_eq!(run("yes | head -c 1000000; exit 3"), (3, 64 * 1024));
+    // The rest is read and dropped, never refused: a writer that got a broken pipe would die,
+    // and ssh dying that way reads as an unreachable host.
+    assert_eq!(
+        run("exec /usr/bin/head -c 1000000 /dev/zero"),
+        (0, 64 * 1024)
+    );
 }
 
 #[test]

@@ -89,6 +89,9 @@ pub(crate) fn drain(pipe: Option<impl Read + Send + 'static>) -> Receiver<String
     receiver
 }
 
+/// How long the read of a run's output may still take once its deadline has passed.
+const SETTLE: Duration = Duration::from_millis(50);
+
 /// One run's time limit, counted from its start: the wait and every read share it.
 pub(crate) struct Deadline {
     started: Instant,
@@ -120,9 +123,10 @@ impl Deadline {
         }
     }
 
-    /// What `drain` read, if its pipe closed before the deadline.
+    /// What `drain` read, if its pipe closed before the deadline. The read gets at least
+    /// `SETTLE`, so a tool that exits on the last tick isn't read as one that timed out.
     pub(crate) fn collect(&self, output: &Receiver<String>) -> Option<String> {
-        output.recv_timeout(self.left()).ok()
+        output.recv_timeout(self.left().max(SETTLE)).ok()
     }
 }
 
@@ -225,18 +229,15 @@ impl Probe for LocalProbe {
     }
 }
 
-/// `kill -KILL -- -<group>`: std can't signal a process group without `unsafe`. `kill` is found
-/// in `path` by `which`'s rule, else at `/bin/kill` or `/usr/bin/kill`, so a `kill` in the current
-/// directory never runs.
+/// `kill -KILL -- -<group>`: std can't signal a process group without `unsafe`. `kill` is the
+/// system's (`/bin/kill`, `/usr/bin/kill`), else the one `which`'s rule finds in `path`, so neither
+/// a `kill` in the current directory nor one a package puts first on `PATH` ever runs.
 fn kill_group(group: u32, path: Option<&OsStr>) {
-    let found = path
-        .and_then(|path| find_executable(path, "kill"))
-        .or_else(|| {
-            ["/bin/kill", "/usr/bin/kill"]
-                .map(PathBuf::from)
-                .into_iter()
-                .find(|kill| is_executable(kill))
-        });
+    let found = ["/bin/kill", "/usr/bin/kill"]
+        .map(PathBuf::from)
+        .into_iter()
+        .find(|kill| is_executable(kill))
+        .or_else(|| path.and_then(|path| find_executable(path, "kill")));
     let Some(kill) = found else {
         return;
     };
@@ -275,5 +276,30 @@ impl TempHome {
 impl Drop for TempHome {
     fn drop(&mut self) {
         let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A pipe whose writer exits just as the deadline passes: its first read waits 5 ms, then
+    /// every read ends.
+    struct ClosingLate(bool);
+
+    impl Read for ClosingLate {
+        fn read(&mut self, _: &mut [u8]) -> std::io::Result<usize> {
+            if !std::mem::replace(&mut self.0, true) {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            Ok(0)
+        }
+    }
+
+    #[test]
+    fn reads_what_a_tool_printed_when_it_exits_on_the_last_tick() {
+        let deadline = Deadline::after(Duration::ZERO);
+        let output = drain(Some(ClosingLate(false)));
+        assert_eq!(deadline.collect(&output), Some(String::new()));
     }
 }
