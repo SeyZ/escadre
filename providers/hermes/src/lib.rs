@@ -54,7 +54,11 @@ impl Provider for Hermes {
 
     fn read(&self, id: &str, ctx: &ProviderContext) -> Result<Option<String>> {
         match target(id)? {
-            Target::Block { path, name } => read_block(ctx.fs.read(path)?.as_deref(), name, &BLOCK),
+            Target::Block { path, name } => {
+                let text = ctx.fs.read(path)?;
+                refuse_duplicates(text.as_deref(), path, name, ctx)?;
+                read_block(text.as_deref(), name, &BLOCK)
+            }
             Target::File { path, .. } => ctx.fs.read(path),
         }
     }
@@ -155,9 +159,10 @@ fn materialized(agent: &AgentSpec) -> Vec<String> {
     names
 }
 
-/// Refuses to edit a file that opens block `name` more than once (`hermes/duplicate-block`), even
-/// in a run that doesn't inspect the agent (a destroy, a switch to another provider): Escadre
-/// edits the first copy, and Hermes would read the lines of the last.
+/// Refuses to read or edit a file that opens block `name` more than once
+/// (`hermes/duplicate-block`), even in a run that doesn't inspect the agent (`drift`, a destroy, a
+/// switch to another provider): Escadre edits the first copy, and Hermes would read the lines of
+/// the last.
 fn refuse_duplicates(
     text: Option<&str>,
     path: &str,

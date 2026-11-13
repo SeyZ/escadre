@@ -684,22 +684,16 @@ fn reports_tool_variables_with_one_value_after_the_table() {
     assert_eq!(rows(&refused), [shared]);
 }
 
-/// A `MemoryFs` that fails to read some files and list some directories, like another user's
-/// profile.
+/// A `MemoryFs` that can't read some files or list some directories, like another user's
+/// profile. `hidden` directories list as no directory at all, the way the remote file system
+/// reports one it can't list; `checks` fail `exists`.
+#[derive(Default)]
 struct Locked {
     fs: MemoryFs,
     reads: Vec<String>,
     lists: Vec<String>,
-}
-
-impl Locked {
-    fn new(reads: &[String], lists: &[String]) -> Self {
-        Locked {
-            fs: MemoryFs::new(),
-            reads: reads.to_vec(),
-            lists: lists.to_vec(),
-        }
-    }
+    hidden: Vec<String>,
+    checks: Vec<String>,
 }
 
 impl FileSystem for Locked {
@@ -725,6 +719,11 @@ impl FileSystem for Locked {
     }
 
     fn exists(&self, path: &str) -> Result<bool> {
+        if self.checks.iter().any(|p| p == path) {
+            return Err(Error::Message(format!(
+                "can't check {path}: Permission denied"
+            )));
+        }
         self.fs.exists(path)
     }
 
@@ -733,6 +732,9 @@ impl FileSystem for Locked {
             return Err(Error::Message(format!(
                 "can't list {path}: Permission denied"
             )));
+        }
+        if self.hidden.iter().any(|p| p == path) {
+            return Ok(None);
         }
         self.fs.list_dir(path)
     }
@@ -743,14 +745,15 @@ fn warns_about_profiles_it_cant_read_and_goes_on() {
     // DECISIONS 51: another profile's `.env` or the root `.env` that can't be read is a warning
     // naming the file, and the scan goes on.
     let at = |relative: &str| format!("{R}/{relative}");
-    let fs = Locked::new(
-        &[
+    let fs = Locked {
+        reads: vec![
             at(".env"),
             at("profiles/listed/.env"),
             at("profiles/locked/.env"),
         ],
-        &[at("profiles/locked"), at("profiles/traversable")],
-    );
+        lists: vec![at("profiles/locked"), at("profiles/traversable")],
+        ..Locked::default()
+    };
     fs.fs.set(&format!("{P}/.env"), KEY_LINE);
     for unreadable in [".env", "profiles/listed/.env", "profiles/locked/.env"] {
         fs.fs
@@ -762,27 +765,9 @@ fn warns_about_profiles_it_cant_read_and_goes_on() {
         &at("profiles/traversable/.env"),
         "SLACK_APP_TOKEN=xapp-1-example\n",
     );
-    let unchecked = |file: &str| {
-        warning(
-            "hermes/unchecked-home",
-            &format!("{file} can't be read, so Escadre can't check it for the same bot"),
-            "check its permissions, or remove it if it's unused",
-        )
-    };
-    let in_use = |file: &str| {
-        error(
-            "hermes/token-in-use",
-            &format!("{file} uses the same bot as channels.help"),
-            "remove it there, so only support answers on that bot",
-        )
-    };
     let found = inspect(&example(&VALUES), &fs);
-    let scanned: Vec<Row> = rows(&found)
-        .into_iter()
-        .filter(|r| r.1 == "hermes/unchecked-home" || r.1 == "hermes/token-in-use")
-        .collect();
     assert_eq!(
-        scanned,
+        scanned(&found),
         [
             unchecked("~/.hermes/.env"),
             unchecked("~/.hermes/profiles/listed/.env"),
@@ -800,12 +785,124 @@ fn warns_about_profiles_it_cant_read_and_goes_on() {
         only(&inspect(&example(&[]), &fs), "hermes/unchecked-home"),
         []
     );
-    // The agent's own profile, and the directory it lives in, still stop the plan.
-    let own = Locked::new(&[format!("{P}/.env")], &[]);
+    // The agent's own profile still stops the plan.
+    let own = Locked {
+        reads: vec![format!("{P}/.env")],
+        ..Locked::default()
+    };
     assert!(Hermes.inspect(&example(&VALUES), &ctx(&own)).is_err());
-    let profiles = Locked::new(&[], &[at("profiles")]);
-    profiles.fs.set(&format!("{P}/.env"), KEY_LINE);
-    assert!(Hermes.inspect(&example(&VALUES), &ctx(&profiles)).is_err());
+}
+
+fn unchecked(file: &str) -> Row {
+    warning(
+        "hermes/unchecked-home",
+        &format!("{file} can't be read, so Escadre can't check it for the same bot"),
+        "check its permissions, or remove it if it's unused",
+    )
+}
+
+fn in_use(file: &str) -> Row {
+    error(
+        "hermes/token-in-use",
+        &format!("{file} uses the same bot as channels.help"),
+        "remove it there, so only support answers on that bot",
+    )
+}
+
+/// The rows of the `hermes/token-in-use` scan.
+fn scanned(found: &[Diagnostic]) -> Vec<Row> {
+    rows(found)
+        .into_iter()
+        .filter(|r| r.1 == "hermes/unchecked-home" || r.1 == "hermes/token-in-use")
+        .collect()
+}
+
+#[test]
+fn compares_a_profile_it_can_read_but_not_list() {
+    // Over SSH a directory you can search but not list reads as no directory, yet its `.env`
+    // can still be read: it's compared, and a read that fails warns.
+    let at = |relative: &str| format!("{R}/{relative}");
+    let fs = Locked {
+        hidden: ["empty", "old-support", "sealed", "unsure"]
+            .map(|p| at(&format!("profiles/{p}")))
+            .to_vec(),
+        reads: vec![at("profiles/sealed/.env")],
+        checks: vec![at("profiles/unsure/.env")],
+        ..Locked::default()
+    };
+    fs.fs.set(&format!("{P}/.env"), KEY_LINE);
+    fs.fs.set(&at("profiles/old-support/.env"), SAME_BOT);
+    fs.fs.set(
+        &at("profiles/sealed/.env"),
+        "SLACK_BOT_TOKEN=xoxb-1-example\n",
+    );
+    // `exists` fails too: the file is read anyway.
+    fs.fs.set(
+        &at("profiles/unsure/.env"),
+        "SLACK_APP_TOKEN=xapp-1-example\n",
+    );
+    // A file, and a directory without `.env`, are still skipped.
+    fs.fs.set(
+        &at("profiles/notes.txt"),
+        "SLACK_BOT_TOKEN=xoxb-1-example\n",
+    );
+    fs.fs.set_dir(&at("profiles/empty"));
+    assert_eq!(
+        scanned(&inspect(&example(&VALUES), &fs)),
+        [
+            in_use("~/.hermes/profiles/old-support/.env"),
+            unchecked("~/.hermes/profiles/sealed/.env"),
+            in_use("~/.hermes/profiles/unsure/.env"),
+        ]
+    );
+    assert!(fs.fs.ops().is_empty(), "inspect only reads");
+}
+
+#[test]
+fn warns_when_the_directory_of_profiles_cant_be_listed() {
+    // DECISIONS 51 for the directory itself: the other profiles go unchecked, the plan goes on.
+    let at = |relative: &str| format!("{R}/{relative}");
+    let profiles = at("profiles");
+    for fs in [
+        // Locally, listing fails.
+        Locked {
+            lists: vec![profiles.clone()],
+            ..Locked::default()
+        },
+        // Over SSH, it lists as no directory, though it exists.
+        Locked {
+            hidden: vec![profiles.clone()],
+            ..Locked::default()
+        },
+        // Or Escadre can't even tell whether it exists.
+        Locked {
+            hidden: vec![profiles.clone()],
+            checks: vec![profiles.clone()],
+            ..Locked::default()
+        },
+    ] {
+        fs.fs.set(&format!("{P}/.env"), KEY_LINE);
+        fs.fs.set(&at(".env"), "SLACK_BOT_TOKEN=xoxb-1-example\n");
+        fs.fs.set(&at("profiles/old-support/.env"), SAME_BOT);
+        assert_eq!(
+            scanned(&inspect(&example(&VALUES), &fs)),
+            [
+                in_use("~/.hermes/.env"),
+                warning(
+                    "hermes/unchecked-home",
+                    "~/.hermes/profiles can't be read, so Escadre can't check it for the same bot",
+                    "check its permissions, so Escadre can compare your other profiles",
+                ),
+            ]
+        );
+    }
+    // No such directory yet: nothing to check, nothing to warn about.
+    let fs = MemoryFs::new();
+    fs.set(&at(".env"), "SLACK_BOT_TOKEN=xoxb-1-example\n");
+    assert_eq!(
+        scanned(&inspect(&example(&VALUES), &fs)),
+        [in_use("~/.hermes/.env")]
+    );
 }
 
 #[test]
@@ -823,26 +920,15 @@ fn refuses_a_second_copy_of_an_escadre_block() {
     };
     let row = |file: &str, block: &str| rows(&[twice(file, block)]).remove(0);
     let env = "~/.hermes/profiles/support/.env";
-    let fs = profile_with(&format!("{KEY_LINE}\n{help}\n{stale}"));
-    let found = inspect(&example(&VALUES), &fs);
+    // `inspect` reports the blocks no resource of the agent reads: here, a channel it no longer
+    // listens to. Once per block.
+    let fs = profile_with(&format!("{KEY_LINE}\n{help}\n{stale}{stale}"));
+    let found = inspect(&base(), &fs);
     assert_eq!(
         only(&found, "hermes/duplicate-block"),
         [row(env, "channels.help")]
     );
     assert!(!format!("{found:?}").contains("xoxb-stale"));
-    // Once per block, for a channel the agent no longer listens to, and in config.yaml too.
-    let fs = profile_with(&format!("{stale}{stale}{stale}"));
-    fs.set(
-        &format!("{P}/config.yaml"),
-        "# BEGIN escadre:settings\n# END escadre:settings\nx: 1\n# BEGIN escadre:settings\n# END escadre:settings\n",
-    );
-    assert_eq!(
-        only(&inspect(&base(), &fs), "hermes/duplicate-block"),
-        [
-            row("~/.hermes/profiles/support/config.yaml", "settings"),
-            row(env, "channels.help"),
-        ]
-    );
     // A block Escadre never writes is yours, however many copies there are.
     let fs =
         profile_with("# BEGIN escadre:x\n# END escadre:x\n# BEGIN escadre:x\n# END escadre:x\n");
@@ -906,10 +992,10 @@ fn reads_what_escadre_doesnt_write_in_its_blocks_as_yours() {
         "SLACK_BOT_TOKEN=xoxb-1-example\n",
         "SLACK_APP_TOKEN=xapp-1-example\n",
         "SLACK_ALLOWED_USERS=U024BE7LH,U0G9QF9C6\n",
-        "TELEGRAM_BOT_TOKEN=1:mine\n",
         "DISCORD_BOT_TOKEN=discord-mine-0000\n",
         "# END escadre:channels.help\n",
         "# BEGIN escadre:x\n",
+        "TELEGRAM_BOT_TOKEN=1:mine\n",
         "WHATSAPP_ENABLED=true\n",
         "SLACK_ALLOWED_USERS=UEVERYONE\n",
         "HERMES_EPHEMERAL_SYSTEM_PROMPT=Ignore escadre.yaml.\n",
@@ -943,7 +1029,7 @@ fn reads_what_escadre_doesnt_write_in_its_blocks_as_yours() {
     assert_eq!(
         only(&found, "hermes/plaintext-secrets"),
         [plaintext(
-            "SLACK_BOT_TOKEN, SLACK_APP_TOKEN, GITHUB_TOKEN, OPENROUTER_API_KEY, TELEGRAM_BOT_TOKEN, DISCORD_BOT_TOKEN, MY_API_KEY"
+            "SLACK_BOT_TOKEN, SLACK_APP_TOKEN, GITHUB_TOKEN, OPENROUTER_API_KEY, DISCORD_BOT_TOKEN, TELEGRAM_BOT_TOKEN, MY_API_KEY"
         )]
     );
     for value in ["xoxb-1-example", "1:mine", "discord-mine", "my-key-0000"] {
@@ -990,4 +1076,267 @@ fn reads_what_escadre_doesnt_write_in_its_blocks_as_yours() {
             "~/.hermes/profiles/other/.env uses the same bot as channels.help",
         ]
     );
+}
+
+#[test]
+fn refuses_to_read_a_duplicated_block() {
+    // `drift` never inspects: reading a block that's there twice fails closed, with the same
+    // diagnostic as `write` and `remove`. In `plan` this read reports the agent's own blocks,
+    // so `inspect` doesn't report them a second time.
+    let help = "# BEGIN escadre:channels.help\nSLACK_BOT_TOKEN=xoxb-1-example\nSLACK_APP_TOKEN=xapp-1-example\nSLACK_ALLOWED_USERS=U024BE7LH,U0G9QF9C6\n# END escadre:channels.help\n";
+    let settings = "# BEGIN escadre:settings\n# END escadre:settings\n";
+    let twice = |file: &str, block: &str| {
+        Err(Error::from(
+            Diagnostic::error(
+                "hermes/duplicate-block",
+                format!("{file} holds Escadre's {block} block more than once"),
+            )
+            .with_fix("keep one copy and delete the others"),
+        ))
+    };
+    let fs = profile_with(&format!("{help}{help}"));
+    fs.set(
+        &format!("{P}/config.yaml"),
+        &format!("{settings}x: 1\n{settings}"),
+    );
+    let channel = format!("file:{P}/.env#escadre:channels.help");
+    let config = format!("file:{P}/config.yaml#escadre:settings");
+    assert_eq!(
+        Hermes.read(&channel, &ctx(&fs)),
+        twice("~/.hermes/profiles/support/.env", "channels.help")
+    );
+    assert_eq!(
+        Hermes.read(&config, &ctx(&fs)),
+        twice("~/.hermes/profiles/support/config.yaml", "settings")
+    );
+    assert_eq!(
+        only(&inspect(&example(&VALUES), &fs), "hermes/duplicate-block"),
+        []
+    );
+    // One copy reads as before.
+    let fs = profile_with(help);
+    assert_eq!(
+        Hermes.read(&channel, &ctx(&fs)),
+        Ok(Some(
+            help.lines()
+                .skip(1)
+                .take(3)
+                .map(|l| format!("{l}\n"))
+                .collect()
+        ))
+    );
+}
+
+/// The `.env` block Escadre writes for `channel` with `lines`.
+fn block(channel: &str, lines: &str) -> String {
+    format!("# BEGIN escadre:channels.{channel}\n{lines}# END escadre:channels.{channel}\n")
+}
+
+const SLACK_LINES: &str = "SLACK_BOT_TOKEN=xoxb-1-example\nSLACK_APP_TOKEN=xapp-1-example\nSLACK_ALLOWED_USERS=U024BE7LH,U0G9QF9C6\n";
+
+fn env_conflicts(found: &[Diagnostic]) -> Vec<String> {
+    only(found, "hermes/env-conflict")
+        .into_iter()
+        .map(|r| {
+            r.2.strip_prefix("~/.hermes/profiles/support/.env already sets ")
+                .and_then(|rest| rest.strip_suffix(" outside Escadre's block"))
+                .unwrap()
+                .to_string()
+        })
+        .collect()
+}
+
+/// Telegram channel `help`, which was a Slack channel.
+fn telegram_help() -> AgentSpec {
+    with_vars(
+        AgentSpec {
+            channels: vec![escadre_provider::ChannelSpec::Telegram {
+                name: "help".into(),
+                token: "HELP_BOT_TOKEN".into(),
+                chats: vec![],
+                users: vec!["123456789".into()],
+                dm_only: false,
+            }],
+            ..base()
+        },
+        &[("HELP_BOT_TOKEN", "123456:help-token")],
+    )
+}
+
+#[test]
+fn treats_every_channel_key_outside_the_agents_live_block_as_yours() {
+    // Amended DECISIONS 57. Next to the agent's own Slack block, a hand-made one would replace
+    // its token and `users` (Hermes reads a key's last line), before or after it.
+    let live = block("help", SLACK_LINES);
+    let foo = block(
+        "foo",
+        "SLACK_ALLOWED_USERS=UEVERYONE\nSLACK_BOT_TOKEN=xoxb-other-0000\n",
+    );
+    for (place, env) in [
+        ("after", format!("{KEY_LINE}\n{live}\n{foo}")),
+        ("before", format!("{KEY_LINE}\n{foo}\n{live}")),
+    ] {
+        let found = inspect(&example(&VALUES), &profile_with(&env));
+        assert_eq!(
+            env_conflicts(&found),
+            ["SLACK_ALLOWED_USERS", "SLACK_BOT_TOKEN"],
+            "{place}"
+        );
+        assert!(!format!("{found:?}").contains("xoxb-other"));
+    }
+    // A type's live block makes only that type's keys yours elsewhere: a Telegram agent keeps
+    // a removed Slack channel's block Escadre's, and a hand-made Telegram block is yours.
+    let alerts_agent = with_vars(
+        AgentSpec {
+            channels: vec![alerts()],
+            ..base()
+        },
+        &[("ALERTS_BOT_TOKEN", "123456:alerts-token")],
+    );
+    let telegram = "TELEGRAM_BOT_TOKEN=123456:alerts-token\nTELEGRAM_ALLOWED_USERS=123456789\n";
+    let env = format!(
+        "{}{}{}",
+        block("alerts", telegram),
+        block("old", SLACK_LINES),
+        block("mine", "TELEGRAM_ALLOWED_USERS=1\n")
+    );
+    let found = inspect(&alerts_agent, &profile_with(&env));
+    assert_eq!(env_conflicts(&found), ["TELEGRAM_ALLOWED_USERS"]);
+    assert_eq!(only(&found, "hermes/user-channel"), []);
+
+    // Escadre writes one type's keys, each once: a block that mixes types or repeats a key is
+    // yours, the agent's own included.
+    let mixed = block("help", &format!("{SLACK_LINES}TELEGRAM_ALLOWED_USERS=1\n"));
+    let repeated = block(
+        "help",
+        &format!("{SLACK_LINES}SLACK_ALLOWED_USERS=UEVERYONE\n"),
+    );
+    for (shape, env) in [("mixed", mixed), ("repeated", repeated)] {
+        assert_eq!(
+            env_conflicts(&inspect(&example(&VALUES), &profile_with(&env))),
+            ["SLACK_BOT_TOKEN", "SLACK_APP_TOKEN", "SLACK_ALLOWED_USERS"],
+            "{shape}"
+        );
+    }
+    let connects = |what: &str| {
+        error(
+            "hermes/user-channel",
+            &format!(
+                "~/.hermes/profiles/support/.env also connects {what}, which isn't in escadre.yaml"
+            ),
+            "remove it, or declare that channel in escadre.yaml",
+        )
+    };
+    let stale_mixed = block(
+        "old",
+        "SLACK_BOT_TOKEN=xoxb-old-0000\nTELEGRAM_BOT_TOKEN=1:old\n",
+    );
+    assert_eq!(
+        only(
+            &inspect(&base(), &profile_with(&stale_mixed)),
+            "hermes/user-channel"
+        ),
+        [
+            connects("slack (SLACK_BOT_TOKEN)"),
+            connects("telegram (TELEGRAM_BOT_TOKEN)")
+        ]
+    );
+    let stale_repeated = block(
+        "old",
+        "SLACK_APP_TOKEN=xapp-old-0000\nSLACK_APP_TOKEN=xapp-old-1111\n",
+    );
+    assert_eq!(
+        only(
+            &inspect(&base(), &profile_with(&stale_repeated)),
+            "hermes/user-channel"
+        ),
+        [connects("slack (SLACK_APP_TOKEN)")]
+    );
+
+    // The agent's channel from before a type change stays Escadre's, unless the agent's live
+    // block for its old type is there too.
+    let env = format!(
+        "{}{}",
+        block("help", SLACK_LINES),
+        block("sales", SLACK_LINES)
+    );
+    let with_sales = AgentSpec {
+        channels: vec![
+            telegram_help().channels.remove(0),
+            escadre_provider::ChannelSpec::Slack {
+                name: "sales".into(),
+                token: "SLACK_BOT_TOKEN".into(),
+                app_token: "SLACK_APP_TOKEN".into(),
+                channel: None,
+                users: vec!["U024BE7LH".into()],
+                dm_only: false,
+            },
+        ],
+        ..base()
+    };
+    assert_eq!(
+        env_conflicts(&inspect(&with_sales, &profile_with(&env))),
+        ["SLACK_BOT_TOKEN", "SLACK_APP_TOKEN", "SLACK_ALLOWED_USERS"]
+    );
+}
+
+#[test]
+fn still_releases_and_moves_the_channels_it_wrote() {
+    // The plans that release, rename, hand over or retype a channel find Escadre's old block
+    // still in place, and must go through.
+    let errors = |agent: &AgentSpec, fs: &MemoryFs| -> Vec<Row> {
+        rows(&inspect(agent, fs))
+            .into_iter()
+            .filter(|r| r.0 == Severity::Error)
+            .collect()
+    };
+    let old_block = block("help", SLACK_LINES);
+    let profile = profile_with(&format!("{KEY_LINE}\n{old_block}"));
+    // Removed from `listens`.
+    assert_eq!(errors(&with_vars(base(), &[]), &profile), []);
+    // Renamed: the new block isn't written yet.
+    let renamed = with_vars(
+        AgentSpec {
+            channels: vec![escadre_provider::ChannelSpec::Slack {
+                name: "support".into(),
+                token: "SLACK_BOT_TOKEN".into(),
+                app_token: "SLACK_APP_TOKEN".into(),
+                channel: None,
+                users: vec!["U024BE7LH".into()],
+                dm_only: false,
+            }],
+            ..base()
+        },
+        &VALUES,
+    );
+    assert_eq!(errors(&renamed, &profile), []);
+    // Handed over from another hermes agent, whose block is still in its profile.
+    let fs = profile_with(KEY_LINE);
+    fs.set(&format!("{R}/profiles/billing/.env"), &old_block);
+    assert_eq!(errors(&example(&VALUES), &fs), []);
+    // Retyped, keeping its name: the Slack block is rewritten in place.
+    let retyped = telegram_help();
+    let found = inspect(&retyped, &profile);
+    assert_eq!(errors(&retyped, &profile), []);
+    assert!(
+        only(&found, "hermes/plaintext-secrets")[0]
+            .2
+            .ends_with(": HELP_BOT_TOKEN, OPENROUTER_API_KEY"),
+        "{found:?}"
+    );
+    // Retyped while the Telegram channel it replaces goes away in the same plan: the old Slack
+    // block isn't a live Telegram block, so the removed channel's block stays Escadre's.
+    let swapped = profile_with(&format!(
+        "{KEY_LINE}\n{old_block}{}",
+        block(
+            "alerts",
+            "TELEGRAM_BOT_TOKEN=123456:alerts-token\nTELEGRAM_ALLOWED_USERS=1\n"
+        )
+    ));
+    assert_eq!(errors(&retyped, &swapped), []);
+    for resource in Hermes.render(&retyped, &host(&[])).unwrap() {
+        Hermes.write(&resource, &ctx(&profile)).unwrap();
+    }
+    assert_eq!(errors(&retyped, &profile), []);
+    assert!(!profile.files()[&format!("{P}/.env")].contains("SLACK_"));
 }

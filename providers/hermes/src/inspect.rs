@@ -75,7 +75,7 @@ pub fn inspect(agent: &AgentSpec, ctx: &ProviderContext) -> Result<Vec<Diagnosti
         let look = Look {
             agent,
             ctx,
-            yours: Yours::of(&env_text, |line| escadre_writes(line, &agent.channels)),
+            yours: Yours::in_profile(&env_text, &agent.channels),
             env_text,
             profile,
         };
@@ -97,7 +97,7 @@ pub fn inspect(agent: &AgentSpec, ctx: &ProviderContext) -> Result<Vec<Diagnosti
 
 /// `hermes/duplicate-block`: `file` (as messages show it) opens Escadre's block `block` more than
 /// once. Escadre edits the first copy and Hermes reads the last line of a key, so another copy
-/// could win over what Escadre writes. `write` and `remove` refuse with it too.
+/// could win over what Escadre writes. `read`, `write` and `remove` refuse with it too.
 pub fn duplicate_block(file: &str, block: &str) -> Diagnostic {
     Diagnostic::error(
         "hermes/duplicate-block",
@@ -122,19 +122,84 @@ fn channel_of(block: &str) -> Option<&str> {
         .filter(|channel| is_name(channel))
 }
 
-/// Whether Escadre writes `line` in a profile's `.env`: one of M5 spec §4.3's keys in a
-/// `channels.<c>` block, of `<c>`'s type when it's one of `channels`. A block of a channel not
-/// among them is another profile's, or one the plan removes, so either type's keys count. Every
-/// other line is yours, in a block or not: Hermes reads them all.
-fn escadre_writes(line: &EnvLine, channels: &[ChannelSpec]) -> bool {
-    let Some(channel) = line.block.as_deref().and_then(channel_of) else {
-        return false;
-    };
-    let key = line.name.as_str();
-    match channels.iter().find(|c| c.name() == channel) {
-        Some(c) => channel_keys(c.kind()).contains(&key),
-        None => KINDS.iter().any(|kind| channel_keys(*kind).contains(&key)),
+/// The channel type of a §4.3 key.
+fn kind_of(key: &str) -> Option<ChannelKind> {
+    KINDS
+        .into_iter()
+        .find(|kind| channel_keys(*kind).contains(&key))
+}
+
+/// What a `channels.<c>` block holds of the keys Escadre writes.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Holds {
+    /// None of them.
+    Nothing,
+    /// Keys of this type only, each once: what Escadre writes.
+    Kind(ChannelKind),
+    /// Both types' keys, or a key twice: nothing Escadre writes.
+    Other,
+}
+
+/// What block `block` holds, from the assignments of its file.
+fn holds(lines: &[EnvLine], block: &str) -> Holds {
+    let mut names: Vec<&str> = Vec::new();
+    let mut kinds: Vec<ChannelKind> = Vec::new();
+    for line in lines.iter().filter(|l| l.block.as_deref() == Some(block)) {
+        if names.contains(&line.name.as_str()) {
+            return Holds::Other;
+        }
+        names.push(&line.name);
+        if let Some(kind) = kind_of(&line.name)
+            && !kinds.contains(&kind)
+        {
+            kinds.push(kind);
+        }
     }
+    match kinds[..] {
+        [] => Holds::Nothing,
+        [kind] => Holds::Kind(kind),
+        _ => Holds::Other,
+    }
+}
+
+/// Which of `lines`, the assignments of a profile's `.env` whose text opens the blocks `opened`,
+/// Escadre writes, for an agent listening to `channels` (none for another profile's file).
+/// Escadre writes one type's §4.3 keys, each once, in a `channels.<c>` block, so a block that
+/// mixes types or repeats a key is yours. The block of a channel the agent no longer listens to,
+/// or of its channel before a type change, is one the plan removes or rewrites, so Escadre's;
+/// except that while the file holds the agent's own block for a type, that type's keys in any
+/// other block are yours, since Escadre removes a block before it writes another of its type
+/// (DECISIONS 57). Every other line is yours, in a block or not: Hermes reads them all.
+fn written(lines: &[EnvLine], opened: &[&str], channels: &[ChannelSpec]) -> Vec<bool> {
+    // The types of the agent's own blocks in the file, but for a block whose keys are all of the
+    // other type: that one is from before its channel changed type.
+    let live: Vec<ChannelKind> = channels
+        .iter()
+        .filter(|c| {
+            let block = format!("channels.{}", c.name());
+            opened.contains(&block.as_str())
+                && !matches!(holds(lines, &block), Holds::Kind(kind) if kind != c.kind())
+        })
+        .map(|c| c.kind())
+        .collect();
+    lines
+        .iter()
+        .map(|line| {
+            let Some(block) = line.block.as_deref() else {
+                return false;
+            };
+            let (Some(channel), Some(kind)) = (channel_of(block), kind_of(&line.name)) else {
+                return false;
+            };
+            if holds(lines, block) == Holds::Other {
+                return false;
+            }
+            let own = channels
+                .iter()
+                .any(|c| c.name() == channel && c.kind() == kind);
+            own || !live.contains(&kind)
+        })
+        .collect()
 }
 
 /// Your assignments in a `.env`: every line Escadre doesn't write.
@@ -145,12 +210,29 @@ struct Yours {
 }
 
 impl Yours {
-    fn of(text: &str, escadres: impl Fn(&EnvLine) -> bool) -> Yours {
-        let raw: Vec<&str> = text.split('\n').collect();
-        let lines: Vec<EnvLine> = dotenv::scan(text)
+    /// Your lines of a profile's `.env`, for an agent listening to `channels` (none for another
+    /// profile's file).
+    fn in_profile(text: &str, channels: &[ChannelSpec]) -> Yours {
+        let lines = dotenv::scan(text);
+        let opened: Vec<&str> = opened_blocks(text).collect();
+        let escadres = written(&lines, &opened, channels);
+        let yours = lines
             .into_iter()
-            .filter(|line| !escadres(line))
+            .zip(escadres)
+            .filter(|(_, escadres)| !escadres)
+            .map(|(line, _)| line)
             .collect();
+        Yours::of(text, yours)
+    }
+
+    /// Every line of the default profile's `.env`, where Escadre never writes.
+    fn every(text: &str) -> Yours {
+        Yours::of(text, dotenv::scan(text))
+    }
+
+    /// `lines` of `text`.
+    fn of(text: &str, lines: Vec<EnvLine>) -> Yours {
+        let raw: Vec<&str> = text.split('\n').collect();
         // `scan` numbers the lines of this same split from 1.
         let text = lines
             .iter()
@@ -201,25 +283,38 @@ impl Look<'_> {
             .collect()
     }
 
-    /// `hermes/duplicate-block` once for each block of `text` that `escadres` names and that
-    /// `text` opens more than once, in file order.
-    fn duplicates(
-        &self,
-        file: &str,
-        text: &str,
-        escadres: impl Fn(&str) -> bool,
-        found: &mut Vec<Diagnostic>,
-    ) {
+    /// `hermes/duplicate-block` once for each `channels.<c>` block `P/.env` opens more than once,
+    /// in file order, for a channel the agent no longer listens to. The agent's own blocks are
+    /// resources the plan reads, and `read` refuses them with the same diagnostic.
+    fn duplicates(&self, found: &mut Vec<Diagnostic>) {
+        let stale = |block: &str| {
+            channel_of(block).is_some_and(|c| !self.agent.channels.iter().any(|o| o.name() == c))
+        };
         let mut seen: Vec<&str> = Vec::new();
         let mut reported: Vec<&str> = Vec::new();
-        for block in opened_blocks(text).filter(|block| escadres(block)) {
+        for block in opened_blocks(&self.env_text).filter(|block| stale(block)) {
             if !seen.contains(&block) {
                 seen.push(block);
             } else if !reported.contains(&block) {
-                found.push(duplicate_block(&self.shown(file), block));
+                found.push(duplicate_block(
+                    &self.shown(&self.in_profile(".env")),
+                    block,
+                ));
                 reported.push(block);
             }
         }
+    }
+
+    /// `hermes/unchecked-home`: Escadre can't read `path`, so it can't compare it.
+    fn unchecked(&self, path: &str, fix: &str) -> Diagnostic {
+        Diagnostic::warning(
+            "hermes/unchecked-home",
+            format!(
+                "{} can't be read, so Escadre can't check it for the same bot",
+                self.shown(path)
+            ),
+        )
+        .with_fix(fix)
     }
 
     /// Rows 1 to 4: the profile itself, Escadre's block of `config.yaml`, and the root config.
@@ -254,7 +349,6 @@ impl Look<'_> {
             );
         }
         if let Some(text) = &config {
-            self.duplicates(&config_file, text, |block| block == SETTINGS, found);
             let yours = top_level_keys(&outside_block(text));
             for (key, _) in settings(self.agent, &self.profile.dir) {
                 if yours.contains(&key) {
@@ -308,14 +402,8 @@ impl Look<'_> {
     /// Rows 5 to 9: the bots and the people the profile's gateway could answer.
     fn channels(&self, found: &mut Vec<Diagnostic>) -> Result<()> {
         let name = self.agent.name.as_str();
-        let env_path = self.in_profile(".env");
-        let env_file = self.shown(&env_path);
-        self.duplicates(
-            &env_path,
-            &self.env_text,
-            |block| channel_of(block).is_some(),
-            found,
-        );
+        let env_file = self.shown(&self.in_profile(".env"));
+        self.duplicates(found);
         let kinds = self.kinds();
         let mut controlled: Vec<&str> = kinds
             .iter()
@@ -415,9 +503,8 @@ impl Look<'_> {
     }
 
     /// Row 9: the default profile's `.env` and every other profile's, compared in memory with
-    /// each channel's resolved secrets. A file that can't be read warns `hermes/unchecked-home`
-    /// and the scan goes on (DECISIONS 51); the directory of profiles, where the agent's own
-    /// lives, still has to be listed.
+    /// each channel's resolved secrets. What can't be read, a file or the directory of profiles,
+    /// warns `hermes/unchecked-home` and the scan goes on (DECISIONS 51).
     fn tokens_in_use(&self, found: &mut Vec<Diagnostic>) -> Result<()> {
         let fs = self.ctx.fs;
         let mut secrets: Vec<(&str, Vec<&str>)> = Vec::new();
@@ -436,55 +523,58 @@ impl Look<'_> {
         if secrets.is_empty() {
             return Ok(());
         }
-        // Escadre never writes in the default profile, so every line of its `.env` counts.
-        self.compare(&self.in_root(".env"), &secrets, |_| false, found);
+        self.compare(&self.in_root(".env"), &secrets, Yours::every, found);
         let profiles = self.in_root("profiles");
-        for other in fs.list_dir(&profiles)?.unwrap_or_default() {
+        // Over SSH a directory you can't list reads as no directory at all, though it exists.
+        let others = match fs.list_dir(&profiles) {
+            Ok(Some(others)) => others,
+            Ok(None) if matches!(fs.exists(&profiles), Ok(false)) => Vec::new(),
+            Ok(None) | Err(_) => {
+                let fix = "check its permissions, so Escadre can compare your other profiles";
+                found.push(self.unchecked(&profiles, fix));
+                Vec::new()
+            }
+        };
+        let theirs = |text: &str| Yours::in_profile(text, &[]);
+        for other in others {
             if other == self.agent.name {
                 continue;
             }
             let dir = format!("{profiles}/{other}");
-            // Not a directory, or one without `.env`, is skipped. A directory that can't be
-            // listed may still let its `.env` be read.
+            let file = format!("{dir}/.env");
+            // A file, or a directory without `.env`, is skipped. One that can't be listed (or,
+            // over SSH, lists as no directory) may still let its `.env` be read.
             let read_env = match fs.list_dir(&dir) {
-                Ok(entries) => entries.is_some_and(|entries| entries.iter().any(|e| e == ".env")),
+                Ok(Some(entries)) => entries.iter().any(|e| e == ".env"),
+                Ok(None) => !matches!(fs.exists(&file), Ok(false)),
                 Err(_) => true,
             };
             if read_env {
-                let file = format!("{dir}/.env");
-                self.compare(&file, &secrets, |line| escadre_writes(line, &[]), found);
+                self.compare(&file, &secrets, theirs, found);
             }
         }
         Ok(())
     }
 
-    /// `hermes/token-in-use` for each channel whose secrets are the bot of `file`, read without
-    /// the lines `escadres` says are Escadre's own.
+    /// `hermes/token-in-use` for each channel whose secrets are the bot of `file`, read as
+    /// `yours` gives its lines.
     fn compare(
         &self,
         file: &str,
         secrets: &[(&str, Vec<&str>)],
-        escadres: impl Fn(&EnvLine) -> bool,
+        yours: impl Fn(&str) -> Yours,
         found: &mut Vec<Diagnostic>,
     ) {
         let text = match self.ctx.fs.read(file) {
             Ok(Some(text)) => text,
             Ok(None) => return,
             Err(_) => {
-                found.push(
-                    Diagnostic::warning(
-                        "hermes/unchecked-home",
-                        format!(
-                            "{} can't be read, so Escadre can't check it for the same bot",
-                            self.shown(file)
-                        ),
-                    )
-                    .with_fix("check its permissions, or remove it if it's unused"),
-                );
+                let fix = "check its permissions, or remove it if it's unused";
+                found.push(self.unchecked(file, fix));
                 return;
             }
         };
-        let theirs = Yours::of(&text, escadres);
+        let theirs = yours(&text);
         let bots: Vec<_> = BOTS
             .iter()
             .filter_map(|key| dotenv::value(&theirs.text, key))
