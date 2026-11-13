@@ -252,6 +252,7 @@ dependencies = [
  "assert_cmd",
  "clap",
  "escadre-claude-code",
+ "escadre-claude-managed-agents",
  "escadre-codex",
  "escadre-core",
  "escadre-hermes",

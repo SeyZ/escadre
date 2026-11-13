@@ -7,7 +7,7 @@ use std::sync::{Arc, Mutex};
 use clap::Parser;
 use escadre_core::{
     Accounts, DriftKind, HostPool, Hosts, LoadedConfig, LocalFs, PlanInputs, ProviderResolver,
-    Resolution, Secrets, SpawnSsh, SshRunner, State, ThreadSleeper, ValueMode, Values,
+    Registry, Resolution, Secrets, SpawnSsh, SshRunner, State, ThreadSleeper, ValueMode, Values,
     accounts_in_use, apply_plan_with, compute_plan_with, config_keys, config_not_found, core_order,
     detect_drift_with, find_config, has_errors, key_variables, known_hosts, known_values,
     load_config, plan_columns, plan_texts, read_state, resolve_config, resolve_values,
@@ -21,13 +21,25 @@ use crate::color::color_enabled;
 use crate::mask::{Masker, install_panic_hook};
 use crate::paths::{absolutize, display_path};
 use crate::prompt::confirm;
-use crate::providers::Providers;
+use crate::providers::{Providers, registry};
 use crate::report::Report;
 
-/// Variables Claude tools read an Anthropic key from: what a plugin prints never shows their
-/// values, whatever the config uses (DECISIONS 60). The default key variable of every API service
-/// this CLI registers belongs here.
+/// Variables Claude tools read an Anthropic key from, whatever the config uses (M6 spec §3.6).
 const ANTHROPIC_KEYS: [&str; 2] = ["ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN"];
+
+/// Every variable that may hold a key whatever the config and state name: the default key
+/// variable of each service in `registry`, then `ANTHROPIC_KEYS`, each once. What a plugin prints
+/// never shows their values (DECISIONS 60), and `ssh` starts without them (M6 spec §3.6).
+fn default_keys(registry: &Registry) -> Vec<String> {
+    let defaults = registry.services().iter().map(|s| s.key_env);
+    let mut names: Vec<String> = Vec::new();
+    for name in defaults.chain(ANTHROPIC_KEYS) {
+        if !names.iter().any(|n| n == name) {
+            names.push(name.to_string());
+        }
+    }
+    names
+}
 
 /// Runs one command and returns the exit code: 0 success, 1 error, 2 drift found.
 pub fn main(args: impl IntoIterator<Item = OsString>) -> u8 {
@@ -95,12 +107,12 @@ fn run(cli: &Cli, env: BTreeMap<String, String>, report: &Report, masker: &Maske
     // Secret values come from this process's environment, then `.env` (M4 spec §2.1).
     let secrets = Arc::new(Secrets::new(host.env.clone(), &config));
     let state = read_state(&config.dir);
+    let defaults = default_keys(&registry());
     // Read when the first plugin starts, so whatever one prints is masked whatever the command,
     // API keys included (DECISIONS 60).
     let known = || {
         let mut known = known_values(&config, state.as_ref().ok(), &secrets);
-        let keys = ANTHROPIC_KEYS.map(String::from);
-        for pair in values_of_names(&keys, &secrets) {
+        for pair in values_of_names(&defaults, &secrets) {
             if !known.contains(&pair) {
                 known.push(pair);
             }
@@ -150,7 +162,7 @@ fn run(cli: &Cli, env: BTreeMap<String, String>, report: &Report, masker: &Maske
     // so what a host prints isn't masked with them.
     let mut hidden = names.clone();
     let keys = key_variables(&config, state, &providers);
-    for name in keys.into_iter().chain(ANTHROPIC_KEYS.map(String::from)) {
+    for name in keys.into_iter().chain(defaults.iter().cloned()) {
         if !hidden.contains(&name) {
             hidden.push(name);
         }
@@ -388,7 +400,7 @@ mod tests {
     };
     use escadre_provider::http::{HttpResponse, Method};
     use escadre_provider::testing::MemoryFs;
-    use escadre_provider::{AgentSpec, Provider, Resource, Result};
+    use escadre_provider::{AgentSpec, Error, Provider, Resource, Result};
     use tempfile::TempDir;
 
     use super::*;
@@ -555,6 +567,65 @@ mod tests {
         assert_eq!(
             calls(&["escadre", "destroy", "--yes"]),
             ["remove with the key"]
+        );
+    }
+
+    #[test]
+    fn hides_and_masks_the_default_key_of_every_registered_service() {
+        assert_eq!(
+            default_keys(&registry()),
+            ["ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN"]
+        );
+        let mut more = registry();
+        more.register_api(CLOUD);
+        assert_eq!(
+            default_keys(&more),
+            ["ANTHROPIC_API_KEY", "CLOUD_API_KEY", "ANTHROPIC_AUTH_TOKEN"]
+        );
+    }
+
+    /// DECISIONS 65: an agent on the default account, with no base URL override, while tests ask
+    /// for loopback only. Its client is refused before it's built, and nothing is ever sent:
+    /// `context` builds a client, never a request.
+    #[test]
+    fn refuses_the_default_base_url_before_connecting_while_tests_run() {
+        let dir = TempDir::new().unwrap();
+        std::fs::write(dir.path().join("researcher.md"), "Research.\n").unwrap();
+        let path = dir.path().join("escadre.yaml");
+        std::fs::write(
+            &path,
+            "agents:\n  researcher:\n    provider: claude-managed-agents\n    model: claude-opus-5-5\n    role: ./researcher.md\n",
+        )
+        .unwrap();
+        let config = load_config(&path, "escadre.yaml").config.unwrap();
+        let masker = Masker::default();
+        let report = Report::json("plan", masker.clone());
+        let providers = Providers::new(None, report.plugin_stderr(), masker, Box::new(Vec::new));
+        let resolution = resolve_config(&config, &providers, &HostInfo::default());
+        assert_eq!(resolution.all_diagnostics(), []);
+        let env = BTreeMap::from([("ESCADRE_TEST_LOOPBACK_ONLY".to_string(), "1".to_string())]);
+        let accounts = Accounts::new(
+            accounts_in_use(&resolution.agents, &State::empty(), &providers),
+            &env,
+            Arc::new(UreqConnector::new(&env)),
+            Arc::new(ThreadSleeper),
+        );
+        accounts.add_keys(&BTreeMap::from([(
+            "ANTHROPIC_API_KEY".to_string(),
+            "sk-ant-canary-5e1b7c".to_string(),
+        )]));
+        let refused = accounts
+            .context("claude-managed-agents", "ANTHROPIC_API_KEY")
+            .err();
+        assert_eq!(
+            refused,
+            Some(Error::from(
+                Diagnostic::error(
+                    "api/unreachable",
+                    "can't reach https://api.anthropic.com: ESCADRE_TEST_LOOPBACK_ONLY is set, so only 127.0.0.1 and [::1] are reachable",
+                )
+                .with_fix("check your network connection, and ESCADRE_ANTHROPIC_BASE_URL if you set it")
+            ))
         );
     }
 }

@@ -4,8 +4,9 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, Once};
 
 use escadre_claude_code::ClaudeCode;
+use escadre_claude_managed_agents::ClaudeManagedAgents;
 use escadre_codex::Codex;
-use escadre_core::{ProviderResolver, is_name};
+use escadre_core::{ApiAuth, ApiService, ProviderResolver, Registry, is_name};
 use escadre_hermes::Hermes;
 use escadre_openclaw::OpenClaw;
 use escadre_provider::plugin::{ExternalProvider, SpawnError, StderrSink};
@@ -19,9 +20,28 @@ use crate::mask::Masker;
 /// What resolving a name gave, kept so each plugin starts at most once.
 type Outcome = Result<Option<Arc<dyn Provider>>>;
 
+/// The API of `claude-managed-agents` (M6 spec §3.1): where its keys go, and only there.
+pub const CLAUDE_MANAGED_AGENTS: ApiService = ApiService {
+    provider: "claude-managed-agents",
+    base_url: "https://api.anthropic.com",
+    base_url_env: "ESCADRE_ANTHROPIC_BASE_URL",
+    key_env: "ANTHROPIC_API_KEY",
+    auth: ApiAuth::Bearer,
+};
+
+/// The API services of the built-in providers (M6 spec §3.1). Only this CLI registers them, so
+/// no plugin can choose the URL a key is sent to or which variable is sent.
+pub fn registry() -> Registry {
+    let mut registry = Registry::new();
+    registry.register_api(CLAUDE_MANAGED_AGENTS);
+    registry
+}
+
 /// Built-in providers first, then `escadre-provider-<name>` executables on `PATH`, each started at most once.
 pub struct Providers<'a> {
     builtins: Vec<Arc<dyn Provider>>,
+    /// The API services of `builtins`, from `registry`.
+    registry: Registry,
     path: Option<OsString>,
     started: Mutex<HashMap<String, Outcome>>,
     /// Where plugins' stderr lines go.
@@ -47,7 +67,9 @@ impl<'a> Providers<'a> {
                 Arc::new(Codex),
                 Arc::new(OpenClaw),
                 Arc::new(Hermes),
+                Arc::new(ClaudeManagedAgents::default()),
             ],
+            registry: registry(),
             path,
             started: Mutex::new(HashMap::new()),
             stderr,
@@ -91,6 +113,10 @@ impl ProviderResolver for Providers<'_> {
         };
         started.insert(name.to_string(), outcome.clone());
         outcome
+    }
+
+    fn api_service(&self, provider: &str) -> Option<ApiService> {
+        self.registry.service(provider)
     }
 }
 
