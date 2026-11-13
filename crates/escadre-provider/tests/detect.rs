@@ -353,3 +353,79 @@ fn cleans_version_lines_the_way_the_spec_says() {
     assert!(!escadre_provider::is_probe_name(&"a".repeat(64)));
     assert!(!escadre_provider::is_probe_name("9lives"));
 }
+
+/// A probe on a host it can't reach (`which` fails), or whose tool can't run (`version` fails).
+struct Failing {
+    found: bool,
+    calls: std::sync::Mutex<Vec<String>>,
+}
+
+impl Probe for Failing {
+    fn which(&self, name: &str) -> Result<Option<String>> {
+        self.calls.lock().unwrap().push(format!("which {name}"));
+        match self.found {
+            true => Ok(Some(format!("/opt/bin/{name}"))),
+            false => Err(
+                Diagnostic::error("ssh/unreachable", "can't reach ci-1.internal")
+                    .with_fix("check the host is up and that ssh ci-1.internal works")
+                    .with_host("ci-1.internal")
+                    .into(),
+            ),
+        }
+    }
+    fn version(&self, path: &str) -> Result<VersionOutput> {
+        self.calls.lock().unwrap().push(format!("version {path}"));
+        Err(Error::Message(format!("can't run {path}")))
+    }
+}
+
+#[test]
+fn turns_a_probe_error_into_a_warning_with_its_code() {
+    use escadre_provider::kit::detect::Tool;
+    let fs = MemoryFs::new();
+    fs.set_dir("/home/me/.x");
+    let tool = Tool {
+        provider: "x",
+        binary: "x",
+        home: Some("/home/me/.x"),
+        version: |_| None,
+    };
+    let unreachable = Failing {
+        found: false,
+        calls: Default::default(),
+    };
+    assert_eq!(
+        tool.detect(&DetectContext::new(ctx(&fs), &unreachable)),
+        Detection {
+            installed: false,
+            version: None,
+            diagnostics: vec![
+                Diagnostic::warning("ssh/unreachable", "can't reach ci-1.internal")
+                    .with_fix("check the host is up and that ssh ci-1.internal works")
+                    .with_host("ci-1.internal")
+            ],
+        },
+        "the same code, host and fix, as a warning, and nothing else is checked"
+    );
+    assert_eq!(*unreachable.calls.lock().unwrap(), ["which x"]);
+    let broken = Failing {
+        found: true,
+        calls: Default::default(),
+    };
+    assert_eq!(
+        tool.detect(&DetectContext::new(ctx(&fs), &broken)),
+        Detection {
+            installed: false,
+            version: None,
+            diagnostics: vec![Diagnostic::warning(
+                "provider/failed",
+                "can't run /opt/bin/x"
+            )],
+        },
+        "an error without a code is provider/failed"
+    );
+    assert_eq!(
+        *broken.calls.lock().unwrap(),
+        ["which x", "version /opt/bin/x"]
+    );
+}

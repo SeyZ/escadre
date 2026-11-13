@@ -89,20 +89,12 @@ impl Provider for Codex {
 
     fn inspect(&self, agent: &AgentSpec, ctx: &ProviderContext) -> Result<Vec<Diagnostic>> {
         let name = agent.name.as_str();
-        let relative = ctx
-            .env
-            .get("CODEX_HOME")
-            .filter(|dir| !dir.is_empty() && !dir.starts_with('/'));
         let mut found = Vec::new();
-        if let Some(dir) = relative {
+        if let Some(refused) = relative_home(&ctx.env) {
             found.push(
-                Diagnostic::error(
-                    "codex/relative-home",
-                    format!("CODEX_HOME should be an absolute path (found {dir})"),
-                )
-                .with_fix("set CODEX_HOME to an absolute path, or unset it")
-                .with_agent(name)
-                .with_path(vec!["agents".into(), name.into()]),
+                refused
+                    .with_agent(name)
+                    .with_path(vec!["agents".into(), name.into()]),
             );
             return Ok(found);
         }
@@ -552,6 +544,21 @@ fn normalize_path(path: &str) -> String {
     } else {
         joined
     }
+}
+
+/// `codex/relative-home` when `CODEX_HOME` is set to a path that isn't absolute, read from the
+/// variable as set (so `/` is absolute).
+pub(crate) fn relative_home(env: &BTreeMap<String, String>) -> Option<Diagnostic> {
+    let dir = env
+        .get("CODEX_HOME")
+        .filter(|dir| !dir.is_empty() && !dir.starts_with('/'))?;
+    Some(
+        Diagnostic::error(
+            "codex/relative-home",
+            format!("CODEX_HOME should be an absolute path (found {dir})"),
+        )
+        .with_fix("set CODEX_HOME to an absolute path, or unset it"),
+    )
 }
 
 /// `$CODEX_HOME` when it's set and not empty, else `<home>/.codex`.

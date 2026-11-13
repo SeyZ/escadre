@@ -95,19 +95,54 @@ fn warns_when_codex_home_exists_without_the_binary() {
 }
 
 #[test]
-fn never_looks_for_a_relative_codex_home_in_the_current_directory() {
+fn says_when_a_relative_codex_home_stops_the_home_check() {
     let fs = MemoryFs::new();
     let relatives = ["codex", "./codex", "~/.codex"];
     for dir in relatives {
         fs.set_dir(dir);
     }
     for relative in relatives {
+        let probe = FakeProbe::new();
         assert_eq!(
-            detect(&fs, &FakeProbe::new(), &[("CODEX_HOME", relative)]),
-            Detection::default(),
+            detect(&fs, &probe, &[("CODEX_HOME", relative)]),
+            Detection {
+                installed: false,
+                version: None,
+                diagnostics: vec![
+                    Diagnostic::warning(
+                        "codex/relative-home",
+                        format!("CODEX_HOME should be an absolute path (found {relative})")
+                    )
+                    .with_fix("set CODEX_HOME to an absolute path, or unset it")
+                ],
+            },
             "{relative} is never resolved against the current directory"
         );
+        assert_eq!(probe.calls(), ["which codex"]);
     }
+    let found = codex(VersionOutput::Line("codex-cli 0.167.0".into()));
+    assert_eq!(
+        detect(&fs, &found, &[("CODEX_HOME", "codex")]),
+        Detection {
+            installed: true,
+            version: Some("0.167.0".into()),
+            diagnostics: vec![],
+        },
+        "a found binary skips no check"
+    );
+    fs.set_dir("/");
+    assert_eq!(
+        detect(&fs, &FakeProbe::new(), &[("CODEX_HOME", "/")]),
+        Detection {
+            installed: false,
+            version: None,
+            diagnostics: vec![
+                Diagnostic::warning("codex/not-on-path", "/ exists, but codex isn't on PATH")
+                    .with_fix("add its directory to PATH")
+            ],
+        },
+        "/ is absolute"
+    );
 }
 
 #[test]

@@ -10,11 +10,15 @@ use escadre_provider::{
 };
 
 fn detect(fs: &MemoryFs, probe: &FakeProbe, env: &[(&str, &str)]) -> Detection {
+    detect_at("/home/me", fs, probe, env)
+}
+
+fn detect_at(home: &str, fs: &MemoryFs, probe: &FakeProbe, env: &[(&str, &str)]) -> Detection {
     let read_only = ReadOnlyFs::new(fs, "openclaw", "detecting");
     OpenClaw.detect(&DetectContext {
         host: ProviderContext {
             fs: &read_only,
-            home: "/home/me".into(),
+            home: home.into(),
             env: env
                 .iter()
                 .map(|(k, v)| (k.to_string(), v.to_string()))
@@ -54,11 +58,21 @@ fn gives_no_version_when_openclaw_needs_another_node() {
     let fs = MemoryFs::new();
     let probe =
         FakeProbe::new().with_tool("openclaw", "/usr/bin/openclaw", VersionOutput::Exited(1));
-    let detection = detect(&fs, &probe, &[]);
-    assert_eq!((detection.installed, detection.version), (true, None));
     assert_eq!(
-        detection.diagnostics[0].message,
-        "openclaw --version gave no version (it exited 1)"
+        detect(&fs, &probe, &[]),
+        Detection {
+            installed: true,
+            version: None,
+            diagnostics: vec![
+                Diagnostic::warning(
+                    "openclaw/version",
+                    "openclaw --version gave no version (it exited 1)"
+                )
+                .with_fix(
+                    "if a version manager installed it, its shim may need your home directory; Escadre runs it without one"
+                )
+            ],
+        }
     );
 }
 
@@ -94,20 +108,57 @@ fn warns_when_its_config_exists_without_the_binary() {
 }
 
 #[test]
-fn never_looks_for_a_relative_config_in_the_current_directory() {
+fn says_when_a_relative_config_path_stops_the_config_check() {
     let fs = MemoryFs::new();
     fs.set("oc/openclaw.json", "{}");
     fs.set("oc.json", "{}");
-    for env in [
-        ("OPENCLAW_STATE_DIR", "oc"),
-        ("OPENCLAW_CONFIG_PATH", "oc.json"),
+    fs.set("me/.openclaw/openclaw.json", "{}");
+    let warning = |variable: &str| Detection {
+        installed: false,
+        version: None,
+        diagnostics: vec![
+            Diagnostic::warning(
+                "openclaw/relative-home",
+                format!("{variable} on this host isn't an absolute path"),
+            )
+            .with_fix("set it to an absolute path"),
+        ],
+    };
+    for (home, env, variable) in [
+        (
+            "/home/me",
+            ("OPENCLAW_STATE_DIR", "oc"),
+            "OPENCLAW_STATE_DIR",
+        ),
+        (
+            "/home/me",
+            ("OPENCLAW_CONFIG_PATH", "oc.json"),
+            "OPENCLAW_CONFIG_PATH",
+        ),
+        ("me", ("OPENCLAW_PROFILE", ""), "HOME"),
     ] {
+        let probe = FakeProbe::new();
         assert_eq!(
-            detect(&fs, &FakeProbe::new(), &[env]),
-            Detection::default(),
+            detect_at(home, &fs, &probe, &[env]),
+            warning(variable),
             "{env:?} is never resolved against the current directory"
         );
+        assert_eq!(probe.calls(), ["which openclaw"]);
     }
+    let found = FakeProbe::new().with_tool(
+        "openclaw",
+        "/usr/bin/openclaw",
+        VersionOutput::Line("OpenClaw 2026.11.2 (abc1234)".into()),
+    );
+    assert_eq!(
+        detect(&fs, &found, &[("OPENCLAW_STATE_DIR", "oc")]),
+        Detection {
+            installed: true,
+            version: Some("2026.11.2".into()),
+            diagnostics: vec![],
+        },
+        "a found binary skips no check"
+    );
 }
 
 #[test]

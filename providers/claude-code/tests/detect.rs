@@ -127,16 +127,54 @@ fn warns_when_its_home_exists_without_the_binary() {
 }
 
 #[test]
-fn never_looks_for_a_relative_config_dir_in_the_current_directory() {
+fn says_when_a_relative_config_dir_stops_the_home_check() {
     let fs = MemoryFs::new();
     for relative in ["claude", "./claude", "~/claude"] {
         fs.set_dir(relative);
+        let probe = FakeProbe::new();
         assert_eq!(
-            detect(&fs, &FakeProbe::new(), &[("CLAUDE_CONFIG_DIR", relative)]),
-            Detection::default(),
+            detect(&fs, &probe, &[("CLAUDE_CONFIG_DIR", relative)]),
+            Detection {
+                installed: false,
+                version: None,
+                diagnostics: vec![
+                    Diagnostic::warning(
+                        "claude-code/relative-home",
+                        "CLAUDE_CONFIG_DIR on this host isn't an absolute path"
+                    )
+                    .with_fix("set it to an absolute path")
+                ],
+            },
             "{relative} is never resolved against the current directory"
         );
+        assert_eq!(probe.calls(), ["which claude"]);
     }
+    let found = claude(VersionOutput::Line("2.1.322 (Claude Code)".into()));
+    assert_eq!(
+        detect(&fs, &found, &[("CLAUDE_CONFIG_DIR", "claude")]),
+        Detection {
+            installed: true,
+            version: Some("2.1.322".into()),
+            diagnostics: vec![],
+        },
+        "a found binary skips no check"
+    );
+    fs.set_dir("/");
+    assert_eq!(
+        detect(&fs, &FakeProbe::new(), &[("CLAUDE_CONFIG_DIR", "/")]),
+        Detection {
+            installed: false,
+            version: None,
+            diagnostics: vec![
+                Diagnostic::warning(
+                    "claude-code/not-on-path",
+                    "/ exists, but claude isn't on PATH"
+                )
+                .with_fix("add its directory to PATH")
+            ],
+        },
+        "/ is absolute"
+    );
 }
 
 #[test]

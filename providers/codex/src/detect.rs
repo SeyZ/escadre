@@ -4,17 +4,21 @@
 use escadre_provider::kit::detect::Tool;
 use escadre_provider::{DetectContext, Detection};
 
-use crate::codex_home;
+use crate::{codex_home, relative_home};
 
 pub fn detect(ctx: &DetectContext) -> Detection {
     let dir = codex_home(&ctx.host.home, &ctx.host.env);
-    Tool {
+    let tool = Tool {
         provider: "codex",
         binary: "codex",
-        home: Some(&dir),
+        // `codex_home` writes `/` as nothing, so that `{C}/config.toml` is `/config.toml`.
+        home: Some(if dir.is_empty() { "/" } else { &dir }),
         version,
+    };
+    match relative_home(&ctx.host.env) {
+        Some(refused) => tool.detect_with_relative_home(ctx, refused),
+        None => tool.detect(ctx),
     }
-    .detect(ctx)
 }
 
 /// `/^codex-cli (\S+)$/`.

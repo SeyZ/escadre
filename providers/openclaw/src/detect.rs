@@ -4,17 +4,20 @@
 use escadre_provider::kit::detect::{Tool, dotted_version};
 use escadre_provider::{DetectContext, Detection};
 
-use crate::paths::config_file;
+use crate::paths::{config_file, relative_home};
 
 pub fn detect(ctx: &DetectContext) -> Detection {
-    // A config path that isn't absolute (`Err`) is never looked at: it would resolve against the
-    // current directory. `render` refuses it with `openclaw/relative-home`.
-    let config = config_file(&ctx.host.home, &ctx.host.env).ok();
-    Tool {
+    // A config path that isn't absolute (`Err`, naming its variable) is never looked at: it would
+    // resolve against the current directory.
+    let config = config_file(&ctx.host.home, &ctx.host.env);
+    let tool = Tool {
         provider: "openclaw",
         binary: "openclaw",
-        home: config.as_deref(),
+        home: config.as_deref().ok(),
         version: dotted_version,
+    };
+    match config {
+        Ok(_) => tool.detect(ctx),
+        Err(variable) => tool.detect_with_relative_home(ctx, relative_home(variable)),
     }
-    .detect(ctx)
 }

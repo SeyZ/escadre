@@ -10,8 +10,8 @@ pub struct Tool<'a> {
     /// The executable `which` looks for.
     pub binary: &'a str,
     /// The tool's home or config file: `<p>/not-on-path` when it exists without the binary. A
-    /// relative one (a relative `CODEX_HOME`) is never looked at, so nothing resolves against
-    /// the current directory.
+    /// relative one is never looked at, so nothing resolves against the current directory; a
+    /// provider whose home variable is relative says so with [`Tool::detect_with_relative_home`].
     pub home: Option<&'a str>,
     /// The version in a `--version` line, if it has one.
     pub version: fn(&str) -> Option<String>,
@@ -23,6 +23,17 @@ impl Tool<'_> {
         match ctx.probe.which(self.binary) {
             Ok(Some(path)) => self.run(ctx, &path),
             Ok(None) => self.missing(ctx),
+            Err(error) => failed(error),
+        }
+    }
+
+    /// `detect` when the provider's home variable isn't an absolute path, so its home is never
+    /// looked at: without the binary, `skipped` (the provider's `<p>/relative-home`) says why
+    /// there's no `<p>/not-on-path` check, as a warning. A binary found skips nothing.
+    pub fn detect_with_relative_home(&self, ctx: &DetectContext, skipped: Diagnostic) -> Detection {
+        match ctx.probe.which(self.binary) {
+            Ok(Some(path)) => self.run(ctx, &path),
+            Ok(None) => warned(skipped),
             Err(error) => failed(error),
         }
     }
@@ -95,12 +106,17 @@ impl Tool<'_> {
 
 /// A failed probe or read: a warning with the error's code (`ssh/unreachable`), not installed.
 pub fn failed(error: Error) -> Detection {
+    warned(error.into_diagnostic("provider/failed"))
+}
+
+/// Not installed, with `diagnostic` as a warning.
+fn warned(diagnostic: Diagnostic) -> Detection {
     Detection {
         installed: false,
         version: None,
         diagnostics: vec![Diagnostic {
             severity: Severity::Warning,
-            ..error.into_diagnostic("provider/failed")
+            ..diagnostic
         }],
     }
 }
