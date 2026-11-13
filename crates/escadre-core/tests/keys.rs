@@ -197,7 +197,8 @@ fn reads_keys_from_dotenv_and_finds_them_where_they_shouldnt_be() {
 
 #[test]
 fn finds_a_value_in_the_files_an_account_gets() {
-    // DECISIONS 62: what Escadre uploads to an account counts as what it writes.
+    // DECISIONS 62: what Escadre uploads to an account counts as what it writes, its file names
+    // included.
     let (_dir, config) = project(CONFIG, None);
     let uploading = fake().named("cloud").with_host_render(|a, _| {
         vec![Resource {
@@ -205,10 +206,16 @@ fn finds_a_value_in_the_files_an_account_gets() {
             label: format!("agents/{}", a.name),
             content: a.role.clone(),
             channel: None,
-            uploads: vec![Upload {
-                path: "notes/SKILL.md".into(),
-                content: "Call the API with sk-upload-0123.\n".into(),
-            }],
+            uploads: vec![
+                Upload {
+                    path: "notes/SKILL.md".into(),
+                    content: "Call the API with sk-upload-0123.\n".into(),
+                },
+                Upload {
+                    path: "sk-path-9876/SKILL.md".into(),
+                    content: "Nothing here.\n".into(),
+                },
+            ],
         }]
     });
     let providers = resolver([uploading.arc(), fake().arc()]).with_api(CLOUD);
@@ -219,7 +226,7 @@ fn finds_a_value_in_the_files_an_account_gets() {
             "PROD_CLOUD_API_KEY".to_string(),
             "sk-upload-0123".to_string(),
         ),
-        ("CLOUD_API_KEY".to_string(), "sk-other-9876".to_string()),
+        ("CLOUD_API_KEY".to_string(), "sk-path-9876".to_string()),
     ]);
     let secrets = Secrets::new(env, &config);
     let mut values = resolve_values(&resolution, &config, &secrets, ValueMode::Apply);
@@ -236,16 +243,25 @@ fn finds_a_value_in_the_files_an_account_gets() {
         &Plan::default(),
         &State::empty(),
     );
-    assert_eq!(
-        values.collisions(texts.iter().map(String::as_str), &config),
-        [Diagnostic::error(
+    let collides = |name: &str| {
+        Diagnostic::error(
             "secret/collides",
-            "the value of PROD_CLOUD_API_KEY also appears in escadre.yaml or in what Escadre writes"
+            format!("the value of {name} also appears in escadre.yaml or in what Escadre writes"),
         )
         .with_fix("use the token your service issued")
-        .with_agent("researcher")
-        .with_path(path(&["targets", "prod", "api_key"]))
-        .with_location(at(3, 5))]
+    };
+    assert_eq!(
+        values.collisions(texts.iter().map(String::as_str), &config),
+        [
+            collides("CLOUD_API_KEY")
+                .with_agent("helper")
+                .with_path(path(&["agents", "helper", "provider"]))
+                .with_location(at(14, 5)),
+            collides("PROD_CLOUD_API_KEY")
+                .with_agent("researcher")
+                .with_path(path(&["targets", "prod", "api_key"]))
+                .with_location(at(3, 5)),
+        ]
     );
 }
 

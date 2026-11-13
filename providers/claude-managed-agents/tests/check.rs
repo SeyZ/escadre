@@ -5,8 +5,7 @@ mod common;
 use common::{SKILL_MD, mcp, path, researcher, skill, url_tool};
 use escadre_claude_managed_agents::ClaudeManagedAgents;
 use escadre_provider::{
-    AgentSpec, Budget, BuiltinRight, Diagnostic, PathSegment, Provider, Right, Rights, SkillFile,
-    ToolSpec,
+    AgentSpec, Budget, BuiltinRight, Diagnostic, Provider, Right, Rights, SkillFile, ToolSpec,
 };
 use indexmap::IndexMap;
 
@@ -170,6 +169,8 @@ fn counts_the_role_in_characters_after_its_trailing_newlines() {
 
 #[test]
 fn takes_url_tools_without_variables_or_headers() {
+    // `stdio-tool` points at the tool itself: the core drops a tool an agent lists twice, so an
+    // index into the agent's list could name another line.
     let stdio = ToolSpec::Stdio {
         name: "github".into(),
         command: "npx".into(),
@@ -206,7 +207,7 @@ fn takes_url_tools_without_variables_or_headers() {
                 Some(
                     "use a remote MCP server url, or move researcher to a provider that runs local servers"
                 ),
-                &["agents", "researcher", "tools", "0"]
+                &["tools", "github"]
             ),
             error(
                 "variable",
@@ -429,38 +430,135 @@ fn checks_skills_as_the_skills_api_does() {
 
 #[test]
 fn refuses_a_skill_folder_name_it_cant_upload() {
-    // The uploaded file name is `<skill>/<path>`, so the folder name counts.
+    // The uploaded file name is `<skill>/<path>`, so the folder name counts, and a folder and a
+    // file both at fault are both reported.
+    let mut both = skill("x\"y", SKILL_MD);
+    both.files.push(SkillFile {
+        path: "0\".md".into(),
+        content: String::new(),
+    });
     let agent = AgentSpec {
         skills: vec![
             skill("a\"b", SKILL_MD),
-            skill("line\nbreak", SKILL_MD),
+            skill("lone\rcr", SKILL_MD),
             skill("back\\slash", SKILL_MD),
+            both,
         ],
         ..bare()
     };
-    let paths: Vec<(String, Vec<PathSegment>)> = check(&agent)
-        .into_iter()
-        .filter(|d| d.code == "claude-managed-agents/skill-path")
-        .map(|d| (d.message, d.path))
-        .collect();
-    let at = |i: &str| path(&["agents", "researcher", "skills", i]);
+    let folder = |name: &str, i: &str| {
+        error(
+            "skill-path",
+            &format!("{name} has a folder name claude-managed-agents can't upload"),
+            Some("rename that skill's folder"),
+            &["agents", "researcher", "skills", i],
+        )
+    };
     assert_eq!(
-        paths,
+        check(&agent),
         [
-            (
-                "a\"b has a file name claude-managed-agents can't upload: a\"b/SKILL.md".into(),
-                at("0")
+            folder("a\"b", "0"),
+            folder("lone\rcr", "1"),
+            folder("back\\slash", "2"),
+            folder("x\"y", "3"),
+            error(
+                "skill-path",
+                "x\"y has a file name claude-managed-agents can't upload: 0\".md",
+                Some("rename that file"),
+                &["agents", "researcher", "skills", "3"]
             ),
-            (
-                "line\nbreak has a file name claude-managed-agents can't upload: line\nbreak/SKILL.md"
-                    .into(),
-                at("1")
-            ),
-            (
-                "back\\slash has a file name claude-managed-agents can't upload: back\\slash/SKILL.md"
-                    .into(),
-                at("2")
+            warning(
+                "experimental",
+                "claude-managed-agents support for custom skills is experimental",
+                "after apply, check that researcher lists a\"b in the account",
+                &["agents", "researcher", "skills"]
             ),
         ]
     );
+}
+
+#[test]
+fn refuses_control_characters_and_line_separators_in_skill_names() {
+    let refused: Vec<char> = (0..0x20)
+        .chain([0x7f])
+        .chain(0x80..0xa0)
+        .chain([0x2028, 0x2029, u32::from('"'), u32::from('\\')])
+        .filter_map(char::from_u32)
+        .collect();
+    let codes = |folder: &str, file: &str| -> Vec<String> {
+        let mut s = skill(folder, SKILL_MD);
+        s.files.push(SkillFile {
+            path: file.into(),
+            content: String::new(),
+        });
+        check(&AgentSpec {
+            skills: vec![s],
+            ..bare()
+        })
+        .into_iter()
+        .filter(|d| d.code == "claude-managed-agents/skill-path")
+        .map(|d| d.fix.unwrap_or_default())
+        .collect()
+    };
+    for c in &refused {
+        let shown = c.escape_unicode();
+        assert_eq!(
+            codes(&format!("a{c}b"), "notes.md"),
+            ["rename that skill's folder"],
+            "{shown} in a folder"
+        );
+        assert_eq!(
+            codes("ok", &format!("a{c}b.md")),
+            ["rename that file"],
+            "{shown} in a file"
+        );
+    }
+    for c in [' ', '\'', ';', '=', '%', ':', 'é', '\u{a0}', '\u{200b}'] {
+        let name = format!("a{c}b");
+        assert_eq!(
+            codes(&name, &format!("{name}.md")),
+            Vec::<String>::new(),
+            "{name}"
+        );
+    }
+}
+
+#[test]
+fn refuses_front_matter_a_parser_could_read_two_ways() {
+    let fronts = [
+        "---\nname: good\nname: Bad Name\ndescription: Cite.\n---\n",
+        "---\nname: good\ndescription: Cite.\ndescription: <b>Cite.</b>\n---\n",
+        "---\nname: good\ndescription: Cite.\n----\n",
+        "---\nname: good\ndescription: Cite.\n--- \n",
+        "---\nname: good\ndescription: Cite.\n",
+    ];
+    let agent = AgentSpec {
+        skills: fronts.iter().map(|f| skill("x", f)).collect(),
+        ..bare()
+    };
+    let refused: Vec<Diagnostic> = (0..fronts.len())
+        .map(|i| {
+            error(
+                "skill-front-matter",
+                "x/SKILL.md needs front matter with a name and a description",
+                Some("start it with ---, then name: and description: lines, then ---"),
+                &["agents", "researcher", "skills", &i.to_string()],
+            )
+        })
+        .collect();
+    assert_eq!(check(&agent)[..fronts.len()], refused[..]);
+    assert_eq!(
+        check(&agent).len(),
+        fronts.len() + 1,
+        "and the experimental warning"
+    );
+    let crlf = AgentSpec {
+        skills: vec![skill(
+            "x",
+            "---\r\nname: good\r\ndescription: Cite.\r\n---\r\n",
+        )],
+        ..bare()
+    };
+    let codes: Vec<String> = check(&crlf).into_iter().map(|d| d.code).collect();
+    assert_eq!(codes, ["claude-managed-agents/experimental"]);
 }

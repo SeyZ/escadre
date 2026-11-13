@@ -57,8 +57,9 @@ pub fn multipart(display_name: &str, hash: &str, files: &[Upload]) -> (String, V
     (boundary, body.into_bytes())
 }
 
-/// The `name` and `description` of `SKILL.md`'s front matter, `None` without one. Values are
-/// trimmed, and one pair of matching quotes around them dropped.
+/// The `name` and `description` of `SKILL.md`'s front matter, `None` without one: no `---` line
+/// closes it, or `name` or `description` is there twice, which parsers read differently. Values
+/// are trimmed, and one pair of matching quotes around them dropped.
 pub fn front_matter(skill_md: &str) -> Option<(Option<String>, Option<String>)> {
     let rest = skill_md
         .strip_prefix("---\n")
@@ -73,17 +74,20 @@ pub fn front_matter(skill_md: &str) -> Option<(Option<String>, Option<String>)> 
         let Some((key, value)) = line.split_once(':') else {
             continue;
         };
+        let slot = match key {
+            "name" => &mut name,
+            "description" => &mut description,
+            _ => continue,
+        };
+        if slot.is_some() {
+            return None;
+        }
         let value = value.trim();
         let value = ['"', '\'']
             .iter()
             .find_map(|q| value.strip_prefix(*q)?.strip_suffix(*q))
-            .unwrap_or(value)
-            .to_string();
-        match key {
-            "name" => name = Some(value),
-            "description" => description = Some(value),
-            _ => {}
-        }
+            .unwrap_or(value);
+        *slot = Some(value.to_string());
     }
     None
 }

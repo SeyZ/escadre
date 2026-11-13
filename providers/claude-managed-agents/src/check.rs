@@ -6,8 +6,12 @@ use crate::normalize_url;
 use crate::rights::{Setting, kept_tools, level, server_denied};
 use crate::skills::{display_name, front_matter};
 
-/// What a multipart file name can't hold: it is a quoted header parameter.
-const UNSAFE_IN_FILE_NAMES: [char; 4] = ['"', '\\', '\r', '\n'];
+/// What a skill folder or file name can't hold: each goes up in a quoted `filename` parameter
+/// (M6 spec §5.7), so a quote, a backslash, a control character (C0, DEL, C1) or a line or
+/// paragraph separator could end it or start a header line there.
+fn unsafe_in_file_names(c: char) -> bool {
+    matches!(c, '"' | '\\' | '\u{2028}' | '\u{2029}') || c.is_control()
+}
 
 /// `^claude-[a-z0-9][a-z0-9.-]*$`.
 fn model_id(model: &str) -> bool {
@@ -113,18 +117,19 @@ pub fn check(agent: &AgentSpec) -> Vec<Diagnostic> {
     }
 
     // Tools a `<tool>.*` deny leaves out reach nothing, so nothing is checked about them.
-    let checked: Vec<(usize, &ToolSpec)> = agent
+    let checked: Vec<&ToolSpec> = agent
         .tools
         .iter()
-        .enumerate()
-        .filter(|(_, t)| !server_denied(agent, t.name()))
+        .filter(|t| !server_denied(agent, t.name()))
         .collect();
     let tool_at = |t: &str, keys: &[&str]| {
         let mut path: Vec<PathSegment> = vec!["tools".into(), t.into()];
         path.extend(keys.iter().map(|k| PathSegment::from(*k)));
         path
     };
-    for (i, tool) in &checked {
+    // At the tool itself: the core drops a tool an agent lists twice, so an index into the
+    // agent's list could name another line.
+    for tool in &checked {
         if let ToolSpec::Stdio { name, .. } = tool {
             push(
                 Diagnostic::error(
@@ -134,13 +139,13 @@ pub fn check(agent: &AgentSpec) -> Vec<Diagnostic> {
                 .with_fix(format!(
                     "use a remote MCP server url, or move {a} to a provider that runs local servers"
                 )),
-                at(&["tools".into(), (*i).into()]),
+                tool_at(name, &[]),
             );
         }
     }
     let urls: Vec<_> = checked
         .iter()
-        .filter_map(|(_, t)| match t {
+        .filter_map(|t| match t {
             ToolSpec::Http { name, url, headers } => Some((name.as_str(), url.as_str(), headers)),
             ToolSpec::Stdio { .. } => None,
         })
@@ -337,23 +342,30 @@ pub fn check(agent: &AgentSpec) -> Vec<Diagnostic> {
             );
         }
     }
-    // Each file goes up as `<skill>/<path>`: a folder name it can't hold names the whole upload.
+    // Each file goes up as `<skill>/<path>`, so the folder name counts too.
     for (i, skill) in agent.skills.iter().enumerate() {
-        let folder = skill.name.contains(UNSAFE_IN_FILE_NAMES);
-        if let Some(file) = skill
-            .files
-            .iter()
-            .find(|f| folder || f.path.contains(UNSAFE_IN_FILE_NAMES))
-        {
-            let shown = if folder {
-                format!("{}/{}", skill.name, file.path)
-            } else {
-                file.path.clone()
-            };
+        if skill.name.contains(unsafe_in_file_names) {
             push(
                 Diagnostic::error(
                     format!("{p}/skill-path"),
-                    format!("{} has a file name {p} can't upload: {shown}", skill.name),
+                    format!("{} has a folder name {p} can't upload", skill.name),
+                )
+                .with_fix("rename that skill's folder"),
+                skill_at(i),
+            );
+        }
+        if let Some(file) = skill
+            .files
+            .iter()
+            .find(|f| f.path.contains(unsafe_in_file_names))
+        {
+            push(
+                Diagnostic::error(
+                    format!("{p}/skill-path"),
+                    format!(
+                        "{} has a file name {p} can't upload: {}",
+                        skill.name, file.path
+                    ),
                 )
                 .with_fix("rename that file"),
                 skill_at(i),

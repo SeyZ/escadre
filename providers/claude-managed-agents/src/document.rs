@@ -11,11 +11,13 @@ use crate::rights::{kept_tools, toolsets};
 use crate::skills::{display_name, uploads};
 
 /// `check`'s errors for a tool that would need a command, a variable or a header value to reach
-/// the account. `render` refuses them too, so no document ever holds one (M6 spec §5.5, §8).
-const UNSENDABLE: [&str; 3] = [
+/// the account, and for a skill name that would break its upload. `render` refuses them too, so
+/// no document ever holds such a tool (M6 spec §5.5, §8) and no upload such a name (§5.7).
+const UNSENDABLE: [&str; 4] = [
     "claude-managed-agents/stdio-tool",
     "claude-managed-agents/variable",
     "claude-managed-agents/tool-headers",
+    "claude-managed-agents/skill-path",
 ];
 
 /// `claude-managed-agents://agents/<agent>`.

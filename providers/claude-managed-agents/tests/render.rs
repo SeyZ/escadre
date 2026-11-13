@@ -312,11 +312,7 @@ fn never_sends_a_header_value_or_a_variable() {
             "tool-headers",
             &["tools", "docs", "headers", "Authorization"][..],
         ),
-        (
-            with(stdio.clone()),
-            "stdio-tool",
-            &["agents", "researcher", "tools", "0"][..],
-        ),
+        (with(stdio.clone()), "stdio-tool", &["tools", "docs"][..]),
     ] {
         let d = refusal(&agent);
         assert_eq!(d.code, format!("claude-managed-agents/{code}"));
@@ -460,5 +456,92 @@ fn renders_documents_and_uploads_the_api_takes() {
         assert_eq!(create(&account, agent), vec![], "{:?}", agent.rights);
         assert_eq!(account.agents().len(), 1);
         assert_eq!(account.skills().len(), agent.skills.len());
+    }
+}
+
+#[test]
+fn no_skill_name_can_inject_a_part_header() {
+    // A folder or file name lands in a quoted `filename` parameter (M6 spec §5.7): `render`
+    // refuses every one that could end it or start a line, and every other one reaches the account
+    // exactly as named, one part per file.
+    let refused: Vec<char> = (0..0x20)
+        .chain([0x7f])
+        .chain(0x80..0xa0)
+        .chain([0x2028, 0x2029, u32::from('"'), u32::from('\\')])
+        .filter_map(char::from_u32)
+        .collect();
+    let taken = [' ', '\'', ';', '=', '%', ':', '-', 'é', '\u{a0}'];
+    for c in refused.iter().chain(&taken) {
+        for (folder, file) in [
+            (format!("a{c}b"), "notes.md".to_string()),
+            ("ok".to_string(), format!("a{c}b.md")),
+            (
+                format!("x\"; filename=\"y{c}"),
+                format!("z\r\nContent-Type: text/html\r\n\r\n--escadre-{c}"),
+            ),
+        ] {
+            let mut bundle = skill(&folder, SKILL_MD);
+            bundle.files.push(SkillFile {
+                path: file.clone(),
+                content: "notes\n".into(),
+            });
+            let agent = AgentSpec {
+                skills: vec![bundle],
+                ..researcher()
+            };
+            let shown = c.escape_unicode();
+            let unsafe_name = folder
+                .chars()
+                .chain(file.chars())
+                .any(|n| refused.contains(&n));
+            match ClaudeManagedAgents.render(&agent, &HostInfo::default()) {
+                Err(Error::Diagnostic(d)) => {
+                    assert!(unsafe_name, "{shown} refused");
+                    assert_eq!(d.code, "claude-managed-agents/skill-path", "{shown}");
+                }
+                Err(Error::Message(m)) => panic!("{shown}: {m}"),
+                Ok(resources) => {
+                    assert!(!unsafe_name, "{shown} rendered");
+                    let uploads = &resources[0].uploads;
+                    let label = display_name("researcher", &agent.skills[0]);
+                    let (boundary, body) = multipart(&label, &hash(&agent.skills[0]), uploads);
+                    let text = String::from_utf8(body.clone()).unwrap();
+                    assert_eq!(
+                        text.matches("\r\nContent-Disposition: ").count(),
+                        1 + uploads.len(),
+                        "{shown}: one part per file"
+                    );
+                    assert_eq!(
+                        text.matches(&format!("--{boundary}")).count(),
+                        2 + uploads.len(),
+                        "{shown}"
+                    );
+                    let account = FakeAccount::new();
+                    let response = account
+                        .send(&HttpRequest {
+                            method: Method::Post,
+                            path: "/v1/skills".into(),
+                            query: vec![],
+                            headers: vec![
+                                ("anthropic-version".into(), ANTHROPIC_VERSION.into()),
+                                ("accept".into(), "application/json".into()),
+                                (
+                                    "content-type".into(),
+                                    format!("multipart/form-data; boundary={boundary}"),
+                                ),
+                            ],
+                            body,
+                        })
+                        .unwrap();
+                    assert_eq!(response.status, 200, "{shown}");
+                    let id = account.skills()[0]["id"].as_str().unwrap().to_string();
+                    let files: Vec<(String, String)> = uploads
+                        .iter()
+                        .map(|u| (u.path.clone(), u.content.clone()))
+                        .collect();
+                    assert_eq!(account.skill_files(&id), files, "{shown}");
+                }
+            }
+        }
     }
 }
