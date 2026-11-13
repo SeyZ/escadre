@@ -30,8 +30,8 @@ pub fn agent_name(native: &str) -> String {
     cut.trim_end_matches('-').to_string()
 }
 
-/// The words that make a name a secret's (§7.4), with `PWD`, `CREDS` and the compounds tools
-/// write as one word.
+/// The words that make a name a secret's (§7.4), with `PWD`, `CREDS`, `PASSPHRASE` and the
+/// compounds tools write as one word.
 const SECRET_WORDS: &[&str] = &[
     "TOKEN",
     "KEY",
@@ -51,6 +51,10 @@ const SECRET_WORDS: &[&str] = &[
     "AUTHTOKEN",
     "ACCESSTOKEN",
     "SECRETKEY",
+    "PASSPHRASE",
+    "CLIENTSECRET",
+    "PRIVATEKEY",
+    "REFRESHTOKEN",
 ];
 
 /// True when one of `name`'s words, uppercased and without trailing digits, is a secret word:
@@ -147,52 +151,85 @@ pub fn literal_url(tool: &str, url: &str) -> Option<Diagnostic> {
 
 /// What in `args` passes a literal secret, named without its value, so callers can print it:
 /// - a flag whose name passes [`is_secret_name`], with its value in the same arg (`--token=…`,
-///   `--token:…`, `--api-key …`) or in the next one: the flag, `--api-key`;
-/// - an assignment whose name passes it, as an arg or a flag's value in the same arg
-///   (`GITHUB_TOKEN=…`, `-e GITHUB_TOKEN=…`, `--env=GITHUB_TOKEN=…`, `--set auth.token=…`): the
-///   name, `GITHUB_TOKEN`;
-/// - a header after `-H`, `--header` or `--headers`, or glued to `-H`, whose name passes it
-///   (`Authorization: Bearer …`): the header, `Authorization`;
-/// - an arg, or a flag's value in the same arg, that [`url_has_credential`] flags: `url`.
+///   `--token:…`, `--api-key …`) or in the next one: the flag, `--api-key`, `--redis.password`;
+/// - an assignment whose name passes it, as an arg, a flag's value in the same arg or a `-D`
+///   property, each one of a comma list (`GITHUB_TOKEN=…`, `-e GITHUB_TOKEN=…`,
+///   `--env=GITHUB_TOKEN=…`, `-Dpassword=…`, `--set image.tag=1,auth.token=…`): the name;
+/// - a header after `-H` or a flag whose name holds `header`, or glued to `-H`, whose name
+///   passes it or is `Cookie`, written `Name: value` or as two args (`--headers Authorization
+///   "Bearer …"`): the header, `Authorization`;
+/// - an arg, or a flag's value in the same arg, that [`url_has_credential`] flags: `url`;
+/// - an arg, a flag's value in the same arg, an assigned value or a header value that starts
+///   with a known token prefix (`ghp_`, `sk-`, `xoxb-`, …): `an argument`.
 ///
 /// A value is literal unless it's blank or only `${NAME}` references after an optional
 /// `Bearer `. The next arg is a flag's value unless it starts with `--`; `--no-…` flags take
 /// none. A flag whose name ends in `file`, `path`, `stdin`, `mode`, `url`, `uri`, `type`,
 /// `method`, `endpoint`, `dir`, `limit`, `count`, `ttl`, `timeout`, `size` or `length` names
-/// something else, not a secret.
+/// something else, not a secret. A flag that may be the previous flag's value (it starts with
+/// one `-`) is named `an argument` too, since its text may be that value.
 pub fn secret_flag(args: &[String]) -> Option<&str> {
-    args.iter().enumerate().find_map(|(i, arg)| {
-        // A header glued to `-H`: `-HAuthorization: …`. Without one, `arg` is still read as a
-        // flag below.
-        if let Some(header) = arg
-            .strip_prefix("-H")
-            .filter(|rest| rest.starts_with(is_name_char))
-            .and_then(secret_header)
-        {
-            return Some(header);
-        }
-        let Some((flag, name, inline)) = split_flag(arg) else {
-            return secret_value(arg);
-        };
-        let value = inline.or_else(|| {
-            args.get(i + 1)
-                .map(String::as_str)
-                .filter(|next| !next.starts_with("--") && !name.starts_with("no-"))
-        });
-        if is_secret_flag(name) {
-            return value.is_some_and(is_literal).then_some(flag);
-        }
-        if HEADER_FLAGS.contains(&name)
-            && let Some(header) = value.and_then(secret_header)
-        {
-            return Some(header);
-        }
-        inline.and_then(secret_value)
-    })
+    (0..args.len()).find_map(|i| secret_at(args, i))
 }
 
-/// Flags whose value is a header.
-const HEADER_FLAGS: [&str; 3] = ["H", "header", "headers"];
+/// The label for a secret whose arg can't be named without risking its value.
+const AN_ARGUMENT: &str = "an argument";
+
+/// [`secret_flag`] for `args[i]`, whose value may sit in the args after it.
+fn secret_at(args: &[String], i: usize) -> Option<&str> {
+    let arg = args[i].as_str();
+    let after = |n: usize| {
+        args.get(i + n)
+            .map(String::as_str)
+            .filter(|next| !next.starts_with("--"))
+    };
+    // A header glued to `-H` (`-HAuthorization: …`) or a property glued to `-D`
+    // (`-Dpassword=…`). Without a secret there, `arg` is still read as a flag below.
+    let glued = arg
+        .strip_prefix("-H")
+        .filter(|rest| rest.starts_with(is_key_char))
+        .and_then(secret_header)
+        .or_else(|| {
+            arg.strip_prefix("-D")
+                .filter(|rest| rest.contains('='))
+                .and_then(secret_value)
+        });
+    if glued.is_some() {
+        return glued;
+    }
+    let Some((flag, name, inline)) = split_flag(arg) else {
+        return secret_value(arg);
+    };
+    let may_be_a_value = i > 0
+        && !arg.starts_with("--")
+        && split_flag(&args[i - 1]).is_some_and(|(_, _, inline)| inline.is_none());
+    let flag = if may_be_a_value { AN_ARGUMENT } else { flag };
+    let value = inline.or_else(|| after(1).filter(|_| !name.starts_with("no-")));
+    let after_value = if inline.is_some() { after(1) } else { after(2) };
+    if is_header_flag(name)
+        && let Some(header) = value.and_then(|value| secret_header_arg(value, after_value))
+    {
+        return Some(header);
+    }
+    if is_secret_flag(name) {
+        return value.is_some_and(is_literal).then_some(flag);
+    }
+    inline.and_then(secret_value)
+}
+
+/// `-H`, or a flag whose name holds `header` (`--header`, `--headers`, `--http-header`).
+fn is_header_flag(name: &str) -> bool {
+    name == "H" || name.to_ascii_lowercase().contains("header")
+}
+
+/// The secret header a header flag's `value` passes: `Name: value` in one arg, or a header name
+/// whose value is the arg after it, `next` (`--headers Authorization "Bearer …"`).
+fn secret_header_arg<'a>(value: &'a str, next: Option<&'a str>) -> Option<&'a str> {
+    if value.contains(':') {
+        return secret_header(value);
+    }
+    (is_secret_header_name(value) && next.is_some_and(is_literal)).then_some(value)
+}
 
 /// Endings of flag names that name a path, a mode, a place or a number rather than a secret
 /// (`--token-file`, `--password-stdin`, `--auth-mode`, `--token-url`, `--token-limit`).
@@ -205,13 +242,13 @@ fn is_secret_flag(name: &str) -> bool {
     is_secret_name(name) && !NOT_SECRET_ENDINGS.iter().any(|end| name.ends_with(end))
 }
 
-/// `arg` as a flag: the dashes and the name (`--api-key`), the name alone (`api-key`), and what
-/// follows the character after the name in the same arg (`=`, `:`, a blank), if anything does.
-/// `None` when `arg` doesn't start with `-` and a name.
+/// `arg` as a flag: the dashes and the name (`--api-key`, `--redis.password`), the name alone,
+/// and what follows the character after the name in the same arg (`=`, `:`, a blank), if
+/// anything does. `None` when `arg` doesn't start with `-` and a name.
 fn split_flag(arg: &str) -> Option<(&str, &str, Option<&str>)> {
     let start = arg.len() - arg.trim_start_matches('-').len();
     let end = arg[start..]
-        .find(|c: char| !is_name_char(c))
+        .find(|c: char| !is_key_char(c))
         .map_or(arg.len(), |len| start + len);
     if start == 0 || end == start {
         return None;
@@ -221,32 +258,94 @@ fn split_flag(arg: &str) -> Option<(&str, &str, Option<&str>)> {
     Some((&arg[..end], &arg[start..end], inline))
 }
 
-fn is_name_char(c: char) -> bool {
-    c.is_ascii_alphanumeric() || c == '_' || c == '-'
+/// A character of a flag, assignment or header name: `[A-Za-z0-9_.-]`.
+fn is_key_char(c: char) -> bool {
+    c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.')
 }
 
-/// `name` is a key (`[A-Za-z0-9_.-]+`, `auth.token`) that passes [`is_secret_name`].
+/// `name` is a key: `[A-Za-z0-9_.-]+` (`auth.token`, `X-Api-Key`).
+fn is_key(name: &str) -> bool {
+    !name.is_empty() && name.chars().all(is_key_char)
+}
+
+/// `name` is a key that passes [`is_secret_name`].
 fn is_secret_key(name: &str) -> bool {
-    !name.is_empty() && name.chars().all(|c| is_name_char(c) || c == '.') && is_secret_name(name)
+    is_key(name) && is_secret_name(name)
 }
 
-/// The name of the secret `value` holds: `NAME` for `NAME=…` when `NAME` passes
-/// [`is_secret_name`] and the rest is literal, `url` when [`url_has_credential`] flags it.
+/// A header whose literal value is a credential: its name passes [`is_secret_name`], or it's
+/// `Cookie`.
+fn is_secret_header_name(name: &str) -> bool {
+    is_secret_key(name) || name.eq_ignore_ascii_case("cookie")
+}
+
+/// The name of the secret `value` holds: an assignment's name when it passes [`is_secret_name`]
+/// and its value is literal (`NAME=…`, and each `NAME=…` after a comma), `url` when
+/// [`url_has_credential`] flags it, and [`AN_ARGUMENT`] when it or an assigned value starts with
+/// a known token prefix.
 fn secret_value(value: &str) -> Option<&str> {
-    if let Some((name, rest)) = value.split_once('=')
-        && is_secret_key(name)
-        && is_literal(rest)
+    // A rest made of `=` only is base64 padding (`aBcKeyXyZ==`), not an assignment.
+    let assignments = || {
+        std::iter::once(value)
+            .chain(value.split(',').skip(1))
+            .filter_map(|part| part.split_once('='))
+            .filter(|(_, rest)| !rest.chars().all(|c| c == '='))
+    };
+    if let Some((name, _)) =
+        assignments().find(|(name, rest)| is_secret_key(name) && is_literal(rest))
     {
         return Some(name);
     }
-    (value.contains("://") && url_has_credential(value)).then_some("url")
+    if value.contains("://") && url_has_credential(value) {
+        return Some("url");
+    }
+    (has_token_prefix(value) || assignments().any(|(_, rest)| has_token_prefix(rest)))
+        .then_some(AN_ARGUMENT)
 }
 
-/// The name of header `Name: value` when it passes [`is_secret_name`] and the value is literal.
+/// The name of header `Name: value` when it's [`is_secret_header_name`] and the value is
+/// literal, or when the value starts with a known token prefix ([`AN_ARGUMENT`] if the name
+/// isn't a key).
 fn secret_header(header: &str) -> Option<&str> {
     let (name, value) = header.split_once(':')?;
     let name = name.trim();
-    (is_secret_key(name) && is_literal(value)).then_some(name)
+    if is_secret_header_name(name) && is_literal(value) {
+        return Some(name);
+    }
+    has_token_prefix(value).then_some(if is_key(name) { name } else { AN_ARGUMENT })
+}
+
+/// Prefixes well-known services give their tokens.
+const TOKEN_PREFIXES: [&str; 19] = [
+    "sk-",
+    "sk_live_",
+    "ghp_",
+    "gho_",
+    "ghs_",
+    "ghu_",
+    "github_pat_",
+    "glpat-",
+    "xoxb-",
+    "xoxp-",
+    "xapp-",
+    "AKIA",
+    "ASIA",
+    "AIza",
+    "ya29.",
+    "hf_",
+    "npm_",
+    "pypi-",
+    "dop_v1_",
+];
+
+/// `text`, trimmed and after an optional `Bearer `, starts with one of [`TOKEN_PREFIXES`] and
+/// goes on after it.
+fn has_token_prefix(text: &str) -> bool {
+    let text = text.trim();
+    let text = text.strip_prefix("Bearer ").unwrap_or(text);
+    TOKEN_PREFIXES
+        .iter()
+        .any(|prefix| text.len() > prefix.len() && text.starts_with(prefix))
 }
 
 /// `value` holds text a secret could hide in: it isn't blank, and isn't only `${NAME}`

@@ -66,6 +66,11 @@ fn knows_secret_names() {
         "db.password",
         "AUTH0_CLIENT_SECRET",
         "Auth0Token",
+        "GPG_PASSPHRASE",
+        "passphrase",
+        "clientsecret",
+        "privatekey",
+        "refreshtoken",
     ];
     let plain = [
         "PATH",
@@ -251,6 +256,37 @@ fn finds_a_secret_passed_as_a_flag() {
         (&["-HAPI_KEY=sk-test-1"], "-HAPI_KEY"),
         (&["--XToken", "sk-test-1"], "--XToken"),
         (&["-e", "AUTH0_CLIENT_SECRET=test-1"], "AUTH0_CLIENT_SECRET"),
+        // Dotted flags, headers in two args, an arg that may be a value, -D properties, comma
+        // lists, other header flags and cookies, passphrases.
+        (&["--redis.password", "hunter2"], "--redis.password"),
+        (&["-redis.password", "hunter2"], "-redis.password"),
+        (&["--github.token", "ghp-test-1"], "--github.token"),
+        (&["--db.password=x"], "--db.password"),
+        (
+            &[
+                "--headers",
+                "Authorization",
+                "Bearer sk-test-1",
+                "http://127.0.0.1:9/sse",
+            ],
+            "Authorization",
+        ),
+        (
+            &["-H", "Authorization", "Bearer sk-test-1"],
+            "Authorization",
+        ),
+        (&["--headers", "Cookie", "session=test-1"], "Cookie"),
+        (&["--foo", "-Xy7SecretToken", "x"], "an argument"),
+        (&["--foo", "-abcKeyXyz", "x"], "an argument"),
+        (&["-Dpassword=hunter2"], "password"),
+        (&["-Dtoken=test-1"], "token"),
+        (&["--set", "image.tag=1,auth.token=test-1"], "auth.token"),
+        (
+            &["--http-header", "Authorization: Bearer test-1"],
+            "Authorization",
+        ),
+        (&["--header", "Cookie: session=test-1"], "Cookie"),
+        (&["--passphrase", "hunter2"], "--passphrase"),
     ];
     let wrong_answers: Vec<(usize, &str)> = failing(refused, |(args, flag)| {
         found(args).as_deref() != Some(*flag)
@@ -315,11 +351,60 @@ fn finds_a_secret_passed_as_a_flag() {
         &["--set", "replicas=2"],
         &["--set", "auth.token=${AUTH_TOKEN}"],
         &["-e", "AUTH0_DOMAIN=example.auth0.com"],
+        &["--server.host", "h"],
+        &["--headers", "Authorization", "Bearer ${T}"],
+        &["--headers", "Accept", "text/plain"],
+        &["--headers", "Authorization", "--verbose"],
+        &["--set", "image.tag=1,replicas=2"],
+        &["-Dfile.encoding=UTF-8"],
+        &["--data", "aBcKeyXyZ=="],
+        &["--region", "ASIA"],
+        &["--model", "sky-1"],
     ];
     let wrongly_refused = failing(passed, |args| found(args).is_some());
+
+    // A known token prefix is refused wherever it sits, named by a label.
+    let prefixes = [
+        "sk-",
+        "sk_live_",
+        "ghp_",
+        "gho_",
+        "ghs_",
+        "ghu_",
+        "github_pat_",
+        "glpat-",
+        "xoxb-",
+        "xoxp-",
+        "xapp-",
+        "AKIA",
+        "ASIA",
+        "AIza",
+        "ya29.",
+        "hf_",
+        "npm_",
+        "pypi-",
+        "dop_v1_",
+    ];
+    let mut missed_prefixes = Vec::new();
+    for prefix in prefixes {
+        let token = format!("{prefix}test1");
+        let shapes = [
+            vec!["--model".to_string(), token.clone()],
+            vec![token.clone()],
+            vec![format!("--foo={token}")],
+            vec![format!("GH={token}")],
+            vec!["--foo".to_string(), format!("Bearer {token}")],
+        ];
+        for (shape, args) in shapes.iter().enumerate() {
+            if secret_flag(args) != Some("an argument") {
+                missed_prefixes.push((prefix, shape));
+            }
+        }
+    }
     assert!(
-        wrong_answers.is_empty() && wrongly_refused.is_empty(),
-        "wrong answers (case, expected): {wrong_answers:?}; refused cases: {wrongly_refused:?}"
+        wrong_answers.is_empty() && wrongly_refused.is_empty() && missed_prefixes.is_empty(),
+        "wrong answers (case, expected): {wrong_answers:?}; refused cases: {wrongly_refused:?}; \
+         prefixes missed (prefix, shape): {missed_prefixes:?}"
     );
 }
 
