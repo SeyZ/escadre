@@ -11,8 +11,7 @@ use indexmap::IndexMap;
 use crate::api::ApiService;
 use crate::channels::{capability_diagnostics, check_channel, shared_variables};
 use crate::grammar::{
-    RESERVED_TOOL_NAMES, first_variable, is_name, is_variable_name, malformed_variable,
-    parse_budget,
+    RESERVED_TOOL_NAMES, VariableForm, is_name, malformed_variable, parse_budget, variable_form,
 };
 use crate::load::{LoadedConfig, RawAgent, RawTarget, RawTool, dotted};
 use crate::paths::resolve_path;
@@ -42,7 +41,8 @@ pub struct ResolvedAgent {
     /// agent in a provider account, with `HostInfo::default()`: the placeholder render. Empty for
     /// an agent on a target with hosts, which is rendered per host at plan time.
     pub resources: Vec<Resource>,
-    /// The target the agent runs on; `None` for this machine.
+    /// The target the agent runs on; `None` for this machine, or for an agent on an API provider,
+    /// its provider's default account.
     pub target: Option<ResolvedTarget>,
     /// What `provider.materializes` returned: the variables whose values it writes, in order.
     pub materialized: Vec<String>,
@@ -968,53 +968,41 @@ fn official_name<'a>(written: &'a str, providers: &dyn ProviderResolver) -> &'a 
     }
 }
 
-/// The variable an `api_key` holds (M6 spec §5.9), or why it can't be used. Messages quote at
-/// most a well-formed variable name, never the text around it or a malformed `${...}`
-/// (DECISIONS 61): a pasted key is never echoed.
+/// The variable an `api_key` holds (M6 spec §5.9), or why it can't be used. Messages never quote
+/// the value, at most a well-formed variable name in it (DECISIONS 61): a pasted key is never
+/// echoed.
 fn key_variable(
     target: &str,
     value: &str,
     example: &str,
 ) -> std::result::Result<String, Box<Diagnostic>> {
-    if !value.contains("${") {
-        return Err(Box::new(
-            Diagnostic::error(
-                "target/literal-secret",
-                format!(
-                    "targets.{target}.api_key should be a variable, so the key stays out of your repo"
-                ),
-            )
-            .with_fix(format!(
-                "use api_key: ${{{example}}} and set its value in your environment or .env"
-            )),
-        ));
-    }
-    if malformed_variable(value).is_some() {
-        return Err(Box::new(
-            Diagnostic::error(
-                "target/bad-variable",
-                format!("malformed variable in targets.{target}.api_key"),
-            )
-            .with_fix("use ${NAME} with uppercase letters, digits and underscores"),
-        ));
-    }
-    if let Some(name) = value
-        .strip_prefix("${")
-        .and_then(|rest| rest.strip_suffix('}'))
-        .filter(|name| is_variable_name(name))
-    {
-        return Ok(name.to_string());
-    }
-    // Text around the variable, or a `${` that never closes: name the first whole variable, or
-    // the example when there's none.
-    let shown = first_variable(value).unwrap_or(example);
-    Err(Box::new(
-        Diagnostic::error(
+    let d = match variable_form(value) {
+        VariableForm::Exact(name) => return Ok(name.to_string()),
+        VariableForm::Literal => Diagnostic::error(
+            "target/literal-secret",
+            format!(
+                "targets.{target}.api_key should be a variable, so the key stays out of your repo"
+            ),
+        )
+        .with_fix(format!(
+            "use api_key: ${{{example}}} and set its value in your environment or .env"
+        )),
+        VariableForm::Malformed => Diagnostic::error(
             "target/bad-variable",
-            format!("targets.{target}.api_key should hold ${{{shown}}} and nothing else"),
+            format!("malformed variable in targets.{target}.api_key"),
+        )
+        .with_fix("use ${NAME} with uppercase letters, digits and underscores"),
+        // Name the first whole variable, or the example when there's none.
+        VariableForm::Around(name) => Diagnostic::error(
+            "target/bad-variable",
+            format!(
+                "targets.{target}.api_key should hold ${{{}}} and nothing else",
+                name.unwrap_or(example)
+            ),
         )
         .with_fix("remove the text around it, and keep the key in your environment or .env"),
-    ))
+    };
+    Err(Box::new(d))
 }
 
 /// The variable `target/literal-secret` suggests: `PROD_ANTHROPIC_API_KEY` for target `prod`,

@@ -8,6 +8,13 @@ use escadre_provider::{Diagnostic, Location, PathSegment, Resource};
 
 const ROLE: &[(&str, &str)] = &[("roles/researcher.md", "Research.\n")];
 
+/// A second API provider, `other`, with its own default key variable.
+const OTHER: ApiService = ApiService {
+    provider: "other",
+    key_env: "OTHER_API_KEY",
+    ..CLOUD
+};
+
 fn at(line: usize, col: usize) -> Location {
     Location {
         file: "escadre.yaml".into(),
@@ -203,26 +210,38 @@ fn never_quotes_a_key_pasted_into_its_variable() {
 
 #[test]
 fn suggests_a_key_variable_named_after_the_target() {
-    let dir = write_config(
-        "targets:\n  eu-prod:\n    api_key: key\nagents:\n  reviewer:\n    provider: fake\n    role: ./roles/researcher.md\n",
-        ROLE,
-    );
-    let config = load_config(&config_path(&dir), "escadre.yaml")
-        .config
-        .unwrap();
-    let fix = |providers: &dyn escadre_core::ProviderResolver| {
+    let fix = |agents: &str, providers: &dyn escadre_core::ProviderResolver| {
+        let yaml = format!("targets:\n  eu-prod:\n    api_key: key\nagents:\n{agents}");
+        let dir = write_config(&yaml, ROLE);
+        let config = load_config(&config_path(&dir), "escadre.yaml")
+            .config
+            .unwrap();
         resolve_config(&config, providers, &test_host()).diagnostics[0]
             .fix
             .clone()
             .unwrap()
     };
+    let reviewer = "  reviewer:\n    provider: fake\n    role: ./roles/researcher.md\n";
     assert_eq!(
-        fix(&resolver([fake().arc(), cloud().arc()]).with_api(CLOUD)),
+        fix(
+            reviewer,
+            &resolver([fake().arc(), cloud().arc()]).with_api(CLOUD)
+        ),
         "use api_key: ${EU_PROD_CLOUD_API_KEY} and set its value in your environment or .env"
     );
     assert_eq!(
-        fix(&resolver([fake().arc()])),
+        fix(reviewer, &resolver([fake().arc()])),
         "use api_key: ${EU_PROD_API_KEY} and set its value in your environment or .env"
+    );
+    // An agent on the target names the variable, though `cloud` is the first built-in API provider.
+    let writer =
+        "  writer:\n    provider: other\n    on: eu-prod\n    role: ./roles/researcher.md\n";
+    let both = resolver([fake().arc(), cloud().arc(), fake().named("other").arc()])
+        .with_api(CLOUD)
+        .with_api(OTHER);
+    assert_eq!(
+        fix(&format!("{reviewer}{writer}"), &both),
+        "use api_key: ${EU_PROD_OTHER_API_KEY} and set its value in your environment or .env"
     );
 }
 
@@ -271,30 +290,46 @@ fn refuses_placements_an_api_provider_cant_use() {
 
 #[test]
 fn keeps_each_key_to_one_provider() {
-    let other = ApiService {
-        provider: "other",
-        key_env: "OTHER_API_KEY",
+    // `third`'s default account uses the variable `cloud` already uses through `prod`.
+    let third = ApiService {
+        provider: "third",
+        key_env: "PROD_CLOUD_API_KEY",
         ..CLOUD
     };
-    let yaml = "targets:\n  prod:\n    api_key: ${PROD_CLOUD_API_KEY}\n  shared:\n    api_key: ${PROD_CLOUD_API_KEY}\nagents:\n  researcher:\n    provider: cloud\n    on: prod\n    role: ./roles/researcher.md\n  writer:\n    provider: other\n    on: shared\n    role: ./roles/researcher.md\n  helper:\n    provider: other\n    role: ./roles/researcher.md\n";
+    let yaml = "targets:\n  prod:\n    api_key: ${PROD_CLOUD_API_KEY}\n  shared:\n    api_key: ${PROD_CLOUD_API_KEY}\nagents:\n  researcher:\n    provider: cloud\n    on: prod\n    role: ./roles/researcher.md\n  writer:\n    provider: other\n    on: shared\n    role: ./roles/researcher.md\n  helper:\n    provider: other\n    role: ./roles/researcher.md\n  drafter:\n    provider: third\n    role: ./roles/researcher.md\n";
     let dir = write_config(yaml, ROLE);
     let config = load_config(&config_path(&dir), "escadre.yaml")
         .config
         .unwrap();
-    let providers = resolver([cloud().arc(), fake().named("other").arc()])
-        .with_api(CLOUD)
-        .with_api(other);
+    let providers = resolver([
+        cloud().arc(),
+        fake().named("other").arc(),
+        fake().named("third").arc(),
+    ])
+    .with_api(CLOUD)
+    .with_api(OTHER)
+    .with_api(third);
     let out = resolve_config(&config, &providers, &test_host());
-    assert_eq!(
-        out.diagnostics,
-        [Diagnostic::error(
+    let shared = |second: &str| {
+        Diagnostic::error(
             "target/shared-key",
-            "PROD_CLOUD_API_KEY is used by cloud and other agents"
+            format!("PROD_CLOUD_API_KEY is used by cloud and {second} agents"),
         )
         .with_fix("give each provider its own key variable")
-        .with_agent("writer")
-        .with_path(path(&["targets", "shared", "api_key"]))
-        .with_location(at(5, 5))]
+    };
+    assert_eq!(
+        out.diagnostics,
+        [
+            shared("other")
+                .with_agent("writer")
+                .with_path(path(&["targets", "shared", "api_key"]))
+                .with_location(at(5, 5)),
+            // On its provider's default account, at its provider.
+            shared("third")
+                .with_agent("drafter")
+                .with_path(path(&["agents", "drafter", "provider"]))
+                .with_location(at(19, 5)),
+        ]
     );
     let names: Vec<&str> = out.agents.iter().map(|a| a.spec.name.as_str()).collect();
     assert_eq!(names, ["researcher", "helper"]);

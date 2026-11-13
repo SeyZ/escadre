@@ -623,16 +623,18 @@ fn lists_remote_directories_hidden_entries_included() {
 
 #[test]
 fn refuses_an_unreadable_directory() {
+    use std::os::unix::fs::PermissionsExt;
     let (_root, home, fs) = remote();
     let unreadable = home.join("unreadable");
     std::fs::create_dir_all(&unreadable).unwrap();
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(&unreadable, std::fs::Permissions::from_mode(0o000)).unwrap();
-    }
-    let path = unreadable.to_string_lossy().into_owned();
-    assert_eq!(fs.list_dir(&path), Ok(None));
+    let set_mode = |mode| {
+        std::fs::set_permissions(&unreadable, std::fs::Permissions::from_mode(mode)).unwrap()
+    };
+    set_mode(0o000);
+    let listed = fs.list_dir(&unreadable.to_string_lossy());
+    // Readable again before asserting, so the temp dir can always be removed.
+    set_mode(0o755);
+    assert_eq!(listed, Ok(None));
 }
 
 #[test]
