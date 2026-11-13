@@ -71,8 +71,8 @@ fn managed(config: &str) -> Fleet {
 
 /// The `echo` plugin. It holds the key, here from `<dir>/key` as a plugin that declares the
 /// variable would, and says it wherever it can: on stderr as it starts, renders and removes, in
-/// a `check` warning, and in the error of the next `inspect` once `<dir>/fail` exists. It keeps
-/// its one resource as `<dir>/note`.
+/// a `check` warning, and in the error of the next call to a method once `<dir>/fail-<method>`
+/// exists. It keeps its one resource as `<dir>/note`.
 fn echo_plugin(dir: &Path) -> String {
     r#"#!/bin/sh
 dir='@DIR@'
@@ -80,16 +80,16 @@ key=$(cat "$dir/key")
 echo "echo starts holding $key" >&2
 while IFS= read -r line; do
   id=$(printf '%s' "$line" | sed -n 's/^{"jsonrpc":"2.0","id":\([0-9]*\),.*/\1/p')
+  method=$(printf '%s' "$line" | sed -n 's/^{"jsonrpc":"2.0","id":[0-9]*,"method":"\([A-Za-z]*\)".*/\1/p')
+  if [ -e "$dir/fail-$method" ]; then
+    rm -f "$dir/fail-$method"
+    printf '{"jsonrpc":"2.0","id":%s,"error":{"code":-32000,"message":"echo cannot %s with %s"}}\n' "$id" "$method" "$key"
+    continue
+  fi
   case "$line" in
     *'"method":"initialize"'*) r='{"name":"echo","protocol":1}' ;;
     *'"method":"check"'*) r="{\"diagnostics\":[{\"severity\":\"warning\",\"code\":\"echo/key\",\"message\":\"echo checks with $key\"}]}" ;;
-    *'"method":"inspect"'*)
-      if [ -e "$dir/fail" ]; then
-        rm -f "$dir/fail"
-        printf '{"jsonrpc":"2.0","id":%s,"error":{"code":-32000,"message":"echo cannot inspect with %s"}}\n' "$id" "$key"
-        continue
-      fi
-      r='{"diagnostics":[]}' ;;
+    *'"method":"inspect"'*) r='{"diagnostics":[]}' ;;
     *'"method":"render"'*)
       echo "echo renders with $key" >&2
       r='{"resources":[{"id":"mem:/echo/note","label":"note","content":"hello\n"}]}' ;;
@@ -166,9 +166,9 @@ impl Sweep {
         errors(&document).into_iter().map(str::to_string).collect()
     }
 
-    /// The next `inspect` the plugin gets fails, with the key in its error.
-    fn fail_inspect(&self) {
-        std::fs::write(self.plugin.path().join("fail"), "").unwrap();
+    /// The next call to `method` the plugin gets fails, with the key in its error.
+    fn fail_next(&self, method: &str) {
+        std::fs::write(self.plugin.path().join(format!("fail-{method}")), "").unwrap();
     }
 
     /// Nothing showed the key or `ANTHROPIC_AUTH_TOKEN`, though the commands ran, the plugin said
@@ -266,9 +266,11 @@ const EVERY_COMMAND: [&[&str]; 7] = [
     &["drift", "--json"],
 ];
 
-/// A `401`, then a `500` whose message echoes the key, met by `read` (`plan` or `drift`), a
-/// plugin error that holds the key, met by `plan`, and a failed archive whose message echoes
-/// the key, met by `remove` (`destroy` or `apply`): each command fails and shows it masked.
+/// A `401`, then a `500` whose message echoes the key in text and in `--json`, met by `read`
+/// (`plan` or `drift`); a plugin error holding the key in `validate`, before any value is
+/// resolved, so only what the plugin says is masked with it, then in `plan`; and a failed archive
+/// whose message echoes the key, met by `remove` (`destroy`): each command fails and shows it
+/// masked.
 fn fail_every_way(s: &Sweep, read: &str, remove: &str) {
     let masked = s.masked();
     s.server
@@ -282,21 +284,32 @@ fn fail_every_way(s: &Sweep, read: &str, remove: &str) {
         )),
         "{stderr}"
     );
+    let failed =
+        format!("the Claude API answered 500 api_error: can't use {masked} (request req_test500)");
     s.server
         .account()
         .fail(Method::Get, "/v1/agents", 500, "can't use {key}");
-    assert_eq!(
-        s.errors(&[read, "--json"]),
-        [format!(
-            "the Claude API answered 500 api_error: can't use {masked} (request req_test500)"
-        )]
-    );
-    s.fail_inspect();
-    let (_, _, stderr) = s.run(&["plan"], 1);
+    let (_, _, stderr) = s.run(&[read], 1);
     assert!(
-        stderr.ends_with(&format!("  ✕ echo: echo cannot inspect with {masked}\n")),
+        stderr.ends_with(&format!("  ✕ researcher: {failed}\n")),
         "{stderr}"
     );
+    s.server
+        .account()
+        .fail(Method::Get, "/v1/agents", 500, "can't use {key}");
+    assert_eq!(s.errors(&[read, "--json"]), [failed]);
+    for (method, args) in [
+        ("check", "validate"),
+        ("render", "validate"),
+        ("inspect", "plan"),
+    ] {
+        s.fail_next(method);
+        let (_, _, stderr) = s.run(&[args], 1);
+        assert!(
+            stderr.contains(&format!("\n  ✕ echo: echo cannot {method} with {masked}")),
+            "{args}: {stderr}"
+        );
+    }
     s.server.account().fail(
         Method::Post,
         "/v1/agents/agent_test0001/archive",
@@ -349,20 +362,19 @@ fn never_shows_a_key_only_state_names() {
     );
     s.run(&["apply", "--yes"], 0);
     s.f.configure(&config("", &[REVIEWER, ECHO]));
-    // `apply` would remove the agent, so the key goes unused: it runs below, once it fails.
+    // `apply` would remove the agent: `destroy` does, below.
     for args in EVERY_COMMAND.iter().filter(|args| args[0] != "apply") {
         s.run(args, 0);
     }
-    fail_every_way(&s, "drift", "apply");
-    // The last command that needs the key, which the plugin's agent leaves with too. After it,
-    // nothing names the variable: it's no key Escadre knows, and the sweep ends.
-    s.f.configure(&config("", &[REVIEWER]));
-    let (_, stdout, _) = s.run(&["apply", "--yes"], 0);
+    fail_every_way(&s, "drift", "destroy");
+    // The last command that needs the key. After it, nothing names the variable: it's no key
+    // Escadre knows, and the sweep ends.
+    let (_, stdout, _) = s.run(&["destroy", "--yes"], 0);
     assert!(
-        stdout.contains("  ✓ researcher  claude-managed-agents  destroyed  on legacy\n")
-            && stdout.contains("  ✓ echo        echo                   destroyed\n"),
+        stdout.contains("  ✓ researcher  claude-managed-agents  destroyed  on legacy\n"),
         "{stdout}"
     );
+    assert_eq!(s.server.account().agents()[0]["archived"], true);
     s.assert_nothing_shows();
 }
 
