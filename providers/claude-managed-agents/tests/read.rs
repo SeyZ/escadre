@@ -6,6 +6,8 @@ mod common;
 use common::{DOCUMENT, SKILL_MD, applied, ctx, mcp, researcher, resource, skill, url_tool};
 use escadre_claude_managed_agents::ClaudeManagedAgents;
 use escadre_claude_managed_agents::testing::FakeAccount;
+use std::sync::atomic::{AtomicUsize, Ordering};
+
 use escadre_provider::http::{HttpRequest, HttpResponse, HttpTransport, Method};
 use escadre_provider::testing::{Case, conformance_api};
 use escadre_provider::{
@@ -315,6 +317,40 @@ fn stops_at_a_page_it_already_read() {
     assert_eq!(account.calls().len(), 2);
 }
 
+/// Answers every listing with an empty page and a cursor it never gave before, for 5000 pages.
+#[derive(Default)]
+struct Endless(AtomicUsize);
+
+impl HttpTransport for Endless {
+    fn send(&self, _request: &HttpRequest) -> escadre_provider::Result<HttpResponse> {
+        let n = self.0.fetch_add(1, Ordering::SeqCst) + 1;
+        let next = (n < 5000).then(|| n.to_string());
+        Ok(HttpResponse {
+            status: 200,
+            headers: vec![],
+            body: serde_json::to_vec(&json!({ "data": [], "next_page": next })).unwrap(),
+        })
+    }
+}
+
+#[test]
+fn stops_paging_that_never_ends() {
+    let endless = Endless::default();
+    let empty = FakeAccount::new();
+    let ctx = ProviderContext {
+        http: Some(&endless),
+        ..ctx(&empty, KEY)
+    };
+    assert_eq!(
+        ClaudeManagedAgents::default().read(&resource(&researcher()).id, &ctx),
+        Err(Error::from(Diagnostic::error(
+            "claude-managed-agents/api",
+            "the Claude API returned more than 1000 pages",
+        )))
+    );
+    assert_eq!(endless.0.load(Ordering::SeqCst), 1000);
+}
+
 /// Answers every request with `status` and `body`.
 struct Answer(u16, &'static str);
 
@@ -388,6 +424,8 @@ fn turns_api_errors_into_diagnostics() {
         (Answer(200, "{\"data\":7}"), 200),
         (Answer(200, "{\"data\":[7]}"), 200),
         (Answer(200, "{\"data\":[{\"id\":7}]}"), 200),
+        (Answer(200, "{\"data\":[{\"name\":\"x\"}]}"), 200),
+        (Answer(200, "{\"data\":[{\"id\":\"\"}]}"), 200),
         (Answer(200, "{\"data\":[],\"next_page\":7}"), 200),
         (Answer(502, "Bad Gateway"), 502),
         (Answer(500, "{\"error\":{\"type\":\"api_error\"}}"), 500),

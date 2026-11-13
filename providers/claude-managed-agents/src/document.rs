@@ -20,6 +20,17 @@ const UNSENDABLE: [&str; 4] = [
     "claude-managed-agents/skill-path",
 ];
 
+/// The members of every agent document (M6 spec §5.3).
+pub const MEMBERS: [&str; 7] = [
+    "execution_identity",
+    "mcp_servers",
+    "model",
+    "multiagent",
+    "skills",
+    "system",
+    "tools",
+];
+
 /// `claude-managed-agents://agents/<agent>`.
 pub fn id_of(agent: &str) -> String {
     format!("claude-managed-agents://agents/{agent}")

@@ -67,15 +67,19 @@ pub fn unreadable(status: u16) -> Error {
     .into()
 }
 
-/// Whether `value` is an id Escadre can put in a path: letters, digits, `_` and `-`, so no id an
-/// answer holds can take a request out of `/v1/agents` or `/v1/skills`.
-pub fn is_id(value: &Value) -> bool {
-    value.as_str().is_some_and(|id| {
-        !id.is_empty()
-            && id
-                .bytes()
-                .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
-    })
+/// Whether `item` is an object with an id: the shape of every listed agent and skill, which
+/// Escadre compares by id.
+pub fn has_id(item: &Value) -> bool {
+    item["id"].as_str().is_some_and(|id| !id.is_empty())
+}
+
+/// Whether `id` can go in a path: letters, digits, `_` and `-`, so no id an answer holds can take
+/// a request out of `/v1/agents` or `/v1/skills`.
+pub fn is_id(id: &str) -> bool {
+    !id.is_empty()
+        && id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
 }
 
 /// Object keys sorted by code point at every depth, compact: request bodies.
@@ -205,6 +209,10 @@ pub fn message_of(error: &Error) -> String {
     }
 }
 
+/// The most pages one listing reads: 100,000 agents or skills at 100 a page. A server that keeps
+/// sending new cursors past it would never let a command end.
+const MAX_PAGES: usize = 1000;
+
 /// Every page of `path` with `query`, then `page=<next_page>` while there is one (M6 spec §5.1).
 fn pages(ctx: &ProviderContext, path: &str, query: &[(&str, &str)]) -> Result<Vec<Value>> {
     let mut items = Vec::new();
@@ -228,6 +236,13 @@ fn pages(ctx: &ProviderContext, path: &str, query: &[(&str, &str)]) -> Result<Ve
                     )
                     .into());
                 }
+                if used.len() + 1 >= MAX_PAGES {
+                    return Err(Diagnostic::error(
+                        format!("{P}/api"),
+                        format!("the Claude API returned more than {MAX_PAGES} pages"),
+                    )
+                    .into());
+                }
                 used.push(next.clone());
             }
             None | Some(Value::Null) | Some(Value::String(_)) => return Ok(items),
@@ -236,12 +251,12 @@ fn pages(ctx: &ProviderContext, path: &str, query: &[(&str, &str)]) -> Result<Ve
     }
 }
 
-/// Lists the account: live agents, then custom skills. Every item must be an object with an id
-/// Escadre can put in a path, or the listing can't be used.
+/// Lists the account: live agents, then custom skills. Every item must be an object with an id,
+/// or the listing can't be used; whether an id can go in a path is checked where it would.
 pub fn list(ctx: &ProviderContext) -> Result<Listing> {
     let agents = pages(ctx, "/v1/agents", &[("limit", "100")])?;
     let skills = pages(ctx, "/v1/skills", &[("source", "custom"), ("limit", "100")])?;
-    let usable = |list: &[Value]| list.iter().all(|v| v.is_object() && is_id(&v["id"]));
+    let usable = |list: &[Value]| list.iter().all(has_id);
     if !usable(&agents) || !usable(&skills) {
         return Err(unreadable(200));
     }

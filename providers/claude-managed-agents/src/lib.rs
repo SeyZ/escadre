@@ -20,7 +20,6 @@ use escadre_provider::{
     AgentSpec, ChangeAction, Diagnostic, Error, HostInfo, Provider, ProviderContext, Resource,
     Result,
 };
-use serde_json::Value;
 
 use crate::account::Listing;
 pub use document::{agent_of, id_of};
@@ -162,9 +161,7 @@ impl Provider for ClaudeManagedAgents {
 
     fn write(&self, resource: &Resource, ctx: &ProviderContext) -> Result<()> {
         let agent = agent_of(&resource.id)?;
-        let document: Value = serde_json::from_str(&resource.content).map_err(|e| {
-            Error::Message(format!("{} isn't an agent document: {e}", resource.label))
-        })?;
+        let document = write::document_of(resource)?;
         self.with_listing(ctx, |listing, warnings| {
             write::write(agent, &document, &resource.uploads, listing, ctx, warnings)
         })

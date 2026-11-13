@@ -582,7 +582,38 @@ fn refuses_listed_ids_and_versions_it_cant_send_safely() {
         "the Claude API sent a response Escadre can't read (status 200)",
     )));
     let id = resource(&researcher()).id;
-    // Ids that would take a path out of `/v1/agents` or `/v1/skills`: the listing can't be used.
+    let run = |agents: Value, skills: Value| {
+        let account = Listed::new(agents, skills);
+        let provider = ClaudeManagedAgents::default();
+        let ctx = ProviderContext {
+            http: Some(&account),
+            ..ctx(&empty, KEY)
+        };
+        let read = provider.read(&id, &ctx);
+        let removed = provider.remove(&id, &ctx);
+        let written = provider.write(&resource(&researcher()), &ctx);
+        assert_eq!(account.sent(), ["GET /v1/agents", "GET /v1/skills"]);
+        (read, removed, written)
+    };
+    // An item without an id: the listing can't be used, since agents are compared by id.
+    for (agents, skills) in [
+        (json!([tagged(json!(""), json!(1))]), json!([])),
+        (json!([tagged(Value::Null, json!(1))]), json!([])),
+        (json!([tagged(json!(7), json!(1))]), json!([])),
+        (json!([]), json!([{ "display_name": "theirs" }])),
+    ] {
+        assert_eq!(
+            run(agents, skills),
+            (
+                unreadable.clone().map(|()| None),
+                unreadable.clone(),
+                unreadable.clone()
+            )
+        );
+    }
+    // Ids of its own that would take a path out of `/v1/agents` or `/v1/skills`: it reads them,
+    // and refuses to write or remove before sending anything.
+    let ours = json!({ "id": "../vaults/vlt_1", "display_name": "escadre:researcher/x@sha256-0", "latest_version_id": "v" });
     for (agents, skills) in [
         (
             json!([tagged(json!("../sessions/sesn_1"), json!(1))]),
@@ -593,22 +624,11 @@ fn refuses_listed_ids_and_versions_it_cant_send_safely() {
             json!([]),
         ),
         (json!([tagged(json!("agent%2F1"), json!(1))]), json!([])),
-        (json!([tagged(json!(""), json!(1))]), json!([])),
-        (
-            json!([]),
-            json!([{ "id": "../vaults/vlt_1", "display_name": "escadre:researcher/x@sha256-0", "latest_version_id": "v" }]),
-        ),
+        (json!([tagged(json!("agent_1"), json!(1))]), json!([ours])),
     ] {
-        let account = Listed::new(agents, skills);
-        let provider = ClaudeManagedAgents::default();
-        let ctx = ProviderContext {
-            http: Some(&account),
-            ..ctx(&empty, KEY)
-        };
-        assert_eq!(provider.read(&id, &ctx), unreadable.clone().map(|()| None));
-        assert_eq!(provider.remove(&id, &ctx), unreadable);
-        assert_eq!(provider.write(&resource(&researcher()), &ctx), unreadable);
-        assert_eq!(account.sent(), ["GET /v1/agents", "GET /v1/skills"]);
+        let (read, removed, written) = run(agents, skills);
+        assert!(matches!(read, Ok(Some(_))), "{read:?}");
+        assert_eq!((removed, written), (unreadable.clone(), unreadable.clone()));
     }
     // An update without the listed version would overwrite whatever changed meanwhile.
     for version in [json!(null), json!("1"), json!(0), json!(1.5)] {
@@ -627,4 +647,213 @@ fn refuses_listed_ids_and_versions_it_cant_send_safely() {
         );
         assert_eq!(account.sent(), ["GET /v1/agents", "GET /v1/skills"]);
     }
+}
+
+/// A change to the JSON answer of a request.
+type Edit = Box<dyn Fn(&HttpRequest, &mut Value) + Send + Sync>;
+
+/// The fake account, with each JSON answer passed through `edit` first.
+struct Edited {
+    account: FakeAccount,
+    edit: Edit,
+}
+
+impl Edited {
+    fn new(
+        account: FakeAccount,
+        edit: impl Fn(&HttpRequest, &mut Value) + Send + Sync + 'static,
+    ) -> Edited {
+        Edited {
+            account,
+            edit: Box::new(edit),
+        }
+    }
+
+    fn ctx(&self) -> ProviderContext<'_> {
+        ProviderContext {
+            http: Some(self),
+            ..ctx(&self.account, KEY)
+        }
+    }
+}
+
+impl HttpTransport for Edited {
+    fn send(&self, request: &HttpRequest) -> escadre_provider::Result<HttpResponse> {
+        let mut response = self.account.send(request)?;
+        if let Ok(mut answer) = serde_json::from_slice::<Value>(&response.body) {
+            (self.edit)(request, &mut answer);
+            response.body = serde_json::to_vec(&answer).unwrap();
+        }
+        Ok(response)
+    }
+}
+
+/// Whether `request` creates or updates an agent.
+fn saves_an_agent(request: &HttpRequest) -> bool {
+    request.method == Method::Post
+        && request.path.starts_with("/v1/agents")
+        && !request.path.ends_with("/archive")
+}
+
+#[test]
+fn keeps_every_skill_it_just_pointed_the_agent_at() {
+    let unreadable = Err(Error::from(Diagnostic::error(
+        "claude-managed-agents/api",
+        "the Claude API sent a response Escadre can't read (status 200)",
+    )));
+    // An update answer without the agent's skills: nothing is deleted, the next apply cleans up.
+    let account = FakeAccount::new();
+    applied(&account);
+    let before = account.calls().len();
+    let edited = Edited::new(account, |request, answer| {
+        if saves_an_agent(request) {
+            answer.as_object_mut().unwrap().remove("skills");
+        }
+    });
+    assert_eq!(
+        ClaudeManagedAgents::default().write(&resource(&changed_skill()), &edited.ctx()),
+        unreadable
+    );
+    let account = &edited.account;
+    assert_eq!(
+        account.calls()[before..],
+        [
+            "GET /v1/agents?limit=100",
+            "GET /v1/skills?source=custom&limit=100",
+            "POST /v1/skills",
+            "POST /v1/agents/agent_test0001"
+        ],
+        "nothing deleted"
+    );
+    assert_eq!(account.skills().len(), 2);
+    // A create answer without what Escadre needs to find the agent again, or to clean up.
+    for member in ["skills", "metadata", "version", "id"] {
+        let edited = Edited::new(FakeAccount::new(), move |request, answer| {
+            if saves_an_agent(request) {
+                answer.as_object_mut().unwrap().remove(member);
+            }
+        });
+        assert_eq!(
+            ClaudeManagedAgents::default().write(&resource(&researcher()), &edited.ctx()),
+            unreadable,
+            "{member}"
+        );
+        assert_eq!(
+            edited.account.calls()[2..],
+            ["POST /v1/skills", "POST /v1/agents"],
+            "{member}: nothing deleted"
+        );
+        assert_eq!(edited.account.skills().len(), 1, "{member}");
+    }
+    // An answer listing fewer skills than were sent: the ones just sent still stay.
+    let account = FakeAccount::new();
+    applied(&account);
+    let edited = Edited::new(account, |request, answer| {
+        if saves_an_agent(request) {
+            answer["skills"] = json!([]);
+        }
+    });
+    ClaudeManagedAgents::default()
+        .write(&resource(&changed_skill()), &edited.ctx())
+        .unwrap();
+    let account = &edited.account;
+    assert_eq!(
+        account.calls().last().map(String::as_str),
+        Some("DELETE /v1/skills/skill_test0001"),
+        "only the old one goes"
+    );
+    let skills = account.skills();
+    assert_eq!(
+        (skills.len(), skills[0]["id"].clone()),
+        (1, json!("skill_test0002"))
+    );
+}
+
+#[test]
+fn uses_a_listing_that_holds_ids_it_never_sends() {
+    // Someone else's agents and skills with ids Escadre couldn't put in a path.
+    let edited = Edited::new(FakeAccount::new(), |request, answer| {
+        if request.method != Method::Get {
+            return;
+        }
+        let Some(data) = answer["data"].as_array_mut() else {
+            return;
+        };
+        match request.path.as_str() {
+            "/v1/agents" => {
+                data.push(json!({ "id": "../sessions/sesn_1", "name": "theirs", "version": 1, "model": "claude-opus-5-5" }));
+                data.push(json!({ "id": "agent 2", "name": "theirs", "version": 1, "model": "claude-opus-5-5", "metadata": { "escadre_agent": "researcher-2" } }));
+            }
+            "/v1/skills" => {
+                data.push(json!({ "id": "../vaults/vlt_1", "display_name": "theirs", "latest_version_id": "v" }));
+                data.push(json!({ "id": "skill%2F1", "display_name": "escadre:researcher-2/x@sha256-0", "latest_version_id": "v" }));
+            }
+            _ => {}
+        }
+    });
+    let provider = ClaudeManagedAgents::default();
+    let ctx = edited.ctx();
+    let id = resource(&researcher()).id;
+    provider.write(&resource(&researcher()), &ctx).unwrap();
+    assert_eq!(provider.read(&id, &ctx), Ok(Some(DOCUMENT.into())));
+    provider.remove(&id, &ctx).unwrap();
+    assert_eq!(provider.take_warnings(), vec![]);
+    assert_eq!(
+        edited.account.calls(),
+        [
+            "GET /v1/agents?limit=100",
+            "GET /v1/skills?source=custom&limit=100",
+            "POST /v1/skills",
+            "POST /v1/agents",
+            "POST /v1/agents/agent_test0001/archive",
+            "DELETE /v1/skills/skill_test0001"
+        ]
+    );
+}
+
+#[test]
+fn refuses_a_document_missing_a_member() {
+    let account = FakeAccount::new();
+    let provider = applied(&account);
+    let ctx = ctx(&account, KEY);
+    let before = account.calls().len();
+    let rendered = resource(&researcher());
+    let mut edited = researcher();
+    edited.rights.ask.clear();
+    let document: Value = serde_json::from_str(&resource(&edited).content).unwrap();
+    for member in [
+        "execution_identity",
+        "mcp_servers",
+        "model",
+        "multiagent",
+        "skills",
+        "system",
+        "tools",
+    ] {
+        // `tools` differs from the agent's, so its update would send `mcp_servers` with it.
+        let mut without = document.clone();
+        without.as_object_mut().unwrap().remove(member);
+        let resource = Resource {
+            content: canonical(&without),
+            ..rendered.clone()
+        };
+        assert_eq!(
+            provider.write(&resource, &ctx),
+            Err(Error::Message(format!(
+                "agents/researcher isn't an agent document: it has no {member}"
+            ))),
+            "{member}"
+        );
+    }
+    let resource = Resource {
+        content: "[]".into(),
+        ..rendered.clone()
+    };
+    assert_eq!(
+        provider.write(&resource, &ctx),
+        Err(Error::Message(
+            "agents/researcher isn't an agent document: it isn't an object".into()
+        ))
+    );
+    assert_eq!(account.calls().len(), before, "nothing sent");
 }

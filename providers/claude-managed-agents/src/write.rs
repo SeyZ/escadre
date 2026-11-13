@@ -2,11 +2,14 @@
 //! with only the members that differ, then the old skills go.
 
 use escadre_provider::http::Method;
-use escadre_provider::{Diagnostic, Error, ProviderContext, Result, SkillFile, SkillSpec, Upload};
+use escadre_provider::{
+    Diagnostic, Error, ProviderContext, Resource, Result, SkillFile, SkillSpec, Upload,
+};
 use serde_json::{Map, Value, json};
 
 use crate::P;
-use crate::account::{Listing, Purpose, is_id, message_of, send, sorted_json, unreadable};
+use crate::account::{Listing, Purpose, has_id, is_id, message_of, send, sorted_json, unreadable};
+use crate::document::MEMBERS;
 use crate::projection::project;
 use crate::skills::{hash, multipart, uploadable};
 
@@ -40,18 +43,72 @@ fn files_of<'a>(agent: &str, label: &'a str, uploads: &[Upload]) -> Result<(&'a 
     Ok((h, files))
 }
 
-/// The ids of the custom skills `agent` references.
-fn referenced(agent: &Value) -> Vec<String> {
-    agent["skills"]
-        .as_array()
+/// The ids of the custom skills `references` point at.
+fn skill_ids<'a>(references: impl IntoIterator<Item = &'a Value>) -> Vec<String> {
+    references
         .into_iter()
-        .flatten()
-        .filter_map(|s| s["skill_id"].as_str().map(str::to_string))
+        .filter_map(|r| r["skill_id"].as_str().map(str::to_string))
         .collect()
 }
 
-/// Deletes every listed skill of `agent` (`escadre:<agent>/...`) that `keep` doesn't hold; a
-/// failure is a `cleanup` warning, since the agent is already right.
+/// `id` for a path, or `unreadable`: an id a listing holds can be anything (`is_id`).
+fn path_id(id: &Value) -> Result<&str> {
+    id.as_str()
+        .filter(|id| is_id(id))
+        .ok_or_else(|| unreadable(200))
+}
+
+/// The listed things of `agent` that `write` and `remove` may put in a path (the tagged agent,
+/// and each `escadre:<agent>/` skill), refused before anything is sent if an id can't go there.
+fn ours<'a>(agent: &str, listing: &'a Listing) -> Result<Option<&'a Value>> {
+    let live = listing.agent(agent)?;
+    if let Some(live) = live {
+        path_id(&live["id"])?;
+    }
+    for skill in listing.skills.iter().filter(|s| is_ours(agent, s)) {
+        path_id(&skill["id"])?;
+    }
+    Ok(live)
+}
+
+/// Whether `skill` is one of `agent`'s: its label starts with `escadre:<agent>/`.
+fn is_ours(agent: &str, skill: &Value) -> bool {
+    let prefix = format!("escadre:{agent}/");
+    skill["display_name"]
+        .as_str()
+        .is_some_and(|label| label.starts_with(&prefix))
+}
+
+/// The members of the document of M6 spec §5.3, `<label> isn't an agent document` without one.
+pub fn document_of(resource: &Resource) -> Result<Map<String, Value>> {
+    let refused =
+        |why: &str| Error::Message(format!("{} isn't an agent document: {why}", resource.label));
+    let document: Value =
+        serde_json::from_str(&resource.content).map_err(|e| refused(&e.to_string()))?;
+    let Value::Object(document) = document else {
+        return Err(refused("it isn't an object"));
+    };
+    match MEMBERS.iter().find(|m| !document.contains_key(**m)) {
+        Some(member) => Err(refused(&format!("it has no {member}"))),
+        None => Ok(document),
+    }
+}
+
+/// The agent a create or an update answered, as Escadre keeps it: with an id, its tag, a version
+/// and its skills, which cleanup relies on. Anything else is `unreadable`, and nothing is deleted.
+fn saved_agent(agent: &str, saved: Value) -> Result<Value> {
+    let kept = has_id(&saved)
+        && saved["metadata"]["escadre_agent"].as_str() == Some(agent)
+        && saved["version"].as_u64().is_some_and(|v| v >= 1)
+        && saved["skills"].is_array();
+    match kept {
+        true => Ok(saved),
+        false => Err(unreadable(200)),
+    }
+}
+
+/// Deletes every listed skill of `agent` that `keep` doesn't hold; a failure is a `cleanup`
+/// warning, since the agent is already right.
 fn clean_up(
     agent: &str,
     keep: &[String],
@@ -59,17 +116,16 @@ fn clean_up(
     ctx: &ProviderContext,
     warnings: &mut Vec<Diagnostic>,
 ) {
-    let prefix = format!("escadre:{agent}/");
     let old: Vec<(String, String)> = listing
         .skills
         .iter()
+        .filter(|s| is_ours(agent, s))
         .filter_map(|s| {
-            Some((
-                s["id"].as_str()?.to_string(),
-                s["display_name"].as_str()?.to_string(),
-            ))
+            // `ours` checked every listed id before the write began, and uploads have theirs.
+            let id = path_id(&s["id"]).ok()?;
+            Some((id.to_string(), s["display_name"].as_str()?.to_string()))
         })
-        .filter(|(id, label)| label.starts_with(&prefix) && !keep.contains(id))
+        .filter(|(id, _)| !keep.contains(id))
         .collect();
     for (id, label) in old {
         let path = format!("/v1/skills/{id}");
@@ -95,15 +151,15 @@ fn clean_up(
 
 pub fn write(
     agent: &str,
-    document: &Value,
+    document: &Map<String, Value>,
     uploads: &[Upload],
     listing: &mut Listing,
     ctx: &ProviderContext,
     warnings: &mut Vec<Diagnostic>,
 ) -> Result<()> {
-    // The tagged agent and its listed version: an update carries it, or it would overwrite what
-    // changed meanwhile.
-    let current = match listing.agent(agent)? {
+    // The tagged agent, its id and its listed version: an update carries it, or it would
+    // overwrite what changed meanwhile.
+    let current = match ours(agent, listing)? {
         Some(live) => {
             let version = live["version"]
                 .as_u64()
@@ -116,7 +172,8 @@ pub fn write(
     // 1. Reuse the skill the agent references at its latest version; upload any other.
     let mut uploaded = false;
     let mut references = Vec::new();
-    for skill in document["skills"].as_array().into_iter().flatten() {
+    let skills = document.get("skills").and_then(Value::as_array);
+    for skill in skills.into_iter().flatten() {
         let label = skill["display_name"].as_str().unwrap_or_default();
         let reused = current.as_ref().and_then(|(current, _)| {
             current["skills"].as_array()?.iter().find_map(|r| {
@@ -141,7 +198,9 @@ pub fn write(
                     Some((&content_type, body)),
                     Purpose::Other,
                 )?;
-                if !is_id(&created["id"]) || !created["latest_version_id"].is_string() {
+                if !created["id"].as_str().is_some_and(is_id)
+                    || !created["latest_version_id"].is_string()
+                {
                     return Err(unreadable(200));
                 }
                 uploaded = true;
@@ -152,8 +211,10 @@ pub fn write(
         };
         references.push(json!({ "skill_id": id, "type": "custom", "version": version }));
     }
+    // The skills the agent references once this write is done stay, whatever the answer lists.
+    let mut keep = skill_ids(&references);
     // 2. The body: the document, each skill as its reference.
-    let mut body: Map<String, Value> = document.as_object().cloned().unwrap_or_default();
+    let mut body = document.clone();
     body.insert("skills".into(), Value::Array(references));
     let saved = match &current {
         // 3. No live agent with the tag: create it, tagged.
@@ -173,26 +234,27 @@ pub fn write(
         // 4. Otherwise only what differs, with the listed version.
         Some((current, version)) => {
             let projected = project(current, listing);
-            let mut changes: Map<String, Value> = Map::new();
-            for (key, wanted) in document.as_object().into_iter().flatten() {
-                if projected.get(key) != Some(wanted) {
-                    changes.insert(key.clone(), body[key].clone());
-                }
-            }
-            if changes.is_empty() && !uploaded {
+            let differs: Vec<&str> = document
+                .iter()
+                .filter(|(key, wanted)| projected.get(key.as_str()) != Some(*wanted))
+                .map(|(key, _)| key.as_str())
+                .collect();
+            if differs.is_empty() && !uploaded {
                 return Ok(());
             }
             // Servers must be referenced by the resulting tools: always both.
-            if changes.contains_key("mcp_servers") || changes.contains_key("tools") {
-                changes.insert("mcp_servers".into(), body["mcp_servers"].clone());
-                changes.insert("tools".into(), body["tools"].clone());
-            }
-            if uploaded {
-                changes.insert("skills".into(), body["skills"].clone());
-            }
+            let servers = differs
+                .iter()
+                .any(|k| matches!(*k, "mcp_servers" | "tools"));
+            let sent = |key: &str| {
+                differs.contains(&key)
+                    || (servers && matches!(key, "mcp_servers" | "tools"))
+                    || (uploaded && key == "skills")
+            };
+            let mut changes: Map<String, Value> =
+                body.into_iter().filter(|(key, _)| sent(key)).collect();
             changes.insert("version".into(), json!(version));
-            // The listing holds only ids `is_id` takes.
-            let path = format!("/v1/agents/{}", current["id"].as_str().unwrap_or_default());
+            let path = format!("/v1/agents/{}", path_id(&current["id"])?);
             let body = sorted_json(&Value::Object(changes));
             send(
                 ctx,
@@ -204,10 +266,8 @@ pub fn write(
             )?
         }
     };
-    if !is_id(&saved["id"]) {
-        return Err(unreadable(200));
-    }
-    let keep = referenced(&saved);
+    let saved = saved_agent(agent, saved)?;
+    keep.extend(skill_ids(saved["skills"].as_array().into_iter().flatten()));
     listing.put_agent(saved);
     // 5. The skills the agent no longer references go.
     clean_up(agent, &keep, listing, ctx, warnings);
@@ -221,9 +281,8 @@ pub fn remove(
     ctx: &ProviderContext,
     warnings: &mut Vec<Diagnostic>,
 ) -> Result<()> {
-    if let Some(live) = listing.agent(agent)? {
-        // The listing holds only ids `is_id` takes.
-        let id = live["id"].as_str().unwrap_or_default().to_string();
+    if let Some(live) = ours(agent, listing)? {
+        let id = path_id(&live["id"])?.to_string();
         let path = format!("/v1/agents/{id}/archive");
         send(ctx, Method::Post, &path, &[], None, Purpose::Other)?;
         listing

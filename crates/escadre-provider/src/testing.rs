@@ -9,6 +9,22 @@ use std::sync::{Mutex, MutexGuard};
 
 use crate::{Error, FileSystem, Result};
 
+/// The file system an account has: none. Every call fails, so a provider that reaches for one
+/// fails its test instead of reading nothing.
+pub struct NoFiles;
+
+impl FileSystem for NoFiles {
+    fn read(&self, path: &str) -> Result<Option<String>> {
+        Err(Error::Message(format!("no file system: read {path}")))
+    }
+    fn write(&self, path: &str, _content: &str) -> Result<()> {
+        Err(Error::Message(format!("no file system: write {path}")))
+    }
+    fn remove(&self, path: &str, _prune_up_to: Option<&str>) -> Result<()> {
+        Err(Error::Message(format!("no file system: remove {path}")))
+    }
+}
+
 /// An in-memory [`FileSystem`] that records every write and remove.
 #[derive(Debug, Default)]
 pub struct MemoryFs {

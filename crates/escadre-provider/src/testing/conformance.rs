@@ -4,11 +4,10 @@
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::sync::Mutex;
 
-use super::MemoryFs;
+use super::{MemoryFs, NoFiles};
 use crate::http::{HttpRequest, HttpResponse, HttpTransport, Method, is_forwardable};
 use crate::{
-    Account, AgentSpec, Error, FileSystem, HostInfo, Provider, ProviderContext, Resource, Secret,
-    mask, values_of,
+    Account, AgentSpec, HostInfo, Provider, ProviderContext, Resource, Secret, mask, values_of,
 };
 
 /// One agent to run the suite on, rendered for `host`. The suite gives it its own `vars`: a fake
@@ -170,21 +169,6 @@ impl HttpTransport for Recorder {
             .unwrap_or_else(|p| p.into_inner())
             .push(request.clone());
         self.inner.send(request)
-    }
-}
-
-/// An account has no file system.
-struct NoFiles;
-
-impl FileSystem for NoFiles {
-    fn read(&self, path: &str) -> crate::Result<Option<String>> {
-        Err(Error::Message(format!("no file system: read {path}")))
-    }
-    fn write(&self, path: &str, _content: &str) -> crate::Result<()> {
-        Err(Error::Message(format!("no file system: write {path}")))
-    }
-    fn remove(&self, path: &str, _prune_up_to: Option<&str>) -> crate::Result<()> {
-        Err(Error::Message(format!("no file system: remove {path}")))
     }
 }
 
@@ -418,7 +402,7 @@ fn check_channels(agent: &AgentSpec, resources: &[Resource]) -> Result<(), Strin
 
 /// Rule 9: no value shows up in an id or a label. Rule 10: masking the value render gives the
 /// placeholder render, with the same resources, labels and channel marks. Rule 11: the value
-/// render never holds `${NAME}` for a name it materializes.
+/// render never holds `${NAME}` for a name it materializes, nor do the files it uploads.
 fn check_values(
     agent: &AgentSpec,
     resources: &[Resource],
@@ -454,15 +438,25 @@ fn check_values(
             ));
         }
         // 11. The value render holds each value, never the placeholder of a name it
-        // materializes: the core would read that `${NAME}` back as written by hand.
-        if let Some(name) = values
-            .keys()
-            .find(|name| resource.content.contains(&format!("${{{name}}}")))
-        {
-            return Err(format!(
-                "rule 11, {} writes ${{{name}}} instead of its value",
-                resource.id
-            ));
+        // materializes, in its content or in a file it uploads: the core would read that
+        // `${NAME}` back as written by hand.
+        let written: Vec<&str> = std::iter::once(resource.content.as_str())
+            .chain(
+                resource
+                    .uploads
+                    .iter()
+                    .flat_map(|u| [u.path.as_str(), u.content.as_str()]),
+            )
+            .collect();
+        for name in values.keys() {
+            let placeholder = Secret::placeholder(name);
+            if written.iter().any(|w| w.contains(placeholder.expose())) {
+                return Err(format!(
+                    "rule 11, {} writes {} instead of its value",
+                    resource.id,
+                    placeholder.expose()
+                ));
+            }
         }
     }
     Ok(())
@@ -473,7 +467,7 @@ mod tests {
     use std::sync::atomic::{AtomicUsize, Ordering};
 
     use super::*;
-    use crate::{ChannelSpec, Diagnostic, Result, Rights};
+    use crate::{ChannelSpec, Diagnostic, Error, Result, Rights, Upload};
 
     #[derive(Clone, Copy, Debug, PartialEq)]
     enum Flaw {
@@ -496,6 +490,7 @@ mod tests {
         OtherLabel,
         OtherMark,
         WritesPlaceholder,
+        UploadsPlaceholder,
     }
 
     /// Renders `/w/A.md` (the role), `/w/B.md` (the host's home) and `/w/<channel>.txt` (its bot
@@ -578,12 +573,19 @@ mod tests {
                     Flaw::OtherLabel if placeholders => format!("{} (pending)", channel.name()),
                     _ => id.trim_start_matches("/w/").to_string(),
                 };
+                let uploads = match self.flaw {
+                    Flaw::UploadsPlaceholder => vec![Upload {
+                        path: format!("{}/token", channel.name()),
+                        content: Secret::placeholder(channel.bot()).expose().to_string(),
+                    }],
+                    _ => Vec::new(),
+                };
                 channels.push(Resource {
                     id: id.clone(),
                     label,
                     content,
                     channel: mark.map(str::to_string),
-                    uploads: Vec::new(),
+                    uploads,
                 });
             }
             if self.flaw == Flaw::Impure {
@@ -751,6 +753,10 @@ mod tests {
             ),
             (
                 Flaw::WritesPlaceholder,
+                "rule 11, /w/alerts.txt writes ${ALERTS_BOT_TOKEN} instead of its value",
+            ),
+            (
+                Flaw::UploadsPlaceholder,
                 "rule 11, /w/alerts.txt writes ${ALERTS_BOT_TOKEN} instead of its value",
             ),
         ];
