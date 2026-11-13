@@ -79,7 +79,8 @@ fn is_ours(agent: &str, skill: &Value) -> bool {
         .is_some_and(|label| label.starts_with(&prefix))
 }
 
-/// The members of the document of M6 spec §5.3, `<label> isn't an agent document` without one.
+/// The members of the document of M6 spec §5.3, exactly: `<label> isn't an agent document` without
+/// one, or with any other, which `write` would send as it is (a `metadata` could untag the agent).
 pub fn document_of(resource: &Resource) -> Result<Map<String, Value>> {
     let refused =
         |why: &str| Error::Message(format!("{} isn't an agent document: {why}", resource.label));
@@ -88,8 +89,11 @@ pub fn document_of(resource: &Resource) -> Result<Map<String, Value>> {
     let Value::Object(document) = document else {
         return Err(refused("it isn't an object"));
     };
-    match MEMBERS.iter().find(|m| !document.contains_key(**m)) {
-        Some(member) => Err(refused(&format!("it has no {member}"))),
+    if let Some(member) = MEMBERS.iter().find(|m| !document.contains_key(**m)) {
+        return Err(refused(&format!("it has no {member}")));
+    }
+    match document.keys().find(|k| !MEMBERS.contains(&k.as_str())) {
+        Some(other) => Err(refused(&format!("it shouldn't have {other}"))),
         None => Ok(document),
     }
 }
@@ -198,9 +202,12 @@ pub fn write(
                     Some((&content_type, body)),
                     Purpose::Other,
                 )?;
-                if !created["id"].as_str().is_some_and(is_id)
-                    || !created["latest_version_id"].is_string()
-                {
+                // A new skill has a new id: one already listed would make cleanup take it for
+                // this skill.
+                let new = created["id"]
+                    .as_str()
+                    .is_some_and(|id| is_id(id) && listing.skill(id).is_none());
+                if !new || !created["latest_version_id"].is_string() {
                     return Err(unreadable(200));
                 }
                 uploaded = true;
@@ -284,7 +291,11 @@ pub fn remove(
     if let Some(live) = ours(agent, listing)? {
         let id = path_id(&live["id"])?.to_string();
         let path = format!("/v1/agents/{id}/archive");
-        send(ctx, Method::Post, &path, &[], None, Purpose::Other)?;
+        let archived = send(ctx, Method::Post, &path, &[], None, Purpose::Other)?;
+        // Only an archived agent no longer uses its skills.
+        if !archived["archived_at"].is_string() {
+            return Err(unreadable(200));
+        }
         listing
             .agents
             .retain(|a| a["id"].as_str() != Some(id.as_str()));

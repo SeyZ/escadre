@@ -857,3 +857,109 @@ fn refuses_a_document_missing_a_member() {
     );
     assert_eq!(account.calls().len(), before, "nothing sent");
 }
+
+#[test]
+fn refuses_a_document_with_other_members() {
+    let account = FakeAccount::new();
+    let provider = applied(&account);
+    let ctx = ctx(&account, KEY);
+    let before = account.calls().len();
+    let rendered = resource(&researcher());
+    let document: Value = serde_json::from_str(&rendered.content).unwrap();
+    for (member, value) in [
+        ("metadata", json!({ "escadre_agent": null })),
+        ("name", json!("someone else")),
+        ("version", json!(1)),
+        ("description", json!("x")),
+        ("unknown", json!(true)),
+    ] {
+        let mut with = document.clone();
+        with[member] = value;
+        let resource = Resource {
+            content: canonical(&with),
+            ..rendered.clone()
+        };
+        assert_eq!(
+            provider.write(&resource, &ctx),
+            Err(Error::Message(format!(
+                "agents/researcher isn't an agent document: it shouldn't have {member}"
+            ))),
+            "{member}"
+        );
+    }
+    assert_eq!(account.calls().len(), before, "nothing sent");
+    assert_eq!(
+        account.agents()[0]["metadata"],
+        json!({ "escadre_agent": "researcher" })
+    );
+}
+
+#[test]
+fn deletes_skills_only_after_a_real_archive() {
+    let unreadable = Err(Error::from(Diagnostic::error(
+        "claude-managed-agents/api",
+        "the Claude API sent a response Escadre can't read (status 200)",
+    )));
+    for archived_at in [Some(Value::Null), Some(json!(7)), None] {
+        let account = FakeAccount::new();
+        applied(&account);
+        let edited = Edited::new(account, move |request, answer| {
+            if request.path.ends_with("/archive") {
+                let answer = answer.as_object_mut().unwrap();
+                match &archived_at {
+                    Some(value) => answer.insert("archived_at".into(), value.clone()),
+                    None => answer.remove("archived_at"),
+                };
+            }
+        });
+        let provider = ClaudeManagedAgents::default();
+        assert_eq!(
+            provider.remove(&resource(&researcher()).id, &edited.ctx()),
+            unreadable
+        );
+        let calls = edited.account.calls();
+        assert_eq!(
+            calls.last().map(String::as_str),
+            Some("POST /v1/agents/agent_test0001/archive"),
+            "nothing deleted"
+        );
+        assert_eq!(edited.account.skills().len(), 1);
+    }
+}
+
+#[test]
+fn never_takes_an_upload_answer_for_a_skill_already_listed() {
+    let account = FakeAccount::new();
+    let (theirs, _) = account.upload_skill("theirs", &[("theirs/SKILL.md", SKILL_MD)]);
+    // The upload answer names someone else's skill instead of the one just uploaded.
+    let named = theirs.clone();
+    let edited = Edited::new(account, move |request, answer| {
+        if request.method == Method::Post && request.path == "/v1/skills" {
+            answer["id"] = json!(named);
+        }
+    });
+    let provider = ClaudeManagedAgents::default();
+    let ctx = edited.ctx();
+    assert_eq!(
+        provider.write(&resource(&researcher()), &ctx),
+        Err(Error::from(Diagnostic::error(
+            "claude-managed-agents/api",
+            "the Claude API sent a response Escadre can't read (status 200)",
+        )))
+    );
+    // Removing the agent later in the same command leaves that skill alone.
+    provider.remove(&resource(&researcher()).id, &ctx).unwrap();
+    let skills = edited.account.skills();
+    assert!(
+        skills.iter().any(|s| s["id"] == json!(theirs)),
+        "theirs is still there"
+    );
+    assert!(
+        edited
+            .account
+            .calls()
+            .iter()
+            .all(|c| !c.starts_with("DELETE ")),
+        "nothing deleted"
+    );
+}
