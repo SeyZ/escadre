@@ -11,8 +11,9 @@ use escadre_hermes::Hermes;
 use escadre_openclaw::OpenClaw;
 use escadre_provider::plugin::{ExternalProvider, SpawnError, StderrSink};
 use escadre_provider::{
-    AgentSpec, Capabilities, ChangeAction, ChannelTypeSupport, Diagnostic, Error, HostInfo,
-    Location, PathSegment, Provider, ProviderContext, Resource, Result, Support,
+    AgentSpec, Capabilities, ChangeAction, ChannelTypeSupport, DetectContext, Detection,
+    Diagnostic, Error, HostInfo, ImportedAgent, ImportedSecret, ListContext, Location, PathSegment,
+    Provider, ProviderContext, Resource, Result, Starter, Support, Unsupported, values_of,
 };
 
 use crate::mask::Masker;
@@ -151,6 +152,63 @@ impl Masked {
 
     fn text(&self, result: Result<Option<String>>) -> Result<Option<String>> {
         self.result(result).map(|text| text.map(|t| self.words(&t)))
+    }
+
+    /// `agent` with every field Escadre prints masked: how the tool shows it, where each secret
+    /// is, what can't be imported and its warnings. Its names, settings, files and values are
+    /// Escadre's to use, never masked. Taken apart field by field, so a new one can't be left out.
+    fn listed(&self, agent: ImportedAgent) -> ImportedAgent {
+        let ImportedAgent {
+            name,
+            identity,
+            native,
+            name_is_native,
+            workspace,
+            model,
+            role,
+            skills,
+            tools,
+            rights,
+            channels,
+            secrets,
+            vars,
+            files,
+            unsupported,
+            warnings,
+        } = agent;
+        let secrets = secrets
+            .into_iter()
+            .map(|ImportedSecret { name, from }| ImportedSecret {
+                name,
+                from: self.words(&from),
+            })
+            .collect();
+        let unsupported = unsupported
+            .into_iter()
+            .map(|reason| Unsupported {
+                label: self.words(&reason.label),
+                message: self.words(&reason.message),
+                fix: reason.fix.map(|fix| self.words(&fix)),
+            })
+            .collect();
+        ImportedAgent {
+            name,
+            identity,
+            native: self.words(&native),
+            name_is_native,
+            workspace,
+            model,
+            role,
+            skills,
+            tools,
+            rights,
+            channels,
+            secrets,
+            vars,
+            files,
+            unsupported,
+            warnings: self.diagnostics(warnings),
+        }
     }
 }
 
@@ -301,6 +359,39 @@ impl Provider for Masked {
     fn take_warnings(&self) -> Vec<Diagnostic> {
         self.diagnostics(self.plugin.take_warnings())
     }
+    /// The version and the warnings are printed.
+    fn detect(&self, ctx: &DetectContext) -> Detection {
+        let Detection {
+            installed,
+            version,
+            diagnostics,
+        } = self.plugin.detect(ctx);
+        Detection {
+            installed,
+            version: version.map(|version| self.words(&version)),
+            diagnostics: self.diagnostics(diagnostics),
+        }
+    }
+    /// Written into `escadre.yaml`, never printed.
+    fn starter(&self) -> Option<Starter> {
+        self.plugin.starter()
+    }
+    /// The values the plugin found mask everything Escadre prints from the moment `list`
+    /// returns, these agents' printed fields included. What it prints while listing is masked
+    /// only with the values Escadre knew before it started (DECISIONS 73).
+    fn list(&self, ctx: &ListContext) -> Result<Vec<ImportedAgent>> {
+        let agents = self.result(self.plugin.list(ctx))?;
+        let found: Vec<(String, String)> = agents
+            .iter()
+            .flat_map(|agent| values_of(&agent.vars))
+            .collect();
+        self.masker.add_found(&found);
+        Ok(agents.into_iter().map(|agent| self.listed(agent)).collect())
+    }
+    /// Content, never masked; a failure is printed.
+    fn normalize(&self, id: &str, text: &str) -> Result<String> {
+        self.result(self.plugin.normalize(id, text))
+    }
 }
 
 /// `escadre-provider-<name>` in the first `PATH` directory that has it as an executable file.
@@ -396,6 +487,112 @@ mod tests {
                     .with_fix("drop ${DOCS_TOKEN}")
                     .with_agent("ag-${DOCS_TOKEN}")
             ]
+        );
+    }
+
+    #[test]
+    fn masks_what_a_plugin_detects_and_lists_and_masks_listed_values_from_then_on() {
+        use escadre_provider::testing::{FakeProbe, MemoryFs};
+        use escadre_provider::{ImportedRights, Secret};
+
+        let known = "docs-canary-77bb22";
+        let found = "xoxb-test-found-3c9e";
+        let mine = "xoxb-test-mine-81d4";
+        let answers = [
+            r#"{"jsonrpc":"2.0","id":1,"result":{"name":"leaky","protocol":1}}"#.to_string(),
+            format!(
+                r#"{{"jsonrpc":"2.0","id":2,"result":{{"detection":{{"installed":true,"version":"1.0 {known}","diagnostics":[{{"severity":"warning","code":"leaky/{known}","message":"saw {known}"}}]}}}}}}"#
+            ),
+            format!(
+                r#"{{"jsonrpc":"2.0","id":3,"result":{{"starter":{{"workspace":true,"model":"m-{known}"}}}}}}"#
+            ),
+            format!(
+                r#"{{"jsonrpc":"2.0","id":4,"result":{{"agents":[{{"name":"n-{known}","identity":"i-{known}","native":"~/{known} {found}","nameIsNative":false,"role":"r {known} {found}","rights":{{"allow":["{known}"],"ask":[],"deny":[]}},"secrets":[{{"name":"SLACK_BOT_TOKEN","from":"f {known} {found}"}}],"vars":{{"SLACK_BOT_TOKEN":"{found}"}},"files":["file:/{known}"],"unsupported":[{{"label":"l {known}","message":"m {found}","fix":"x {found}"}}],"warnings":[{{"severity":"warning","code":"leaky/w","message":"w {found}"}}]}}]}}}}"#
+            ),
+            format!(r#"{{"jsonrpc":"2.0","id":5,"result":{{"text":"t {known} {found}"}}}}"#),
+        ];
+        let input = std::io::Cursor::new(answers.map(|line| line + "\n").concat().into_bytes());
+        let plugin =
+            ExternalProvider::connect("leaky", Box::new(input), Box::new(std::io::sink())).unwrap();
+        let masker = Masker::default();
+        masker.add_known(&[("DOCS_TOKEN".into(), known.into())]);
+        // A value the config resolved under the name the listing proposes too.
+        masker.add(&[("SLACK_BOT_TOKEN".to_string(), mine.to_string())].into());
+        let masked = Masked {
+            plugin,
+            masker: masker.clone(),
+        };
+        let fs = MemoryFs::new();
+        let ctx = || ProviderContext {
+            fs: &fs,
+            home: "/home/test".into(),
+            env: Default::default(),
+            env_present: Default::default(),
+            http: None,
+            account: None,
+        };
+        let probe = FakeProbe::new();
+        assert_eq!(
+            masked.detect(&DetectContext::new(ctx(), &probe)),
+            Detection {
+                installed: true,
+                version: Some("1.0 ${DOCS_TOKEN}".into()),
+                diagnostics: vec![Diagnostic::warning(
+                    "leaky/${DOCS_TOKEN}",
+                    "saw ${DOCS_TOKEN}"
+                )],
+            }
+        );
+        // Written into escadre.yaml, never printed.
+        assert_eq!(
+            masked.starter(),
+            Some(Starter {
+                workspace: true,
+                model: Some(format!("m-{known}")),
+                ..Starter::default()
+            })
+        );
+        assert_eq!(masker.apply(found), found, "unknown before list returns");
+        let listed = masked.list(&ListContext {
+            host: ctx(),
+            paths: Vec::new(),
+        });
+        // Printed fields are masked; what Escadre uses is as the plugin gave it.
+        assert_eq!(
+            listed,
+            Ok(vec![ImportedAgent {
+                name: format!("n-{known}"),
+                identity: format!("i-{known}"),
+                native: "~/${DOCS_TOKEN} ${SLACK_BOT_TOKEN}".into(),
+                name_is_native: false,
+                role: format!("r {known} {found}"),
+                rights: ImportedRights {
+                    allow: vec![known.into()],
+                    ..ImportedRights::default()
+                },
+                secrets: vec![ImportedSecret {
+                    name: "SLACK_BOT_TOKEN".into(),
+                    from: "f ${DOCS_TOKEN} ${SLACK_BOT_TOKEN}".into(),
+                }],
+                vars: [("SLACK_BOT_TOKEN".to_string(), Secret::new(found.into()))].into(),
+                files: vec![format!("file:/{known}")],
+                unsupported: vec![
+                    Unsupported::new("l ${DOCS_TOKEN}", "m ${SLACK_BOT_TOKEN}")
+                        .with_fix("x ${SLACK_BOT_TOKEN}")
+                ],
+                warnings: vec![Diagnostic::warning("leaky/w", "w ${SLACK_BOT_TOKEN}")],
+                ..ImportedAgent::default()
+            }])
+        );
+        // From then on everything printed masks the listed value, and still the config's.
+        assert_eq!(
+            masker.apply(&format!("{found} {mine}")),
+            "${SLACK_BOT_TOKEN} ${SLACK_BOT_TOKEN}"
+        );
+        // Content, never masked.
+        assert_eq!(
+            masked.normalize("file:/w/AGENT.md", "t"),
+            Ok(format!("t {known} {found}"))
         );
     }
 

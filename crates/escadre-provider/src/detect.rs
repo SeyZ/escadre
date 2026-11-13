@@ -20,7 +20,7 @@ pub struct Detection {
 /// The only way a provider can run anything while detecting.
 pub trait Probe: Send + Sync {
     /// Absolute path of the executable `name` on the host's PATH, if any.
-    /// `name` matches /^[a-z][a-z0-9-]{0,62}$/, otherwise Err.
+    /// `name` matches `/^[a-z][a-z0-9-]{0,62}$/`, otherwise Err.
     fn which(&self, name: &str) -> Result<Option<String>>;
     /// Runs `<path> --version` and returns its first non-empty stdout line.
     /// `path` must be one `which` returned during the same `detect`, otherwise Err.
@@ -57,7 +57,7 @@ impl VersionOutput {
     }
 }
 
-/// Whether `name` is a name `Probe::which` accepts: /^[a-z][a-z0-9-]{0,62}$/.
+/// Whether `name` is a name `Probe::which` accepts: `/^[a-z][a-z0-9-]{0,62}$/`.
 pub fn is_probe_name(name: &str) -> bool {
     let mut chars = name.chars();
     chars.next().is_some_and(|c| c.is_ascii_lowercase())

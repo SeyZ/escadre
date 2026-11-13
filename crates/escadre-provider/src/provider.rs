@@ -245,15 +245,7 @@ pub trait Provider: Send + Sync {
     /// M7: whether this provider's tool is installed on the placement (§3.1). Never fails: a probe
     /// error becomes a warning with its code. The default says it can't tell.
     fn detect(&self, _ctx: &DetectContext) -> Detection {
-        let name = self.name();
-        Detection {
-            installed: true,
-            version: None,
-            diagnostics: vec![Diagnostic::warning(
-                format!("{name}/no-detect"),
-                format!("escadre-provider-{name} doesn't say whether its tool is installed"),
-            )],
-        }
+        no_detection(self.name())
     }
     /// M7: the agent `init` writes for this provider (§6.2).
     fn starter(&self) -> Option<Starter> {
@@ -262,12 +254,7 @@ pub trait Provider: Send + Sync {
     /// M7: the agents on the placement, for `import` (§3.3). Reads only through `ctx.host.fs`
     /// and, for API providers, `GET` requests; never runs anything.
     fn list(&self, _ctx: &ListContext) -> Result<Vec<ImportedAgent>> {
-        let name = self.name();
-        Err(Diagnostic::error(
-            "import/unsupported",
-            format!("escadre-provider-{name} can't list its agents"),
-        )
-        .into())
+        Err(no_listing(self.name()))
     }
     /// M7: one read-only request proving an API account answers with its key. Never contacts a
     /// model.
@@ -279,4 +266,27 @@ pub trait Provider: Send + Sync {
     fn normalize(&self, _id: &str, text: &str) -> Result<String> {
         Ok(text.to_string())
     }
+}
+
+/// The default `detect` of provider `name`, which can't tell: installed, with a warning. Also what
+/// a plugin that predates `detect` gets.
+pub(crate) fn no_detection(name: &str) -> Detection {
+    Detection {
+        installed: true,
+        version: None,
+        diagnostics: vec![Diagnostic::warning(
+            format!("{name}/no-detect"),
+            format!("escadre-provider-{name} doesn't say whether its tool is installed"),
+        )],
+    }
+}
+
+/// The default `list` of provider `name`: `import/unsupported`. Also what a plugin that predates
+/// `list` gets.
+pub(crate) fn no_listing(name: &str) -> Error {
+    Diagnostic::error(
+        "import/unsupported",
+        format!("escadre-provider-{name} can't list its agents"),
+    )
+    .into()
 }

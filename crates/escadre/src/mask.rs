@@ -2,6 +2,7 @@
 //! through [`Masker::apply`] with the values resolved so far, what plugins say through
 //! [`Masker::apply_to_plugin_output`] with every value Escadre knows, and what hosts print
 //! through [`Masker::apply_to_host_output`] with every value Escadre could have written there.
+//! Values a provider finds on a host (`import`'s listings) mask everything from then on.
 
 use std::collections::BTreeMap;
 use std::io::Write;
@@ -16,6 +17,9 @@ pub type HostValues = Box<dyn FnOnce() -> Vec<(String, String)> + Send>;
 #[derive(Clone, Default)]
 pub struct Masker {
     resolved: Arc<Mutex<BTreeMap<String, String>>>,
+    /// Name and value pairs a provider found, masking everything like `resolved`: a name that
+    /// already has another value keeps both.
+    found: Arc<Mutex<Vec<(String, String)>>>,
     /// Name and value pairs: a name `.env` sets twice has both values.
     known: Arc<Mutex<Vec<(String, String)>>>,
     /// Finds `host` the first time a host's line is shown, so a run whose hosts print nothing
@@ -31,6 +35,13 @@ impl Masker {
         resolved.extend(values.iter().map(|(k, v)| (k.clone(), v.clone())));
     }
 
+    /// Adds `values` a provider found on a host (M7 spec §3.3, `ImportedAgent.vars`) to what
+    /// everything printed is masked with. Unlike `add`, a name that already has another value
+    /// keeps both, so a found value never unmasks one resolved before.
+    pub fn add_found(&self, values: &[(String, String)]) {
+        locked(&self.found).extend_from_slice(values);
+    }
+
     /// Adds `values` to what plugins' output alone is masked with.
     pub fn add_known(&self, values: &[(String, String)]) {
         locked(&self.known).extend_from_slice(values);
@@ -42,11 +53,11 @@ impl Masker {
         *locked(&self.host_later) = Some(find);
     }
 
-    /// `text` with every resolved value written `${NAME}`. The locks are held only to copy, so
-    /// nothing that can panic runs under them and the panic hook never waits on its own thread.
+    /// `text` with every resolved and found value written `${NAME}`. The locks are held only to
+    /// copy, so nothing that can panic runs under them and the panic hook never waits on its own
+    /// thread.
     pub fn apply(&self, text: &str) -> String {
-        let resolved = locked(&self.resolved).clone();
-        escadre_provider::mask(text, &resolved)
+        self.apply_with(text, Vec::new())
     }
 
     /// `apply`, plus every known value: for what a plugin prints.
@@ -70,11 +81,12 @@ impl Masker {
         self.apply_with(text, host)
     }
 
-    /// `apply`, plus `extra`. Each value is masked in one pass with the others, longest first,
-    /// except a second value of one name, in a pass after.
+    /// The resolved and found values, plus `extra`. Each value is masked in one pass with the
+    /// others, longest first, except a second value of one name, in a pass after.
     fn apply_with(&self, text: &str, extra: Vec<(String, String)>) -> String {
         let mut passes = vec![locked(&self.resolved).clone()];
-        for (name, value) in extra {
+        let found = locked(&self.found).clone();
+        for (name, value) in found.into_iter().chain(extra) {
             let free = passes
                 .iter_mut()
                 .find(|pass| pass.get(&name).is_none_or(|v| *v == value));
