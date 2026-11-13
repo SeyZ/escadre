@@ -173,9 +173,9 @@ pub fn literal_url(tool: &str, url: &str) -> Option<Diagnostic> {
 /// value unless it starts with `--`; `--no-…` flags take none. A `=` followed by nothing, `=`,
 /// `,` or a blank is base64 padding, not an assignment. A flag whose name ends in `file`,
 /// `path`, `stdin`, `mode`, `url`, `uri`, `type`, `method`, `endpoint`, `dir`, `limit`, `count`,
-/// `ttl`, `timeout`, `size` or `length` names something else, not a secret. An arg starting
-/// with one `-` right after a flag with no value of its own may be that value, so it's never
-/// named by its text.
+/// `ttl`, `timeout`, `size` or `length` names something else, not a secret. An arg after `--`,
+/// or starting with one `-` right after a flag with no value of its own or after a header flag
+/// and a header name, may be a value, so it's never named by its text.
 pub fn secret_flag(args: &[String]) -> Option<&str> {
     (0..args.len()).find_map(|i| secret_at(args, i))
 }
@@ -194,10 +194,18 @@ fn secret_at(args: &[String], i: usize) -> Option<&str> {
             .map(String::as_str)
             .filter(|next| !next.starts_with("--"))
     };
-    let may_be_a_value = i > 0
-        && arg.starts_with('-')
-        && !arg.starts_with("--")
-        && split_flag(&args[i - 1]).is_some_and(|(_, _, inline)| inline.is_none());
+    // `arg` may be a value rather than a flag: anything after `--`, or an arg starting with one
+    // `-` right after a flag with no value of its own, or after a header flag and a header name
+    // (`--headers X-Foo -…`).
+    // The name of the flag `n` args back, when it has no value of its own.
+    let bare_flag = |n: usize| {
+        let (_, name, inline) = split_flag(args.get(i.checked_sub(n)?)?)?;
+        inline.is_none().then_some(name)
+    };
+    let may_be_a_value = args[..i].iter().any(|before| before == "--")
+        || (arg.starts_with('-')
+            && !arg.starts_with("--")
+            && (bare_flag(1).is_some() || bare_flag(2).is_some_and(is_header_flag)));
     // A header glued to `-H` (`-HAuthorization: …`) or a property glued to `-D`
     // (`-Dpassword=…`). Without a secret there, `arg` is still read as a flag below.
     if let Some(found) = arg

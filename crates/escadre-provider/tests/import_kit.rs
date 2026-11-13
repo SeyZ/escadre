@@ -433,6 +433,58 @@ fn finds_a_secret_passed_as_a_flag() {
             "--auth-header",
             &["hunter2"],
         ),
+        // The value of a two-arg header, and anything after `--`, sit in a value's place.
+        (
+            &["--headers", "X-Foo", "-aBcKeyXyz", "http://127.0.0.1:9/sse"],
+            "an argument",
+            &["-aBcKeyXyz"],
+        ),
+        (
+            &["-H", "X-Foo", "-MySecretPass", "x"],
+            "an argument",
+            &["-MySecretPass"],
+        ),
+        (
+            &["--", "-MySecretPass", "x"],
+            "an argument",
+            &["-MySecretPass"],
+        ),
+        (
+            &["server.js", "--", "--MySecretPass", "x"],
+            "an argument",
+            &["--MySecretPass"],
+        ),
+        // A flag is shown with at most two dashes and up to 64 characters after them.
+        (&["---token", "abc"], "an argument", &["abc"]),
+        (
+            &[
+                "--aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-token",
+                "abc",
+            ],
+            "--aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-token",
+            &["abc"],
+        ),
+        (
+            &[
+                "--aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-token",
+                "abc",
+            ],
+            "an argument",
+            &["abc"],
+        ),
+        // Token prefixes inside headers and -D, and a url through -D.
+        (
+            &["--header", "X-Foo: Bearer ghp_test1"],
+            "a header",
+            &["ghp_test1"],
+        ),
+        (&["-HX-Foo: ghp_test1"], "a header", &["ghp_test1"]),
+        (&["-Dfoo=ghp_test1"], "an argument", &["ghp_test1"]),
+        (
+            &["-Durl=https://user:pw@mcp.example.com"],
+            "url",
+            &["user:pw"],
+        ),
     ];
     let wrong_answers: Vec<(usize, &str)> = failing(refused, |(args, answer, _)| {
         found(args).as_deref() != Some(*answer)
