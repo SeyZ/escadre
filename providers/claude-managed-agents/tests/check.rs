@@ -11,7 +11,7 @@ use escadre_provider::{
 use indexmap::IndexMap;
 
 fn check(agent: &AgentSpec) -> Vec<Diagnostic> {
-    ClaudeManagedAgents.check(agent)
+    ClaudeManagedAgents::default().check(agent)
 }
 
 fn error(code: &str, message: &str, fix: Option<&str>, at: &[&str]) -> Diagnostic {
@@ -541,7 +541,7 @@ fn refuses_empty_and_dot_skill_paths() {
     assert_eq!(check(&agent), expected);
     // `render` refuses them too, so no upload names one.
     let render = |s: &escadre_provider::SkillSpec| {
-        ClaudeManagedAgents.render(
+        ClaudeManagedAgents::default().render(
             &AgentSpec {
                 skills: vec![s.clone()],
                 ..bare()

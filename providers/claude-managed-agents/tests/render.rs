@@ -15,7 +15,7 @@ use indexmap::IndexMap;
 use serde_json::{Value, json};
 
 fn render(agent: &AgentSpec) -> Resource {
-    let mut resources = ClaudeManagedAgents
+    let mut resources = ClaudeManagedAgents::default()
         .render(agent, &HostInfo::default())
         .unwrap();
     assert_eq!(resources.len(), 1, "one resource per agent");
@@ -262,7 +262,7 @@ fn renders_the_same_document_whatever_order_escadre_yaml_lists_things_in() {
 
 /// What `render` refuses, as the diagnostic it gives.
 fn refusal(agent: &AgentSpec) -> Diagnostic {
-    match ClaudeManagedAgents.render(agent, &HostInfo::default()) {
+    match ClaudeManagedAgents::default().render(agent, &HostInfo::default()) {
         Err(Error::Diagnostic(d)) => *d,
         Err(Error::Message(m)) => panic!("refused without a diagnostic: {m}"),
         Ok(resources) => panic!("rendered {} resources", resources.len()),
@@ -494,7 +494,7 @@ fn no_skill_name_can_inject_a_part_header() {
                 .chars()
                 .chain(file.chars())
                 .any(|n| refused.contains(&n));
-            match ClaudeManagedAgents.render(&agent, &HostInfo::default()) {
+            match ClaudeManagedAgents::default().render(&agent, &HostInfo::default()) {
                 Err(Error::Diagnostic(d)) => {
                     assert!(unsafe_name, "{shown} refused");
                     assert_eq!(d.code, "claude-managed-agents/skill-path", "{shown}");
@@ -560,7 +560,7 @@ fn reads_front_matter_keys_as_the_fake_account_does() {
             skills: vec![skill("cite-sources", &format!("---\n{front}\n---\n"))],
             ..researcher()
         };
-        let passes = !ClaudeManagedAgents
+        let passes = !ClaudeManagedAgents::default()
             .check(&agent)
             .iter()
             .any(|d| d.is_error());

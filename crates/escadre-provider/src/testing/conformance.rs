@@ -1,9 +1,15 @@
-//! The checks every provider passes (M3 spec §2, M4 spec §9). Call [`conformance`] from a `#[test]`.
+//! The checks every provider passes (M3 spec §2, M4 spec §9, M6 spec §4.3). Call [`conformance`],
+//! or [`conformance_api`] for a provider that reaches an account, from a `#[test]`.
 
 use std::collections::{BTreeMap, BTreeSet, HashSet};
+use std::sync::Mutex;
 
 use super::MemoryFs;
-use crate::{AgentSpec, HostInfo, Provider, ProviderContext, Resource, Secret, mask, values_of};
+use crate::http::{HttpRequest, HttpResponse, HttpTransport, Method, is_forwardable};
+use crate::{
+    Account, AgentSpec, Error, FileSystem, HostInfo, Provider, ProviderContext, Resource, Secret,
+    mask, values_of,
+};
 
 /// One agent to run the suite on, rendered for `host`. The suite gives it its own `vars`: a fake
 /// value for each name `materializes` returns.
@@ -72,17 +78,10 @@ fn check_case(provider: &dyn Provider, case: &Case) -> Result<(), String> {
             "rule 8, materializes {name}, which the agent doesn't reference"
         ));
     }
-    let with_vars = |value: &dyn Fn(usize, &str) -> Secret| {
-        let mut agent = bare.clone();
-        agent.vars = names
-            .iter()
-            .enumerate()
-            .map(|(i, name)| (name.clone(), value(i, name)))
-            .collect();
-        agent
-    };
-    let placeholders = with_vars(&|_, name| Secret::placeholder(name));
-    let agent = &with_vars(&|i, _| Secret::new(format!("conformance-value-{i}")));
+    let placeholders = with_vars(&bare, &names, &|_, name| Secret::placeholder(name));
+    let agent = &with_vars(&bare, &names, &|i, _| {
+        Secret::new(format!("conformance-value-{i}"))
+    });
 
     // 1. `render` is pure.
     let render = |agent: &AgentSpec| {
@@ -95,23 +94,7 @@ fn check_case(provider: &dyn Provider, case: &Case) -> Result<(), String> {
         return Err("rule 1, render must be pure".into());
     }
 
-    // 2. Unique ids, non-empty labels, and the provider owns every id.
-    let mut ids = HashSet::new();
-    for resource in &resources {
-        if !ids.insert(resource.id.as_str()) {
-            return Err(format!("rule 2, {} is rendered twice", resource.id));
-        }
-        if resource.label.is_empty() {
-            return Err(format!("rule 2, {} has no label", resource.id));
-        }
-        if !provider.owns(&resource.id) {
-            return Err(format!(
-                "rule 2, {} is not owned by {}",
-                resource.id,
-                provider.name()
-            ));
-        }
-    }
+    check_ids(provider, &resources)?;
 
     // 3 and 4. Every write reads back exactly, and a second identical write changes nothing.
     for (rule, what) in [
@@ -133,17 +116,253 @@ fn check_case(provider: &dyn Provider, case: &Case) -> Result<(), String> {
         }
     }
 
-    // 5. Removing twice never fails, and leaves nothing to read.
-    for resource in &resources {
+    check_removes(provider, &resources, &ctx)?;
+    check_codes(provider, &bare)?;
+    check_channels(agent, &resources)?;
+    check_values(agent, &resources, &render(&placeholders)?)
+}
+
+/// Runs rules 1 to 6 and 9 to 11 on every case, plus (M6 spec §4.3): (A1) no request carries a
+/// header the core's transport refuses; (A2) every path is one it forwards; (A3) `read` and
+/// `inspect` send only `GET`s; (A4) a second identical `write` sends only `GET`s. Each case gets
+/// a fresh account from `new_account` (`CONFORMANCE_API_KEY` at
+/// `https://conformance.invalid/<case index>`) and a file system that fails every call, since an
+/// account has none. Panics with `<provider> conformance, <case>: rule <n>, <what failed>` at the
+/// first failure.
+pub fn conformance_api(
+    provider: &dyn Provider,
+    cases: &[Case],
+    new_account: &dyn Fn() -> Box<dyn HttpTransport>,
+) {
+    if let Err(message) = check_all_api(provider, cases, new_account) {
+        panic!("{message}");
+    }
+}
+
+pub(crate) fn check_all_api(
+    provider: &dyn Provider,
+    cases: &[Case],
+    new_account: &dyn Fn() -> Box<dyn HttpTransport>,
+) -> Result<(), String> {
+    for (i, case) in cases.iter().enumerate() {
+        check_api_case(provider, case, i, new_account())
+            .map_err(|what| format!("{} conformance, {}: {what}", provider.name(), case.name))?;
+    }
+    Ok(())
+}
+
+/// A transport that records every request before passing it on.
+struct Recorder {
+    inner: Box<dyn HttpTransport>,
+    seen: Mutex<Vec<HttpRequest>>,
+}
+
+impl Recorder {
+    fn seen(&self) -> Vec<HttpRequest> {
+        self.seen.lock().unwrap_or_else(|p| p.into_inner()).clone()
+    }
+}
+
+impl HttpTransport for Recorder {
+    fn send(&self, request: &HttpRequest) -> crate::Result<HttpResponse> {
+        self.seen
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .push(request.clone());
+        self.inner.send(request)
+    }
+}
+
+/// An account has no file system.
+struct NoFiles;
+
+impl FileSystem for NoFiles {
+    fn read(&self, path: &str) -> crate::Result<Option<String>> {
+        Err(Error::Message(format!("no file system: read {path}")))
+    }
+    fn write(&self, path: &str, _content: &str) -> crate::Result<()> {
+        Err(Error::Message(format!("no file system: write {path}")))
+    }
+    fn remove(&self, path: &str, _prune_up_to: Option<&str>) -> crate::Result<()> {
+        Err(Error::Message(format!("no file system: remove {path}")))
+    }
+}
+
+fn line(request: &HttpRequest) -> String {
+    format!("{} {}", request.method.as_str(), request.path)
+}
+
+/// A3 and A4: everything sent since `from` is a `GET`.
+fn only_gets(recorder: &Recorder, from: usize, rule: &str, what: &str) -> Result<(), String> {
+    match recorder.seen()[from..]
+        .iter()
+        .find(|r| r.method != Method::Get)
+    {
+        Some(request) => Err(format!("rule {rule}, {what} sent {}", line(request))),
+        None => Ok(()),
+    }
+}
+
+fn check_api_case(
+    provider: &dyn Provider,
+    case: &Case,
+    index: usize,
+    account: Box<dyn HttpTransport>,
+) -> Result<(), String> {
+    let recorder = Recorder {
+        inner: account,
+        seen: Mutex::new(Vec::new()),
+    };
+    let ctx = ProviderContext {
+        fs: &NoFiles,
+        home: String::new(),
+        env: BTreeMap::new(),
+        env_present: BTreeSet::from(["CONFORMANCE_API_KEY".to_string()]),
+        http: Some(&recorder),
+        account: Some(Account {
+            target: None,
+            key_var: "CONFORMANCE_API_KEY".into(),
+            base_url: format!("https://conformance.invalid/{index}"),
+        }),
+    };
+    let mut bare = case.agent.clone();
+    bare.vars.clear();
+    let names = provider.materializes(&bare);
+    let placeholders = with_vars(&bare, &names, &|_, name| Secret::placeholder(name));
+    let agent = &with_vars(&bare, &names, &|i, _| {
+        Secret::new(format!("conformance-value-{i}"))
+    });
+    let host = HostInfo::default();
+
+    // 1. `render` is pure: the same twice, and no request.
+    let render = |agent: &AgentSpec| {
+        provider
+            .render(agent, &host)
+            .map_err(|e| format!("rule 1, render failed: {e}"))
+    };
+    let resources = render(agent)?;
+    if render(agent)? != resources || !recorder.seen().is_empty() {
+        return Err("rule 1, render must be pure".into());
+    }
+
+    check_ids(provider, &resources)?;
+
+    // A3. `inspect` reads only.
+    let from = recorder.seen().len();
+    provider
+        .inspect(agent, &ctx)
+        .map_err(|e| format!("rule A3, inspect failed: {e}"))?;
+    only_gets(&recorder, from, "A3", "inspect")?;
+
+    // 3 and 4. Every write reads back exactly; a second identical write sends only GETs.
+    for (rule, what) in [
+        (3, "doesn't read back what was written"),
+        (4, "changed after a second identical write"),
+    ] {
+        let from = recorder.seen().len();
+        for resource in &resources {
+            provider
+                .write(resource, &ctx)
+                .map_err(|e| format!("rule {rule}, writing {} failed: {e}", resource.id))?;
+        }
+        if rule == 4 {
+            only_gets(&recorder, from, "A4", "a second identical write")?;
+        }
+        for resource in &resources {
+            let from = recorder.seen().len();
+            let read = provider
+                .read(&resource.id, &ctx)
+                .map_err(|e| format!("rule {rule}, reading {} failed: {e}", resource.id))?;
+            only_gets(&recorder, from, "A3", "read")?;
+            if read.as_deref() != Some(resource.content.as_str()) {
+                return Err(format!("rule {rule}, {} {what}", resource.id));
+            }
+        }
+    }
+
+    check_removes(provider, &resources, &ctx)?;
+    check_codes(provider, &bare)?;
+    check_values(agent, &resources, &render(&placeholders)?)?;
+
+    // A1 and A2: every request is one the core's transport forwards (M6 spec §3.4 step 1), its
+    // headers and its path checked apart so the rule names which one it refuses.
+    for request in recorder.seen() {
+        let headers_only = HttpRequest {
+            path: "/".into(),
+            ..request.clone()
+        };
+        if !is_forwardable(&headers_only) {
+            return Err(format!(
+                "rule A1, {} carries a header the transport refuses",
+                line(&request)
+            ));
+        }
+        let path_only = HttpRequest {
+            headers: Vec::new(),
+            ..request.clone()
+        };
+        if !is_forwardable(&path_only) {
+            return Err(format!(
+                "rule A2, {} isn't a path the transport forwards",
+                line(&request)
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// `agent` with `vars` holding `value(i, name)` for each of `names`.
+fn with_vars(
+    agent: &AgentSpec,
+    names: &[String],
+    value: &dyn Fn(usize, &str) -> Secret,
+) -> AgentSpec {
+    let mut agent = agent.clone();
+    agent.vars = names
+        .iter()
+        .enumerate()
+        .map(|(i, name)| (name.clone(), value(i, name)))
+        .collect();
+    agent
+}
+
+/// 2. Unique ids, non-empty labels, and the provider owns every id.
+fn check_ids(provider: &dyn Provider, resources: &[Resource]) -> Result<(), String> {
+    let mut ids = HashSet::new();
+    for resource in resources {
+        if !ids.insert(resource.id.as_str()) {
+            return Err(format!("rule 2, {} is rendered twice", resource.id));
+        }
+        if resource.label.is_empty() {
+            return Err(format!("rule 2, {} has no label", resource.id));
+        }
+        if !provider.owns(&resource.id) {
+            return Err(format!(
+                "rule 2, {} is not owned by {}",
+                resource.id,
+                provider.name()
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// 5. Removing twice never fails, and leaves nothing to read.
+fn check_removes(
+    provider: &dyn Provider,
+    resources: &[Resource],
+    ctx: &ProviderContext,
+) -> Result<(), String> {
+    for resource in resources {
         for _ in 0..2 {
             provider
-                .remove(&resource.id, &ctx)
+                .remove(&resource.id, ctx)
                 .map_err(|e| format!("rule 5, removing {} failed: {e}", resource.id))?;
         }
     }
-    for resource in &resources {
+    for resource in resources {
         let read = provider
-            .read(&resource.id, &ctx)
+            .read(&resource.id, ctx)
             .map_err(|e| format!("rule 5, reading {} failed: {e}", resource.id))?;
         if read.is_some() {
             return Err(format!(
@@ -152,20 +371,23 @@ fn check_case(provider: &dyn Provider, case: &Case) -> Result<(), String> {
             ));
         }
     }
+    Ok(())
+}
 
-    // 6. `check` codes carry the provider's name.
+/// 6. `check` codes carry the provider's name.
+fn check_codes(provider: &dyn Provider, bare: &AgentSpec) -> Result<(), String> {
     let prefix = format!("{}/", provider.name());
-    for d in provider.check(&bare) {
-        if !d.code.starts_with(&prefix) {
-            return Err(format!(
-                "rule 6, check code {} doesn't start with {prefix}",
-                d.code
-            ));
-        }
+    match provider
+        .check(bare)
+        .into_iter()
+        .find(|d| !d.code.starts_with(&prefix))
+    {
+        Some(d) => Err(format!(
+            "rule 6, check code {} doesn't start with {prefix}",
+            d.code
+        )),
+        None => Ok(()),
     }
-
-    check_channels(agent, &resources)?;
-    check_values(agent, &resources, &render(&placeholders)?)
 }
 
 /// 7. Every `channel` mark names a channel of the agent, and every channel has a marked resource.
@@ -195,7 +417,8 @@ fn check_channels(agent: &AgentSpec, resources: &[Resource]) -> Result<(), Strin
 }
 
 /// Rule 9: no value shows up in an id or a label. Rule 10: masking the value render gives the
-/// placeholder render, with the same resources, labels and channel marks.
+/// placeholder render, with the same resources, labels and channel marks. Rule 11: the value
+/// render never holds `${NAME}` for a name it materializes.
 fn check_values(
     agent: &AgentSpec,
     resources: &[Resource],
@@ -230,6 +453,17 @@ fn check_values(
                 resource.id
             ));
         }
+        // 11. The value render holds each value, never the placeholder of a name it
+        // materializes: the core would read that `${NAME}` back as written by hand.
+        if let Some(name) = values
+            .keys()
+            .find(|name| resource.content.contains(&format!("${{{name}}}")))
+        {
+            return Err(format!(
+                "rule 11, {} writes ${{{name}}} instead of its value",
+                resource.id
+            ));
+        }
     }
     Ok(())
 }
@@ -239,7 +473,7 @@ mod tests {
     use std::sync::atomic::{AtomicUsize, Ordering};
 
     use super::*;
-    use crate::{ChannelSpec, Diagnostic, Error, Result, Rights};
+    use crate::{ChannelSpec, Diagnostic, Result, Rights};
 
     #[derive(Clone, Copy, Debug, PartialEq)]
     enum Flaw {
@@ -261,6 +495,7 @@ mod tests {
         OtherIds,
         OtherLabel,
         OtherMark,
+        WritesPlaceholder,
     }
 
     /// Renders `/w/A.md` (the role), `/w/B.md` (the host's home) and `/w/<channel>.txt` (its bot
@@ -328,6 +563,11 @@ mod tests {
                         Some("elsewhere"),
                     ),
                     Flaw::UnmarkedChannel => (format!("/w/{}.txt", channel.name()), token, None),
+                    Flaw::WritesPlaceholder => (
+                        format!("/w/{}.txt", channel.name()),
+                        Secret::placeholder(channel.bot()).expose().to_string(),
+                        Some(channel.name()),
+                    ),
                     _ => (
                         format!("/w/{}.txt", channel.name()),
                         token,
@@ -509,6 +749,10 @@ mod tests {
                 Flaw::OtherMark,
                 "rule 10, /w/alerts.txt has another label or channel mark in the placeholder render",
             ),
+            (
+                Flaw::WritesPlaceholder,
+                "rule 11, /w/alerts.txt writes ${ALERTS_BOT_TOKEN} instead of its value",
+            ),
         ];
         for (flaw, what) in channel_failures {
             assert_eq!(
@@ -523,5 +767,186 @@ mod tests {
     #[should_panic(expected = "sample conformance, bare agent: rule 1, render must be pure")]
     fn panics_so_the_calling_test_fails() {
         conformance(&sample(Flaw::Impure), &[Case::new("bare agent", agent())]);
+    }
+
+    #[derive(Clone, Copy, Debug, PartialEq)]
+    enum ApiFlaw {
+        None,
+        NotOwned,
+        PostsOnRead,
+        PostsOnInspect,
+        RewritesEveryTime,
+        SendsAuthorization,
+        BadPath,
+        UsesFiles,
+    }
+
+    /// An API provider keeping each role at `/v1/docs/<agent>` of its account, with one flaw.
+    struct ApiSample(ApiFlaw);
+
+    fn call(
+        ctx: &ProviderContext,
+        method: Method,
+        path: &str,
+        body: &str,
+        auth: bool,
+    ) -> Result<HttpResponse> {
+        let mut headers = vec![("accept".to_string(), "text/plain".to_string())];
+        if auth {
+            headers.push(("Authorization".into(), "Bearer mine".into()));
+        }
+        ctx.http.unwrap().send(&HttpRequest {
+            method,
+            path: path.into(),
+            query: vec![],
+            headers,
+            body: body.as_bytes().to_vec(),
+        })
+    }
+
+    impl Provider for ApiSample {
+        fn name(&self) -> &str {
+            "api"
+        }
+        fn check(&self, _agent: &AgentSpec) -> Vec<Diagnostic> {
+            vec![Diagnostic::warning("api/careful", "careful")]
+        }
+        fn render(&self, agent: &AgentSpec, _host: &HostInfo) -> Result<Vec<Resource>> {
+            Ok(vec![Resource {
+                id: format!("api://docs/{}", agent.name),
+                label: format!("docs/{}", agent.name),
+                content: agent.role.clone(),
+                channel: None,
+                uploads: Vec::new(),
+            }])
+        }
+        fn owns(&self, id: &str) -> bool {
+            self.0 != ApiFlaw::NotOwned && id.starts_with("api://docs/")
+        }
+        fn inspect(&self, _agent: &AgentSpec, ctx: &ProviderContext) -> Result<Vec<Diagnostic>> {
+            let method = match self.0 {
+                ApiFlaw::PostsOnInspect => Method::Post,
+                _ => Method::Get,
+            };
+            call(ctx, method, "/v1/docs", "", false)?;
+            Ok(vec![])
+        }
+        fn read(&self, id: &str, ctx: &ProviderContext) -> Result<Option<String>> {
+            if self.0 == ApiFlaw::PostsOnRead {
+                call(ctx, Method::Post, "/v1/touch", "", false)?;
+            }
+            if self.0 == ApiFlaw::UsesFiles {
+                return ctx.fs.read(id);
+            }
+            let path = format!("/v1/docs/{}", id.trim_start_matches("api://docs/"));
+            let response = call(ctx, Method::Get, &path, "", false)?;
+            Ok((response.status == 200).then(|| String::from_utf8(response.body).unwrap()))
+        }
+        fn write(&self, resource: &Resource, ctx: &ProviderContext) -> Result<()> {
+            let name = resource.id.trim_start_matches("api://docs/");
+            let path = match self.0 {
+                ApiFlaw::BadPath => format!("/v1//docs/{name}"),
+                _ => format!("/v1/docs/{name}"),
+            };
+            if self.0 != ApiFlaw::RewritesEveryTime
+                && self.read(&resource.id, ctx)?.as_deref() == Some(resource.content.as_str())
+            {
+                return Ok(());
+            }
+            let auth = self.0 == ApiFlaw::SendsAuthorization;
+            call(ctx, Method::Post, &path, &resource.content, auth).map(drop)
+        }
+        fn remove(&self, id: &str, ctx: &ProviderContext) -> Result<()> {
+            let path = format!("/v1/docs/{}", id.trim_start_matches("api://docs/"));
+            call(ctx, Method::Delete, &path, "", false).map(drop)
+        }
+    }
+
+    /// Documents by path; `//` collapses, as a lenient server would.
+    #[derive(Default)]
+    struct Docs(Mutex<BTreeMap<String, String>>);
+
+    impl HttpTransport for Docs {
+        fn send(&self, request: &HttpRequest) -> Result<HttpResponse> {
+            let path = request.path.replace("//", "/");
+            let mut docs = self.0.lock().unwrap();
+            let reply = |status: u16, body: String| HttpResponse {
+                status,
+                headers: vec![],
+                body: body.into_bytes(),
+            };
+            Ok(match request.method {
+                Method::Get => match docs.get(&path) {
+                    Some(body) => reply(200, body.clone()),
+                    None => reply(404, String::new()),
+                },
+                Method::Post => {
+                    docs.insert(path, String::from_utf8(request.body.clone()).unwrap());
+                    reply(200, String::new())
+                }
+                Method::Delete => {
+                    docs.remove(&path);
+                    reply(200, String::new())
+                }
+            })
+        }
+    }
+
+    fn fresh() -> Box<dyn HttpTransport> {
+        Box::new(Docs::default())
+    }
+
+    #[test]
+    fn passes_an_api_provider_that_follows_every_rule() {
+        let cases = [
+            Case::new("bare agent", agent()),
+            Case::new("another", agent()),
+        ];
+        assert_eq!(
+            check_all_api(&ApiSample(ApiFlaw::None), &cases, &fresh),
+            Ok(())
+        );
+        conformance_api(&ApiSample(ApiFlaw::None), &cases, &fresh);
+    }
+
+    #[test]
+    fn names_the_api_rule_a_provider_breaks() {
+        for (flaw, what) in [
+            (
+                ApiFlaw::NotOwned,
+                "rule 2, api://docs/reviewer is not owned by api",
+            ),
+            (ApiFlaw::PostsOnRead, "rule A3, read sent POST /v1/touch"),
+            (
+                ApiFlaw::PostsOnInspect,
+                "rule A3, inspect sent POST /v1/docs",
+            ),
+            (
+                ApiFlaw::RewritesEveryTime,
+                "rule A4, a second identical write sent POST /v1/docs/reviewer",
+            ),
+            (
+                ApiFlaw::SendsAuthorization,
+                "rule A1, POST /v1/docs/reviewer carries a header the transport refuses",
+            ),
+            (
+                ApiFlaw::BadPath,
+                "rule A2, POST /v1//docs/reviewer isn't a path the transport forwards",
+            ),
+            (
+                ApiFlaw::UsesFiles,
+                "rule 3, writing api://docs/reviewer failed: no file system: read api://docs/reviewer",
+            ),
+        ] {
+            assert_eq!(
+                check_all_api(
+                    &ApiSample(flaw),
+                    &[Case::new("bare agent", agent())],
+                    &fresh
+                ),
+                Err(format!("api conformance, bare agent: {what}")),
+                "{flaw:?}"
+            );
+        }
     }
 }

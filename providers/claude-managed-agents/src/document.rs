@@ -25,11 +25,22 @@ pub fn id_of(agent: &str) -> String {
     format!("claude-managed-agents://agents/{agent}")
 }
 
-/// The agent named in an id this provider rendered.
+/// The agent named in an id this provider renders: `claude-managed-agents://agents/<agent>`, with
+/// `<agent>` an agent name. Any other id is refused before anything is sent.
 pub fn agent_of(id: &str) -> Result<&str> {
     id.strip_prefix("claude-managed-agents://agents/")
-        .filter(|a| !a.is_empty() && !a.contains('/'))
+        .filter(|a| is_name(a))
         .ok_or_else(|| Error::Message(format!("{id} isn't a claude-managed-agents id")))
+}
+
+/// `^[a-z][a-z0-9-]{0,62}$`: agent names in `escadre.yaml`.
+fn is_name(s: &str) -> bool {
+    let bytes = s.as_bytes();
+    (1..=63).contains(&bytes.len())
+        && bytes[0].is_ascii_lowercase()
+        && bytes
+            .iter()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || *b == b'-')
 }
 
 /// The document Escadre wants for `agent`.

@@ -1,8 +1,11 @@
 //! The spec's example agent (M6 spec §9), shared by the provider's tests.
 #![allow(dead_code)]
 
+use escadre_claude_managed_agents::ClaudeManagedAgents;
+use escadre_claude_managed_agents::testing::FakeAccount;
 use escadre_provider::{
-    AgentSpec, BuiltinRight, PathSegment, Right, Rights, SkillFile, SkillSpec, ToolSpec,
+    Account, AgentSpec, BuiltinRight, Error, FileSystem, HostInfo, PathSegment, Provider,
+    ProviderContext, Resource, Right, Rights, SkillFile, SkillSpec, ToolSpec,
 };
 use indexmap::IndexMap;
 
@@ -149,3 +152,51 @@ pub const DOCUMENT: &str = r#"{
     }
   ]
 }"#;
+
+/// The file system no account has: every call fails, so a provider that reaches for one fails.
+pub struct NoFiles;
+
+impl FileSystem for NoFiles {
+    fn read(&self, path: &str) -> escadre_provider::Result<Option<String>> {
+        Err(Error::Message(format!("no file system: read {path}")))
+    }
+    fn write(&self, path: &str, _content: &str) -> escadre_provider::Result<()> {
+        Err(Error::Message(format!("no file system: write {path}")))
+    }
+    fn remove(&self, path: &str, _prune_up_to: Option<&str>) -> escadre_provider::Result<()> {
+        Err(Error::Message(format!("no file system: remove {path}")))
+    }
+}
+
+/// The context of `account`, as the core gives it for the key in `var`.
+pub fn ctx<'a>(account: &'a FakeAccount, var: &str) -> ProviderContext<'a> {
+    ProviderContext {
+        fs: &NoFiles,
+        home: String::new(),
+        env: Default::default(),
+        env_present: [var.to_string()].into(),
+        http: Some(account),
+        account: Some(Account {
+            target: None,
+            key_var: var.into(),
+            base_url: "http://127.0.0.1:9".into(),
+        }),
+    }
+}
+
+/// `agent`'s one resource.
+pub fn resource(agent: &AgentSpec) -> Resource {
+    ClaudeManagedAgents::default()
+        .render(agent, &HostInfo::default())
+        .unwrap()
+        .remove(0)
+}
+
+/// A provider that has written §9's agent into `account`, the way one `apply` does.
+pub fn applied(account: &FakeAccount) -> ClaudeManagedAgents {
+    let provider = ClaudeManagedAgents::default();
+    provider
+        .write(&resource(&researcher()), &ctx(account, "ANTHROPIC_API_KEY"))
+        .unwrap();
+    provider
+}

@@ -2,7 +2,7 @@
 
 mod conformance;
 
-pub use conformance::{Case, conformance};
+pub use conformance::{Case, conformance, conformance_api};
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Mutex, MutexGuard};
