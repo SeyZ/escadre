@@ -3,10 +3,12 @@
 
 mod blocks;
 mod channels;
+mod detect;
 mod diagnostic;
 mod error;
 pub mod http;
 pub mod kit;
+mod listing;
 pub mod plugin;
 mod provider;
 mod secret;
@@ -18,9 +20,14 @@ pub use blocks::{BlockSyntax, block_id, read_block, remove_block, split_block_id
 pub use channels::{
     Capabilities, ChannelKind, ChannelSpec, ChannelSupport, ChannelTypeSupport, Support,
 };
+pub use detect::{DetectContext, Detection, Probe, Starter, VersionOutput, is_probe_name};
 pub use diagnostic::{Diagnostic, Location, PathSegment, Severity};
 pub use error::{Error, Result};
-pub use provider::{Account, ChangeAction, FileSystem, HostInfo, Provider, ProviderContext};
+pub use listing::{ImportedAgent, ImportedRights, ImportedSecret, ListContext, Unsupported};
+pub use provider::{
+    Account, ChangeAction, DirEntry, EntryKind, FileSystem, HostInfo, Provider, ProviderContext,
+    ReadOnlyFs,
+};
 pub use secret::{Secret, mask, values_of};
 pub use spec::{
     AgentSpec, Budget, BuiltinRight, Resource, Right, Rights, SkillFile, SkillSpec, ToolSpec,

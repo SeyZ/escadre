@@ -1,4 +1,4 @@
-//! Helpers for provider tests: an in-memory file system and the conformance suite.
+//! Helpers for provider tests: an in-memory file system, a fake probe and the conformance suite.
 
 mod conformance;
 
@@ -7,7 +7,7 @@ pub use conformance::{Case, conformance, conformance_api};
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Mutex, MutexGuard};
 
-use crate::{Error, FileSystem, Result};
+use crate::{DirEntry, EntryKind, Error, FileSystem, Probe, Result, VersionOutput, is_probe_name};
 
 /// The file system an account has: none. Every call fails, so a provider that reaches for one
 /// fails its test instead of reading nothing.
@@ -44,6 +44,8 @@ pub enum Mode {
 struct Inner {
     files: BTreeMap<String, (String, Mode)>,
     dirs: BTreeSet<String>,
+    /// Symlink path to its target, as written.
+    symlinks: BTreeMap<String, String>,
     failures: Vec<(String, String)>,
     ops: Vec<String>,
 }
@@ -62,6 +64,25 @@ impl Inner {
         self.dirs.contains(path)
             || self.dirs.iter().any(|d| d.starts_with(&prefix))
             || self.files.keys().any(|f| f.starts_with(&prefix))
+            || self.symlinks.keys().any(|l| l.starts_with(&prefix))
+    }
+
+    /// `path` with its symlinks followed, at most 40 of them, the way `read` sees it. Only a link
+    /// that is the whole path is followed, never one in a parent directory.
+    fn resolve(&self, path: &str) -> Option<String> {
+        let mut current = path.to_string();
+        for _ in 0..40 {
+            let Some(target) = self.symlinks.get(&current) else {
+                return Some(current);
+            };
+            current = if target.starts_with('/') {
+                target.clone()
+            } else {
+                let parent = current.rsplit_once('/').map_or("", |(dir, _)| dir);
+                format!("{parent}/{target}")
+            };
+        }
+        None
     }
 }
 
@@ -96,6 +117,14 @@ impl MemoryFs {
         self.lock().dirs.insert(path.to_string());
     }
 
+    /// Makes `path` a symlink to `target` (absolute, or relative to its directory). `read`
+    /// follows it; `exists`, `list_dir` and `entries` see the link itself.
+    pub fn set_symlink(&self, path: &str, target: &str) {
+        self.lock()
+            .symlinks
+            .insert(path.to_string(), target.to_string());
+    }
+
     /// Makes every later `op` on `path` fail: `"write"` (both kinds) or `"remove"`. Panics on any
     /// other `op`, so a typo can't make a test pass without failing anything.
     pub fn fail_on(&self, path: &str, op: &str) {
@@ -119,11 +148,15 @@ impl MemoryFs {
     }
 
     fn lock(&self) -> MutexGuard<'_, Inner> {
-        // A panic while holding the lock can only come from a failing test.
-        self.inner
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
+        lock(&self.inner)
     }
+}
+
+fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+    // A panic while holding the lock can only come from a failing test.
+    mutex
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
 }
 
 impl MemoryFs {
@@ -139,14 +172,16 @@ impl MemoryFs {
 }
 
 /// Failed operations aren't recorded. Directories are the ones `set_dir` made and the parents of
-/// files.
+/// files and symlinks.
 impl FileSystem for MemoryFs {
     fn read(&self, path: &str) -> Result<Option<String>> {
-        Ok(self
-            .lock()
-            .files
-            .get(path)
-            .map(|(content, _)| content.clone()))
+        let inner = self.lock();
+        let Some(path) = inner.resolve(path) else {
+            return Err(Error::Message(format!(
+                "can't read {path}: too many levels of symbolic links"
+            )));
+        };
+        Ok(inner.files.get(&path).map(|(content, _)| content.clone()))
     }
 
     fn write(&self, path: &str, content: &str) -> Result<()> {
@@ -167,7 +202,9 @@ impl FileSystem for MemoryFs {
 
     fn exists(&self, path: &str) -> Result<bool> {
         let inner = self.lock();
-        Ok(inner.files.contains_key(path) || inner.is_dir(path))
+        Ok(inner.files.contains_key(path)
+            || inner.symlinks.contains_key(path)
+            || inner.is_dir(path))
     }
 
     fn list_dir(&self, path: &str) -> Result<Option<Vec<String>>> {
@@ -180,12 +217,98 @@ impl FileSystem for MemoryFs {
             .files
             .keys()
             .chain(inner.dirs.iter())
+            .chain(inner.symlinks.keys())
             .filter_map(|p| p.strip_prefix(&prefix))
             .filter_map(|rest| rest.split('/').next())
             .filter(|name| !name.is_empty())
             .map(str::to_string)
             .collect();
         Ok(Some(entries.into_iter().collect()))
+    }
+
+    fn entries(&self, path: &str) -> Result<Option<Vec<DirEntry>>> {
+        let Some(names) = self.list_dir(path)? else {
+            return Ok(None);
+        };
+        let inner = self.lock();
+        let dir = path.trim_end_matches('/');
+        Ok(Some(
+            names
+                .into_iter()
+                .map(|name| {
+                    let full = format!("{dir}/{name}");
+                    let kind = if inner.symlinks.contains_key(&full) {
+                        EntryKind::Symlink
+                    } else if inner.files.contains_key(&full) {
+                        EntryKind::File
+                    } else {
+                        EntryKind::Dir
+                    };
+                    DirEntry::new(name, kind)
+                })
+                .collect(),
+        ))
+    }
+}
+
+/// A [`Probe`] over a fixed set of tools: `which` finds the ones `with_tool` added, `version`
+/// gives their output, and only for a path `which` returned. Records every call.
+#[derive(Debug, Default)]
+pub struct FakeProbe {
+    tools: BTreeMap<String, (String, VersionOutput)>,
+    found: Mutex<BTreeSet<String>>,
+    calls: Mutex<Vec<String>>,
+}
+
+impl FakeProbe {
+    pub fn new() -> FakeProbe {
+        FakeProbe::default()
+    }
+
+    /// `name` is installed at `path`, and `path --version` gives `output`.
+    pub fn with_tool(mut self, name: &str, path: &str, output: VersionOutput) -> FakeProbe {
+        self.tools
+            .insert(name.to_string(), (path.to_string(), output));
+        self
+    }
+
+    /// `which <name>` and `version <path>`, in call order.
+    pub fn calls(&self) -> Vec<String> {
+        lock(&self.calls).clone()
+    }
+
+    fn record(&self, call: String) {
+        lock(&self.calls).push(call);
+    }
+}
+
+impl Probe for FakeProbe {
+    fn which(&self, name: &str) -> Result<Option<String>> {
+        self.record(format!("which {name}"));
+        if !is_probe_name(name) {
+            return Err(Error::Message(format!("{name:?} isn't a tool name")));
+        }
+        let path = self.tools.get(name).map(|(path, _)| path.clone());
+        if let Some(path) = &path {
+            lock(&self.found).insert(path.clone());
+        }
+        Ok(path)
+    }
+
+    fn version(&self, path: &str) -> Result<VersionOutput> {
+        self.record(format!("version {path}"));
+        let found = lock(&self.found).contains(path);
+        let output = self
+            .tools
+            .values()
+            .find(|(p, _)| p == path)
+            .map(|(_, output)| output.clone());
+        match (found, output) {
+            (true, Some(output)) => Ok(output),
+            _ => Err(Error::Message(format!(
+                "{path} isn't a path which returned"
+            ))),
+        }
     }
 }
 
