@@ -174,9 +174,11 @@ impl Provider for ClaudeManagedAgents {
         })
     }
 
+    /// The agent carries Escadre's tag, so another Escadre state manages it: archiving it from
+    /// here would break that state's agent (DECISIONS 72).
     fn unmanaged_fix(&self, agent: &AgentSpec, _resource: &Resource) -> Result<Option<String>> {
         Ok(Some(format!(
-            "rename {} in escadre.yaml, or archive the agent in the account if no session uses it",
+            "{} is managed from another Escadre state; apply from there, or share that state",
             agent.name
         )))
     }

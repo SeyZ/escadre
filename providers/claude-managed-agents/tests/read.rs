@@ -477,10 +477,14 @@ fn refuses_two_variables_that_reach_one_workspace() {
 }
 
 #[test]
-fn tells_you_how_to_free_a_name_another_checkout_uses() {
+fn sends_you_to_the_state_that_manages_the_agent() {
+    // Only a live agent with the tag reads as one Escadre doesn't manage, and archiving it
+    // would break the checkout that does.
     assert_eq!(
         ClaudeManagedAgents::default().unmanaged_fix(&researcher(), &resource(&researcher())),
-        Ok(Some("rename researcher in escadre.yaml, or archive the agent in the account if no session uses it".into()))
+        Ok(Some(
+            "researcher is managed from another Escadre state; apply from there, or share that state".into()
+        ))
     );
 }
 

@@ -283,6 +283,8 @@ Escadre records what it manages in `.escadre/state.json`, next to your `escadre.
 .escadre/
 ```
 
+An agent in a provider account belongs to the state that created it: another checkout or a CI job can't manage it until you share that state, and without the key its `plan` can't see the account, so it shows the agent as new.
+
 ## Contributing
 
 Escadre is early, and design feedback is the most useful contribution right now. Open an issue, especially if you know a provider's internals well.

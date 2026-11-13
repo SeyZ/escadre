@@ -859,6 +859,56 @@ fn leaves_what_isnt_escadres_alone() {
     assert_keys_only_in_authorization(&server);
 }
 
+#[test]
+fn sends_another_checkout_to_the_state_that_manages_the_agent() {
+    let server = serve(FakeAccount::new());
+    let first = managed(CONFIG);
+    assert_eq!(
+        SWEEP
+            .check(&mut escadre(&first, &server), &["apply", "--yes"])
+            .0,
+        Some(0)
+    );
+    // Another checkout of the same project, or a CI job: same config, no state.
+    let second = managed(CONFIG);
+    let before = server.calls().len();
+    let unmanaged = format!(
+        "{WARNINGS}  ✕ researcher: agents/researcher already exists and isn't managed by Escadre\n    → researcher is managed from another Escadre state; apply from there, or share that state\n"
+    );
+    assert_eq!(
+        SWEEP.check(&mut escadre(&second, &server), &["plan"]),
+        (Some(1), String::new(), unmanaged.clone())
+    );
+    assert_eq!(
+        SWEEP.check(&mut escadre(&second, &server), &["apply", "--yes"]),
+        (Some(1), String::new(), unmanaged)
+    );
+    assert_eq!(
+        since(&server, before),
+        [LISTING, LISTING].concat(),
+        "GETs only"
+    );
+    // Without the key, plan can't see the account, so the agent reads as new.
+    let unresolved = "  ! researcher: ANTHROPIC_API_KEY isn't set, so plan skips the checks that need its value  escadre.yaml:10:5\n    → set it for a full plan; apply needs it\n";
+    assert_eq!(
+        SWEEP.check(&mut keyless(&second, &server), &["plan"]),
+        (Some(0), PLAN.into(), format!("{unresolved}{WARNINGS}"))
+    );
+    assert_eq!(server.calls().len(), before + 4, "nothing sent");
+    assert!(!second.project.path(".escadre/state.json").exists());
+    let agents = server.account().agents();
+    assert_eq!(
+        (agents.len(), &agents[0]["archived"], &agents[0]["version"]),
+        (1, &json!(false), &json!(1)),
+        "the first checkout's agent is untouched"
+    );
+    assert_eq!(
+        SWEEP.check(&mut escadre(&first, &server), &["plan"]),
+        (Some(0), NO_CHANGES.into(), WARNINGS.into())
+    );
+    assert_keys_only_in_authorization(&server);
+}
+
 /// The ids of the custom skills the account holds.
 fn skill_ids(server: &FakeServer) -> Vec<String> {
     server
