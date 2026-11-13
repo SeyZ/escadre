@@ -43,8 +43,8 @@ const MEMBERS: [&str; 10] = [
     "multiagent",
     "execution_identity",
 ];
-/// The pre-built skill every account lists, so a listing without `source=custom` differs.
-const PREBUILT: [&str; 1] = ["xlsx"];
+/// Anthropic's pre-built skills, which every account lists and any agent can reference.
+const PREBUILT: [&str; 4] = ["xlsx", "pptx", "docx", "pdf"];
 /// A skill's files total less than this many bytes (M6 spec §5.4).
 const SKILL_BYTES: usize = 30_000_000;
 /// The largest body the server reads: a whole skill plus room for the multipart framing.
@@ -100,7 +100,8 @@ struct Inner {
 /// without the headers of M6 spec §5.7, a header sent twice, a body where none belongs, an agent
 /// the API would refuse (unknown members, limits, servers and toolsets that don't match, unknown
 /// tools and policies) and a skill bundle the Skills API would refuse. Agents can't be deleted
-/// (`405`). Lists one pre-built skill, `xlsx`, unless asked for custom skills only.
+/// (`405`). Lists the pre-built skills (`xlsx`, `pptx`, `docx`, `pdf`) unless asked for custom
+/// skills only.
 pub struct FakeAccount {
     /// `test`: ids are `agent_test0001`, `skill_test0001`, `skver_test0001`...
     name: String,

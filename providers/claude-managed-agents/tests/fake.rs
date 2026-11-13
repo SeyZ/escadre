@@ -1071,16 +1071,19 @@ fn refuses_http_it_cant_read() {
 }
 
 #[test]
-fn lists_the_prebuilt_skill_unless_asked_for_custom_ones() {
+fn lists_the_prebuilt_skills_unless_asked_for_custom_ones() {
     let account = FakeAccount::new();
     let (custom, _) =
         account.upload_skill("s", &[("s/SKILL.md", "---\nname: s\ndescription: S.\n---")]);
     let list =
         |query: &[(&str, &str)]| send(&account, &request(Method::Get, "/v1/skills", query, None));
     let (_, all) = list(&[]);
-    assert_eq!(ids(&all), ["xlsx".to_string(), custom.clone()]);
+    assert_eq!(ids(&all), ["xlsx", "pptx", "docx", "pdf", custom.as_str()]);
     assert_eq!(all["data"][0]["source"], json!({ "type": "anthropic" }));
-    assert_eq!(ids(&list(&[("source", "anthropic")]).1), ["xlsx"]);
+    assert_eq!(
+        ids(&list(&[("source", "anthropic")]).1),
+        ["xlsx", "pptx", "docx", "pdf"]
+    );
     assert_eq!(ids(&list(&[("source", "custom")]).1), [custom]);
     assert_refused(
         list(&[("source", "mine")]),
@@ -1104,4 +1107,45 @@ fn lists_the_prebuilt_skill_unless_asked_for_custom_ones() {
         1,
         "only custom skills are the account's"
     );
+}
+
+#[test]
+fn takes_every_prebuilt_skill_on_create_and_update() {
+    let account = FakeAccount::new();
+    for skill in ["xlsx", "pptx", "docx", "pdf"] {
+        let reference = json!([{ "type": "anthropic", "skill_id": skill }]);
+        let config = json!({ "name": "r", "model": "claude-opus-5-5", "skills": reference });
+        let (status, created) = send(
+            &account,
+            &request(Method::Post, "/v1/agents", &[], Some(config)),
+        );
+        assert_eq!(status, 200, "{skill}: {created}");
+        let update = |id: &str, version: u64| {
+            send(
+                &account,
+                &request(
+                    Method::Post,
+                    &format!("/v1/agents/{id}"),
+                    &[],
+                    Some(json!({ "system": format!("v{version}"), "version": version })),
+                ),
+            )
+        };
+        let (status, updated) = update(created["id"].as_str().unwrap(), 1);
+        assert_eq!(
+            (status, updated["version"].clone()),
+            (200, json!(2)),
+            "{skill}: {updated}"
+        );
+        let edited = account.create_agent(agent("edited"));
+        account.edit_agent(&edited, |config| {
+            config.insert("skills".into(), reference.clone());
+        });
+        let (status, updated) = update(&edited, 2);
+        assert_eq!(
+            (status, updated["skills"].clone()),
+            (200, reference),
+            "{skill} set outside Escadre: {updated}"
+        );
+    }
 }
