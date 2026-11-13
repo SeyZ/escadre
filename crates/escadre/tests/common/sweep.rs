@@ -1,6 +1,8 @@
 //! What the secret sweeps share (M4 spec §9, M5 spec §10): canary values every command gets, and
 //! that nothing Escadre prints or keeps may show.
 
+use assert_cmd::Command;
+
 use super::Fleet;
 
 /// A command's exit code, stdout and stderr.
@@ -61,6 +63,13 @@ impl Canaries {
         } else {
             cmd.envs(self.values.iter().copied());
         }
+        self.check(&mut cmd, args)
+    }
+
+    /// Runs `cmd` with `args`, as `run` does with the command it builds: exit code, stdout and
+    /// stderr, which show no canary. With `--json`, stdout is one document and stderr is empty.
+    /// It never uses `assert()`, whose failure prints the command's environment.
+    pub fn check(&self, cmd: &mut Command, args: &[&str]) -> Outcome {
         let out = cmd.args(args).output().unwrap();
         let (stdout, stderr) = (
             String::from_utf8(out.stdout).unwrap(),
