@@ -1,12 +1,14 @@
 //! Where resources live: this machine, or one host of a target (M2 spec §5).
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::ffi::OsString;
 use std::sync::{Arc, Mutex};
 
-use escadre_provider::{Diagnostic, Error, Provider, ProviderContext, Result};
+use escadre_provider::{Diagnostic, Error, Probe, Provider, ProviderContext, Result};
 
 use crate::api::Accounts;
-use crate::ssh::{SshFs, SshRunner, ssh_context};
+use crate::probe::LocalProbe;
+use crate::ssh::{SshFs, SshProbe, SshRunner, ssh_context};
 use crate::state::State;
 use crate::targets::{Host, ResolvedTarget, parse_host};
 
@@ -30,6 +32,15 @@ pub trait Hosts {
     fn account(&self, provider: &str, key_var: &str) -> Result<ProviderContext<'_>> {
         Err(Error::Message(format!(
             "{key_var} isn't a known {provider} account"
+        )))
+    }
+
+    /// M7: a fresh probe of `host` (`None` is this machine) for one `detect` (§3.1), so what one
+    /// `detect` found is never something another can run.
+    fn probe(&self, host: Option<&str>) -> Result<Box<dyn Probe + '_>> {
+        Err(Error::Message(format!(
+            "can't run anything on {}",
+            host.unwrap_or("this machine")
         )))
     }
 }
@@ -97,6 +108,8 @@ pub struct HostPool<'a> {
     remotes: Vec<SshFs>,
     contexts: Mutex<Contexts>,
     accounts: Accounts,
+    /// M7: the `PATH` this machine's probe searches; `None` finds nothing.
+    path: Option<OsString>,
 }
 
 impl<'a> HostPool<'a> {
@@ -114,7 +127,19 @@ impl<'a> HostPool<'a> {
                 .collect(),
             contexts: Mutex::new(HashMap::new()),
             accounts: Accounts::none(),
+            path: None,
         }
+    }
+
+    /// The pool, probing this machine's `path` (the process's `PATH`).
+    pub fn with_path(mut self, path: Option<OsString>) -> HostPool<'a> {
+        self.path = path;
+        self
+    }
+
+    /// M7: `ssh … true` on the host `key` (`doctor`'s check 4).
+    pub fn answers(&self, key: &str) -> Result<()> {
+        self.known_remote(key)?.answers()
     }
 
     /// The pool, reaching `accounts` too.
@@ -139,6 +164,11 @@ impl<'a> HostPool<'a> {
     fn remote(&self, key: &str) -> Option<&SshFs> {
         self.remotes.iter().find(|fs| fs.host().key == key)
     }
+
+    fn known_remote(&self, key: &str) -> Result<&SshFs> {
+        self.remote(key)
+            .ok_or_else(|| Error::Message(format!("{key} isn't a known host")))
+    }
 }
 
 impl Hosts for HostPool<'_> {
@@ -151,9 +181,7 @@ impl Hosts for HostPool<'_> {
         let Some(key) = host else {
             return self.local.context(None, env_keys, presence_keys);
         };
-        let fs = self
-            .remote(key)
-            .ok_or_else(|| Error::Message(format!("{key} isn't a known host")))?;
+        let fs = self.known_remote(key)?;
         let mut contexts = self
             .contexts
             .lock()
@@ -182,6 +210,13 @@ impl Hosts for HostPool<'_> {
 
     fn account(&self, provider: &str, key_var: &str) -> Result<ProviderContext<'_>> {
         self.accounts.context(provider, key_var)
+    }
+
+    fn probe(&self, host: Option<&str>) -> Result<Box<dyn Probe + '_>> {
+        match host {
+            None => Ok(Box::new(LocalProbe::new(self.path.clone()))),
+            Some(key) => Ok(Box::new(SshProbe::new(self.known_remote(key)?))),
+        }
     }
 }
 

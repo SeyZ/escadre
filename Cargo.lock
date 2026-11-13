@@ -310,6 +310,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "escadre-fake-tool"
+version = "0.1.0"
+dependencies = [
+ "escadre-core",
+ "escadre-provider",
+ "tempfile",
+]
+
+[[package]]
 name = "escadre-hermes"
 version = "0.1.0"
 dependencies = [

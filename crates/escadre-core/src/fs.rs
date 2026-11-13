@@ -3,7 +3,7 @@ use std::io::{ErrorKind, Write};
 use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
 use std::path::Path;
 
-use escadre_provider::{Error, FileSystem, Result};
+use escadre_provider::{DirEntry, EntryKind, Error, FileSystem, Result};
 
 /// The machine Escadre runs on.
 pub struct LocalFs;
@@ -127,6 +127,35 @@ impl FileSystem for LocalFs {
         }
         names.sort();
         Ok(Some(names))
+    }
+
+    /// Kinds from `symlink_metadata`, so a symlink is never followed.
+    fn entries(&self, path: &str) -> Result<Option<Vec<DirEntry>>> {
+        let failed = |e: std::io::Error| Error::Message(format!("can't list {path}: {e}"));
+        let found = match std::fs::read_dir(path) {
+            Ok(found) => found,
+            Err(e) if matches!(e.kind(), ErrorKind::NotFound | ErrorKind::NotADirectory) => {
+                return Ok(None);
+            }
+            Err(e) => return Err(failed(e)),
+        };
+        let mut entries = Vec::new();
+        for entry in found {
+            let entry = entry.map_err(failed)?;
+            let kind = match std::fs::symlink_metadata(entry.path()) {
+                Ok(m) if m.file_type().is_symlink() => EntryKind::Symlink,
+                Ok(m) if m.is_dir() => EntryKind::Dir,
+                Ok(m) if m.is_file() => EntryKind::File,
+                Ok(_) => EntryKind::Other,
+                Err(e) => return Err(failed(e)),
+            };
+            entries.push(DirEntry::new(
+                entry.file_name().to_string_lossy().into_owned(),
+                kind,
+            ));
+        }
+        entries.sort_by(|a, b| a.name.as_bytes().cmp(b.name.as_bytes()));
+        Ok(Some(entries))
     }
 }
 

@@ -671,7 +671,8 @@ impl SshRunner for FakeSsh {
             .arg(args.last().unwrap())
             .current_dir(&home)
             .env_clear()
-            .env("PATH", std::env::var_os("PATH").unwrap_or_default())
+            // Only system tools, so a real tool installed elsewhere is never found.
+            .env("PATH", "/usr/bin:/bin")
             .env("HOME", &home)
             .envs(
                 self.env
