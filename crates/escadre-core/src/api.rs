@@ -2,6 +2,13 @@
 //! Only `crates/escadre` registers services, for built-in providers only, so no plugin can choose
 //! the URL a key is sent to or which variable is sent.
 
+use std::collections::BTreeMap;
+use std::sync::Arc;
+use std::time::Duration;
+
+use escadre_provider::http::{HttpRequest, HttpResponse, HttpTransport, Method, is_forwardable};
+use escadre_provider::{Diagnostic, Result, Secret};
+
 /// How the key is sent.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ApiAuth {
@@ -52,5 +59,247 @@ impl Registry {
 
     pub fn services(&self) -> &[ApiService] {
         &self.services
+    }
+}
+
+/// One HTTP exchange through the CLI's client (M6 spec §3.5).
+pub trait ApiClient: Send + Sync {
+    /// Sends one request to `url` with exactly these headers. `Err` holds the transport error
+    /// (DNS, connect, TLS, timeout, a proxy refusing the tunnel) when no response came back.
+    fn exchange(
+        &self,
+        method: Method,
+        url: &str,
+        headers: &[(String, String)],
+        body: &[u8],
+    ) -> std::result::Result<HttpResponse, String>;
+    /// The proxy requests go through, its userinfo written `***`; `None` without one.
+    fn proxy(&self) -> Option<String> {
+        None
+    }
+}
+
+/// Builds the client of one account from its base URL: `api/proxy` when the environment names
+/// a proxy Escadre won't use.
+pub trait Connector: Send + Sync {
+    fn connect(&self, base_url: &str) -> Result<Box<dyn ApiClient>>;
+}
+
+/// Waits before a retry. Tests record the waits instead of sleeping.
+pub trait Sleeper: Send + Sync {
+    fn sleep(&self, seconds: u64);
+}
+
+/// Sleeps for real.
+pub struct ThreadSleeper;
+
+impl Sleeper for ThreadSleeper {
+    fn sleep(&self, seconds: u64) {
+        std::thread::sleep(Duration::from_secs(seconds));
+    }
+}
+
+/// The base URL of `service` (M6 spec §3.1): its override variable from this process's
+/// environment (never `.env`), trimmed, without a trailing `/`, when it's set and non-empty;
+/// otherwise the service's default. `api/base-url` unless it's `https://<host>[:port][/path]`,
+/// or `http://` on `127.0.0.1` or `[::1]`, without a user, query or fragment.
+pub fn base_url(
+    service: &ApiService,
+    env: &BTreeMap<String, String>,
+) -> std::result::Result<String, Box<Diagnostic>> {
+    let written = env
+        .get(service.base_url_env)
+        .map(|v| v.trim())
+        .filter(|v| !v.is_empty())
+        .unwrap_or(service.base_url);
+    let url = written.trim_end_matches('/');
+    if valid_base_url(url) {
+        return Ok(url.to_string());
+    }
+    Err(Box::new(
+        Diagnostic::error(
+            "api/base-url",
+            format!(
+                "{} should be an https:// URL, or http:// on 127.0.0.1 or [::1], without a user, query or fragment",
+                service.base_url_env
+            ),
+        )
+        .with_fix("fix it, or unset it"),
+    ))
+}
+
+fn valid_base_url(url: &str) -> bool {
+    if url.contains(['?', '#']) || url.chars().any(|c| c.is_whitespace() || c.is_control()) {
+        return false;
+    }
+    let (https, rest) = match (url.strip_prefix("https://"), url.strip_prefix("http://")) {
+        (Some(rest), _) => (true, rest),
+        (None, Some(rest)) => (false, rest),
+        (None, None) => return false,
+    };
+    let authority = rest.split('/').next().unwrap_or_default();
+    if authority.contains('@') {
+        return false;
+    }
+    // `[ip]` or a name, then `:port` or nothing.
+    let split = match authority.strip_prefix('[') {
+        Some(inner) => inner.find(']').map(|end| end + 2),
+        None => Some(authority.find(':').unwrap_or(authority.len())),
+    };
+    let Some(split) = split else {
+        return false;
+    };
+    let (host, port) = authority.split_at(split);
+    let port_ok = match port.strip_prefix(':') {
+        None => port.is_empty(),
+        Some(digits) => {
+            !digits.is_empty()
+                && digits.bytes().all(|b| b.is_ascii_digit())
+                && digits.parse::<u16>().is_ok_and(|p| p >= 1)
+        }
+    };
+    let host_ok = match (
+        https,
+        host.strip_prefix('[').and_then(|h| h.strip_suffix(']')),
+    ) {
+        (false, _) => host == "127.0.0.1" || host == "[::1]",
+        (true, Some(ip)) => {
+            !ip.is_empty()
+                && ip
+                    .chars()
+                    .all(|c| c.is_ascii_hexdigit() || c == ':' || c == '.')
+        }
+        (true, None) => {
+            !host.is_empty()
+                && host
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b == b'.' || b == b'-')
+        }
+    };
+    port_ok && host_ok
+}
+
+/// `value` percent-encoded, keeping only RFC 3986 unreserved characters.
+fn encode(value: &str) -> String {
+    let mut out = String::new();
+    for byte in value.bytes() {
+        match byte {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'.' | b'_' | b'~' => {
+                out.push(byte as char)
+            }
+            _ => out.push_str(&format!("%{byte:02X}")),
+        }
+    }
+    out
+}
+
+/// The base URL, the path, then the query, keys in the order given.
+pub fn request_url(base_url: &str, path: &str, query: &[(String, String)]) -> String {
+    let mut url = format!("{base_url}{path}");
+    for (i, (key, value)) in query.iter().enumerate() {
+        url.push(if i == 0 { '?' } else { '&' });
+        url.push_str(&encode(key));
+        url.push('=');
+        url.push_str(&encode(value));
+    }
+    url
+}
+
+/// The seconds a `429` asks to wait: an integer from 0 to 10, else `None` (M6 spec §3.4).
+fn retry_after(response: &HttpResponse) -> Option<u64> {
+    let value = response.header("retry-after")?.trim();
+    if value.is_empty() || !value.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    value.parse::<u64>().ok().filter(|s| *s <= 10)
+}
+
+/// What the core gives an API placement (M6 spec §3.4): a transport bound to one account. It
+/// checks each request, builds its URL, adds the key, sends it through the account's client and
+/// retries what the API says to retry. Nothing about a request is ever printed.
+pub struct AccountTransport {
+    service: ApiService,
+    base_url: String,
+    key: Secret,
+    client: Box<dyn ApiClient>,
+    sleeper: Arc<dyn Sleeper>,
+}
+
+impl AccountTransport {
+    pub fn new(
+        service: ApiService,
+        base_url: String,
+        key: Secret,
+        client: Box<dyn ApiClient>,
+        sleeper: Arc<dyn Sleeper>,
+    ) -> AccountTransport {
+        AccountTransport {
+            service,
+            base_url,
+            key,
+            client,
+            sleeper,
+        }
+    }
+
+    fn unreachable(&self, error: &str) -> Diagnostic {
+        let through = self
+            .client
+            .proxy()
+            .map(|proxy| format!(" through proxy {proxy}"))
+            .unwrap_or_default();
+        Diagnostic::error(
+            "api/unreachable",
+            format!("can't reach {}{through}: {error}", self.base_url),
+        )
+        .with_fix(format!(
+            "check your network connection, and {} if you set it",
+            self.service.base_url_env
+        ))
+    }
+}
+
+impl HttpTransport for AccountTransport {
+    /// `529` is retried twice, after 1 then 2 seconds; `429` twice at most, only with a
+    /// `retry-after` of 0 to 10 seconds, after that many seconds.
+    fn send(&self, request: &HttpRequest) -> Result<HttpResponse> {
+        if !is_forwardable(request) {
+            return Err(Diagnostic::error(
+                "provider/bad-request",
+                format!(
+                    "{} sent a request Escadre won't forward",
+                    self.service.provider
+                ),
+            )
+            .into());
+        }
+        let url = request_url(&self.base_url, &request.path, &request.query);
+        let auth = match self.service.auth {
+            ApiAuth::Bearer => format!("Bearer {}", self.key.expose()),
+        };
+        let mut headers = request.headers.clone();
+        headers.push(("authorization".into(), auth));
+        let (mut overloaded, mut limited) = (0, 0);
+        loop {
+            let response = self
+                .client
+                .exchange(request.method, &url, &headers, &request.body)
+                .map_err(|error| self.unreachable(&error))?;
+            let wait = match response.status {
+                529 if overloaded < 2 => {
+                    overloaded += 1;
+                    overloaded
+                }
+                429 if limited < 2 => match retry_after(&response) {
+                    Some(seconds) => {
+                        limited += 1;
+                        seconds
+                    }
+                    None => return Ok(response),
+                },
+                _ => return Ok(response),
+            };
+            self.sleeper.sleep(wait);
+        }
     }
 }
