@@ -815,6 +815,7 @@ mod tests {
             base_url_env: "ESCADRE_CLOUD_BASE_URL",
             key_env: "CLOUD_API_KEY",
             auth: ApiAuth::Bearer,
+            routes: &["/v1/agents"],
         };
         let transport = AccountTransport::new(
             service,

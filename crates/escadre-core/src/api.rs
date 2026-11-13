@@ -21,7 +21,7 @@ pub enum ApiAuth {
 }
 
 /// One built-in provider's API: its default base URL, the variable that overrides it, its
-/// default key variable and how the key is sent.
+/// default key variable, how the key is sent and the only paths it's sent to.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ApiService {
     /// `claude-managed-agents`.
@@ -33,6 +33,19 @@ pub struct ApiService {
     /// `ANTHROPIC_API_KEY`: the default account's key.
     pub key_env: &'static str,
     pub auth: ApiAuth,
+    /// `/v1/agents` and `/v1/skills`: a request goes to one of them or under it, or nowhere.
+    pub routes: &'static [&'static str],
+}
+
+impl ApiService {
+    /// Whether `path` is one of the service's routes or under one: `/v1/agents` and
+    /// `/v1/agents/<id>`, never `/v1/agentsx`.
+    pub fn serves(&self, path: &str) -> bool {
+        self.routes.iter().any(|route| {
+            path.strip_prefix(route)
+                .is_some_and(|rest| rest.is_empty() || rest.starts_with('/'))
+        })
+    }
 }
 
 /// The API services a command knows, in registration order.
@@ -281,7 +294,7 @@ impl HttpTransport for AccountTransport {
     /// `529` is retried twice, after 1 then 2 seconds; `429` twice at most, only with a
     /// `retry-after` of 0 to 10 seconds, after that many seconds.
     fn send(&self, request: &HttpRequest) -> Result<HttpResponse> {
-        if !is_forwardable(request) {
+        if !is_forwardable(request) || !self.service.serves(&request.path) {
             return Err(Diagnostic::error(
                 "provider/bad-request",
                 format!(

@@ -28,6 +28,14 @@ fn forwards_only_requests_the_transport_accepts() {
     ];
     assert!(is_forwardable(&get("/v1/agents", &ok)));
     assert!(is_forwardable(&get("/v1/agents/agent_01/archive", &[])));
+    // A dot inside a segment takes no request elsewhere.
+    for path in [
+        "/v1/skills/skill.v2",
+        "/v1/agents/..agent",
+        "/v1/agents/a%2e",
+    ] {
+        assert!(is_forwardable(&get(path, &[])), "{path:?}");
+    }
     for path in [
         "v1/agents",
         "",
@@ -36,6 +44,16 @@ fn forwards_only_requests_the_transport_accepts() {
         "/v1/https://evil.example",
         "/v1/agents?limit=1",
         "/v1/agents#x",
+        // Dot segments, which a server can resolve to another path, percent-encoded too.
+        "/v1/agents/../vaults/vlt_01",
+        "/v1/agents/..",
+        "/v1/skills/./skill_01",
+        "/v1/agents/.",
+        "/./v1/agents",
+        "/v1/agents/%2e%2e/vaults",
+        "/v1/agents/%2E%2e",
+        "/v1/agents/.%2E/vaults",
+        "/v1/skills/%2e",
     ] {
         assert!(!is_forwardable(&get(path, &ok)), "{path:?}");
     }

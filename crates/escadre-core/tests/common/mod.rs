@@ -353,6 +353,7 @@ pub const CLOUD: escadre_core::ApiService = escadre_core::ApiService {
     base_url_env: "ESCADRE_CLOUD_BASE_URL",
     key_env: "CLOUD_API_KEY",
     auth: escadre_core::ApiAuth::Bearer,
+    routes: &["/v1/docs"],
 };
 
 /// `fake` named `cloud`, rendering one resource `cloud://agents/<agent>` (label

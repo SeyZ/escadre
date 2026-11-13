@@ -27,6 +27,7 @@ pub const CLAUDE_MANAGED_AGENTS: ApiService = ApiService {
     base_url_env: "ESCADRE_ANTHROPIC_BASE_URL",
     key_env: "ANTHROPIC_API_KEY",
     auth: ApiAuth::Bearer,
+    routes: &["/v1/agents", "/v1/skills"],
 };
 
 /// The API services of the built-in providers (M6 spec §3.1). Only this CLI registers them, so
@@ -396,5 +397,88 @@ mod tests {
                     .with_agent("ag-${DOCS_TOKEN}")
             ]
         );
+    }
+
+    #[test]
+    fn sends_account_requests_only_to_the_agent_and_skill_routes() {
+        use escadre_core::{AccountTransport, ApiClient, ThreadSleeper};
+        use escadre_provider::Secret;
+        use escadre_provider::http::{HttpRequest, HttpResponse, HttpTransport, Method};
+
+        /// Answers every request with `200`, and keeps the urls it got.
+        #[derive(Clone, Default)]
+        struct Seen(Arc<Mutex<Vec<String>>>);
+
+        impl ApiClient for Seen {
+            fn exchange(
+                &self,
+                _method: Method,
+                url: &str,
+                _headers: &[(String, String)],
+                _body: &[u8],
+            ) -> std::result::Result<HttpResponse, String> {
+                self.0.lock().unwrap().push(url.into());
+                Ok(HttpResponse {
+                    status: 200,
+                    headers: Vec::new(),
+                    body: b"{}".to_vec(),
+                })
+            }
+        }
+
+        let seen = Seen::default();
+        let transport = AccountTransport::new(
+            CLAUDE_MANAGED_AGENTS,
+            "http://127.0.0.1:9".into(),
+            Secret::new("sk-ant-test-canary-41d0".into()),
+            Box::new(seen.clone()),
+            Arc::new(ThreadSleeper),
+        );
+        let send = |path: &str| {
+            let request = HttpRequest {
+                method: Method::Get,
+                path: path.into(),
+                query: Vec::new(),
+                headers: Vec::new(),
+                body: Vec::new(),
+            };
+            transport.send(&request).map(|response| response.status)
+        };
+        let routes = [
+            "/v1/agents",
+            "/v1/agents/agent_01/archive",
+            "/v1/skills",
+            "/v1/skills/skill_01",
+        ];
+        for path in routes {
+            assert_eq!(send(path), Ok(200), "{path}");
+        }
+        let refused = Err(Error::from(Diagnostic::error(
+            "provider/bad-request",
+            "claude-managed-agents sent a request Escadre won't forward",
+        )));
+        for path in [
+            "/",
+            "/v1",
+            "/v1/",
+            "/v1/vaults",
+            "/v1/sessions/sesn_01",
+            "/v1/agentsx",
+            "/v1/skills-x",
+            "/v2/agents",
+            "/V1/agents",
+            "/v1/agents/../vaults/vlt_01",
+            "/v1/skills/./skill_01",
+            "/v1/agents/..",
+            "/v1/agents/%2e%2e/vaults",
+            "/v1/skills/%2E/skill_01",
+        ] {
+            assert_eq!(send(path), refused, "{path}");
+        }
+        let sent: Vec<String> = routes
+            .iter()
+            .map(|path| format!("http://127.0.0.1:9{path}"))
+            .collect();
+        assert_eq!(*seen.0.lock().unwrap(), sent, "nothing else was sent");
     }
 }

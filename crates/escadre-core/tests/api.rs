@@ -6,7 +6,7 @@ use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex};
 
 use common::CLOUD;
-use escadre_core::{AccountTransport, ApiClient, Sleeper, base_url, request_url};
+use escadre_core::{AccountTransport, ApiClient, ApiService, Sleeper, base_url, request_url};
 use escadre_provider::http::{HttpRequest, HttpResponse, HttpTransport, Method};
 use escadre_provider::{Diagnostic, Error, Secret};
 
@@ -139,9 +139,15 @@ fn response(status: u16, retry_after: Option<&str>) -> HttpResponse {
     }
 }
 
+/// `cloud` with the routes of an agents API.
+const AGENTS: ApiService = ApiService {
+    routes: &["/v1/agents", "/v1/skills"],
+    ..CLOUD
+};
+
 fn transport(client: &Scripted, waits: &Waits, base: &str) -> AccountTransport {
     AccountTransport::new(
-        CLOUD,
+        AGENTS,
         base.into(),
         Secret::new("sk-canary-5e1b7c".into()),
         Box::new(client.clone()),
@@ -229,6 +235,62 @@ fn refuses_requests_it_wont_forward() {
         assert_eq!(account.send(&request), refused);
     }
     assert!(client.seen.lock().unwrap().is_empty(), "nothing was sent");
+}
+
+#[test]
+fn sends_only_to_the_services_routes() {
+    let client = Scripted {
+        responses: Arc::new(Mutex::new(vec![response(200, None)])),
+        ..Scripted::default()
+    };
+    let account = transport(&client, &Waits::default(), "http://127.0.0.1:9");
+    let at = |path: &str| HttpRequest {
+        path: path.into(),
+        ..list()
+    };
+    let routes = [
+        "/v1/agents",
+        "/v1/agents/agent_01",
+        "/v1/agents/agent_01/archive",
+        "/v1/skills",
+        "/v1/skills/skill_01",
+    ];
+    for path in routes {
+        assert_eq!(account.send(&at(path)), Ok(response(200, None)), "{path}");
+    }
+    let refused = Err(Error::from(Diagnostic::error(
+        "provider/bad-request",
+        "cloud sent a request Escadre won't forward",
+    )));
+    for path in [
+        "/",
+        "/v1",
+        "/v1/",
+        "/v1/docs",
+        "/v1/agentsx",
+        "/v1/agents-old/agent_01",
+        "/v1/skill",
+        "/v2/agents",
+        "/V1/Agents",
+        "/api/v1/agents",
+        "/v1/agents/../vaults/vlt_01",
+        "/v1/skills/./skill_01",
+        "/v1/agents/%2e%2e/vaults",
+    ] {
+        assert_eq!(account.send(&at(path)), refused, "{path}");
+    }
+    let sent: Vec<String> = client
+        .seen
+        .lock()
+        .unwrap()
+        .iter()
+        .map(|(_, url, _, _)| url.clone())
+        .collect();
+    let expected: Vec<String> = routes
+        .iter()
+        .map(|path| format!("http://127.0.0.1:9{path}?limit=100"))
+        .collect();
+    assert_eq!(sent, expected, "nothing else was sent");
 }
 
 #[test]
