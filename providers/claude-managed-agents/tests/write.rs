@@ -7,7 +7,7 @@ use std::sync::Mutex;
 use common::{DOCUMENT, SKILL_MD, applied, ctx, researcher, resource, skill};
 use escadre_claude_managed_agents::testing::FakeAccount;
 use escadre_claude_managed_agents::{ClaudeManagedAgents, id_of};
-use escadre_provider::http::{HttpRequest, HttpResponse, HttpTransport, Method};
+use escadre_provider::http::{HttpRequest, HttpResponse, HttpTransport, Method, is_forwardable};
 use escadre_provider::kit::json_keys::canonical;
 use escadre_provider::{
     AgentSpec, ChangeAction, Diagnostic, Error, Provider, ProviderContext, Resource, SkillFile,
@@ -1178,5 +1178,44 @@ fn keeps_every_skill_a_live_agent_uses() {
             (&json!(false), &json!(1), &used),
             "{metadata}"
         );
+    }
+}
+
+#[test]
+fn builds_only_paths_the_transport_forwards() {
+    // A create, an update, a skill replaced with its old one deleted, then a remove.
+    let account = FakeAccount::new();
+    applied(&account);
+    let ctx = ctx(&account, KEY);
+    let mut edited = changed_skill();
+    edited.role = "Research faster.\n".into();
+    ClaudeManagedAgents::default()
+        .write(&resource(&edited), &ctx)
+        .unwrap();
+    ClaudeManagedAgents::default()
+        .remove(&resource(&edited).id, &ctx)
+        .unwrap();
+    let requests = account.requests();
+    let paths: Vec<&str> = requests.iter().map(|r| r.path.as_str()).collect();
+    assert_eq!(
+        paths,
+        [
+            "/v1/agents",
+            "/v1/skills",
+            "/v1/skills",
+            "/v1/agents",
+            "/v1/agents",
+            "/v1/skills",
+            "/v1/skills",
+            "/v1/agents/agent_test0001",
+            "/v1/skills/skill_test0001",
+            "/v1/agents",
+            "/v1/skills",
+            "/v1/agents/agent_test0001/archive",
+            "/v1/skills/skill_test0002"
+        ]
+    );
+    for request in &requests {
+        assert!(is_forwardable(request), "{request:?}");
     }
 }

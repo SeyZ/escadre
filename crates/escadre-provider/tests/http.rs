@@ -28,11 +28,11 @@ fn forwards_only_requests_the_transport_accepts() {
     ];
     assert!(is_forwardable(&get("/v1/agents", &ok)));
     assert!(is_forwardable(&get("/v1/agents/agent_01/archive", &[])));
-    // A dot inside a segment takes no request elsewhere.
+    // Unreserved characters only, and a dot inside a segment takes no request elsewhere.
     for path in [
         "/v1/skills/skill.v2",
         "/v1/agents/..agent",
-        "/v1/agents/a%2e",
+        "/v1/agents/AZaz09-._~",
     ] {
         assert!(is_forwardable(&get(path, &[])), "{path:?}");
     }
@@ -54,6 +54,25 @@ fn forwards_only_requests_the_transport_accepts() {
         "/v1/agents/%2E%2e",
         "/v1/agents/.%2E/vaults",
         "/v1/skills/%2e",
+        // Anything a server could decode or resolve into a separator: only `/` and RFC 3986
+        // unreserved characters go in a path.
+        "/v1/agents/%2e%2e%2fvaults",
+        "/v1/agents/..%2f..%2fvaults",
+        "/v1/agents/%2E%2e%2F..%2Fvaults",
+        "/v1/agents/%2e%2e%5cvaults",
+        "/v1/agents/..\\vaults",
+        "/v1/agents/..;/vaults",
+        "/v1/agents/%252e%252e/vaults",
+        "/v1/agents/a%2e",
+        "/v1/agents/agent%00",
+        "/v1/agents/agent\0",
+        "/v1/agents/agent 01",
+        "/v1/agents/agent\t01",
+        "/v1/agents/\u{e9}",
+        "/v1/agents/\u{2215}..\u{2215}vaults",
+        "/v1/agents/agent_01;archive",
+        "/v1/agents/agent_01:archive",
+        "/v1/agents/@evil.example",
     ] {
         assert!(!is_forwardable(&get(path, &ok)), "{path:?}");
     }

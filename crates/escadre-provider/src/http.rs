@@ -109,13 +109,18 @@ pub const RESERVED_HEADERS: [&str; 6] = [
 ];
 
 /// Whether the core's transport forwards `request` (M6 spec §3.4 step 1): its path starts with
-/// `/` and holds no `//`, `://`, `?` or `#` and no `.` or `..` segment, no header is reserved
-/// (names compared ignoring case), and no header name or value holds CR or LF.
+/// `/`, holds only `/` and RFC 3986 unreserved characters (so no `%`, `\`, `;` or anything else
+/// a server could decode or resolve into a separator), no `//` and no `.` or `..` segment; no
+/// header is reserved (names compared ignoring case), and no header name or value holds CR or LF.
+/// The query isn't checked here: the transport percent-encodes it.
 pub fn is_forwardable(request: &HttpRequest) -> bool {
     let path = &request.path;
     let path_ok = path.starts_with('/')
-        && !["//", "://", "?", "#"].iter().any(|bad| path.contains(bad))
-        && !path.split('/').any(is_dot_segment);
+        && path.bytes().all(|b| b == b'/' || is_unreserved(b))
+        && !path.contains("//")
+        && !path
+            .split('/')
+            .any(|segment| segment == "." || segment == "..");
     let headers_ok = request.headers.iter().all(|(name, value)| {
         !RESERVED_HEADERS
             .iter()
@@ -126,11 +131,7 @@ pub fn is_forwardable(request: &HttpRequest) -> bool {
     path_ok && headers_ok
 }
 
-/// Whether `segment` is `.` or `..`, its dots written plainly or as `%2e`: a server can resolve
-/// it to another path.
-fn is_dot_segment(segment: &str) -> bool {
-    matches!(
-        segment.to_ascii_lowercase().replace("%2e", ".").as_str(),
-        "." | ".."
-    )
+/// Whether `byte` is an RFC 3986 unreserved character: a letter, a digit, `-`, `.`, `_` or `~`.
+fn is_unreserved(byte: u8) -> bool {
+    byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'.' | b'_' | b'~')
 }

@@ -472,8 +472,20 @@ mod tests {
             "/v1/agents/..",
             "/v1/agents/%2e%2e/vaults",
             "/v1/skills/%2E/skill_01",
+            // Encoded or other separators a server or gateway could resolve.
+            "/v1/agents/%2e%2e%2fvaults",
+            "/v1/agents/..%2f..%2fvaults",
+            "/v1/agents/%2E%2e%2F..%2Fvaults",
+            "/v1/agents/%2e%2e%5cvaults",
+            "/v1/agents/..\\vaults",
+            "/v1/agents/..;/vaults",
+            "/v1/agents/%252e%252e/vaults",
+            "/v1/agents/agent%00",
+            "/v1/agents/agent\0",
+            "/v1/agents/agent 01",
+            "/v1/agents/\u{e9}",
         ] {
-            assert_eq!(send(path), refused, "{path}");
+            assert_eq!(send(path), refused, "{path:?}");
         }
         let sent: Vec<String> = routes
             .iter()
