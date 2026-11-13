@@ -258,6 +258,95 @@ fn locates_the_keys_only_state_records() {
                 .with_agent("old")
         ]
     );
+    // A target naming a default account's variable is where escadre.yaml gives that key.
+    let yaml = CONFIG.replace(
+        "agents:\n",
+        "  shared:\n    api_key: ${CLOUD_API_KEY}\nagents:\n",
+    );
+    let (_dir, config) = project(&yaml, None);
+    assert_eq!(
+        state_keys(&state_with(&["CLOUD_API_KEY"]), &config, &providers),
+        [KeyUse {
+            var: "CLOUD_API_KEY".into(),
+            path: path(&["targets", "shared", "api_key"]),
+            agent: Some("old".into()),
+        }]
+    );
+}
+
+#[test]
+fn reports_a_key_the_config_and_state_both_name_once() {
+    // The most common `apply` without a key: an agent staying in its account.
+    let (_dir, config) = project(CONFIG, None);
+    let providers = resolver([cloud().arc(), fake().arc()]).with_api(CLOUD);
+    let resolution = resolve_config(&config, &providers, &test_host());
+    let mut uses = config_keys(&resolution, &providers);
+    uses.extend(state_keys(
+        &state_with(&["PROD_CLOUD_API_KEY"]),
+        &config,
+        &providers,
+    ));
+    let secrets = Secrets::new(BTreeMap::new(), &config);
+    let mut values = Values::default();
+    values.resolve_keys(&uses, &secrets, ValueMode::Apply, &config);
+    let missing = |name: &str| {
+        Diagnostic::error("secret/missing", format!("{name} isn't set"))
+            .with_fix("export it, or add it to .env next to escadre.yaml")
+    };
+    assert_eq!(
+        values.diagnostics,
+        [
+            missing("PROD_CLOUD_API_KEY")
+                .with_agent("researcher")
+                .with_path(path(&["targets", "prod", "api_key"]))
+                .with_location(at(3, 5)),
+            missing("CLOUD_API_KEY")
+                .with_agent("helper")
+                .with_path(path(&["agents", "helper", "provider"]))
+                .with_location(at(14, 5)),
+        ]
+    );
+}
+
+#[test]
+fn checks_the_keys_drift_reads_for_collisions() {
+    let (_dir, config) = project(CONFIG, None);
+    let mut state = state_with(&["OLD_CLOUD_API_KEY"]);
+    let old = state.agents.get_mut("old").unwrap();
+    old.resources[0].label = "agents/sk-old-key-0123".into();
+    // A recorded value in a label: M4's `drift` never checked those, and still doesn't.
+    old.resources.insert(
+        "cloud://bot".into(),
+        ResourceState {
+            label: "bot xoxb-recorded-0001".into(),
+            vars: vec!["SLACK_BOT_TOKEN".into()],
+            hash: "sha256-x".into(),
+            ..ResourceState::default()
+        },
+    );
+    let env = BTreeMap::from([
+        (
+            "OLD_CLOUD_API_KEY".to_string(),
+            "sk-old-key-0123".to_string(),
+        ),
+        (
+            "SLACK_BOT_TOKEN".to_string(),
+            "xoxb-recorded-0001".to_string(),
+        ),
+    ]);
+    let secrets = Secrets::new(env, &config);
+    let mut values = Values::default();
+    assert_eq!(values.add_recorded(&state, &secrets), vec![]);
+    assert_eq!(values.values.len(), 2);
+    assert_eq!(
+        values.key_collisions(&state, &config),
+        [Diagnostic::error(
+            "secret/collides",
+            "the value of OLD_CLOUD_API_KEY also appears in escadre.yaml or in what Escadre writes"
+        )
+        .with_fix("use the token your service issued")
+        .with_agent("old")]
+    );
 }
 
 #[test]

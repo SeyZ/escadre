@@ -9,8 +9,8 @@ use escadre_core::{
     DriftKind, HostPool, Hosts, LoadedConfig, LocalFs, PlanInputs, ProviderResolver, Resolution,
     Secrets, SpawnSsh, SshRunner, State, ValueMode, Values, apply_plan, compute_plan_with,
     config_keys, config_not_found, core_order, detect_drift_with, find_config, has_errors,
-    known_hosts, known_values, load_config, plan_columns, plan_texts, read_state, resolve_config,
-    resolve_values, ssh_exit_args, state_keys, values_of_names, written_names,
+    key_variables, known_hosts, known_values, load_config, plan_columns, plan_texts, read_state,
+    resolve_config, resolve_values, ssh_exit_args, state_keys, values_of_names, written_names,
 };
 use escadre_provider::{Diagnostic, HostInfo, ProviderContext};
 
@@ -144,10 +144,19 @@ fn run(cli: &Cli, env: BTreeMap<String, String>, report: &Report, masker: &Maske
     // prints is masked with their values, found the first time a host's line is shown (`destroy`
     // resolves none).
     let names = written_names(&config, &resolution, state);
+    // Nor any variable that may hold an API key (M6 spec §3.6). Keys are never written to a host,
+    // so what a host prints isn't masked with them.
+    let mut hidden = names.clone();
+    let keys = key_variables(&config, state, &providers);
+    for name in keys.into_iter().chain(ANTHROPIC_KEYS.map(String::from)) {
+        if !hidden.contains(&name) {
+            hidden.push(name);
+        }
+    }
     let shown = masker.clone();
     let ssh: Arc<dyn SshRunner> = Arc::new(
         SpawnSsh::default()
-            .without_env(names.clone())
+            .without_env(hidden)
             .masking(Arc::new(move |line: &str| shown.apply_to_host_output(line))),
     );
     let found = secrets.clone();
@@ -212,9 +221,12 @@ impl Run<'_> {
         let broken = values.add_recorded(self.state, self.secrets);
         self.masker.add(&values.values);
         // A broken `.env` stops here: the values it holds aren't unset, they're unknown. So does a
-        // value that breaks a rule: it's set, so "isn't set" would be wrong.
+        // value that breaks a rule: it's set, so "isn't set" would be wrong. And so does a key
+        // found in what drift prints, which it masks from then on.
+        let collisions = values.key_collisions(self.state, self.config);
         let mut found = values.diagnostics;
         found.extend(broken);
+        found.extend(collisions);
         self.report.diagnostics(&found);
         if has_errors(&found) {
             return 1;

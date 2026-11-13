@@ -741,10 +741,36 @@ impl Values {
         texts: impl IntoIterator<Item = &'t str>,
         config: &LoadedConfig,
     ) -> Vec<Diagnostic> {
+        self.collisions_of(|_| true, texts, config)
+    }
+
+    /// `secret/collides` for the keys of the accounts `state` records, found in what `drift`
+    /// prints: the config's names and state's names, providers, targets, ids, labels and hosts. A
+    /// key is checked wherever it's resolved (M6 spec §2.1); recorded values aren't, as M4's
+    /// `drift` never checked them.
+    pub fn key_collisions(&self, state: &State, config: &LoadedConfig) -> Vec<Diagnostic> {
+        let keys: Vec<String> = recorded_accounts(state).collect();
+        let texts = plan_texts(config, &[], &Plan::default(), state);
+        self.collisions_of(
+            |name| keys.iter().any(|k| k == name),
+            texts.iter().map(String::as_str),
+            config,
+        )
+    }
+
+    /// `collisions` for the values whose name `checked` accepts.
+    fn collisions_of<'t>(
+        &self,
+        checked: impl Fn(&str) -> bool,
+        texts: impl IntoIterator<Item = &'t str>,
+        config: &LoadedConfig,
+    ) -> Vec<Diagnostic> {
         let texts: Vec<&str> = texts.into_iter().collect();
         self.values
             .iter()
-            .filter(|(_, value)| texts.iter().any(|t| t.contains(value.as_str())))
+            .filter(|(name, value)| {
+                checked(name) && texts.iter().any(|t| t.contains(value.as_str()))
+            })
             .map(|(name, _)| {
                 let d = Diagnostic::error(
                     "secret/collides",

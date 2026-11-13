@@ -646,8 +646,9 @@ fn in_an_account(c: &Chatty, label: &str) -> String {
 #[cfg(unix)]
 #[test]
 fn masks_the_api_keys_a_plugin_prints_whatever_the_command() {
-    // DECISIONS 60: a target's key, the default ones and one only state records, before any is
-    // resolved; `validate` resolves none.
+    // DECISIONS 60: a target's key, the default ones and one only state records, from the
+    // environment or from `.env`. The plugin prints it as it starts, before any key is resolved,
+    // and `validate` resolves none.
     let config = format!(
         "targets:\n  prod:\n    api_key: ${{PROD_CLOUD_API_KEY}}\n{}",
         Chatty::CONFIG
@@ -660,16 +661,46 @@ fn masks_the_api_keys_a_plugin_prints_whatever_the_command() {
         ("ANTHROPIC_AUTH_TOKEN", "sk-ant-canary-6a7b8c"),
         ("OLD_CLOUD_API_KEY", "sk-canary-old-9d0e1f"),
     ];
+    let commands = [
+        &["validate"][..],
+        &["plan"],
+        &["apply", "--yes"],
+        &["drift"],
+        &["destroy", "--yes"],
+    ];
+    let dotenv = c.p.path(".env");
     for (name, value) in keys {
         std::fs::write(c.p.path("plugin-token.txt"), value).unwrap();
-        let boot = format!("boot: loaded token ${{{name}}}\n");
-        let (code, _, stderr) = c.run_with(&["validate"], &[(name, value)]);
-        assert_eq!(code, Some(0), "{stderr}");
-        assert!(stderr.contains(&boot), "{name}: {stderr}");
-        std::fs::write(c.p.path(".env"), format!("{name}={value}\n")).unwrap();
-        let (code, _, stderr) = c.run_with(&["validate"], &[]);
-        assert_eq!(code, Some(0), "{stderr}");
-        assert!(stderr.contains(&boot), "{name} in .env: {stderr}");
+        let boot = format!("boot: loaded token ${{{name}}}");
+        for through_dotenv in [false, true] {
+            let env: &[(&str, &str)] = if through_dotenv {
+                std::fs::write(&dotenv, format!("{name}={value}\n")).unwrap();
+                &[]
+            } else {
+                let _ = std::fs::remove_file(&dotenv);
+                &[(name, value)]
+            };
+            let from = if through_dotenv {
+                ".env"
+            } else {
+                "the environment"
+            };
+            // Only what the plugin prints is checked here: `apply`, `destroy` and `drift` stop
+            // on values this project doesn't set, or on an account no client reaches yet.
+            for args in commands {
+                let (code, _, stderr) = c.run_with(args, env);
+                if matches!(args, ["validate"] | ["plan"]) {
+                    assert_eq!(code, Some(0), "{args:?}: {stderr}");
+                }
+                assert!(
+                    stderr.contains(&format!("{boot}\n")),
+                    "{name} from {from}, {args:?}: {stderr}"
+                );
+            }
+            let (_, stdout, stderr) = c.run_with(&["destroy", "--yes", "--json"], env);
+            assert_eq!(stderr, "", "{name} from {from}");
+            assert!(warns(&stdout, &boot), "{name} from {from}: {stdout}");
+        }
     }
 }
 
@@ -692,23 +723,30 @@ fn refuses_to_change_an_account_without_its_key() {
         assert!(!stderr.contains("removing"), "{args:?}: {stderr}");
         assert_eq!(c.p.read(".escadre/state.json"), before, "{args:?}");
     }
-    let requests = std::fs::read_to_string(&c.log).unwrap_or_default();
+    let requests = std::fs::read_to_string(&c.log).unwrap();
+    assert!(requests.contains(r#""method":"render""#), "{requests}");
     assert!(!requests.contains(r#""method":"write""#), "{requests}");
-    // A key `destroy` reads is masked from then on, so it can't sit in what destroy prints.
-    let before = in_an_account(&c, "agents/sk-test-collides-0a1b");
-    let (code, stdout, stderr) = c.run_with(
-        &["destroy", "--yes"],
-        &[
-            ("SLACK_BOT_TOKEN", "xoxb-canary-4f1d9c"),
-            ("OLD_CLOUD_API_KEY", "sk-test-collides-0a1b"),
-        ],
-    );
-    assert_eq!((code, stdout.as_str()), (Some(1), ""), "{stderr}");
-    assert!(
-        stderr.contains("  ✕ old: the value of OLD_CLOUD_API_KEY also appears in escadre.yaml or in what Escadre writes\n    → use the token your service issued\n"),
-        "{stderr}"
-    );
-    assert_eq!(c.p.read(".escadre/state.json"), before);
+}
+
+#[cfg(unix)]
+#[test]
+fn refuses_a_key_that_sits_in_what_destroy_or_drift_prints() {
+    // A key `destroy` or `drift` reads is masked from then on, so it can't sit in what they
+    // print (M6 spec §2.1).
+    let c = Chatty::new();
+    let before = in_an_account(&c, "agents/sk-canary-collides-0a1b");
+    let collides = "  ✕ old: the value of OLD_CLOUD_API_KEY also appears in escadre.yaml or in what Escadre writes\n    → use the token your service issued\n";
+    let env = [
+        ("SLACK_BOT_TOKEN", "xoxb-canary-4f1d9c"),
+        ("OLD_CLOUD_API_KEY", "sk-canary-collides-0a1b"),
+    ];
+    for args in [&["destroy", "--yes"][..], &["drift"]] {
+        let (code, stdout, stderr) = c.run_with(args, &env);
+        assert_eq!((code, stdout.as_str()), (Some(1), ""), "{args:?}: {stderr}");
+        assert!(stderr.contains(collides), "{args:?}: {stderr}");
+        assert!(!stderr.contains("removing"), "{args:?}: {stderr}");
+        assert_eq!(c.p.read(".escadre/state.json"), before, "{args:?}");
+    }
 }
 
 #[cfg(unix)]
