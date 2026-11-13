@@ -1,13 +1,16 @@
 //! The `claude-code` provider: an agent is a workspace directory that `claude` runs in.
 #![forbid(unsafe_code)]
 
+mod detect;
 mod inspect;
 mod render;
 
 use escadre_provider::{
-    AgentSpec, Diagnostic, Error, HostInfo, Provider, ProviderContext, Resource, Result,
+    AgentSpec, DetectContext, Detection, Diagnostic, Error, HostInfo, Provider, ProviderContext,
+    Resource, Result, Starter,
 };
 
+pub use detect::version as claude_version;
 pub use render::to_permission_rule;
 
 pub struct ClaudeCode;
@@ -19,6 +22,20 @@ impl Provider for ClaudeCode {
 
     fn env(&self) -> Vec<String> {
         vec!["CLAUDE_CONFIG_DIR".into()]
+    }
+
+    fn detect(&self, ctx: &DetectContext) -> Detection {
+        detect::detect(ctx)
+    }
+
+    /// Reads allowed; writes, shell and fetches asked (M7 spec §6.2).
+    fn starter(&self) -> Option<Starter> {
+        Some(Starter {
+            workspace: true,
+            allow: vec!["files.read".into()],
+            ask: vec!["files.write".into(), "shell".into(), "web.fetch".into()],
+            ..Starter::default()
+        })
     }
 
     fn check(&self, agent: &AgentSpec) -> Vec<Diagnostic> {

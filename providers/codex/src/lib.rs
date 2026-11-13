@@ -4,6 +4,7 @@
 #![forbid(unsafe_code)]
 
 mod config;
+mod detect;
 mod inspect;
 mod rights;
 mod toml;
@@ -12,9 +13,12 @@ mod tools;
 use std::collections::BTreeMap;
 
 use escadre_provider::{
-    AgentSpec, Diagnostic, Error, HostInfo, Provider, ProviderContext, Resource, Result,
+    AgentSpec, DetectContext, Detection, Diagnostic, Error, HostInfo, Provider, ProviderContext,
+    Resource, Result, Starter,
 };
 use toml_edit::{Decor, DocumentMut, Item, RawString, Table};
+
+pub use detect::version as codex_version;
 
 pub struct Codex;
 
@@ -27,6 +31,21 @@ impl Provider for Codex {
 
     fn env(&self) -> Vec<String> {
         vec!["CODEX_HOME".into()]
+    }
+
+    fn detect(&self, ctx: &DetectContext) -> Detection {
+        detect::detect(ctx)
+    }
+
+    /// Reads and shell allowed, writes asked: no M3 error and no `codex/shell-unlisted` (M7 spec
+    /// §6.2).
+    fn starter(&self) -> Option<Starter> {
+        Some(Starter {
+            workspace: true,
+            allow: vec!["files.read".into(), "shell".into()],
+            ask: vec!["files.write".into()],
+            ..Starter::default()
+        })
     }
 
     fn check(&self, agent: &AgentSpec) -> Vec<Diagnostic> {

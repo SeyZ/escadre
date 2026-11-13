@@ -6,6 +6,7 @@
 #![forbid(unsafe_code)]
 
 mod check;
+mod detect;
 mod inspect;
 mod paths;
 mod render;
@@ -15,7 +16,8 @@ use escadre_provider::kit::json_keys::{
 };
 use escadre_provider::{
     AgentSpec, Capabilities, ChangeAction, ChannelKind, ChannelSupport, ChannelTypeSupport,
-    Diagnostic, Error, HostInfo, Provider, ProviderContext, Resource, Result, Support,
+    DetectContext, Detection, Diagnostic, Error, HostInfo, Provider, ProviderContext, Resource,
+    Result, Starter, Support,
 };
 
 use crate::paths::{CONFIG_PATH, PROFILE, STATE_DIR, tilde};
@@ -29,6 +31,18 @@ impl Provider for OpenClaw {
 
     fn env(&self) -> Vec<String> {
         vec![CONFIG_PATH.into(), STATE_DIR.into(), PROFILE.into()]
+    }
+
+    fn detect(&self, ctx: &DetectContext) -> Detection {
+        detect::detect(ctx)
+    }
+
+    /// No rights: openclaw rejects every right (M4 §7.4, DECISIONS 21; M7 spec §6.2).
+    fn starter(&self) -> Option<Starter> {
+        Some(Starter {
+            workspace: true,
+            ..Starter::default()
+        })
     }
 
     fn check(&self, agent: &AgentSpec) -> Vec<Diagnostic> {

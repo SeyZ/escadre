@@ -4,6 +4,7 @@
 #![forbid(unsafe_code)]
 
 mod check;
+mod detect;
 mod inspect;
 mod paths;
 mod render;
@@ -12,8 +13,8 @@ pub mod yaml;
 
 use escadre_provider::{
     AgentSpec, BlockSyntax, Capabilities, ChangeAction, ChannelKind, ChannelSupport,
-    ChannelTypeSupport, Diagnostic, Error, HostInfo, Provider, ProviderContext, Resource, Result,
-    Support, read_block, remove_block, write_block,
+    ChannelTypeSupport, DetectContext, Detection, Diagnostic, Error, HostInfo, Provider,
+    ProviderContext, Resource, Result, Starter, Support, read_block, remove_block, write_block,
 };
 
 use crate::paths::{HERMES_HOME, is_name, is_profile, tilde};
@@ -32,6 +33,16 @@ impl Provider for Hermes {
 
     fn env(&self) -> Vec<String> {
         vec![HERMES_HOME.into()]
+    }
+
+    fn detect(&self, ctx: &DetectContext) -> Detection {
+        detect::detect(ctx)
+    }
+
+    /// No workspace and no rights: allowing writes nothing on hermes, and denying is
+    /// experimental (M5 §5; M7 spec §6.2).
+    fn starter(&self) -> Option<Starter> {
+        Some(Starter::default())
     }
 
     fn check(&self, agent: &AgentSpec) -> Vec<Diagnostic> {
