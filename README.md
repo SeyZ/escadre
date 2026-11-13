@@ -152,6 +152,41 @@ SLACK_APP_TOKEN=xapp-...
 
 Add `.env` to your `.gitignore`. `plan` works without them, so reviews don't need your production tokens; `apply` needs them. Values never reach your repo, Escadre's state or its output, and errors name the variable or the `.env` line, never the value. When a provider keeps tokens in plaintext on the machine, `plan` tells you.
 
+### Switching With Channels
+
+Channels move with the agent when it changes provider. Providers differ in what they can enforce (Hermes needs `users` on every channel, OpenClaw can't limit users yet), so `plan` tells you which line to change:
+
+```diff
+ channels:
+   support:
+     type: slack
+     token: ${SLACK_BOT_TOKEN}
+     app_token: ${SLACK_APP_TOKEN}
++    users: [U024BE7LH]
+   alerts:
+     type: telegram
+     token: ${ALERTS_BOT_TOKEN}
++    users: [123456789]
+
+ agents:
+   support:
+-    provider: openclaw
++    provider: hermes
+```
+
+```
+$ npx escadre plan
+
+  + support  hermes    create
+      ~ listens  support  (handover from support on openclaw)
+      ~ listens  alerts  (handover from support on openclaw)
+  - support  openclaw  destroy (after create)
+
+  1 to create, 1 to destroy
+```
+
+Stop the OpenClaw gateway, then run `npx escadre apply --handover`. Escadre sets up the new agent, moves its bots, then removes the old one.
+
 ## Providers
 
 | Provider | Package | Status |
@@ -159,7 +194,7 @@ Add `.env` to your `.gitignore`. `plan` works without them, so reviews don't nee
 | Claude Code | `@escadre/claude-code` | Available |
 | Codex | `@escadre/codex` | Available |
 | OpenClaw | `@escadre/openclaw` | Available |
-| Hermes Agent | `@escadre/hermes` | Planned |
+| Hermes Agent | `@escadre/hermes` | Available |
 | Claude Managed Agents | `@escadre/claude-managed-agents` | Planned |
 
 OpenClaw agents live in your existing `openclaw.json`. Escadre adds each agent's entry, its channel accounts and their bindings, keeps the rest of the file (rewritten as plain JSON, as OpenClaw does), and tells you when to restart the gateway. Agents that listen to channels need every channel routed through a binding:
@@ -169,6 +204,14 @@ OpenClaw agents live in your existing `openclaw.json`. Escadre adds each agent's
 ```
 
 Channels you set up yourself in that file then need a binding too, or they stop reaching your agents. When Escadre removes its last agent entry, account or binding, it also removes the list or object it leaves empty, even one you added yourself.
+
+Each Hermes agent gets its own profile, named after the agent, in `~/.hermes/profiles` (or `$HERMES_HOME/profiles`). Escadre writes the agent's `SOUL.md` and skills there, plus its own blocks of `config.yaml` and `.env`, every file with mode 600, and leaves the rest of the profile to you and Hermes. Hermes answers channels through a gateway that you run, one per agent, with whatever keeps your services up:
+
+```bash
+hermes -p support gateway
+```
+
+`apply` tells you when to start, restart or stop it; Escadre never runs `hermes` itself. Parts of Hermes support are experimental, channels included, and `plan` warns about each one. Put your model API key in the profile's `.env` (`~/.hermes/profiles/support/.env`), outside Escadre's blocks. Tool tokens are written into the profile when you apply, so set them where you run Escadre.
 
 Official providers ship inside the `escadre` binary. You can name one by its package too, as in `provider: "@escadre/codex"` (keep the quotes, YAML reserves a leading `@`). Anyone can publish one: `provider: acme` runs `escadre-provider-acme` from your `PATH`. A guide is coming.
 

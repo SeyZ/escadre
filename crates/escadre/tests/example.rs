@@ -1,5 +1,6 @@
 mod common;
 
+use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 
 use common::Project;
@@ -188,6 +189,120 @@ fn keeps_the_readme_channels_example_valid() {
     assert!(readme.contains("| OpenClaw | `@escadre/openclaw` | Available |"));
     assert!(readme.contains("```json\n{ \"agents\": { \"ownership\": \"explicit\" } }\n```"));
     assert!(readme.contains("\n### Secrets\n"));
+    assert!(
+        !readme.contains('\u{2014}'),
+        "the README never uses em dashes"
+    );
+}
+
+/// `yaml` with `diff` applied: ` ` lines (and blank ones) must match, `-` lines go, `+` lines
+/// come in.
+fn patch(yaml: &str, diff: &str) -> String {
+    let mut lines = yaml.lines();
+    let mut out = String::new();
+    for change in diff.lines() {
+        let (sign, text) = change.split_at(change.len().min(1));
+        if sign == "+" {
+            out.push_str(&format!("{text}\n"));
+            continue;
+        }
+        assert_eq!(lines.next(), Some(text), "the diff applies to the example");
+        if sign != "-" {
+            out.push_str(&format!("{text}\n"));
+        }
+    }
+    lines.for_each(|line| out.push_str(&format!("{line}\n")));
+    out
+}
+
+fn mode(path: &Path) -> u32 {
+    std::fs::metadata(path).unwrap().permissions().mode() & 0o777
+}
+
+#[test]
+fn keeps_the_readme_channel_switch_true() {
+    let readme = std::fs::read_to_string(repo().join("README.md")).unwrap();
+    let p = Project {
+        dir: TempDir::new().unwrap(),
+        home: TempDir::new().unwrap(),
+    };
+    std::fs::create_dir_all(p.path("roles")).unwrap();
+    std::fs::write(p.path("roles/support.md"), "Answer.\n").unwrap();
+    std::fs::create_dir_all(p.home.path().join(".openclaw")).unwrap();
+    std::fs::write(
+        p.home.path().join(".openclaw/openclaw.json"),
+        "{ \"agents\": { \"ownership\": \"explicit\" } }\n",
+    )
+    .unwrap();
+    // The profile's .env already holds your model key, as the README tells you to put it.
+    let profile = p.home.path().join(".hermes/profiles/support");
+    std::fs::create_dir_all(&profile).unwrap();
+    std::fs::write(profile.join(".env"), "OPENROUTER_API_KEY=sk-or-example\n").unwrap();
+    let config = p.path("escadre.yaml");
+    let yaml = readme_yaml(&readme, "## Channels");
+    std::fs::write(&config, &yaml).unwrap();
+    let run = |args: &[&str]| {
+        let mut cmd = p.escadre();
+        cmd.env("SLACK_BOT_TOKEN", "xoxb-1-example")
+            .env("SLACK_APP_TOKEN", "xapp-1-example")
+            .env("ALERTS_BOT_TOKEN", "123456:example-token")
+            .args(args);
+        cmd
+    };
+    run(&["apply", "--yes"]).assert().code(0);
+
+    let marker = "Channels move with the agent when it changes provider.";
+    let after = &readme[readme.find(marker).expect("README has the paragraph")..];
+    let start = after.find("```diff\n").unwrap() + "```diff\n".len();
+    let diff = &after[start..start + after[start..].find("```").unwrap()];
+
+    // Without the users lines, plan names each line to add.
+    let provider_only: String = diff
+        .lines()
+        .filter(|line| !line.starts_with("+    users:"))
+        .map(|line| format!("{line}\n"))
+        .collect();
+    std::fs::write(&config, patch(&yaml, &provider_only)).unwrap();
+    run(&["plan"])
+        .assert()
+        .code(1)
+        .stdout("")
+        .stderr(contains(
+            "    → add users to channels.support, e.g. users: [U024BE7LH]\n",
+        ))
+        .stderr(contains(
+            "    → add users to channels.alerts, e.g. users: [123456789]\n",
+        ));
+
+    std::fs::write(&config, patch(&yaml, diff)).unwrap();
+    run(&["plan"])
+        .assert()
+        .code(0)
+        .stdout(readme_output(&readme, marker))
+        .stderr(contains(
+            "hermes support for channels through one gateway per profile is experimental",
+        ));
+    run(&["apply", "--yes"]).assert().code(1).stdout("");
+    run(&["apply", "--yes", "--handover"])
+        .assert()
+        .code(0)
+        .stdout(contains(
+            "  ✓ support  hermes    created\n      → start its gateway with hermes -p support gateway\n",
+        ));
+    for file in ["SOUL.md", "config.yaml", ".env"] {
+        assert_eq!(mode(&profile.join(file)), 0o600, "{file}");
+    }
+    let env = std::fs::read_to_string(profile.join(".env")).unwrap();
+    assert!(
+        env.starts_with("OPENROUTER_API_KEY=sk-or-example\n\n# BEGIN escadre:channels.support\n"),
+        "your line stays first, Escadre's blocks follow"
+    );
+
+    assert!(readme.contains(
+        "Stop the OpenClaw gateway, then run `npx escadre apply --handover`. Escadre sets up the new agent, moves its bots, then removes the old one."
+    ));
+    assert!(readme.contains("| Hermes Agent | `@escadre/hermes` | Available |"));
+    assert!(readme.contains("```bash\nhermes -p support gateway\n```"));
     assert!(
         !readme.contains('\u{2014}'),
         "the README never uses em dashes"

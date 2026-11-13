@@ -1,0 +1,13 @@
+_config_version: 53
+model:
+  default: "anthropic/claude-opus-4.6"
+  provider: "openrouter"
+'skills':
+  external_dirs: ["/home/me/.hermes/profiles/support/escadre-skills"]
+platform_toolsets :
+  cli: ["file"]
+"mcp_servers": {}
+display:
+  terminal: "kept, not at the top"
+# terminal: a comment
+modelx: 1

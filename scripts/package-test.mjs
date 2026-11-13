@@ -32,6 +32,14 @@ writeFileSync(
   join(openclaw, "escadre.yaml"),
   "channels:\n  alerts:\n    type: telegram\n    token: ${ALERTS_BOT_TOKEN}\nagents:\n  support:\n    provider: openclaw\n    workspace: ./ws\n    role: ./support.md\n    listens: [alerts]\n",
 );
+// A hermes agent listening to a channel, so the installed binary proves it ships the hermes provider.
+const hermes = join(temp, "hermes");
+mkdirSync(hermes);
+writeFileSync(join(hermes, "support.md"), "Answer support questions.\n");
+writeFileSync(
+  join(hermes, "escadre.yaml"),
+  "channels:\n  help:\n    type: slack\n    token: ${SLACK_BOT_TOKEN}\n    app_token: ${SLACK_APP_TOKEN}\n    users: [U024BE7LH]\nagents:\n  support:\n    provider: hermes\n    role: ./support.md\n    listens: [help]\n",
+);
 
 function fail(message) {
   console.error(`package test failed: ${message}`);
@@ -64,10 +72,12 @@ function check(label, binary, extraEnv = {}) {
   delete env.OPENCLAW_CONFIG_PATH;
   delete env.OPENCLAW_STATE_DIR;
   delete env.OPENCLAW_PROFILE;
+  delete env.HERMES_HOME;
   expect(`${label} --version`, run(binary, ["--version"], { env }), 0, `escadre ${launcher.version}\n`);
   expect(`${label} validate`, run(binary, ["validate", "--config", example], { env }), 0, "\n  ✓ escadre.yaml is valid (1 agent)\n");
   expect(`${label} validate (codex)`, run(binary, ["validate", "--config", join(codex, "escadre.yaml")], { env }), 0, "\n  ✓ escadre.yaml is valid (1 agent)\n");
   expect(`${label} validate (openclaw)`, run(binary, ["validate", "--config", join(openclaw, "escadre.yaml")], { env }), 0, "\n  ✓ escadre.yaml is valid (1 agent)\n");
+  expect(`${label} validate (hermes)`, run(binary, ["validate", "--config", join(hermes, "escadre.yaml")], { env }), 0, "\n  ✓ escadre.yaml is valid (1 agent)\n");
   expect(`${label} validate (missing config)`, run(binary, ["validate", "--config", join(temp, "missing.yaml")], { env }), 1);
 }
 

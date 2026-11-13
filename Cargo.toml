@@ -6,6 +6,7 @@ members = [
     "providers/claude-code",
     "providers/codex",
     "providers/openclaw",
+    "providers/hermes",
     "crates/escadre",
 ]
 
@@ -22,6 +23,7 @@ escadre-core = { path = "crates/escadre-core", version = "0.1.0" }
 escadre-claude-code = { path = "providers/claude-code", version = "0.1.0" }
 escadre-codex = { path = "providers/codex", version = "0.1.0" }
 escadre-openclaw = { path = "providers/openclaw", version = "0.1.0" }
+escadre-hermes = { path = "providers/hermes", version = "0.1.0" }
 indexmap = { version = "2", features = ["serde"] }
 json5 = "1"
 serde = { version = "1", features = ["derive"] }

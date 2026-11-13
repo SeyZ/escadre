@@ -1,5 +1,7 @@
 #![allow(dead_code)]
 
+pub mod sweep;
+
 use std::path::Path;
 
 use assert_cmd::Command;
@@ -123,8 +125,9 @@ pub fn hold_a_value(p: &Project) {
 /// passed through, in `HOME=$ESCADRE_FAKE_SSH_ROOT/<host>/home`. Like a real host, the command
 /// sees only `HOME`, `PATH` and what `<host>/env` sets, never this machine's environment.
 /// `down.internal` is unreachable. `echo.internal`, and a host `Fleet::echo_writes` marks, fail
-/// every write whose content holds a channel token (`Token"`), copying that content to stderr on
-/// one line. For a host `Fleet::record_writes` marks, each call's input is kept in `<host>/writes`.
+/// every write whose content holds a token (`Token"` in OpenClaw's JSON, a `_TOKEN` key in
+/// Hermes's YAML and dotenv), copying that content to stderr on one line. For a host
+/// `Fleet::record_writes` marks, each call's input is kept in `<host>/writes`.
 /// For a host `Fleet::fail_write` marks, the write it names fails with `disk full`.
 pub const FAKE_SSH: &str = r#"#!/bin/sh
 printf '%s\n' "$*" >> "$ESCADRE_FAKE_SSH_ROOT/calls"
@@ -156,7 +159,7 @@ if [ "$echoes" = yes ] || [ -d "$dir/writes" ]; then
       exit 1
     fi
   fi
-  if [ "$echoes" = yes ] && grep -q 'Token"' "$stdin"; then
+  if [ "$echoes" = yes ] && grep -q -e 'Token"' -e '_TOKEN' "$stdin"; then
     tr '\n' ' ' < "$stdin" >&2
     rm -f "$stdin"
     exit 1
@@ -258,8 +261,9 @@ impl Fleet {
         std::fs::write(dir.join("down"), "").unwrap();
     }
 
-    /// Makes `host` fail every write holding a channel token from now on, the way `echo.internal`
-    /// does, copying its content to stderr.
+    /// Makes `host` fail every write holding a token from now on (`Token"` in OpenClaw's JSON, a
+    /// `_TOKEN` key in Hermes's YAML and dotenv), the way `echo.internal` does, copying its content
+    /// to stderr.
     pub fn echo_writes(&self, host: &str) {
         let dir = self.root.path().join(host);
         std::fs::create_dir_all(&dir).unwrap();

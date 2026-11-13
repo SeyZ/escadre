@@ -232,6 +232,7 @@ dependencies = [
  "escadre-claude-code",
  "escadre-codex",
  "escadre-core",
+ "escadre-hermes",
  "escadre-openclaw",
  "escadre-provider",
  "predicates",
@@ -271,6 +272,15 @@ dependencies = [
  "sha2",
  "strsim",
  "tempfile",
+]
+
+[[package]]
+name = "escadre-hermes"
+version = "0.1.0"
+dependencies = [
+ "escadre-provider",
+ "saphyr-parser",
+ "serde_json",
 ]
 
 [[package]]

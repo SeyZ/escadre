@@ -6,6 +6,7 @@ mod common;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 
+use common::sweep::{Canaries, Outcome, assert_no_canary, errors, match_the_last_apply};
 use common::{Fleet, Project, project_with};
 
 /// The §7.3 example.
@@ -279,12 +280,6 @@ const CANARIES: &[(&str, &str)] = &[
     ("ALERTS_BOT_TOKEN", "1234:canary-telegram-9e2"),
 ];
 
-fn assert_no_canary(what: &str, text: &str) {
-    for (_, value) in CANARIES {
-        assert!(!text.contains(value), "{what} shows {value}:\n{text}");
-    }
-}
-
 /// A community provider with both channel types, in `sh`. Each channel's tokens go to a file of
 /// their own, `~/.relay/<channel>.json`, written, read and removed through Escadre's file system
 /// (so over `ssh` for a host), and every line it reads, values included, goes to its stderr.
@@ -331,8 +326,8 @@ struct Sweep {
     config: String,
     plugin: bool,
     remote: bool,
-    /// The canaries come from `.env`, not from the environment.
-    through_dotenv: bool,
+    /// Its canaries, from the environment or from `.env`.
+    canaries: Canaries,
 }
 
 impl Sweep {
@@ -350,12 +345,14 @@ impl Sweep {
         if plugin {
             config = config.replace("provider: openclaw", "provider: relay");
         }
+        let f = Fleet::new(&config);
+        let canaries = Canaries::new(&f, CANARIES, through_dotenv);
         let s = Sweep {
-            f: Fleet::new(&config),
+            f,
             config,
             plugin,
             remote,
-            through_dotenv,
+            canaries,
         };
         std::fs::create_dir_all(s.f.project.path("roles")).unwrap();
         std::fs::write(s.f.project.path("roles/support.md"), ROLE).unwrap();
@@ -372,32 +369,12 @@ impl Sweep {
                 std::fs::write(home.join(".openclaw/openclaw.json"), BEFORE).unwrap();
             }
         }
-        if through_dotenv {
-            let lines: String = CANARIES.iter().map(|(k, v)| format!("{k}={v}\n")).collect();
-            std::fs::write(s.f.project.path(".env"), lines).unwrap();
-        }
         s
     }
 
-    /// `escadre <args>`: exit code, stdout and stderr, which show no canary. With `--json`,
-    /// stdout is one document and stderr is empty.
+    /// `escadre <args>` with the canaries (`Canaries::run`).
     fn run(&self, args: &[&str]) -> Outcome {
-        let mut cmd = self.f.escadre();
-        if !self.through_dotenv {
-            cmd.envs(CANARIES.iter().copied());
-        }
-        let out = cmd.args(args).output().unwrap();
-        let (stdout, stderr) = (
-            String::from_utf8(out.stdout).unwrap(),
-            String::from_utf8(out.stderr).unwrap(),
-        );
-        assert_no_canary(&format!("{args:?} stdout"), &stdout);
-        assert_no_canary(&format!("{args:?} stderr"), &stderr);
-        if args.contains(&"--json") {
-            assert_eq!(stderr, "", "{args:?}");
-            serde_json::from_str::<serde_json::Value>(&stdout).unwrap();
-        }
-        (out.status.code(), stdout, stderr)
+        self.canaries.run(&self.f, args)
     }
 
     /// The file that holds the Slack tokens after an apply.
@@ -414,32 +391,6 @@ impl Sweep {
         })
     }
 
-    /// `plan` and `drift` read the files that hold the values and find what apply wrote: `plan`
-    /// with every value set, `drift` with every resource checked.
-    fn match_the_last_apply(&self) {
-        let (code, stdout, stderr) = self.run(&["plan"]);
-        assert_eq!(code, Some(0));
-        assert_eq!(stdout, "\n  No changes. Your agents match escadre.yaml.\n");
-        assert!(!stderr.contains("isn't set"), "{stderr}");
-        let (code, stdout, _) = self.run(&["plan", "--json"]);
-        assert_eq!(code, Some(0));
-        let document: serde_json::Value = serde_json::from_str(&stdout).unwrap();
-        assert_eq!(document["changes"], serde_json::json!([]));
-        assert!(!stdout.contains("secret/unresolved"), "{stdout}");
-        let (code, stdout, _) = self.run(&["drift"]);
-        assert_eq!(
-            (code, stdout.as_str()),
-            (
-                Some(0),
-                "\n  No drift. Everything matches the last apply.\n"
-            )
-        );
-        let (code, stdout, _) = self.run(&["drift", "--json"]);
-        assert_eq!(code, Some(0));
-        let document: serde_json::Value = serde_json::from_str(&stdout).unwrap();
-        assert_eq!(document["drift"], serde_json::json!([]));
-    }
-
     /// The file holds the values, mode 600, and state still holds none.
     fn assert_values_written(&self) {
         let written = self.written();
@@ -449,7 +400,11 @@ impl Sweep {
                 .contains("xoxb-canary-4f1d9c")
         );
         assert_eq!(mode(&written), 0o600);
-        assert_no_canary("state.json", &self.f.project.read(".escadre/state.json"));
+        assert_no_canary(
+            CANARIES,
+            "state.json",
+            &self.f.project.read(".escadre/state.json"),
+        );
     }
 
     /// A destroy on `ops-1.internal` while it answers a write holding a token with its content:
@@ -497,30 +452,6 @@ impl Sweep {
         }
         assert!(self.f.args_log().contains("echo.internal"));
     }
-
-    /// Neither state nor what `ssh` got holds a canary.
-    fn assert_nothing_kept(&self) {
-        assert_no_canary("state.json", &self.f.project.read(".escadre/state.json"));
-        assert_no_canary("args.log", &self.f.args_log());
-        assert_no_canary("env.log", &self.f.env_log());
-        if self.remote {
-            assert!(self.f.args_log().contains("ops-1.internal"));
-            assert!(self.f.ssh_env().iter().any(|name| name == "HOME"));
-        } else {
-            assert_eq!(self.f.calls(), Vec::<String>::new());
-        }
-    }
-}
-
-/// The messages of a `--json` document's errors.
-fn errors(document: &serde_json::Value) -> Vec<&str> {
-    document["diagnostics"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .filter(|d| d["severity"] == "error")
-        .map(|d| d["message"].as_str().unwrap())
-        .collect()
 }
 
 /// What a destroy's first write holds once masked: phase 2 removes the Telegram binding first,
@@ -530,9 +461,6 @@ const DESTROY_MASKED: [&str; 3] = [
     "\"botToken\": \"${SLACK_BOT_TOKEN}\"",
     "\"botToken\": \"${ALERTS_BOT_TOKEN}\"",
 ];
-
-/// A command's exit code, stdout and stderr.
-type Outcome = (Option<i32>, String, String);
 
 /// `run`'s destroy on `ops-1.internal`, which answers a write holding a token with its content,
 /// fails in text and `--json` with that content, every token masked.
@@ -577,7 +505,7 @@ fn sweep(plugin: bool, remote: bool) {
         }
         assert_eq!(s.run(&["apply", "--yes"]).0, Some(0));
         s.assert_values_written();
-        s.match_the_last_apply();
+        match_the_last_apply(&|args| s.run(args));
         if remote && !plugin {
             s.fail_to_destroy_on_an_echoing_host();
         }
@@ -624,7 +552,7 @@ fn sweep(plugin: bool, remote: bool) {
         if remote {
             s.fail_on_echo();
         }
-        s.assert_nothing_kept();
+        s.canaries.assert_nothing_kept(&s.f, s.remote);
     }
 }
 
@@ -872,8 +800,8 @@ fn masks_what_a_host_echoes_with_each_env_line_that_parses() {
             String::from_utf8(out.stdout).unwrap(),
             String::from_utf8(out.stderr).unwrap(),
         );
-        assert_no_canary(&format!("{args:?} stdout"), &stdout);
-        assert_no_canary(&format!("{args:?} stderr"), &stderr);
+        assert_no_canary(CANARIES, &format!("{args:?} stdout"), &stdout);
+        assert_no_canary(CANARIES, &format!("{args:?} stderr"), &stderr);
         (out.status.code(), stdout, stderr)
     };
     assert_destroy_shows_every_token_masked(&destroy);
