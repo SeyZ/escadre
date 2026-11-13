@@ -28,7 +28,7 @@ pub use provider::{
     Account, ChangeAction, DirEntry, EntryKind, FileSystem, HostInfo, Provider, ProviderContext,
     ReadOnlyFs,
 };
-pub use secret::{Secret, mask, values_of};
+pub use secret::{Secret, mask, mask_pairs, values_of};
 pub use spec::{
     AgentSpec, Budget, BuiltinRight, Resource, Right, Rights, SkillFile, SkillSpec, ToolSpec,
     Upload,

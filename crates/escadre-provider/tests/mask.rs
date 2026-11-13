@@ -1,6 +1,6 @@
 use std::collections::BTreeMap;
 
-use escadre_provider::{Secret, mask, values_of};
+use escadre_provider::{Secret, mask, mask_pairs, values_of};
 
 fn values(pairs: &[(&str, &str)]) -> BTreeMap<String, String> {
     pairs
@@ -58,4 +58,28 @@ fn skips_empty_values_and_placeholders() {
         ("UNSET".to_string(), Secret::placeholder("UNSET")),
     ]);
     assert_eq!(values_of(&vars), values(&[("SET", "xoxb-1-example")]));
+}
+
+#[test]
+fn masks_several_values_of_one_name_in_the_same_pass() {
+    let pairs: Vec<(String, String)> = [
+        ("T", "xoxb-1111-second"),
+        ("ONE", "1"),
+        ("T", "xoxb-1-first"),
+        ("T", "xoxb-1-first"),
+        ("EMPTY", ""),
+    ]
+    .iter()
+    .map(|(name, value)| (name.to_string(), value.to_string()))
+    .collect();
+    assert_eq!(
+        mask_pairs("xoxb-1111-second xoxb-1-first 1", &pairs),
+        "${T} ${T} ${ONE}"
+    );
+    // The rule is `mask`'s: longest first, ties broken by name.
+    let tied = vec![
+        ("ZED".to_string(), "abcdefgh".to_string()),
+        ("ALPHA".to_string(), "abcdefgh".to_string()),
+    ];
+    assert_eq!(mask_pairs("abcdefgh", &tied), "${ALPHA}");
 }

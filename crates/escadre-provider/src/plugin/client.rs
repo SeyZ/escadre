@@ -26,7 +26,7 @@ use crate::provider::{no_detection, no_listing};
 use crate::{
     AgentSpec, Capabilities, ChangeAction, DetectContext, Detection, Diagnostic, Error, FileSystem,
     HostInfo, ImportedAgent, ListContext, Probe, Provider, ProviderContext, Resource, Result,
-    Severity, Starter,
+    Severity, Starter, is_probe_name,
 };
 
 /// Where a plugin's stderr goes, one line at a time, without its newline. Escadre masks each
@@ -359,8 +359,9 @@ fn wait_for_stderr(reader: JoinHandle<()>, done: Receiver<()>) {
 }
 
 /// Answers the request `method`, which plugin `provider` made while answering `during`, through
-/// `peer`: `probe/*` only while `detect` is pending, `fs/*` only with a file system, named
-/// `during` when refused, and no `fs/*` write while `peer` is read-only.
+/// `peer`: `probe/*` only while `detect` is pending (`probe/which` for tool names only), `fs/*`
+/// only with a file system, named `during` when refused, and no `fs/*` write while `peer` is
+/// read-only.
 fn answer(
     provider: &str,
     method: &str,
@@ -381,6 +382,13 @@ fn answer(
         return match call {
             "which" => {
                 let p: NameParams = parse(params)?;
+                if !is_probe_name(&p.name) {
+                    return Err(RpcError::new(
+                        INVALID_PARAMS,
+                        "probe/which takes a tool name: a lowercase letter, then at most 62 \
+                         lowercase letters, digits or dashes",
+                    ));
+                }
                 Ok(json!(WhichResult {
                     path: probe.which(&p.name)?
                 }))
@@ -684,6 +692,7 @@ impl Provider for ExternalProvider {
             .and_then(|result| result.starter)
     }
 
+    /// Each agent's warnings are warnings, whatever the plugin says.
     fn list(&self, ctx: &ListContext) -> Result<Vec<ImportedAgent>> {
         let (home, env, env_present) = Self::context(&ctx.host);
         let params = ListParams {
@@ -697,10 +706,17 @@ impl Provider for ExternalProvider {
             probe: None,
             read_only: Some("listing"),
         };
-        match self.call_reading::<AgentsResult>("list", params, peer)? {
-            Some(result) => Ok(result.agents),
-            None => Err(no_listing(&self.name)),
-        }
+        let Some(result) = self.call_reading::<AgentsResult>("list", params, peer)? else {
+            return Err(no_listing(&self.name));
+        };
+        Ok(result
+            .agents
+            .into_iter()
+            .map(|agent| ImportedAgent {
+                warnings: as_warnings(agent.warnings),
+                ..agent
+            })
+            .collect())
     }
 
     /// Fails closed (DECISIONS 73): any failure but "method not found" is `provider/failed`, so

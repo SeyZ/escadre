@@ -81,25 +81,15 @@ impl Masker {
         self.apply_with(text, host)
     }
 
-    /// The resolved and found values, plus `extra`. Each value is masked in one pass with the
-    /// others, longest first, except a second value of one name, in a pass after.
+    /// The resolved and found values, plus `extra`, masked in one pass (M4 spec §2.3): longest
+    /// value first, ties broken by name, so a second value of one name is just one more value.
+    /// The layers only decide which values apply.
     fn apply_with(&self, text: &str, extra: Vec<(String, String)>) -> String {
-        let mut passes = vec![locked(&self.resolved).clone()];
-        let found = locked(&self.found).clone();
-        for (name, value) in found.into_iter().chain(extra) {
-            let free = passes
-                .iter_mut()
-                .find(|pass| pass.get(&name).is_none_or(|v| *v == value));
-            match free {
-                Some(pass) => {
-                    pass.insert(name, value);
-                }
-                None => passes.push(BTreeMap::from([(name, value)])),
-            }
-        }
-        passes.iter().fold(text.to_string(), |text, pass| {
-            escadre_provider::mask(&text, pass)
-        })
+        let mut values: Vec<(String, String)> =
+            locked(&self.resolved).clone().into_iter().collect();
+        values.extend(locked(&self.found).clone());
+        values.extend(extra);
+        escadre_provider::mask_pairs(text, &values)
     }
 }
 
@@ -180,6 +170,89 @@ mod tests {
         assert_eq!(
             masker.apply(text),
             "${SLACK_BOT_TOKEN} /srv/docs/root xapp-canary-1 xapp-canary-2"
+        );
+    }
+
+    fn pairs(values: &[(&str, &str)]) -> Vec<(String, String)> {
+        values
+            .iter()
+            .map(|(name, value)| (name.to_string(), value.to_string()))
+            .collect()
+    }
+
+    #[test]
+    fn masks_every_value_in_one_pass_longest_first() {
+        type Values = &'static [(&'static str, &'static str)];
+        /// Resolved values, found values, a text and how it prints.
+        type Case = (Values, Values, &'static str, &'static str);
+        // A found value under a name that already has another one, with a shorter value inside.
+        const MINE: (&str, &str) = ("SLACK_BOT_TOKEN", "xoxb-mine-999");
+        let cases: [Case; 5] = [
+            (
+                &[MINE],
+                &[("SLACK_BOT_TOKEN", "xoxb-1111-theirs"), ("DEBUG", "1")],
+                "xoxb-1111-theirs 1",
+                "${SLACK_BOT_TOKEN} ${DEBUG}",
+            ),
+            (
+                &[MINE, ("PORT", "8080")],
+                &[("SLACK_BOT_TOKEN", "xoxb-8080-secretpart")],
+                "xoxb-8080-secretpart :8080",
+                "${SLACK_BOT_TOKEN} :${PORT}",
+            ),
+            (
+                &[],
+                &[
+                    ("SLACK_BOT_TOKEN", "xoxb-aaaa-first"),
+                    ("SLACK_BOT_TOKEN", "xoxb-true-second"),
+                    ("FLAG", "true"),
+                ],
+                "xoxb-aaaa-first xoxb-true-second",
+                "${SLACK_BOT_TOKEN} ${SLACK_BOT_TOKEN}",
+            ),
+            (
+                &[("T", "abc")],
+                &[("T", "abcdef")],
+                "abcdef abc",
+                "${T} ${T}",
+            ),
+            // One value under two names: ties go by name, whichever layer holds it.
+            (
+                &[("ZED_TOKEN", "abc123")],
+                &[("ALPHA", "abc123")],
+                "abc123",
+                "${ALPHA}",
+            ),
+        ];
+        for (resolved, found, text, masked) in cases {
+            let masker = Masker::default();
+            masker.add(&pairs(resolved).into_iter().collect());
+            masker.add_found(&pairs(found));
+            masker.add_host_values_later(Box::new(Vec::new));
+            assert_eq!(masker.apply(text), masked, "{text}");
+            assert_eq!(masker.apply_to_plugin_output(text), masked, "{text}");
+            assert_eq!(masker.apply_to_host_output(text), masked, "{text}");
+        }
+    }
+
+    #[test]
+    fn masks_second_values_of_known_and_host_names_in_the_same_pass() {
+        let masker = Masker::default();
+        masker.add(&pairs(&[("DEBUG", "1")]).into_iter().collect());
+        masker.add_known(&pairs(&[
+            ("SLACK_APP_TOKEN", "xapp-1-first"),
+            ("SLACK_APP_TOKEN", "xapp-1111-second"),
+        ]));
+        masker.add_host_values_later(Box::new(|| {
+            pairs(&[("BOT_TOKEN", "1234:first"), ("BOT_TOKEN", "1111:second")])
+        }));
+        assert_eq!(
+            masker.apply_to_plugin_output("xapp-1111-second xapp-1-first 1"),
+            "${SLACK_APP_TOKEN} ${SLACK_APP_TOKEN} ${DEBUG}"
+        );
+        assert_eq!(
+            masker.apply_to_host_output("1111:second 1234:first 1"),
+            "${BOT_TOKEN} ${BOT_TOKEN} ${DEBUG}"
         );
     }
 

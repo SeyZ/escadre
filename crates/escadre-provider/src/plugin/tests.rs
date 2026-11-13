@@ -1492,3 +1492,90 @@ fn quotes_nothing_from_a_detection_or_listing_it_cant_read() {
         ))
     );
 }
+
+#[test]
+fn quotes_nothing_from_a_message_it_cant_read() {
+    let leaked = "xoxb-test-in-id-7c2f";
+    let lines = [
+        HELLO.to_string(),
+        format!(
+            r#"{{"jsonrpc":"2.0","id":"{leaked}","result":{{"detection":{{"installed":true}}}}}}"#
+        ),
+        format!(r#"{{"jsonrpc":"2.0","id":3,"error":{{"code":"{leaked}","message":"no"}}}}"#),
+    ];
+    let lines: Vec<&str> = lines.iter().map(String::as_str).collect();
+    let provider =
+        ExternalProvider::connect("echo", script(&lines), Box::new(Shared::default())).unwrap();
+    let fs = MemoryFs::new();
+    let probe = FakeProbe::new();
+    assert_eq!(
+        provider.detect(&DetectContext::new(ctx(&fs), &probe)),
+        Detection {
+            installed: false,
+            version: None,
+            diagnostics: vec![Diagnostic::warning(
+                "provider/failed",
+                "escadre-provider-echo sent an invalid message at line 1 column 44"
+            )],
+        }
+    );
+    assert_eq!(
+        provider.list(&ListContext {
+            host: ctx(&fs),
+            paths: Vec::new(),
+        }),
+        Err(Error::Message(
+            "escadre-provider-echo sent an invalid message at line 1 column 62".into()
+        ))
+    );
+}
+
+#[test]
+fn keeps_a_listed_agents_warnings_warnings() {
+    let lines = [
+        HELLO,
+        r#"{"jsonrpc":"2.0","id":2,"result":{"agents":[{"name":"a","identity":"a","native":"a","nameIsNative":true,"role":"","rights":{"allow":[],"ask":[],"deny":[]},"files":[],"warnings":[{"severity":"error","code":"echo/odd","message":"odd"}]}]}}"#,
+    ];
+    let provider =
+        ExternalProvider::connect("echo", script(&lines), Box::new(Shared::default())).unwrap();
+    let fs = MemoryFs::new();
+    let agents = provider
+        .list(&ListContext {
+            host: ctx(&fs),
+            paths: Vec::new(),
+        })
+        .unwrap();
+    assert_eq!(agents[0].warnings, [Diagnostic::warning("echo/odd", "odd")]);
+}
+
+#[test]
+fn refuses_to_probe_a_name_that_isnt_a_tool_name() {
+    let output = Shared::default();
+    let input = script(&[
+        HELLO,
+        r#"{"jsonrpc":"2.0","id":1,"method":"probe/which","params":{"name":"echo;id"}}"#,
+        r#"{"jsonrpc":"2.0","id":2,"method":"probe/which","params":{"name":"../bin/echo"}}"#,
+        r#"{"jsonrpc":"2.0","id":2,"result":{"detection":{"installed":false}}}"#,
+    ]);
+    let provider = ExternalProvider::connect("echo", input, Box::new(output.clone())).unwrap();
+    let fs = MemoryFs::new();
+    let probe = FakeProbe::new().with_tool("echo", "/bin/echo", VersionOutput::Exited(0));
+    assert!(
+        !provider
+            .detect(&DetectContext::new(ctx(&fs), &probe))
+            .installed
+    );
+    assert_eq!(
+        probe.calls(),
+        Vec::<String>::new(),
+        "never reached the probe"
+    );
+    let refused = r#"{"code":-32602,"message":"probe/which takes a tool name: a lowercase letter, then at most 62 lowercase letters, digits or dashes"}"#;
+    assert_eq!(
+        output.lines()[2..],
+        [
+            format!(r#"{{"jsonrpc":"2.0","id":1,"error":{refused}}}"#),
+            format!(r#"{{"jsonrpc":"2.0","id":2,"error":{refused}}}"#),
+        ]
+    );
+}

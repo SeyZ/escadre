@@ -111,7 +111,8 @@ pub(crate) fn send(output: &mut dyn Write, message: &Message) -> Result<()> {
     Ok(())
 }
 
-/// The next message, skipping blank lines. `Ok(None)` at end of input.
+/// The next message, skipping blank lines. `Ok(None)` at end of input. A line that isn't a
+/// message is an error naming its position only: serde's text can quote what the line holds.
 pub(crate) fn receive(input: &mut dyn BufRead) -> Result<Option<Message>> {
     loop {
         let mut line = String::new();
@@ -121,9 +122,13 @@ pub(crate) fn receive(input: &mut dyn BufRead) -> Result<Option<Message>> {
         if line.trim().is_empty() {
             continue;
         }
-        return serde_json::from_str(&line)
-            .map(Some)
-            .map_err(|e| Error::Message(format!("invalid message: {e}")));
+        return serde_json::from_str(&line).map(Some).map_err(|e| {
+            Error::Message(format!(
+                "invalid message at line {} column {}",
+                e.line(),
+                e.column()
+            ))
+        });
     }
 }
 
