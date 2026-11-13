@@ -8,8 +8,8 @@ use std::sync::{Arc, Mutex};
 use common::{CLOUD, ctx_for, fake, resolver, spec, write_fixture};
 use escadre_core::{
     AccountUse, Accounts, AgentAction, ApiClient, ChangeReport, Connector, DriftKind, HostPool,
-    Hosts, PlanInputs, ResolvedAgent, ResolvedTarget, ResourceAction, Sleeper, State,
-    apply_plan_with, compute_plan_with, detect_drift_with, read_state,
+    Hosts, PlanInputs, ProviderResolver, ResolvedAgent, ResolvedTarget, ResourceAction, Sleeper,
+    State, apply_plan_with, compute_plan_with, detect_drift_with, read_state,
 };
 use escadre_provider::http::{HttpRequest, HttpResponse, Method};
 use escadre_provider::testing::MemoryFs;
@@ -19,8 +19,8 @@ use escadre_provider::{
 };
 
 /// An API provider keeping each agent's role as a document at `/v1/docs/<agent>`. It owns only
-/// `cloud://agents/<name>` ids, never their located form, and has no note for an agent named
-/// `mute`.
+/// `cloud://agents/<name>` ids, never their located form, warns once per `untidy` in a role it
+/// writes, and has no note for an agent named `mute`.
 #[derive(Default)]
 struct Cloud {
     warnings: Mutex<Vec<Diagnostic>>,
@@ -92,7 +92,7 @@ impl Provider for Cloud {
         let name = resource.id.trim_start_matches("cloud://agents/");
         assert_eq!(resource.uploads, [notes(name)], "uploads reach write");
         let mut warnings = self.warnings.lock().unwrap();
-        if resource.content.contains("untidy") {
+        for _ in resource.content.matches("untidy") {
             warnings.push(Diagnostic::warning(
                 "cloud/cleanup",
                 "couldn't delete the old copy",
@@ -133,13 +133,15 @@ impl Provider for Cloud {
     }
 }
 
-/// Workspaces of documents, reached by key; every exchange logged as `METHOD path (key)`.
+/// Workspaces of documents, reached by key; every exchange logged as `METHOD path (key)`, and
+/// every client built counted.
 #[derive(Clone, Default)]
 struct World {
     /// Key value to workspace name.
     keys: HashMap<String, String>,
     docs: Arc<Mutex<BTreeMap<(String, String), String>>>,
     log: Arc<Mutex<Vec<String>>>,
+    connects: Arc<Mutex<usize>>,
 }
 
 impl World {
@@ -154,6 +156,9 @@ impl World {
     }
     fn log(&self) -> Vec<String> {
         std::mem::take(&mut *self.log.lock().unwrap())
+    }
+    fn connects(&self) -> usize {
+        *self.connects.lock().unwrap()
     }
     fn doc(&self, workspace: &str, name: &str) -> Option<String> {
         self.docs
@@ -224,6 +229,7 @@ impl ApiClient for World {
 impl Connector for World {
     fn connect(&self, base_url: &str) -> Result<Box<dyn ApiClient>> {
         assert_eq!(base_url, "http://127.0.0.1:9");
+        *self.connects.lock().unwrap() += 1;
         Ok(Box::new(self.clone()))
     }
 }
@@ -748,19 +754,27 @@ fn gives_accounts_no_file_system_and_the_key_only_through_http() {
         ctx.env_present.iter().collect::<Vec<_>>(),
         ["CLOUD_API_KEY"]
     );
-    let response = ctx
-        .http
-        .unwrap()
-        .send(&HttpRequest {
-            method: Method::Get,
-            path: "/v1/docs".into(),
-            query: vec![],
-            headers: vec![],
-            body: vec![],
-        })
-        .unwrap();
+    let list = HttpRequest {
+        method: Method::Get,
+        path: "/v1/docs".into(),
+        query: vec![],
+        headers: vec![],
+        body: vec![],
+    };
+    let response = ctx.http.unwrap().send(&list).unwrap();
     assert_eq!(response.status, 200);
     assert_eq!(world.log(), ["GET /v1/docs (sk-one)"]);
+    // Each later context reuses the account's one transport.
+    drop(ctx);
+    for _ in 0..2 {
+        let ctx = accounts.context("cloud", "CLOUD_API_KEY").unwrap();
+        ctx.http.unwrap().send(&list).unwrap();
+    }
+    assert_eq!(
+        world.log(),
+        ["GET /v1/docs (sk-one)", "GET /v1/docs (sk-one)"]
+    );
+    assert_eq!(world.connects(), 1, "one client per account");
     assert_eq!(
         accounts.context("cloud", "NOPE").err(),
         Some(Error::Message("NOPE isn't a known cloud account".into()))
@@ -922,4 +936,165 @@ fn turns_a_note_that_fails_into_a_warning_after_the_change() {
     );
     assert_eq!(world.doc("acme", "mute").as_deref(), Some("Research.\n"));
     assert!(read_state(dir.path()).unwrap().agents.contains_key("mute"));
+}
+
+#[test]
+fn reads_the_old_account_first_and_only_with_its_key() {
+    let (fs, dir) = (MemoryFs::new(), write_fixture(&[]));
+    let world = World::new(&[("sk-one", "acme"), ("sk-prod", "prod")]);
+    let provider: Arc<dyn Provider> = Arc::new(Cloud::default());
+    let providers = resolver([provider.clone()]).with_api(CLOUD);
+    apply(
+        &[researcher("Research.\n", None, &provider)],
+        &provider,
+        &pool(&fs, &world),
+        dir.path(),
+        &keys(&[("CLOUD_API_KEY", "sk-one")]),
+    );
+    world.log();
+    let state = read_state(dir.path()).unwrap();
+    let plan_move = |values: &[(&str, &str)]| {
+        let hosts = pool(&fs, &world);
+        hosts.accounts().add_keys(&keys(values));
+        let inputs = PlanInputs {
+            values: keys(values),
+            ..PlanInputs::default()
+        };
+        let agents = [researcher("Research.\n", Some("prod"), &provider)];
+        compute_plan_with(&agents, &state, &providers, &hosts, &inputs)
+    };
+
+    // The old account rejects its key: the agent stops there, before the new account hears of it.
+    let out = plan_move(&[
+        ("CLOUD_API_KEY", "sk-revoked"),
+        ("PROD_CLOUD_API_KEY", "sk-prod"),
+    ]);
+    assert_eq!(
+        out.diagnostics,
+        [Diagnostic::error(
+            "cloud/unauthorized",
+            "the cloud rejected the key in CLOUD_API_KEY"
+        )
+        .with_agent("researcher")]
+    );
+    assert_eq!(out.plan.changes, vec![]);
+    assert_eq!(world.log(), ["GET /v1/docs/researcher (sk-revoked)"]);
+
+    // Without the old key, the old account isn't read; the new one is, and the move is planned.
+    let out = plan_move(&[("PROD_CLOUD_API_KEY", "sk-prod")]);
+    assert_eq!(out.diagnostics, vec![]);
+    let resources: Vec<(&str, ResourceAction)> = out.plan.changes[0]
+        .resources
+        .iter()
+        .map(|r| (r.id.as_str(), r.action))
+        .collect();
+    assert_eq!(
+        resources,
+        [
+            (PROD_ID, ResourceAction::Create),
+            (ID, ResourceAction::Delete)
+        ]
+    );
+    assert_eq!(
+        world.log(),
+        [
+            "GET /v1/docs (sk-prod)",
+            "GET /v1/docs/researcher (sk-prod)"
+        ]
+    );
+}
+
+#[test]
+fn reports_every_warning_a_change_leaves() {
+    let (fs, dir) = (MemoryFs::new(), write_fixture(&[]));
+    let world = World::new(&[("sk-one", "acme")]);
+    let hosts = pool(&fs, &world);
+    let provider: Arc<dyn Provider> = Arc::new(Cloud::default());
+    let seen = apply(
+        &[researcher(
+            "Be untidy, then untidy again.\n",
+            None,
+            &provider,
+        )],
+        &provider,
+        &hosts,
+        dir.path(),
+        &keys(&[("CLOUD_API_KEY", "sk-one")]),
+    );
+    let cleanup = Diagnostic::warning("cloud/cleanup", "couldn't delete the old copy")
+        .with_agent("researcher");
+    assert_eq!(seen[0].1.warnings, [cleanup.clone(), cleanup]);
+}
+
+/// The providers of `inner`, each resolved once, then failing: as if a plugin stopped answering
+/// right after a change's write.
+struct Flaky {
+    inner: common::FakeResolver,
+    resolved: Mutex<usize>,
+}
+
+impl ProviderResolver for Flaky {
+    fn builtins(&self) -> Vec<String> {
+        self.inner.builtins()
+    }
+    fn resolve(&self, name: &str) -> Result<Option<Arc<dyn Provider>>> {
+        let mut resolved = self.resolved.lock().unwrap();
+        *resolved += 1;
+        if *resolved > 1 {
+            return Err(Error::Message(format!("{name} stopped answering")));
+        }
+        self.inner.resolve(name)
+    }
+    fn api_service(&self, provider: &str) -> Option<escadre_core::ApiService> {
+        self.inner.api_service(provider)
+    }
+}
+
+#[test]
+fn warns_when_the_provider_of_a_done_change_cant_be_found_again() {
+    let (fs, dir) = (MemoryFs::new(), write_fixture(&[]));
+    let world = World::new(&[("sk-one", "acme")]);
+    let hosts = pool(&fs, &world);
+    let provider: Arc<dyn Provider> = Arc::new(Cloud::default());
+    let values = keys(&[("CLOUD_API_KEY", "sk-one")]);
+    hosts.accounts().add_keys(&values);
+    let inputs = PlanInputs {
+        values,
+        for_apply: true,
+        ..PlanInputs::default()
+    };
+    let agents = [researcher("Research.\n", None, &provider)];
+    let planned = resolver([provider.clone()]).with_api(CLOUD);
+    let out = compute_plan_with(&agents, &State::empty(), &planned, &hosts, &inputs);
+    let flaky = Flaky {
+        inner: planned,
+        resolved: Mutex::new(0),
+    };
+    let mut seen = Vec::new();
+    apply_plan_with(
+        &out.plan,
+        &State::empty(),
+        dir.path(),
+        &flaky,
+        &hosts,
+        &mut |c, report| seen.push((c.agent.clone(), report.clone())),
+    )
+    .unwrap();
+    assert_eq!(
+        seen,
+        [(
+            "researcher".to_string(),
+            ChangeReport {
+                note: None,
+                warnings: vec![
+                    Diagnostic::warning("provider/failed", "cloud stopped answering")
+                        .with_agent("researcher")
+                ],
+            }
+        )]
+    );
+    assert_eq!(
+        world.doc("acme", "researcher").as_deref(),
+        Some("Research.\n")
+    );
 }

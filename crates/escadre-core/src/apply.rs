@@ -1,5 +1,6 @@
 use std::collections::{HashMap, HashSet};
 use std::path::Path;
+use std::sync::Arc;
 
 use escadre_provider::{Diagnostic, Error, Provider, ProviderContext, Resource, Result, Severity};
 use indexmap::IndexMap;
@@ -301,22 +302,14 @@ impl Run<'_> {
         change: &AgentChange,
         phase: fn(&mut Self, &AgentChange, &dyn Provider) -> Result<()>,
     ) -> Result<()> {
-        let outcome = self
-            .providers
-            .resolve(&change.provider)
-            .and_then(|found| {
-                found.ok_or_else(|| Error::from(unavailable(&change.agent, &change.provider)))
-            })
-            .and_then(|provider| {
-                let done = phase(self, change, provider.as_ref());
-                let kept = self.warnings.entry(change_key(change)).or_default();
-                for warning in provider.take_warnings() {
-                    if !kept.contains(&warning) {
-                        kept.push(warning);
-                    }
-                }
-                done
-            });
+        let outcome = self.provider(change).and_then(|provider| {
+            let done = phase(self, change, provider.as_ref());
+            self.warnings
+                .entry(change_key(change))
+                .or_default()
+                .extend(provider.take_warnings());
+            done
+        });
         outcome.map_err(|error| {
             let d = match error {
                 Error::Diagnostic(d) if d.host.is_some() => *d,
@@ -326,13 +319,21 @@ impl Run<'_> {
         })
     }
 
+    /// The provider of `change`, which must be available.
+    fn provider(&self, change: &AgentChange) -> Result<Arc<dyn Provider>> {
+        self.providers
+            .resolve(&change.provider)?
+            .ok_or_else(|| Error::from(unavailable(&change.agent, &change.provider)))
+    }
+
     fn save(&self) -> Result<()> {
         write_state(self.state_dir, &self.state)
     }
 
-    /// The report of `change`, now complete: its provider's note, then the warnings its steps
-    /// left. Both come after the change is done, so neither can stop it: a provider that fails to
-    /// give its note gives a `provider/failed` warning instead, and every warning is a warning.
+    /// The report of `change`, now complete: its provider's note, then every warning its steps
+    /// left. Both come after the change is done, so neither can stop it: a provider that can't be
+    /// found again, or fails to give its note, gives a `provider/failed` warning instead, and
+    /// every warning is a warning.
     fn report(&mut self, change: &AgentChange) -> ChangeReport {
         let mut warnings = self
             .warnings
@@ -352,10 +353,7 @@ impl Run<'_> {
     /// The note of `change`: its provider's `apply_note`, asked in the context of the change's
     /// first resource, or this machine's for a change without one.
     fn note(&self, change: &AgentChange) -> Result<Option<String>> {
-        // The change ran with this provider, so it resolves.
-        let Ok(Some(provider)) = self.providers.resolve(&change.provider) else {
-            return Ok(None);
-        };
+        let provider = self.provider(change)?;
         let ctx = match change.resources.first() {
             Some(resource) => reach(change, resource, provider.as_ref(), self.hosts)?.0,
             None => provider_context(self.hosts, None, provider.as_ref(), &change.materialized)?,
