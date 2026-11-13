@@ -137,7 +137,8 @@ pub trait Provider: Send + Sync {
         Ok(None)
     }
     /// One line printed after an applied change of any agent (M6 spec §3.7). Called after the
-    /// write, with the context of the agent's placement.
+    /// write, with the context of the agent's placement. A plugin gets an empty context instead:
+    /// no home, no environment, and a file system that refuses every call.
     fn apply_note(
         &self,
         _agent: &str,

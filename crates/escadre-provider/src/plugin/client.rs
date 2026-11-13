@@ -200,8 +200,10 @@ impl ExternalProvider {
 
     /// `call_new` for the optional methods whose answer decorates output (`gatewayName`,
     /// `gatewayHint`, `unmanagedFix`, `applyNote`, `takeWarnings`): any failure but "method not
-    /// found" is `provider/failed`, which stops the plan, or warns after a change that's done.
-    /// The diagnostic names the plugin and the method and never echoes what the plugin sent.
+    /// found" is a `provider/failed` error, which stops the plan. After a change that's done it
+    /// can only warn: `take_warnings` makes it a warning itself, and `apply_note` returns the
+    /// error for the core to report as one. The diagnostic names the plugin and the method and
+    /// never echoes what the plugin sent.
     fn optional<R: DeserializeOwned>(
         &self,
         method: &str,
@@ -251,7 +253,8 @@ impl ExternalProvider {
                 .map_err(|e| broken(format!("sent an {e}")))?
                 .ok_or_else(|| broken(format!("stopped before answering {method}")))?;
             if let Some(request) = message.method.take() {
-                let reply = answer_fs(&request, message.params.take().unwrap_or(Value::Null), fs);
+                let params = message.params.take().unwrap_or(Value::Null);
+                let reply = answer_fs(&request, method, params, fs);
                 if message.id.is_some() {
                     send(
                         &mut *connection.output,
@@ -311,15 +314,18 @@ fn wait_for_stderr(reader: JoinHandle<()>, done: Receiver<()>) {
     }
 }
 
+/// Answers the `fs/*` request `method`, which the plugin made while answering `during`. Without
+/// `fs`, the request is refused, naming `during`.
 fn answer_fs(
     method: &str,
+    during: &str,
     params: Value,
     fs: Option<&dyn FileSystem>,
 ) -> std::result::Result<Value, RpcError> {
     let Some(fs) = fs else {
         return Err(RpcError::new(
             METHOD_NOT_FOUND,
-            format!("{method} isn't available during check or render"),
+            format!("{method} isn't available during {during}"),
         ));
     };
     fn parse<T: DeserializeOwned>(params: Value) -> std::result::Result<T, RpcError> {
@@ -546,16 +552,21 @@ impl Provider for ExternalProvider {
         }
     }
 
-    /// The change these warnings follow is done, so failing to give them is a warning too.
+    /// The change these warnings follow is done, so each is a warning whatever the plugin says,
+    /// and failing to give them is one too.
     fn take_warnings(&self) -> Vec<Diagnostic> {
-        match self.optional::<DiagnosticsResult>("takeWarnings", json!({})) {
+        let warnings = match self.optional::<DiagnosticsResult>("takeWarnings", json!({})) {
             Ok(Some(result)) => result.diagnostics,
             Ok(None) => Vec::new(),
-            Err(error) => vec![Diagnostic {
+            Err(error) => vec![error.into_diagnostic("provider/failed")],
+        };
+        warnings
+            .into_iter()
+            .map(|warning| Diagnostic {
                 severity: Severity::Warning,
-                ..error.into_diagnostic("provider/failed")
-            }],
-        }
+                ..warning
+            })
+            .collect()
     }
 }
 

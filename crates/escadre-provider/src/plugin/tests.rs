@@ -643,6 +643,57 @@ fn asks_the_plugin_for_notes_and_warnings() {
 }
 
 #[test]
+fn keeps_a_plugins_warnings_warnings() {
+    let input = script(&[
+        HELLO,
+        r#"{"jsonrpc":"2.0","id":2,"result":{"diagnostics":[{"severity":"error","code":"echo/cleanup","message":"couldn't tidy up"},{"severity":"warning","code":"echo/late","message":"late"}]}}"#,
+    ]);
+    let provider = ExternalProvider::connect("echo", input, Box::new(Shared::default())).unwrap();
+    assert_eq!(
+        provider.take_warnings(),
+        [
+            Diagnostic::warning("echo/cleanup", "couldn't tidy up"),
+            Diagnostic::warning("echo/late", "late"),
+        ]
+    );
+}
+
+#[test]
+fn names_the_method_a_plugins_file_system_refuses() {
+    let output = Shared::default();
+    let input = script(&[
+        HELLO,
+        r#"{"jsonrpc":"2.0","id":7,"method":"fs/read","params":{"path":"/w/AGENT.md"}}"#,
+        r#"{"jsonrpc":"2.0","id":2,"result":{"note":null}}"#,
+        r#"{"jsonrpc":"2.0","id":8,"method":"fs/listDir","params":{"path":"/w"}}"#,
+        r#"{"jsonrpc":"2.0","id":3,"result":{"diagnostics":[]}}"#,
+        r#"{"jsonrpc":"2.0","id":9,"method":"fs/read","params":{"path":"/w/AGENT.md"}}"#,
+        r#"{"jsonrpc":"2.0","id":4,"result":{"diagnostics":[]}}"#,
+    ]);
+    let provider = ExternalProvider::connect("echo", input, Box::new(output.clone())).unwrap();
+    let fs = MemoryFs::new();
+    assert_eq!(
+        provider.apply_note("a", ChangeAction::Create, &ctx(&fs)),
+        Ok(None)
+    );
+    assert_eq!(provider.take_warnings(), vec![]);
+    assert_eq!(provider.check(&agent("x")), vec![]);
+    let refused: Vec<String> = output
+        .lines()
+        .into_iter()
+        .filter(|line| line.contains(r#""error""#))
+        .collect();
+    assert_eq!(
+        refused,
+        [
+            r#"{"jsonrpc":"2.0","id":7,"error":{"code":-32601,"message":"fs/read isn't available during applyNote"}}"#,
+            r#"{"jsonrpc":"2.0","id":8,"error":{"code":-32601,"message":"fs/listDir isn't available during takeWarnings"}}"#,
+            r#"{"jsonrpc":"2.0","id":9,"error":{"code":-32601,"message":"fs/read isn't available during check"}}"#,
+        ]
+    );
+}
+
+#[test]
 fn sends_the_names_of_present_variables_with_host_requests() {
     let output = Shared::default();
     let input = script(&[
