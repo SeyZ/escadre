@@ -7,11 +7,11 @@ use std::collections::BTreeMap;
 
 use common::{CLOUD, cloud, config_path, fake, resolver, test_host, write_config};
 use escadre_core::{
-    AgentState, KeyUse, LoadedConfig, ResourceState, Secrets, State, ValueMode, Values,
-    config_keys, key_variables, known_values, load_config, resolve_config, resolve_values,
-    state_keys,
+    AgentState, KeyUse, LoadedConfig, Plan, ResourceState, Secrets, State, ValueMode, Values,
+    config_keys, key_variables, known_values, load_config, plan_texts, resolve_config,
+    resolve_values, state_keys,
 };
-use escadre_provider::{Diagnostic, Location, PathSegment};
+use escadre_provider::{Diagnostic, Location, PathSegment, Resource, Upload};
 use indexmap::IndexMap;
 use tempfile::TempDir;
 
@@ -184,6 +184,60 @@ fn reads_keys_from_dotenv_and_finds_them_where_they_shouldnt_be() {
     let (_dir, config) = project(CONFIG, None);
     assert_eq!(
         values.collisions(["a role that says sk-dotenv-0123"], &config),
+        [Diagnostic::error(
+            "secret/collides",
+            "the value of PROD_CLOUD_API_KEY also appears in escadre.yaml or in what Escadre writes"
+        )
+        .with_fix("use the token your service issued")
+        .with_agent("researcher")
+        .with_path(path(&["targets", "prod", "api_key"]))
+        .with_location(at(3, 5))]
+    );
+}
+
+#[test]
+fn finds_a_value_in_the_files_an_account_gets() {
+    // DECISIONS 62: what Escadre uploads to an account counts as what it writes.
+    let (_dir, config) = project(CONFIG, None);
+    let uploading = fake().named("cloud").with_host_render(|a, _| {
+        vec![Resource {
+            id: format!("cloud://agents/{}", a.name),
+            label: format!("agents/{}", a.name),
+            content: a.role.clone(),
+            channel: None,
+            uploads: vec![Upload {
+                path: "notes/SKILL.md".into(),
+                content: "Call the API with sk-upload-0123.\n".into(),
+            }],
+        }]
+    });
+    let providers = resolver([uploading.arc(), fake().arc()]).with_api(CLOUD);
+    let resolution = resolve_config(&config, &providers, &test_host());
+    assert_eq!(resolution.diagnostics, vec![]);
+    let env = BTreeMap::from([
+        (
+            "PROD_CLOUD_API_KEY".to_string(),
+            "sk-upload-0123".to_string(),
+        ),
+        ("CLOUD_API_KEY".to_string(), "sk-other-9876".to_string()),
+    ]);
+    let secrets = Secrets::new(env, &config);
+    let mut values = resolve_values(&resolution, &config, &secrets, ValueMode::Apply);
+    values.resolve_keys(
+        &config_keys(&resolution, &providers),
+        &secrets,
+        ValueMode::Apply,
+        &config,
+    );
+    assert_eq!(values.diagnostics, vec![]);
+    let texts = plan_texts(
+        &config,
+        &resolution.agents,
+        &Plan::default(),
+        &State::empty(),
+    );
+    assert_eq!(
+        values.collisions(texts.iter().map(String::as_str), &config),
         [Diagnostic::error(
             "secret/collides",
             "the value of PROD_CLOUD_API_KEY also appears in escadre.yaml or in what Escadre writes"

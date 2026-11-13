@@ -279,6 +279,7 @@ version = "0.1.0"
 dependencies = [
  "escadre-claude-managed-agents",
  "escadre-provider",
+ "indexmap",
  "serde_json",
  "sha2",
 ]

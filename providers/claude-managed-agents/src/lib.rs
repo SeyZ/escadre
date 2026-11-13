@@ -3,8 +3,48 @@
 //! tag on every read, never runs one and never starts a session.
 #![forbid(unsafe_code)]
 
+mod check;
+mod document;
+mod rights;
+pub mod skills;
 #[cfg(feature = "testing")]
 pub mod testing;
+
+use escadre_provider::{
+    AgentSpec, Diagnostic, Error, HostInfo, Provider, ProviderContext, Resource, Result,
+};
+
+pub use document::{agent_of, id_of};
+
+/// The provider. Built-in only: `crates/escadre` registers its API service.
+#[derive(Default)]
+pub struct ClaudeManagedAgents;
+
+impl Provider for ClaudeManagedAgents {
+    fn name(&self) -> &str {
+        "claude-managed-agents"
+    }
+
+    fn check(&self, agent: &AgentSpec) -> Vec<Diagnostic> {
+        check::check(agent)
+    }
+
+    fn render(&self, agent: &AgentSpec, _host: &HostInfo) -> Result<Vec<Resource>> {
+        document::render(agent)
+    }
+
+    fn read(&self, _id: &str, _ctx: &ProviderContext) -> Result<Option<String>> {
+        Err(Error::Message("not implemented yet".into()))
+    }
+
+    fn write(&self, _resource: &Resource, _ctx: &ProviderContext) -> Result<()> {
+        Err(Error::Message("not implemented yet".into()))
+    }
+
+    fn remove(&self, _id: &str, _ctx: &ProviderContext) -> Result<()> {
+        Err(Error::Message("not implemented yet".into()))
+    }
+}
 
 /// The `anthropic-version` every request carries (M6 spec §5.7).
 pub const ANTHROPIC_VERSION: &str = "2026-10-21";

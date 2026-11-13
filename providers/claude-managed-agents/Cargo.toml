@@ -18,3 +18,4 @@ sha2.workspace = true
 [dev-dependencies]
 escadre-claude-managed-agents = { path = ".", features = ["testing"] }
 escadre-provider = { workspace = true, features = ["testing"] }
+indexmap.workspace = true

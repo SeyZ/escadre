@@ -17,10 +17,10 @@ use crate::resolve::{ProviderResolver, Resolution, ResolvedAgent, official_name}
 use crate::state::State;
 
 /// What a plan prints or writes besides values (M4 spec §2.1): the config's path, every name in
-/// the config, the placeholder render of each of `agents` with its ids and labels (none for
-/// `destroy`), each planned resource's id, label, host and placeholder render, and state's names,
-/// providers, targets, ids, labels and hosts, tombstones included. `secret/collides` looks for
-/// values here.
+/// the config, the placeholder render of each of `agents` with its ids, labels and the files it
+/// uploads to an account (none for `destroy`), each planned resource's id, label, host and
+/// placeholder render, and state's names, providers, targets, ids, labels and hosts, tombstones
+/// included. `secret/collides` looks for values here.
 pub fn plan_texts(
     config: &LoadedConfig,
     agents: &[ResolvedAgent],
@@ -43,6 +43,10 @@ pub fn plan_texts(
             resource.label.clone(),
             resource.content.clone(),
         ]);
+        // The files an API provider uploads count as written too (DECISIONS 62).
+        for upload in &resource.uploads {
+            texts.extend([upload.path.clone(), upload.content.clone()]);
+        }
     }
     for change in &plan.changes {
         texts.extend([change.agent.clone(), change.provider.clone()]);
