@@ -963,3 +963,115 @@ fn never_takes_an_upload_answer_for_a_skill_already_listed() {
         "nothing deleted"
     );
 }
+
+#[test]
+fn deletes_a_leftover_skill_when_nothing_else_differs() {
+    // An earlier write couldn't delete the old skill.
+    let account = FakeAccount::new();
+    applied(&account);
+    account.fail(Method::Delete, "/v1/skills/", 500, "internal error");
+    let earlier = ClaudeManagedAgents::default();
+    earlier
+        .write(&resource(&changed_skill()), &ctx(&account, KEY))
+        .unwrap();
+    assert_eq!(earlier.take_warnings().len(), 1);
+    // Someone else's skill, and another agent's: never this agent's to delete.
+    for label in [
+        "cite-sources",
+        "escadre:researcher-2/cite-sources@sha256-7171133cb720613d",
+    ] {
+        account.upload_skill(label, &[("cite-sources/SKILL.md", SKILL_MD)]);
+    }
+    // The requests of one command's write of the agent as it already is.
+    let write = |provider: &ClaudeManagedAgents| {
+        let before = account.calls().len();
+        provider
+            .write(&resource(&changed_skill()), &ctx(&account, KEY))
+            .unwrap();
+        account.calls()[before..].to_vec()
+    };
+    let listing = [
+        "GET /v1/agents?limit=100",
+        "GET /v1/skills?source=custom&limit=100",
+    ];
+    let delete = [&listing[..], &["DELETE /v1/skills/skill_test0001"]].concat();
+    // The next write has nothing to send, and tries again; a failure is a warning again.
+    account.fail(Method::Delete, "/v1/skills/", 500, "internal error");
+    let provider = ClaudeManagedAgents::default();
+    assert_eq!(write(&provider), delete);
+    assert_eq!(
+        provider.take_warnings(),
+        [Diagnostic::warning(
+            "claude-managed-agents/cleanup",
+            "couldn't delete the old skill escadre:researcher/cite-sources@sha256-7171133cb720613d (skill_test0001): the Claude API answered 500 api_error: internal error (request req_test500)"
+        )
+        .with_fix("delete it in the account; the next apply tries again")
+        .with_agent("researcher")
+        .with_path(vec!["agents".into(), "researcher".into(), "skills".into()])]
+    );
+    // The one after deletes it, and only it.
+    let provider = ClaudeManagedAgents::default();
+    assert_eq!(write(&provider), delete);
+    assert_eq!(provider.take_warnings(), vec![]);
+    let ids: Vec<Value> = account.skills().iter().map(|s| s["id"].clone()).collect();
+    assert_eq!(
+        ids,
+        ["skill_test0002", "skill_test0003", "skill_test0004"],
+        "the skill the agent uses, theirs and the other agent's stay"
+    );
+    // With nothing left over, nothing is sent.
+    assert_eq!(write(&ClaudeManagedAgents::default()), listing);
+    assert_eq!(account.agents()[0]["version"], 2, "the agent is untouched");
+}
+
+#[test]
+fn deletes_nothing_when_the_listing_leaves_out_the_agents_skills() {
+    let bare = AgentSpec {
+        skills: vec![],
+        ..researcher()
+    };
+    let account = FakeAccount::new();
+    ClaudeManagedAgents::default()
+        .write(&resource(&bare), &ctx(&account, KEY))
+        .unwrap();
+    // A skill an earlier write of the agent left behind.
+    account.upload_skill(
+        "escadre:researcher/cite-sources@sha256-7171133cb720613d",
+        &[("cite-sources/SKILL.md", SKILL_MD)],
+    );
+    // Without its skills, the agent reads as using none, so there is nothing to send; but
+    // nothing says which skills it uses, so none goes.
+    let edited = Edited::new(account, |request, answer| {
+        if request.method == Method::Get && request.path == "/v1/agents" {
+            for agent in answer["data"].as_array_mut().into_iter().flatten() {
+                agent.as_object_mut().unwrap().remove("skills");
+            }
+        }
+    });
+    let account = &edited.account;
+    let before = account.calls().len();
+    ClaudeManagedAgents::default()
+        .write(&resource(&bare), &edited.ctx())
+        .unwrap();
+    assert_eq!(
+        account.calls()[before..],
+        [
+            "GET /v1/agents?limit=100",
+            "GET /v1/skills?source=custom&limit=100"
+        ],
+        "nothing deleted"
+    );
+    // Listed with its skills, the agent uses none: the leftover goes.
+    let before = account.calls().len();
+    ClaudeManagedAgents::default()
+        .write(&resource(&bare), &ctx(account, KEY))
+        .unwrap();
+    assert_eq!(
+        account.calls()[before..],
+        [
+            "GET /v1/agents?limit=100",
+            "GET /v1/skills?source=custom&limit=100",
+            "DELETE /v1/skills/skill_test0001"
+        ]
+    );
+}

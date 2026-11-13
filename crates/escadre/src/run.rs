@@ -377,7 +377,19 @@ impl Run<'_> {
             &config.dir,
             self.providers,
             self.hosts,
-            &mut |c, after| report.applied(c, &columns, after),
+            &mut |c, after| {
+                // A provider's warnings point into escadre.yaml like its checks do, when the
+                // agent is still there: one only state records has no place in it.
+                let mut after = after.clone();
+                if config.raw.agents.contains_key(&c.agent) {
+                    for d in &mut after.warnings {
+                        if d.location.is_none() && !d.path.is_empty() {
+                            d.location = Some(config.locate(&d.path));
+                        }
+                    }
+                }
+                report.applied(c, &columns, &after)
+            },
         );
         match result {
             Ok(_) if silent => 0,

@@ -247,6 +247,12 @@ pub fn write(
                 .map(|(key, _)| key.as_str())
                 .collect();
             if differs.is_empty() && !uploaded {
+                // Nothing to send, but a skill an earlier write couldn't delete still goes, unless
+                // the listing doesn't say which skills the agent uses: then none does.
+                if let Some(listed) = current["skills"].as_array() {
+                    keep.extend(skill_ids(listed));
+                    clean_up(agent, &keep, listing, ctx, warnings);
+                }
                 return Ok(());
             }
             // Servers must be referenced by the resulting tools: always both.
