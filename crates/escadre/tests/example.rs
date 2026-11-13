@@ -2,9 +2,12 @@ mod common;
 
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 use common::Project;
+use escadre_claude_managed_agents::testing::{FakeAccount, serve, serve_workspaces};
 use predicates::str::contains;
+use serde_json::{Value, json};
 use tempfile::TempDir;
 
 fn repo() -> PathBuf {
@@ -330,4 +333,186 @@ fn keeps_the_readme_budget_example_true() {
         .code(1)
         .stdout("")
         .stderr(readme_output(&readme, "Nothing is dropped silently."));
+}
+
+/// The README's Claude Managed Agents keys: obviously fake, and only ever sent to the fake
+/// server.
+const README_KEY: &str = "sk-ant-readme-1a2b3c";
+const README_PROD_KEY: &str = "sk-ant-readme-prod-4d5e6f";
+
+/// `escadre <args>` in `p`, reaching the fake server at `url`, with `key` set when given.
+fn reaching(
+    p: &Project,
+    url: &str,
+    key: Option<(&str, &str)>,
+    args: &[&str],
+) -> assert_cmd::Command {
+    let mut cmd = p.escadre();
+    cmd.env("ESCADRE_ANTHROPIC_BASE_URL", url).args(args);
+    if let Some((var, value)) = key {
+        cmd.env(var, value);
+    }
+    cmd
+}
+
+#[test]
+fn keeps_the_readme_managed_agents_examples_true() {
+    let readme = std::fs::read_to_string(repo().join("README.md")).unwrap();
+    let agent = readme_yaml(
+        &readme,
+        "Claude Managed Agents run in your Anthropic account",
+    );
+    let target = readme_yaml(&readme, "To manage another account, give it a target");
+    let p = Project {
+        dir: TempDir::new().unwrap(),
+        home: TempDir::new().unwrap(),
+    };
+    std::fs::create_dir_all(p.path("roles")).unwrap();
+    std::fs::write(p.path("roles/researcher.md"), "Research questions.\n").unwrap();
+    std::fs::write(p.path("escadre.yaml"), &agent).unwrap();
+    let server = serve(FakeAccount::new());
+    let run = |key, args: &[&str]| reaching(&p, server.url(), key, args);
+    let key = Some(("ANTHROPIC_API_KEY", README_KEY));
+    run(None, &["validate"])
+        .assert()
+        .code(0)
+        .stderr("")
+        .stdout("\n  ✓ escadre.yaml is valid (1 agent)\n");
+    let create = "\n  + researcher  claude-managed-agents  create\n\n  1 to create\n";
+    // `plan` works without the key, and sends nothing; `apply` needs it.
+    run(None, &["plan"])
+        .assert()
+        .code(0)
+        .stdout(create)
+        .stderr("  ! researcher: ANTHROPIC_API_KEY isn't set, so plan skips the checks that need its value  escadre.yaml:7:5\n    → set it for a full plan; apply needs it\n");
+    run(None, &["apply", "--yes"])
+        .assert()
+        .code(1)
+        .stdout("")
+        .stderr("  ✕ researcher: ANTHROPIC_API_KEY isn't set  escadre.yaml:7:5\n    → export it, or add it to .env next to escadre.yaml\n");
+    assert!(
+        server.calls().is_empty(),
+        "nothing was sent without the key"
+    );
+
+    // `apply` prints the agent's id and version.
+    run(key, &["apply", "--yes"])
+        .assert()
+        .code(0)
+        .stderr("")
+        .stdout(format!(
+            "{create}\n  ✓ researcher  claude-managed-agents  created\n      → agent_test0001 (version 1)\n\n  Done. 1 created.\n"
+        ));
+    let listing = [
+        "GET /v1/agents?limit=100",
+        "GET /v1/skills?source=custom&limit=100",
+    ];
+    assert_eq!(server.calls(), [listing[0], listing[1], "POST /v1/agents"]);
+    // The agent keeps only the tool's url. Rights it doesn't list ask, but reads are allowed and
+    // web search is off.
+    let sent: Value = serde_json::from_slice(&server.requests()[2].body).unwrap();
+    assert_eq!(
+        sent["mcp_servers"],
+        json!([{ "name": "docs", "type": "url", "url": "https://mcp.example.com/mcp" }])
+    );
+    let ask = |name: &str| json!({ "enabled": true, "name": name, "permission_policy": { "type": "always_ask" } });
+    assert_eq!(
+        sent["tools"],
+        json!([
+            {
+                "configs": [
+                    ask("bash"),
+                    ask("edit"),
+                    ask("web_fetch"),
+                    { "enabled": false, "name": "web_search" },
+                    ask("write"),
+                ],
+                "default_config": { "enabled": true, "permission_policy": { "type": "always_allow" } },
+                "type": "agent_toolset_20260401",
+            },
+            {
+                "configs": [],
+                "default_config": { "enabled": true, "permission_policy": { "type": "always_ask" } },
+                "mcp_server_name": "docs",
+                "type": "mcp_toolset",
+            },
+        ])
+    );
+    run(key, &["plan"])
+        .assert()
+        .code(0)
+        .stderr("")
+        .stdout("\n  No changes. Your agents match escadre.yaml.\n");
+    // Removing the agent archives it.
+    run(key, &["destroy", "--yes"])
+        .assert()
+        .code(0)
+        .stderr("")
+        .stdout("\n  - researcher  claude-managed-agents  destroy\n\n  1 to destroy\n\n  ✓ researcher  claude-managed-agents  destroyed\n\n  Done. 1 destroyed.\n");
+    assert_eq!(
+        server.calls()[3..],
+        [
+            listing[0],
+            listing[1],
+            listing[0],
+            listing[1],
+            "POST /v1/agents/agent_test0001/archive"
+        ],
+        "agents and skills only, never a session"
+    );
+    assert_eq!(server.account().agents()[0]["archived"], true);
+
+    // The same `model` line works on Claude Code; a Claude Code alias doesn't work here.
+    let code = agent.replace(
+        "provider: claude-managed-agents",
+        "provider: claude-code\n    workspace: ./ws",
+    );
+    std::fs::write(p.path("escadre.yaml"), code).unwrap();
+    run(None, &["validate"]).assert().code(0).stderr("");
+    std::fs::write(
+        p.path("escadre.yaml"),
+        agent.replace("model: claude-opus-5-5", "model: opus"),
+    )
+    .unwrap();
+    run(None, &["validate"]).assert().code(1).stderr(contains(
+        "claude-managed-agents needs a model id like claude-opus-5-5, not \"opus\"",
+    ));
+
+    // Another account: its target, and `on: prod` on the agent.
+    let on_prod = agent.replace(
+        "    provider: claude-managed-agents\n",
+        "    provider: claude-managed-agents\n    on: prod\n",
+    );
+    std::fs::write(p.path("escadre.yaml"), format!("{target}\n{on_prod}")).unwrap();
+    let prod = serve_workspaces(vec![(
+        README_PROD_KEY,
+        Arc::new(FakeAccount::named("prod")),
+    )]);
+    let run = |key, args: &[&str]| reaching(&p, prod.url(), key, args);
+    let create = "\n  + researcher  claude-managed-agents  create  on prod\n\n  1 to create\n";
+    run(None, &["plan"])
+        .assert()
+        .code(0)
+        .stdout(create)
+        .stderr("  ! researcher: PROD_ANTHROPIC_API_KEY isn't set, so plan skips the checks that need its value  escadre.yaml:3:5\n    → set it for a full plan; apply needs it\n");
+    assert!(prod.calls().is_empty(), "nothing was sent without the key");
+    run(Some(("PROD_ANTHROPIC_API_KEY", README_PROD_KEY)), &["apply", "--yes"])
+        .assert()
+        .code(0)
+        .stderr("")
+        .stdout(format!(
+            "{create}\n  ✓ researcher  claude-managed-agents  created  on prod\n      → agent_prod0001 (version 1)\n\n  Done. 1 created.\n"
+        ));
+    assert_eq!(prod.calls(), [listing[0], listing[1], "POST /v1/agents"]);
+
+    assert!(
+        readme.contains("| Claude Managed Agents | `@escadre/claude-managed-agents` | Available |")
+    );
+    assert!(readme.contains(
+        "Agents that run in a provider account use a target with an `api_key` instead of `hosts`."
+    ));
+    assert!(
+        !readme.contains('\u{2014}'),
+        "the README never uses em dashes"
+    );
 }
