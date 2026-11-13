@@ -232,6 +232,7 @@ dependencies = [
  "escadre-claude-code",
  "escadre-codex",
  "escadre-core",
+ "escadre-hermes",
  "escadre-openclaw",
  "escadre-provider",
  "predicates",

@@ -232,7 +232,7 @@ fn names_unknown_providers() {
         .code(1)
         .stderr(contains("unknown provider \"nope\""))
         .stderr(contains(
-            "→ available providers: claude-code, codex, openclaw\n",
+            "→ available providers: claude-code, codex, openclaw, hermes\n",
         ));
 }
 
@@ -571,9 +571,46 @@ fn refuses_channels_on_providers_that_have_none() {
             .code(1)
             .stdout("")
             .stderr(format!(
-                "  ✕ reviewer: {provider} agents can't listen to channels  escadre.yaml:11:5\n    → remove listens, or move reviewer to a provider with channels: openclaw\n"
+                "  ✕ reviewer: {provider} agents can't listen to channels  escadre.yaml:11:5\n    → remove listens, or move reviewer to a provider with channels: openclaw, hermes\n"
             ));
     }
+}
+
+#[test]
+fn refuses_channels_hermes_cant_enforce() {
+    let p = project_with(
+        "channels:\n  help:\n    type: slack\n    token: ${SLACK_BOT_TOKEN}\n    app_token: ${SLACK_APP_TOKEN}\n    channel: C0123456789\n  alerts:\n    type: telegram\n    token: ${ALERTS_BOT_TOKEN}\n    users: [123456789]\n    dm_only: true\nagents:\n  support:\n    provider: hermes\n    role: ./reviewer.md\n    listens: [help, alerts]\n",
+    );
+    p.escadre()
+        .arg("validate")
+        .assert()
+        .code(1)
+        .stdout("")
+        .stderr(concat!(
+            "  ✕ support: hermes answers nobody on help unless you list users  escadre.yaml:2:3\n",
+            "    → add users to channels.help, e.g. users: [U024BE7LH]\n",
+            "  ✕ support: hermes can't keep a Slack bot to one channel  escadre.yaml:6:5\n",
+            "    → remove channel from channels.help, or move support to a provider that can\n",
+            "  ✕ support: hermes can't limit a channel to direct messages  escadre.yaml:11:5\n",
+            "    → remove dm_only from channels.alerts, or move support to a provider that can\n",
+            "  ! support: hermes support for channels through one gateway per profile is experimental  escadre.yaml:16:15\n",
+            "    → test it after apply, or remove help from listens\n",
+            "  ! support: hermes support for channels through one gateway per profile is experimental  escadre.yaml:16:21\n",
+            "    → test it after apply, or remove alerts from listens\n",
+        ));
+}
+
+#[test]
+fn refuses_a_variable_hermes_would_put_on_a_command_line() {
+    let p = project_with(
+        "tools:\n  github:\n    command: npx\n    args: [\"-y\", \"${GITHUB_TOKEN}\"]\nagents:\n  reviewer:\n    provider: hermes\n    role: ./reviewer.md\n    tools: [github]\n",
+    );
+    p.escadre()
+        .arg("validate")
+        .assert()
+        .code(1)
+        .stdout("")
+        .stderr("  ✕ reviewer: hermes would put ${GITHUB_TOKEN} on the command line of tools.github (args[1])  escadre.yaml:4:18\n    → pass it through env instead, e.g. GITHUB_TOKEN: ${GITHUB_TOKEN}\n");
 }
 
 #[test]

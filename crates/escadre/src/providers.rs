@@ -6,6 +6,7 @@ use std::sync::{Arc, Mutex, Once};
 use escadre_claude_code::ClaudeCode;
 use escadre_codex::Codex;
 use escadre_core::{ProviderResolver, is_name};
+use escadre_hermes::Hermes;
 use escadre_openclaw::OpenClaw;
 use escadre_provider::plugin::{ExternalProvider, SpawnError, StderrSink};
 use escadre_provider::{
@@ -41,7 +42,12 @@ impl<'a> Providers<'a> {
         known: Box<dyn Fn() -> Vec<(String, String)> + 'a>,
     ) -> Self {
         Providers {
-            builtins: vec![Arc::new(ClaudeCode), Arc::new(Codex), Arc::new(OpenClaw)],
+            builtins: vec![
+                Arc::new(ClaudeCode),
+                Arc::new(Codex),
+                Arc::new(OpenClaw),
+                Arc::new(Hermes),
+            ],
             path,
             started: Mutex::new(HashMap::new()),
             stderr,
