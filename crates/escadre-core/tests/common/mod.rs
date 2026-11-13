@@ -54,6 +54,9 @@ pub struct FakeProvider {
     gateway_name: Option<String>,
     gateway_hint: Option<String>,
     failing: Option<String>,
+    /// Whether each write leaves a warning, for `take_warnings`.
+    warns: bool,
+    warnings: std::sync::Mutex<Vec<Diagnostic>>,
 }
 
 /// Named `fake`. Renders `mem:/<agent>/role` (the role) and one `mem:/<agent>/skills/<skill>` per skill
@@ -74,6 +77,8 @@ pub fn fake() -> FakeProvider {
         gateway_name: None,
         gateway_hint: None,
         failing: None,
+        warns: false,
+        warnings: Default::default(),
     }
 }
 
@@ -135,6 +140,12 @@ impl FakeProvider {
     /// gone".
     pub fn failing(mut self, method: &str) -> Self {
         self.failing = Some(method.into());
+        self
+    }
+    /// Each write that succeeds leaves the warning `fake/wrote` "wrote <id>", which
+    /// `take_warnings` gives once.
+    pub fn warning_after_writes(mut self) -> Self {
+        self.warns = true;
         self
     }
     /// Materializes exactly these names, whatever the agent references.
@@ -283,7 +294,17 @@ impl Provider for FakeProvider {
         {
             return Err(Error::Message("disk full".into()));
         }
-        ctx.fs.write(&resource.id, &resource.content)
+        ctx.fs.write(&resource.id, &resource.content)?;
+        if self.warns {
+            self.warnings.lock().unwrap().push(Diagnostic::warning(
+                "fake/wrote",
+                format!("wrote {}", resource.id),
+            ));
+        }
+        Ok(())
+    }
+    fn take_warnings(&self) -> Vec<Diagnostic> {
+        std::mem::take(&mut *self.warnings.lock().unwrap())
     }
     fn remove(&self, id: &str, ctx: &ProviderContext) -> Result<()> {
         if let Some(agent) = &self.fail_remove_for

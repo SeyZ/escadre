@@ -1,11 +1,12 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 
 use escadre_provider::Diagnostic;
 use serde::Serialize;
 
 use crate::ansi::{dim, red, yellow};
+use crate::api::id_in_account;
 use crate::hosts::{Hosts, dedupe_unreachable, display_label, provider_context, provider_id};
-use crate::plan::{seen, unavailable};
+use crate::plan::{push_failure, seen, unavailable};
 use crate::resolve::ProviderResolver;
 use crate::state::{State, hash_content, recorded_vars};
 
@@ -25,6 +26,9 @@ pub struct DriftItem {
     /// The host key of a remote resource; `None` on this machine.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub host: Option<String>,
+    /// M6: the key variable of the account an API resource lives in.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub account: Option<String>,
     pub label: String,
     pub kind: DriftKind,
     /// For `Unchecked`: the variables it holds that aren't set, in state order. Names only.
@@ -52,7 +56,8 @@ pub fn detect_drift(
 
 /// `detect_drift` for resources that hold values too (M4 spec §6.7): each is compared masked
 /// back to its placeholders with `values`, as `plan` does, or left unchecked, and never read,
-/// when one of the variables state records for it isn't in `values`.
+/// when one of the variables state records for it isn't in `values`. A resource in an account is
+/// read there (M6 spec §3.3), and left unchecked without its key.
 pub fn detect_drift_with(
     state: &State,
     providers: &dyn ProviderResolver,
@@ -61,6 +66,9 @@ pub fn detect_drift_with(
 ) -> DriftOutput {
     let mut items = Vec::new();
     let mut diagnostics = Vec::new();
+    // Account failures already reported, as (key variable, code, message): an account that fails
+    // once fails the same way for every resource in it.
+    let mut failed_accounts: HashSet<(String, String, String)> = HashSet::new();
     for (agent, recorded) in &state.agents {
         let provider = match providers.resolve(&recorded.provider) {
             Ok(Some(provider)) => provider,
@@ -76,16 +84,20 @@ pub fn detect_drift_with(
         let materialized = recorded_vars(&recorded.resources);
         for (id, resource) in &recorded.resources {
             let host = resource.host.as_deref();
+            let account = resource.account.as_deref();
             let item = |kind, unset| DriftItem {
                 agent: agent.clone(),
                 host: resource.host.clone(),
+                account: resource.account.clone(),
                 label: resource.label.clone(),
                 kind,
                 unset,
             };
+            // An account's resources need its key, as others need the values they hold.
             let unset: Vec<String> = resource
                 .vars
                 .iter()
+                .chain(&resource.account)
                 .filter(|name| !values.contains_key(*name))
                 .cloned()
                 .collect();
@@ -93,8 +105,13 @@ pub fn detect_drift_with(
                 items.push(item(DriftKind::Unchecked, unset));
                 continue;
             }
-            let read = provider_context(hosts, host, provider.as_ref(), &materialized)
-                .and_then(|ctx| provider.read(provider_id(host, id), &ctx));
+            let read = match account {
+                Some(var) => hosts
+                    .account(provider.name(), var)
+                    .and_then(|ctx| provider.read(id_in_account(var, id), &ctx)),
+                None => provider_context(hosts, host, provider.as_ref(), &materialized)
+                    .and_then(|ctx| provider.read(provider_id(host, id), &ctx)),
+            };
             let kind = match read {
                 Ok(None) => DriftKind::Deleted,
                 Ok(Some(content))
@@ -108,7 +125,7 @@ pub fn detect_drift_with(
                     if d.host.is_none() {
                         d.host = resource.host.clone();
                     }
-                    diagnostics.push(d);
+                    push_failure(&mut diagnostics, &mut failed_accounts, account, d);
                     continue;
                 }
             };

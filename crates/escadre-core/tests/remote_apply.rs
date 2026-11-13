@@ -243,14 +243,16 @@ fn finds_drift_on_each_host() {
                 agent: "reviewer".into(),
                 host: Some("ci-1.internal".into()),
                 label: "role".into(),
-                kind: DriftKind::Deleted
+                kind: DriftKind::Deleted,
+                account: None
             },
             DriftItem {
                 unset: Vec::new(),
                 agent: "reviewer".into(),
                 host: Some("ci-2.internal".into()),
                 label: "role".into(),
-                kind: DriftKind::Changed
+                kind: DriftKind::Changed,
+                account: None
             },
         ]
     );

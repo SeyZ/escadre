@@ -1,16 +1,46 @@
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::path::Path;
 
-use escadre_provider::{Diagnostic, Error, Provider, ProviderContext, Resource, Result};
+use escadre_provider::{Diagnostic, Error, Provider, ProviderContext, Resource, Result, Severity};
 use indexmap::IndexMap;
 
+use crate::api::id_in_account;
 use crate::handover::file_of;
 use crate::hosts::{Hosts, Place, display_label, provider_context, provider_id, reached_place};
-use crate::plan::{AgentAction, AgentChange, Plan, ResourceAction, ResourceChange, unavailable};
+use crate::plan::{
+    AgentAction, AgentChange, Plan, ResourceAction, ResourceChange, change_action, unavailable,
+};
 use crate::resolve::ProviderResolver;
 use crate::state::{
     AgentState, Released, ResourceState, RetiringState, State, hash_content, write_state,
 };
+
+/// What `apply` prints after a change's `✓` line (M6 spec §3.7): the provider's note, then the
+/// warnings the change left, each naming its agent unless it names one.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ChangeReport {
+    pub note: Option<String>,
+    pub warnings: Vec<Diagnostic>,
+}
+
+/// `apply_plan_with` for callers that show no notes or warnings.
+pub fn apply_plan(
+    plan: &Plan,
+    state: &State,
+    state_dir: &Path,
+    providers: &dyn ProviderResolver,
+    hosts: &dyn Hosts,
+    on_change: &mut dyn FnMut(&AgentChange),
+) -> Result<State> {
+    apply_plan_with(
+        plan,
+        state,
+        state_dir,
+        providers,
+        hosts,
+        &mut |change, _| on_change(change),
+    )
+}
 
 /// Runs `plan` in four phases (M4 spec §6.4), so a bot is never bound to two holders on disk:
 ///
@@ -34,14 +64,16 @@ use crate::state::{
 /// `apply/failed`. Both carry the agent. No remove ever undoes a write of the same apply,
 /// whatever the records say. A plan that would write a resource without the values it holds is
 /// refused before anything is saved or written; stale records are refreshed before phase 1, so
-/// phase 2 knows which bot each one holds.
-pub fn apply_plan(
+/// phase 2 knows which bot each one holds. With each completed change, `on_change` gets its
+/// `ChangeReport`: the provider's `apply_note`, asked in the context of the change's first
+/// resource (this machine's for a change without one), and the warnings its steps left.
+pub fn apply_plan_with(
     plan: &Plan,
     state: &State,
     state_dir: &Path,
     providers: &dyn ProviderResolver,
     hosts: &dyn Hosts,
-    on_change: &mut dyn FnMut(&AgentChange),
+    on_change: &mut dyn FnMut(&AgentChange, &ChangeReport),
 ) -> Result<State> {
     refuse_missing_values(plan)?;
     let mut state = state.clone();
@@ -70,6 +102,7 @@ pub fn apply_plan(
         providers,
         hosts,
         wrote: HashSet::new(),
+        warnings: HashMap::new(),
     };
     let setups = || {
         plan.changes
@@ -79,7 +112,7 @@ pub fn apply_plan(
     for change in setups() {
         run.step(change, Run::setup)?;
         if !has_channel_work(change) {
-            on_change(change);
+            on_change(change, &run.report(change));
         }
     }
     for change in &plan.changes {
@@ -93,7 +126,7 @@ pub fn apply_plan(
         }
     }
     for change in setups().filter(|c| has_channel_work(c)) {
-        on_change(change);
+        on_change(change, &run.report(change));
     }
     for change in plan
         .changes
@@ -101,7 +134,7 @@ pub fn apply_plan(
         .filter(|c| c.action == AgentAction::Destroy)
     {
         run.step(change, Run::destroy)?;
-        on_change(change);
+        on_change(change, &run.report(change));
     }
     Ok(run.state)
 }
@@ -159,6 +192,7 @@ fn recorded(resource: &ResourceChange, hosts: &dyn Hosts) -> ResourceState {
         host: resource.host.clone(),
         user: reached.and_then(|h| h.user.clone()),
         port: reached.and_then(|h| h.port),
+        account: resource.account.clone(),
         channel: resource.channel.clone(),
         bot: resource.bot.clone(),
         vars: resource.vars.clone(),
@@ -186,18 +220,23 @@ fn write(
         label: resource.label.clone(),
         content,
         channel: resource.channel.clone(),
-        uploads: Vec::new(),
+        uploads: resource.uploads.clone(),
     };
     provider.write(&to_write, &ctx)
 }
 
-/// The context of the host `resource`, of `change`, lives on, and its id as the provider knows it.
+/// The context of the host or account `resource`, of `change`, lives on, and its id as the
+/// provider knows it.
 fn reach<'h, 'r>(
     change: &AgentChange,
     resource: &'r ResourceChange,
     provider: &dyn Provider,
     hosts: &'h dyn Hosts,
 ) -> Result<(ProviderContext<'h>, &'r str)> {
+    if let Some(var) = resource.account.as_deref() {
+        let ctx = hosts.account(provider.name(), var)?;
+        return Ok((ctx, id_in_account(var, &resource.id)));
+    }
     let host = resource.host.as_deref();
     let ctx = provider_context(hosts, host, provider, &change.materialized)?;
     Ok((ctx, provider_id(host, &resource.id)))
@@ -237,6 +276,22 @@ struct Run<'a> {
     hosts: &'a dyn Hosts,
     /// The places of every write so far.
     wrote: HashSet<Place>,
+    /// The warnings each change's steps left so far, until its report takes them: a change with
+    /// channel work reports only after phase 3, so a provider's warnings are taken after each
+    /// step.
+    warnings: HashMap<ChangeKey, Vec<Diagnostic>>,
+}
+
+/// A change within its plan: an agent has at most one change per provider and kind (a create or
+/// update, or a destroy).
+type ChangeKey = (String, String, bool);
+
+fn change_key(change: &AgentChange) -> ChangeKey {
+    (
+        change.agent.clone(),
+        change.provider.clone(),
+        change.action == AgentAction::Destroy,
+    )
 }
 
 impl Run<'_> {
@@ -252,7 +307,16 @@ impl Run<'_> {
             .and_then(|found| {
                 found.ok_or_else(|| Error::from(unavailable(&change.agent, &change.provider)))
             })
-            .and_then(|provider| phase(self, change, provider.as_ref()));
+            .and_then(|provider| {
+                let done = phase(self, change, provider.as_ref());
+                let kept = self.warnings.entry(change_key(change)).or_default();
+                for warning in provider.take_warnings() {
+                    if !kept.contains(&warning) {
+                        kept.push(warning);
+                    }
+                }
+                done
+            });
         outcome.map_err(|error| {
             let d = match error {
                 Error::Diagnostic(d) if d.host.is_some() => *d,
@@ -264,6 +328,39 @@ impl Run<'_> {
 
     fn save(&self) -> Result<()> {
         write_state(self.state_dir, &self.state)
+    }
+
+    /// The report of `change`, now complete: its provider's note, then the warnings its steps
+    /// left. Both come after the change is done, so neither can stop it: a provider that fails to
+    /// give its note gives a `provider/failed` warning instead, and every warning is a warning.
+    fn report(&mut self, change: &AgentChange) -> ChangeReport {
+        let mut warnings = self
+            .warnings
+            .remove(&change_key(change))
+            .unwrap_or_default();
+        let note = self.note(change).unwrap_or_else(|error| {
+            warnings.push(error.into_diagnostic("provider/failed"));
+            None
+        });
+        for warning in &mut warnings {
+            warning.severity = Severity::Warning;
+            warning.agent.get_or_insert_with(|| change.agent.clone());
+        }
+        ChangeReport { note, warnings }
+    }
+
+    /// The note of `change`: its provider's `apply_note`, asked in the context of the change's
+    /// first resource, or this machine's for a change without one.
+    fn note(&self, change: &AgentChange) -> Result<Option<String>> {
+        // The change ran with this provider, so it resolves.
+        let Ok(Some(provider)) = self.providers.resolve(&change.provider) else {
+            return Ok(None);
+        };
+        let ctx = match change.resources.first() {
+            Some(resource) => reach(change, resource, provider.as_ref(), self.hosts)?.0,
+            None => provider_context(self.hosts, None, provider.as_ref(), &change.materialized)?,
+        };
+        provider.apply_note(&change.agent, change_action(change.action), &ctx)
     }
 
     /// The resources of the record `change` works on: its agent's own, or the `retiring` one of

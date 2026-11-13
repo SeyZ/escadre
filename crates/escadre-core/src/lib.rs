@@ -25,10 +25,10 @@ mod targets;
 mod yaml;
 
 pub use api::{
-    AccountTransport, ApiAuth, ApiClient, ApiService, Connector, Registry, Sleeper, ThreadSleeper,
-    base_url, request_url,
+    AccountTransport, AccountUse, Accounts, ApiAuth, ApiClient, ApiService, Connector, Registry,
+    Sleeper, ThreadSleeper, account_id, base_url, id_in_account, request_url,
 };
-pub use apply::apply_plan;
+pub use apply::{ChangeReport, apply_plan, apply_plan_with};
 pub use diagnostics::{format_diagnostic, has_errors};
 pub use drift::{DriftItem, DriftKind, DriftOutput, detect_drift, detect_drift_with, render_drift};
 pub use fs::LocalFs;

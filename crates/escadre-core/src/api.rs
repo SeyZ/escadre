@@ -3,11 +3,11 @@
 //! the URL a key is sent to or which variable is sent.
 
 use std::collections::BTreeMap;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 
 use escadre_provider::http::{HttpRequest, HttpResponse, HttpTransport, Method, is_forwardable};
-use escadre_provider::{Diagnostic, Result, Secret};
+use escadre_provider::{Account, Diagnostic, Error, FileSystem, ProviderContext, Result, Secret};
 
 /// How the key is sent.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -301,5 +301,186 @@ impl HttpTransport for AccountTransport {
             };
             self.sleeper.sleep(wait);
         }
+    }
+}
+
+/// The state key of a resource in an account: `api://<key variable>/<provider id>`.
+pub fn account_id(key_var: &str, id: &str) -> String {
+    format!("api://{key_var}/{id}")
+}
+
+/// The provider id inside the located id of a resource in the account whose key is in `key_var`.
+pub fn id_in_account<'a>(key_var: &str, located: &'a str) -> &'a str {
+    located
+        .strip_prefix("api://")
+        .and_then(|rest| rest.strip_prefix(key_var))
+        .and_then(|rest| rest.strip_prefix('/'))
+        .unwrap_or(located)
+}
+
+/// An account's file system: there is none (M6 spec §3.1).
+struct NoFs {
+    provider: &'static str,
+}
+
+impl NoFs {
+    fn none<T>(&self) -> Result<T> {
+        Err(Error::Message(format!(
+            "{} has no file system",
+            self.provider
+        )))
+    }
+}
+
+impl FileSystem for NoFs {
+    fn read(&self, _path: &str) -> Result<Option<String>> {
+        self.none()
+    }
+    fn write(&self, _path: &str, _content: &str) -> Result<()> {
+        self.none()
+    }
+    fn remove(&self, _path: &str, _prune_up_to: Option<&str>) -> Result<()> {
+        self.none()
+    }
+    fn write_private(&self, _path: &str, _content: &str) -> Result<()> {
+        self.none()
+    }
+    fn exists(&self, _path: &str) -> Result<bool> {
+        self.none()
+    }
+    fn list_dir(&self, _path: &str) -> Result<Option<Vec<String>>> {
+        self.none()
+    }
+}
+
+/// An account a command may reach: an API provider's service and the variable holding its key.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AccountUse {
+    pub service: ApiService,
+    pub key_var: String,
+    /// The target that names it first (config, then state); `None` for a default account.
+    pub target: Option<String>,
+}
+
+/// One account and what a command made of it so far.
+struct Slot {
+    account: AccountUse,
+    base_url: std::result::Result<String, Box<Diagnostic>>,
+    fs: NoFs,
+    /// Built on first use with the key, then reused.
+    transport: OnceLock<Result<AccountTransport>>,
+}
+
+/// Every account a command may reach (M6 spec §3.1). Each gets one transport per command, built
+/// the first time it's used with its key, and reused.
+pub struct Accounts {
+    slots: Vec<Slot>,
+    connector: Arc<dyn Connector>,
+    sleeper: Arc<dyn Sleeper>,
+    /// Resolved keys, by variable. Never printed.
+    keys: Mutex<BTreeMap<String, Secret>>,
+}
+
+impl Accounts {
+    /// `env` is this process's environment: base URL overrides come from it only, never `.env`.
+    pub fn new(
+        accounts: Vec<AccountUse>,
+        env: &BTreeMap<String, String>,
+        connector: Arc<dyn Connector>,
+        sleeper: Arc<dyn Sleeper>,
+    ) -> Accounts {
+        Accounts {
+            slots: accounts
+                .into_iter()
+                .map(|account| Slot {
+                    base_url: base_url(&account.service, env),
+                    fs: NoFs {
+                        provider: account.service.provider,
+                    },
+                    account,
+                    transport: OnceLock::new(),
+                })
+                .collect(),
+            connector,
+            sleeper,
+            keys: Mutex::new(BTreeMap::new()),
+        }
+    }
+
+    /// No account: every API placement is unknown.
+    pub fn none() -> Accounts {
+        struct Nowhere;
+        impl Connector for Nowhere {
+            fn connect(&self, _base_url: &str) -> Result<Box<dyn ApiClient>> {
+                Err(Error::Message("no API client here".into()))
+            }
+        }
+        Accounts::new(
+            Vec::new(),
+            &BTreeMap::new(),
+            Arc::new(Nowhere),
+            Arc::new(ThreadSleeper),
+        )
+    }
+
+    /// The accounts, in the order they were given.
+    pub fn uses(&self) -> Vec<&AccountUse> {
+        self.slots.iter().map(|s| &s.account).collect()
+    }
+
+    /// Keeps the keys among `values` (variable to value) that accounts use.
+    pub fn add_keys(&self, values: &BTreeMap<String, String>) {
+        let mut keys = self.keys.lock().unwrap_or_else(|p| p.into_inner());
+        for slot in &self.slots {
+            if let Some(value) = values.get(&slot.account.key_var) {
+                keys.insert(slot.account.key_var.clone(), Secret::new(value.clone()));
+            }
+        }
+    }
+
+    /// The context of `provider`'s account whose key is in `key_var`: a file system that fails
+    /// every call, an empty home and environment, and, once the key is known, `env_present`
+    /// holding its variable and `http` the account's transport. Without the key `http` is `None`.
+    pub fn context(&self, provider: &str, key_var: &str) -> Result<ProviderContext<'_>> {
+        let slot = self
+            .slots
+            .iter()
+            .find(|s| s.account.service.provider == provider && s.account.key_var == key_var)
+            .ok_or_else(|| Error::Message(format!("{key_var} isn't a known {provider} account")))?;
+        let base_url = slot.base_url.clone().map_err(|d| Error::from(*d))?;
+        let key = self
+            .keys
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .get(key_var)
+            .cloned();
+        let http: Option<&dyn HttpTransport> = match key {
+            None => None,
+            Some(key) => {
+                let transport = slot.transport.get_or_init(|| {
+                    let client = self.connector.connect(&base_url)?;
+                    Ok(AccountTransport::new(
+                        slot.account.service,
+                        base_url.clone(),
+                        key,
+                        client,
+                        self.sleeper.clone(),
+                    ))
+                });
+                Some(transport.as_ref().map_err(Clone::clone)?)
+            }
+        };
+        Ok(ProviderContext {
+            fs: &slot.fs,
+            home: String::new(),
+            env: BTreeMap::new(),
+            env_present: http.map(|_| key_var.to_string()).into_iter().collect(),
+            http,
+            account: Some(Account {
+                target: slot.account.target.clone(),
+                key_var: key_var.to_string(),
+                base_url,
+            }),
+        })
     }
 }

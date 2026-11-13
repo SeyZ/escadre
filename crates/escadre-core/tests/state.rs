@@ -290,6 +290,7 @@ fn records_channels_and_released_bots_by_name_in_order() {
         host: host.map(str::to_string),
         user: host.map(|_| "deploy".to_string()),
         port: host.map(|_| 2222),
+        account: None,
         channel: Some(channel.into()),
         bot: Some(vars[0].into()),
         vars: vars.iter().map(|v| v.to_string()).collect(),

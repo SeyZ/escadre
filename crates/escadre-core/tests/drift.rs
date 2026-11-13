@@ -28,14 +28,16 @@ fn finds_changed_and_deleted_resources() {
                 agent: "a".into(),
                 host: None,
                 label: "role".into(),
-                kind: DriftKind::Changed
+                kind: DriftKind::Changed,
+                account: None
             },
             DriftItem {
                 unset: Vec::new(),
                 agent: "b".into(),
                 host: None,
                 label: "role".into(),
-                kind: DriftKind::Deleted
+                kind: DriftKind::Deleted,
+                account: None
             },
         ]
     );
@@ -232,6 +234,7 @@ mod secrets {
                     label: "role".into(),
                     kind: DriftKind::Changed,
                     unset: vec![],
+                    account: None,
                 },
                 DriftItem {
                     agent: "support".into(),
@@ -239,6 +242,7 @@ mod secrets {
                     label: "channels/support".into(),
                     kind: DriftKind::Unchecked,
                     unset: vec!["SLACK_APP_TOKEN".into()],
+                    account: None,
                 },
             ]
         );
@@ -274,6 +278,7 @@ mod secrets {
             label: label.into(),
             kind: DriftKind::Unchecked,
             unset: vec!["X_TOKEN".into()],
+            account: None,
         };
         let deleted = DriftItem {
             agent: "support".into(),
@@ -281,6 +286,7 @@ mod secrets {
             label: "role".into(),
             kind: DriftKind::Deleted,
             unset: vec![],
+            account: None,
         };
         assert!(
             render_drift(&[deleted.clone(), deleted, unchecked("a"), unchecked("b")], false)
