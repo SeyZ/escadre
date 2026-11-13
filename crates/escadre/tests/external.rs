@@ -870,9 +870,11 @@ const LEAKED: &str = "docs-canary-99aa11";
 
 /// A plugin with Slack channels that puts `LEAKED` in every string it gives Escadre to print: each
 /// field of its `check` and `inspect` diagnostics, its listening feature, its resource's label,
-/// its gateway name and hint and its unmanaged fix. Flags in `flags`: `exists` makes its file one
-/// Escadre doesn't manage; `refuse` fails each `remove` with a diagnostic in `data`; `names` holds
-/// the JSON list `materializes` answers; `channel` the channel its resource is marked with.
+/// its gateway name and hint, its unmanaged fix, its note after a change and the warning a change
+/// leaves. Flags in `flags`: `exists` makes its file one Escadre doesn't manage; `refuse` fails
+/// each `remove` with a diagnostic in `data`; `names` holds the JSON list `materializes` answers;
+/// `channel` the channel its resource is marked with; `warn` makes the next `takeWarnings` give
+/// the diagnostic `check` gives, once.
 #[cfg(unix)]
 fn leaky_plugin(flags: &std::path::Path) -> String {
     let v = LEAKED;
@@ -901,6 +903,9 @@ while IFS= read -r line; do
     *'"method":"gatewayName"'*) r='{{"name":"gw-{v}"}}' ;;
     *'"method":"gatewayHint"'*) r='{{"hint":"restart gw holding {v}"}}' ;;
     *'"method":"unmanagedFix"'*) r='{{"fix":"delete the file holding {v}"}}' ;;
+    *'"method":"applyNote"'*) r='{{"note":"note holding {v}"}}' ;;
+    *'"method":"takeWarnings"'*)
+      if [ -e '{flags}/warn' ]; then rm '{flags}/warn'; r="{{\"diagnostics\":[$d]}}"; else r='{{"diagnostics":[]}}'; fi ;;
     *) printf '{{"jsonrpc":"2.0","id":%s,"error":{{"code":-32601,"message":"unknown method"}}}}\n' "$id"; continue ;;
   esac
   printf '{{"jsonrpc":"2.0","id":%s,"result":%s}}\n' "$id" "$r"
@@ -944,6 +949,34 @@ impl Leaky {
     /// `escadre <args>`: exit code, stdout and stderr, which never show `LEAKED`.
     fn run(&self, args: &[&str]) -> (Option<i32>, String, String) {
         self.run_with(args, &[])
+    }
+
+    /// `run`, with stdout and stderr in one pipe, so the output shows in the order it's written.
+    fn run_merged(&self, args: &[&str]) -> (Option<i32>, String) {
+        use std::io::Read;
+        // The harness's command, environment included, with both streams on one pipe.
+        let built = self.p.escadre();
+        let mut cmd = std::process::Command::new(built.get_program());
+        cmd.env_clear().current_dir(self.p.dir.path());
+        for (name, value) in built.get_envs() {
+            if let Some(value) = value {
+                cmd.env(name, value);
+            }
+        }
+        let (mut reader, writer) = std::io::pipe().unwrap();
+        cmd.env("PATH", &self.path)
+            .env("DOCS_TOKEN", LEAKED)
+            .args(args)
+            .stdout(writer.try_clone().unwrap())
+            .stderr(writer);
+        let mut child = cmd.spawn().unwrap();
+        // This side's copies of the pipe go with `cmd`, so the read ends with the child.
+        drop(cmd);
+        let mut output = String::new();
+        reader.read_to_string(&mut output).unwrap();
+        let code = child.wait().unwrap().code();
+        assert!(!output.contains(LEAKED), "{args:?} shows the value");
+        (code, output)
     }
 
     /// `run` with `env` set too.
@@ -1024,13 +1057,29 @@ fn masks_every_string_a_plugin_gives_escadre_to_print() {
         .map(|d| d["location"]["file"].clone())
         .collect();
     assert!(files.contains(&"f-${DOCS_TOKEN}".into()), "{stdout}");
-    // Its hint after apply, its gateway's name when a channel file must be written again.
-    let (code, stdout, _) = l.run(&["apply", "--yes"]);
+    // After apply, its note, its hint and the warning the change left; its gateway's name when a
+    // channel file must be written again.
+    l.flag("warn");
+    let (code, output) = l.run_merged(&["apply", "--yes"]);
     assert_eq!(code, Some(0));
-    assert!(
-        stdout.contains("      → restart gw holding ${DOCS_TOKEN}\n"),
-        "{stdout}"
+    let after = format!(
+        "      → note holding ${{DOCS_TOKEN}}\n      → restart gw holding ${{DOCS_TOKEN}}\n{line}f-${{DOCS_TOKEN}}:1:1\n    → fix ${{DOCS_TOKEN}}\n"
     );
+    let (before, _) = output.split_once(&after).unwrap_or_default();
+    assert!(
+        before.ends_with(" created\n") && before.lines().last().unwrap().contains("✓ a "),
+        "the note, the hint and the warning follow the ✓ line: {output}"
+    );
+    let fresh = Leaky::new();
+    fresh.flag("warn");
+    let (_, stdout, _) = fresh.run(&["apply", "--yes", "--json"]);
+    let document: serde_json::Value = serde_json::from_str(&stdout).unwrap();
+    assert_eq!(document["applied"][0]["note"], "note holding ${DOCS_TOKEN}");
+    let alike = diagnostics(&stdout)
+        .iter()
+        .filter(|d| without_location(d) == masked)
+        .count();
+    assert_eq!(alike, 3, "check's, inspect's and the change's: {stdout}");
     let (_, _, stderr) = l.run(&["plan"]);
     assert!(
         stderr.contains("→ restart gw-${DOCS_TOKEN} right after apply\n"),

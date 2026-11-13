@@ -26,7 +26,7 @@ mod yaml;
 
 pub use api::{
     AccountTransport, AccountUse, Accounts, ApiAuth, ApiClient, ApiService, Connector, Registry,
-    Sleeper, ThreadSleeper, account_id, base_url, id_in_account, request_url,
+    Sleeper, ThreadSleeper, account_id, accounts_in_use, base_url, id_in_account, request_url,
 };
 pub use apply::{ChangeReport, apply_plan, apply_plan_with};
 pub use diagnostics::{format_diagnostic, has_errors};

@@ -6,14 +6,16 @@ use std::sync::{Arc, Mutex};
 
 use clap::Parser;
 use escadre_core::{
-    DriftKind, HostPool, Hosts, LoadedConfig, LocalFs, PlanInputs, ProviderResolver, Resolution,
-    Secrets, SpawnSsh, SshRunner, State, ValueMode, Values, apply_plan, compute_plan_with,
-    config_keys, config_not_found, core_order, detect_drift_with, find_config, has_errors,
-    key_variables, known_hosts, known_values, load_config, plan_columns, plan_texts, read_state,
-    resolve_config, resolve_values, ssh_exit_args, state_keys, values_of_names, written_names,
+    Accounts, DriftKind, HostPool, Hosts, LoadedConfig, LocalFs, PlanInputs, ProviderResolver,
+    Resolution, Secrets, SpawnSsh, SshRunner, State, ThreadSleeper, ValueMode, Values,
+    accounts_in_use, apply_plan_with, compute_plan_with, config_keys, config_not_found, core_order,
+    detect_drift_with, find_config, has_errors, key_variables, known_hosts, known_values,
+    load_config, plan_columns, plan_texts, read_state, resolve_config, resolve_values,
+    ssh_exit_args, state_keys, values_of_names, written_names,
 };
 use escadre_provider::{Diagnostic, HostInfo, ProviderContext};
 
+use crate::api::UreqConnector;
 use crate::cli::{Cli, Command};
 use crate::color::color_enabled;
 use crate::mask::{Masker, install_panic_hook};
@@ -165,6 +167,14 @@ fn run(cli: &Cli, env: BTreeMap<String, String>, report: &Report, masker: &Maske
     let present = std::env::vars_os()
         .filter_map(|(key, _)| key.into_string().ok())
         .collect();
+    // Every account the command may reach, each with its own client (M6 spec §3.5). Base URL
+    // overrides and proxies come from this process's environment, never from `.env`.
+    let accounts = Accounts::new(
+        accounts_in_use(&resolution.agents, state, &providers),
+        &host.env,
+        Arc::new(UreqConnector::new(&host.env)),
+        Arc::new(ThreadSleeper),
+    );
     let local = ProviderContext {
         fs: &LocalFs,
         home: host.home,
@@ -178,13 +188,15 @@ fn run(cli: &Cli, env: BTreeMap<String, String>, report: &Report, masker: &Maske
         known_hosts(&resolution.targets, state),
         ssh.clone(),
         control_path.clone(),
-    );
+    )
+    .with_accounts(accounts);
     let run = Run {
         cli,
         config: &config,
         state,
         providers: &providers,
         hosts: &hosts,
+        accounts: hosts.accounts(),
         report,
         secrets: &secrets,
         masker,
@@ -209,6 +221,8 @@ struct Run<'a> {
     state: &'a State,
     providers: &'a dyn ProviderResolver,
     hosts: &'a dyn Hosts,
+    /// The accounts `hosts` reaches: they get the keys a command resolves.
+    accounts: &'a Accounts,
     report: &'a Report,
     secrets: &'a Secrets,
     masker: &'a Masker,
@@ -220,6 +234,7 @@ impl Run<'_> {
         let mut values = Values::default();
         let broken = values.add_recorded(self.state, self.secrets);
         self.masker.add(&values.values);
+        self.accounts.add_keys(&values.values);
         // A broken `.env` stops here: the values it holds aren't unset, they're unknown. So does a
         // value that breaks a rule: it's set, so "isn't set" would be wrong. And so does a key
         // found in what drift prints, which it masks from then on.
@@ -281,6 +296,7 @@ impl Run<'_> {
             }
         };
         self.masker.add(&values.values);
+        self.accounts.add_keys(&values.values);
         core.extend(values.diagnostics.iter().cloned());
         let inputs = PlanInputs {
             values: values.values.clone(),
@@ -343,13 +359,13 @@ impl Run<'_> {
             report.applying();
         }
         let columns = plan_columns(&out.plan);
-        let result = apply_plan(
+        let result = apply_plan_with(
             &out.plan,
             state,
             &config.dir,
             self.providers,
             self.hosts,
-            &mut |c| report.applied(c, &columns),
+            &mut |c, after| report.applied(c, &columns, after),
         );
         match result {
             Ok(_) if silent => 0,
@@ -359,5 +375,186 @@ impl Run<'_> {
             }
             Err(error) => report.fail(error.into_diagnostic("apply/failed")),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Mutex;
+
+    use escadre_core::{
+        AgentState, ApiAuth, ApiClient, ApiService, Connector, ResourceState, SshOutput,
+        hash_content,
+    };
+    use escadre_provider::http::{HttpResponse, Method};
+    use escadre_provider::testing::MemoryFs;
+    use escadre_provider::{AgentSpec, Provider, Resource, Result};
+    use tempfile::TempDir;
+
+    use super::*;
+
+    const CLOUD: ApiService = ApiService {
+        provider: "cloud",
+        base_url: "https://api.cloud.test",
+        base_url_env: "ESCADRE_CLOUD_BASE_URL",
+        key_env: "CLOUD_API_KEY",
+        auth: ApiAuth::Bearer,
+    };
+
+    /// An API provider that logs each call it gets, and whether its account could be reached.
+    #[derive(Default)]
+    struct Cloud {
+        calls: Mutex<Vec<String>>,
+    }
+
+    impl Cloud {
+        fn log(&self, call: &str, ctx: &ProviderContext) {
+            let how = match ctx.http {
+                Some(_) => "with the key",
+                None => "without it",
+            };
+            self.calls.lock().unwrap().push(format!("{call} {how}"));
+        }
+    }
+
+    impl Provider for Cloud {
+        fn name(&self) -> &str {
+            "cloud"
+        }
+        fn check(&self, _agent: &AgentSpec) -> Vec<Diagnostic> {
+            Vec::new()
+        }
+        fn render(&self, _agent: &AgentSpec, _host: &HostInfo) -> Result<Vec<Resource>> {
+            Ok(Vec::new())
+        }
+        fn read(&self, _id: &str, ctx: &ProviderContext) -> Result<Option<String>> {
+            self.log("read", ctx);
+            Ok(Some("Research.\n".into()))
+        }
+        fn write(&self, _resource: &Resource, ctx: &ProviderContext) -> Result<()> {
+            self.log("write", ctx);
+            Ok(())
+        }
+        fn remove(&self, _id: &str, ctx: &ProviderContext) -> Result<()> {
+            self.log("remove", ctx);
+            Ok(())
+        }
+    }
+
+    /// `Cloud`, registered as an API provider.
+    struct Resolver(Arc<Cloud>);
+
+    impl ProviderResolver for Resolver {
+        fn builtins(&self) -> Vec<String> {
+            vec!["cloud".into()]
+        }
+        fn resolve(&self, name: &str) -> Result<Option<Arc<dyn Provider>>> {
+            let cloud: Arc<dyn Provider> = self.0.clone();
+            Ok((name == "cloud").then_some(cloud))
+        }
+        fn api_service(&self, provider: &str) -> Option<ApiService> {
+            (provider == "cloud").then_some(CLOUD)
+        }
+    }
+
+    /// Clients that send nothing: `Cloud` never sends.
+    struct Offline;
+
+    impl ApiClient for Offline {
+        fn exchange(
+            &self,
+            _method: Method,
+            _url: &str,
+            _headers: &[(String, String)],
+            _body: &[u8],
+        ) -> std::result::Result<HttpResponse, String> {
+            Err("offline".into())
+        }
+    }
+
+    impl Connector for Offline {
+        fn connect(&self, _base_url: &str) -> Result<Box<dyn ApiClient>> {
+            Ok(Box::new(Offline))
+        }
+    }
+
+    /// Runs `args` with `researcher` recorded in the account whose key `CLOUD_API_KEY` holds, set
+    /// in the environment, and returns the calls `Cloud` got.
+    fn calls(args: &[&str]) -> Vec<String> {
+        let dir = TempDir::new().unwrap();
+        let path = dir.path().join("escadre.yaml");
+        std::fs::write(&path, "agents: {}\n").unwrap();
+        let config = load_config(&path, "escadre.yaml").config.unwrap();
+        let mut state = State::empty();
+        let resource = ResourceState {
+            label: "agents/researcher".into(),
+            account: Some("CLOUD_API_KEY".into()),
+            hash: hash_content("Research.\n"),
+            ..ResourceState::default()
+        };
+        let id = "api://CLOUD_API_KEY/cloud://agents/researcher".to_string();
+        let record = AgentState {
+            provider: "cloud".into(),
+            resources: [(id, resource)].into_iter().collect(),
+            ..AgentState::default()
+        };
+        state.agents.insert("researcher".into(), record);
+        let cloud = Arc::new(Cloud::default());
+        let providers = Resolver(cloud.clone());
+        let env = BTreeMap::from([
+            ("CLOUD_API_KEY".to_string(), "sk-canary-31d0a2".to_string()),
+            (
+                CLOUD.base_url_env.to_string(),
+                "http://127.0.0.1:9".to_string(),
+            ),
+        ]);
+        let secrets = Secrets::new(env.clone(), &config);
+        let accounts = Accounts::new(
+            accounts_in_use(&[], &state, &providers),
+            &env,
+            Arc::new(Offline),
+            Arc::new(ThreadSleeper),
+        );
+        let fs = MemoryFs::new();
+        let local = ProviderContext {
+            fs: &fs,
+            home: String::new(),
+            env: BTreeMap::new(),
+            env_present: Default::default(),
+            http: None,
+            account: None,
+        };
+        let ssh: Arc<dyn SshRunner> =
+            Arc::new(|_: &[String], _: Option<&str>| -> SshOutput { unreachable!("no host") });
+        let hosts = HostPool::new(local, vec![], ssh, None).with_accounts(accounts);
+        let cli = Cli::try_parse_from(args).unwrap();
+        let masker = Masker::default();
+        let report = Report::json(cli.command.name(), masker.clone());
+        let run = Run {
+            cli: &cli,
+            config: &config,
+            state: &state,
+            providers: &providers,
+            hosts: &hosts,
+            accounts: hosts.accounts(),
+            report: &report,
+            secrets: &secrets,
+            masker: &masker,
+        };
+        let code = match cli.command {
+            Command::Drift => run.drift(),
+            _ => run.change(None),
+        };
+        assert_eq!(code, 0, "{args:?}");
+        cloud.calls.lock().unwrap().clone()
+    }
+
+    #[test]
+    fn gives_accounts_the_keys_each_command_resolves() {
+        assert_eq!(calls(&["escadre", "drift"]), ["read with the key"]);
+        assert_eq!(
+            calls(&["escadre", "destroy", "--yes"]),
+            ["remove with the key"]
+        );
     }
 }

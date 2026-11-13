@@ -1098,3 +1098,112 @@ fn warns_when_the_provider_of_a_done_change_cant_be_found_again() {
         Some("Research.\n")
     );
 }
+
+/// An agent of `provider` recorded on `target`, with one resource in the account whose key is in
+/// `var`.
+fn recorded_in(provider: &str, var: &str, target: Option<&str>) -> escadre_core::AgentState {
+    escadre_core::AgentState {
+        provider: provider.into(),
+        target: target.map(str::to_string),
+        resources: [(
+            format!("api://{var}/cloud://agents/x"),
+            escadre_core::ResourceState {
+                label: "agents/x".into(),
+                account: Some(var.into()),
+                hash: "sha256-0".into(),
+                ..Default::default()
+            },
+        )]
+        .into_iter()
+        .collect(),
+        ..Default::default()
+    }
+}
+
+#[test]
+fn finds_every_account_a_command_may_reach() {
+    let provider: Arc<dyn Provider> = Arc::new(Cloud::default());
+    let local: Arc<dyn Provider> = Arc::new(fake());
+    let providers = resolver([provider.clone(), local.clone()]).with_api(CLOUD);
+    let agents = [
+        named("writer", "Write.\n", Some("prod"), &provider),
+        researcher("Research.\n", None, &provider),
+        named("helper", "Help.\n", None, &provider),
+        named("editor", "Edit.\n", Some("live"), &provider),
+        named("local", "Here.\n", None, &local),
+    ];
+    let mut state = State::empty();
+    for (name, record) in [
+        (
+            "old",
+            recorded_in("cloud", "OLD_CLOUD_API_KEY", Some("old")),
+        ),
+        (
+            "moved",
+            recorded_in("cloud", "PROD_CLOUD_API_KEY", Some("staging")),
+        ),
+        ("gone", recorded_in("fake", "FAKE_API_KEY", None)),
+    ] {
+        state.agents.insert(name.into(), record);
+    }
+    // Config order, then state's; each account once, with the target that names it first. A
+    // provider that isn't an API provider has no account, whatever state says.
+    assert_eq!(
+        escadre_core::accounts_in_use(&agents, &state, &providers),
+        [
+            account("PROD_CLOUD_API_KEY", Some("prod")),
+            account("CLOUD_API_KEY", None),
+            account("OLD_CLOUD_API_KEY", Some("old")),
+        ]
+    );
+    assert_eq!(
+        escadre_core::accounts_in_use(&agents, &state, &resolver([provider, local])),
+        [],
+        "no API provider, no account"
+    );
+}
+
+/// A connector that never builds a client.
+struct Refusing(Error);
+
+impl Connector for Refusing {
+    fn connect(&self, base_url: &str) -> Result<Box<dyn ApiClient>> {
+        assert_eq!(base_url, "http://127.0.0.1:9");
+        Err(self.0.clone())
+    }
+}
+
+#[test]
+fn says_which_account_a_client_cant_be_built_for() {
+    let env = BTreeMap::from([(BASE.0.to_string(), BASE.1.to_string())]);
+    let refusing = |error: Error| {
+        let accounts = Accounts::new(
+            vec![account("CLOUD_API_KEY", None)],
+            &env,
+            Arc::new(Refusing(error)),
+            Arc::new(NoWait),
+        );
+        assert!(
+            accounts.context("cloud", "CLOUD_API_KEY").is_ok(),
+            "no client is built without the key"
+        );
+        accounts.add_keys(&keys(&[("CLOUD_API_KEY", "sk-canary-77c0de")]));
+        accounts.context("cloud", "CLOUD_API_KEY").err()
+    };
+    // A refusal given as a message: nothing can be sent there.
+    assert_eq!(
+        refusing(Error::Message("only 127.0.0.2 is reachable".into())),
+        Some(Error::from(
+            Diagnostic::error(
+                "api/unreachable",
+                "can't reach http://127.0.0.1:9: only 127.0.0.2 is reachable"
+            )
+            .with_fix("check your network connection, and ESCADRE_CLOUD_BASE_URL if you set it")
+        ))
+    );
+    // A diagnostic, `api/proxy`'s, stays as the connector gave it.
+    let proxy = Error::from(
+        Diagnostic::error("api/proxy", "HTTPS_PROXY uses socks5").with_fix("use another"),
+    );
+    assert_eq!(refusing(proxy.clone()), Some(proxy));
+}

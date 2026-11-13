@@ -1,6 +1,7 @@
 //! The `escadre` command.
 #![forbid(unsafe_code)]
 
+mod api;
 mod cli;
 mod color;
 mod mask;

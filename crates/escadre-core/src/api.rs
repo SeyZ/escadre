@@ -9,6 +9,9 @@ use std::time::Duration;
 use escadre_provider::http::{HttpRequest, HttpResponse, HttpTransport, Method, is_forwardable};
 use escadre_provider::{Account, Diagnostic, Error, FileSystem, ProviderContext, Result, Secret};
 
+use crate::resolve::{ProviderResolver, ResolvedAgent};
+use crate::state::State;
+
 /// How the key is sent.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ApiAuth {
@@ -243,20 +246,34 @@ impl AccountTransport {
     }
 
     fn unreachable(&self, error: &str) -> Diagnostic {
-        let through = self
-            .client
-            .proxy()
-            .map(|proxy| format!(" through proxy {proxy}"))
-            .unwrap_or_default();
-        Diagnostic::error(
-            "api/unreachable",
-            format!("can't reach {}{through}: {error}", self.base_url),
+        unreachable(
+            &self.service,
+            &self.base_url,
+            self.client.proxy().as_deref(),
+            error,
         )
-        .with_fix(format!(
-            "check your network connection, and {} if you set it",
-            self.service.base_url_env
-        ))
     }
+}
+
+/// `api/unreachable`: no response came back from `base_url`, reached through `proxy` (its
+/// userinfo already written `***`) when there is one.
+fn unreachable(
+    service: &ApiService,
+    base_url: &str,
+    proxy: Option<&str>,
+    error: &str,
+) -> Diagnostic {
+    let through = proxy
+        .map(|proxy| format!(" through proxy {proxy}"))
+        .unwrap_or_default();
+    Diagnostic::error(
+        "api/unreachable",
+        format!("can't reach {base_url}{through}: {error}"),
+    )
+    .with_fix(format!(
+        "check your network connection, and {} if you set it",
+        service.base_url_env
+    ))
 }
 
 impl HttpTransport for AccountTransport {
@@ -318,6 +335,15 @@ pub fn id_in_account<'a>(key_var: &str, located: &'a str) -> &'a str {
         .unwrap_or(located)
 }
 
+/// A connector's refusal to build an account's client: a message is `api/unreachable` (nothing can
+/// be sent there), anything else, `api/proxy` included, is kept as it is.
+fn refused(service: &ApiService, base_url: &str, error: Error) -> Error {
+    match error {
+        Error::Message(why) => unreachable(service, base_url, None, &why).into(),
+        error => error,
+    }
+}
+
 /// An account's file system: there is none (M6 spec §3.1).
 struct NoFs {
     provider: &'static str,
@@ -360,6 +386,48 @@ pub struct AccountUse {
     pub key_var: String,
     /// The target that names it first (config, then state); `None` for a default account.
     pub target: Option<String>,
+}
+
+/// Every account a command may reach: those of `agents` on API providers (config order), then
+/// those `state` records, each once. An agent's account is its target's `api_key` variable, else
+/// its service's default (M6 spec §3.1).
+pub fn accounts_in_use(
+    agents: &[ResolvedAgent],
+    state: &State,
+    providers: &dyn ProviderResolver,
+) -> Vec<AccountUse> {
+    let mut found: Vec<AccountUse> = Vec::new();
+    let mut add = |service: ApiService, key_var: String, target: Option<String>| {
+        let known = found
+            .iter()
+            .any(|a| a.service.provider == service.provider && a.key_var == key_var);
+        if !known {
+            found.push(AccountUse {
+                service,
+                key_var,
+                target,
+            });
+        }
+    };
+    for agent in agents {
+        let Some(service) = providers.api_service(&agent.spec.provider) else {
+            continue;
+        };
+        let named = agent
+            .target
+            .as_ref()
+            .and_then(|t| Some((t.api_key.clone()?, t.name.clone())));
+        match named {
+            Some((key_var, target)) => add(service, key_var, Some(target)),
+            None => add(service, service.key_env.to_string(), None),
+        }
+    }
+    for (provider, key_var, target) in state.accounts() {
+        if let Some(service) = providers.api_service(&provider) {
+            add(service, key_var, target);
+        }
+    }
+    found
 }
 
 /// One account and what a command made of it so far.
@@ -458,7 +526,10 @@ impl Accounts {
             None => None,
             Some(key) => {
                 let transport = slot.transport.get_or_init(|| {
-                    let client = self.connector.connect(&base_url)?;
+                    let client = self
+                        .connector
+                        .connect(&base_url)
+                        .map_err(|error| refused(&slot.account.service, &base_url, error))?;
                     Ok(AccountTransport::new(
                         slot.account.service,
                         base_url.clone(),
