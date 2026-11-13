@@ -16,7 +16,7 @@ use escadre_provider::{
 };
 
 use crate::grammar::is_variable_name;
-use crate::probe::{Returned, answered, check_tool_name, drain, joined, wait_for};
+use crate::probe::{Deadline, Returned, answered, check_tool_name, drain};
 use crate::targets::Host;
 
 /// What one `ssh` invocation gave.
@@ -156,7 +156,9 @@ impl SshRunner for SpawnSsh {
         }
     }
 
-    /// `run`, with stdin closed when there's no `input`, and `ssh` killed once `timeout` passes.
+    /// `run`, with stdin closed when there's no `input`. One deadline covers the run and the read
+    /// of its output: `ssh` is killed once it passes, and output still open by then (something
+    /// `ssh` started holds it) is `None` too. The stdin writer is never waited for.
     fn run_timed(
         &self,
         args: &[String],
@@ -172,21 +174,19 @@ impl SshRunner for SpawnSsh {
             Ok(child) => child,
             Err(e) => return Some(cant_run(e)),
         };
-        let writer = feed(&mut child, input);
+        let deadline = Deadline::after(timeout);
+        feed(&mut child, input);
         let stdout = drain(child.stdout.take());
         let stderr = drain(child.stderr.take());
-        let Ok(Some(status)) = wait_for(&mut child, timeout) else {
+        let Ok(Some(status)) = deadline.wait(&mut child) else {
             let _ = child.kill();
             let _ = child.wait();
             return None;
         };
-        if let Some(writer) = writer {
-            let _ = writer.join();
-        }
         Some(SshOutput {
             code: status.code().unwrap_or(255),
-            stdout: joined(stdout),
-            stderr: joined(stderr),
+            stdout: deadline.collect(&stdout)?,
+            stderr: deadline.collect(&stderr)?,
         })
     }
 
@@ -327,15 +327,42 @@ impl SshFs {
         Err(self.failure(&out, &mut unreachable))
     }
 
-    /// M7: `command` with `ssh` killed after `timeout` (`Ok(None)`); any exit code but 255 is
-    /// the command's own.
-    fn exec_timed(&self, command: &str, timeout: Duration) -> Result<Option<SshOutput>> {
+    /// M7: `command` with `ssh` killed after `timeout` (`Ok(None)`); exit codes `expected`
+    /// refuses are errors (255 means unreachable).
+    fn exec_timed(
+        &self,
+        command: &str,
+        expected: impl Fn(i32) -> bool,
+        timeout: Duration,
+    ) -> Result<Option<SshOutput>> {
         let (mut unreachable, args) = self.begin(command)?;
         match self.run.run_timed(&args, None, timeout) {
             None => Ok(None),
-            Some(out) if out.code != 255 => Ok(Some(out)),
+            Some(out) if expected(out.code) => Ok(Some(out)),
             Some(out) => Err(self.failure(&out, &mut unreachable)),
         }
+    }
+
+    /// M7: `exec` within `SSH_VERSION_TIMEOUT`. No answer by then is `ssh/failed`, never
+    /// remembered: the host may answer the next command.
+    fn exec_bounded(&self, command: &str, expected: &[i32]) -> Result<SshOutput> {
+        let key = &self.host.key;
+        self.exec_timed(
+            command,
+            |code| expected.contains(&code),
+            SSH_VERSION_TIMEOUT,
+        )?
+        .ok_or_else(|| {
+            Diagnostic::error(
+                "ssh/failed",
+                format!(
+                    "command failed on {key}: no answer within {} seconds",
+                    SSH_VERSION_TIMEOUT.as_secs()
+                ),
+            )
+            .with_host(key)
+            .into()
+        })
     }
 
     /// `ssh/unreachable` for exit 255 (remembered, so every later call fails the same way),
@@ -365,9 +392,9 @@ impl SshFs {
             .into()
     }
 
-    /// M7: `ssh … true` (`doctor`'s check 4): `Ok` when the host answers.
+    /// M7: `ssh … true` (`doctor`'s check 4): `Ok` when the host answers in time.
     pub fn answers(&self) -> Result<()> {
-        self.exec("true", None, &[0]).map(drop)
+        self.exec_bounded("true", &[0]).map(drop)
     }
 
     /// Writes a file atomically through a temp file, with optional mode 600 and directory 700.
@@ -476,7 +503,8 @@ impl FileSystem for SshFs {
 
     /// M7: kinds come back as `l/`, `d/`, `f/` or `o/` before each NUL-separated name, symlinks
     /// first so they're never followed (broken ones included), and are sorted here. A directory
-    /// that can't be read or searched is an error (exit 45), never an empty listing.
+    /// that can't be read or searched is an error (exit 45), never an empty listing, and so is
+    /// output that isn't a listing (a login shell's banner, a name holding `/`).
     fn entries(&self, path: &str) -> Result<Option<Vec<DirEntry>>> {
         let path = absolute(path)?;
         let p = shell_quote(path);
@@ -493,20 +521,26 @@ impl FileSystem for SshFs {
             }
             _ => {}
         }
-        let mut entries: Vec<DirEntry> = out
+        let unexpected = || Error::Message(format!("can't list {path}: unexpected output"));
+        let mut entries = out
             .stdout
             .split('\0')
-            .filter_map(|item| {
-                let (kind, name) = item.split_once('/')?;
+            .filter(|item| !item.is_empty())
+            .map(|item| {
+                let (kind, name) = item.split_once('/').ok_or_else(unexpected)?;
                 let kind = match kind {
                     "l" => EntryKind::Symlink,
                     "d" => EntryKind::Dir,
                     "f" => EntryKind::File,
-                    _ => EntryKind::Other,
+                    "o" => EntryKind::Other,
+                    _ => return Err(unexpected()),
                 };
-                Some(DirEntry::new(name, kind))
+                if name.is_empty() || name.contains('/') || name == "." || name == ".." {
+                    return Err(unexpected());
+                }
+                Ok(DirEntry::new(name, kind))
             })
-            .collect();
+            .collect::<Result<Vec<_>>>()?;
         entries.sort_by(|a, b| a.name.as_bytes().cmp(b.name.as_bytes()));
         Ok(Some(entries))
     }
@@ -579,7 +613,8 @@ pub fn ssh_context<'a>(
     })
 }
 
-/// How long the SSH probe's `--version` may take, `ssh` included.
+/// How long the SSH probe's `--version` may take, `ssh` included; `which` and `answers` get as
+/// long.
 pub const SSH_VERSION_TIMEOUT: Duration = Duration::from_secs(15);
 
 /// One host's probe, for one `detect` (M7 spec §3.1): each call is one `ssh` invocation, and
@@ -605,7 +640,7 @@ impl Probe for SshProbe<'_> {
         check_tool_name(name)?;
         let out = self
             .fs
-            .exec(&format!("command -v -- {name}"), None, &[0, 1, 127])?;
+            .exec_bounded(&format!("command -v -- {name}"), &[0, 1, 127])?;
         let path = out.stdout.strip_suffix('\n').unwrap_or(&out.stdout);
         let found = (out.code == 0 && !path.contains('\n') && absolute(path).is_ok())
             .then(|| path.to_string());
@@ -614,17 +649,24 @@ impl Probe for SshProbe<'_> {
 
     /// `<path> --version` in a fresh temp directory that is its `HOME`, removed on exit, with an
     /// environment of `PATH` and `HOME` only, stdin from `/dev/null` and stderr discarded;
-    /// `ssh` is killed after 15 seconds.
+    /// `ssh` is killed after 15 seconds. The tool's own exit 255 comes back as 254, so only
+    /// `ssh`'s 255 reads as an unreachable host.
     fn version(&self, path: &str) -> Result<VersionOutput> {
         self.returned.check(path)?;
         let command = format!(
-            r#"d=$(mktemp -d) && trap 'cd / && rm -rf "$d"' EXIT HUP INT TERM && cd "$d" && env -i PATH="$PATH" HOME="$d" {} --version </dev/null 2>/dev/null"#,
+            r#"d=$(mktemp -d) && trap 'cd / && rm -rf "$d"' EXIT HUP INT TERM && cd "$d" && env -i PATH="$PATH" HOME="$d" {} --version </dev/null 2>/dev/null || {{ s=$?; [ "$s" -ne 255 ] || s=254; exit "$s"; }}"#,
             shell_quote(path)
         );
-        Ok(match self.fs.exec_timed(&command, SSH_VERSION_TIMEOUT)? {
-            None => VersionOutput::TimedOut,
-            Some(out) if out.code == 0 => answered(&out.stdout),
-            Some(out) => VersionOutput::Exited(out.code),
-        })
+        let any_but_ssh_failing = |code| code != 255;
+        Ok(
+            match self
+                .fs
+                .exec_timed(&command, any_but_ssh_failing, SSH_VERSION_TIMEOUT)?
+            {
+                None => VersionOutput::TimedOut,
+                Some(out) if out.code == 0 => answered(&out.stdout),
+                Some(out) => VersionOutput::Exited(out.code),
+            },
+        )
     }
 }

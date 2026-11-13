@@ -2,7 +2,9 @@
 //! without the environment, killed when it doesn't answer, and never from the current directory.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -47,6 +49,14 @@ impl Tools {
 
     fn path(&self, name: &str) -> String {
         self.bin.path().join(name).to_string_lossy().into_owned()
+    }
+
+    /// The process id of the helper `name` started (`group` and `escape` modes).
+    fn helper(&self, name: &str) -> String {
+        std::fs::read_to_string(self.bin.path().join(format!("{name}.helper")))
+            .unwrap()
+            .trim()
+            .to_string()
     }
 
     /// `PATH` with `bin` first, then `/usr/bin:/bin`.
@@ -94,6 +104,45 @@ fn running(pid: &str) -> bool {
         .unwrap()
         .status
         .success()
+}
+
+/// Whether `pid` is gone within 2 seconds (a killed helper waits a moment to be reaped).
+fn ends_soon(pid: &str) -> bool {
+    let started = Instant::now();
+    while running(pid) {
+        if started.elapsed() > Duration::from_secs(2) {
+            return false;
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    true
+}
+
+/// Kills `pid`, so a test leaves nothing behind even when it fails.
+fn kill(pid: &str) {
+    let _ = Command::new("/bin/kill").args(["-KILL", pid]).status();
+}
+
+/// Runs the ignored test `name` in a new process of this test binary, set up by `setup`, with
+/// its stdin a pipe held open until it ends, and asserts that it ran and passed.
+fn rerun(name: &str, setup: impl FnOnce(&mut Command)) {
+    let mut command = Command::new(std::env::current_exe().unwrap());
+    command
+        .args(["--exact", name, "--ignored", "--nocapture"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    setup(&mut command);
+    let mut child = command.spawn().unwrap();
+    let stdin = child.stdin.take();
+    let out = child.wait_with_output().unwrap();
+    drop(stdin);
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(
+        out.status.success() && stdout.contains("1 passed"),
+        "{name}:\n{stdout}{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
 }
 
 #[test]
@@ -174,6 +223,14 @@ fn kills_a_tool_that_doesnt_answer_within_five_seconds() {
 
 #[test]
 fn gives_no_version_when_a_tool_prints_none_fails_or_waits_for_input() {
+    // A tool can't tell a stdin the probe closed from a closed one it inherited, so the probe
+    // runs where its own stdin stays open.
+    rerun("gives_no_version_with_its_own_stdin_left_open", |_| {});
+}
+
+#[test]
+#[ignore = "run by gives_no_version_when_a_tool_prints_none_fails_or_waits_for_input"]
+fn gives_no_version_with_its_own_stdin_left_open() {
     let tools = Tools::new(&["hermes", "openclaw", "codex"]);
     tools.mode("hermes", "silent");
     tools.mode("openclaw", "fail");
@@ -194,6 +251,88 @@ fn gives_no_version_when_a_tool_prints_none_fails_or_waits_for_input() {
     );
     tools.assert_only_version();
     assert!(tools.runs().iter().all(|r| !running(&r.4)));
+}
+
+#[test]
+fn leaves_nothing_the_tool_started_behind() {
+    let tools = Tools::new(&["claude", "openclaw"]);
+    tools.mode("claude", "group");
+    tools.mode("openclaw", "group sleep");
+    let probe = LocalProbe::new(Some(tools.search_path(""))).with_timeout(Duration::from_secs(1));
+    for (name, output) in [
+        (
+            "claude",
+            VersionOutput::Line("2.1.322 (Claude Code)".into()),
+        ),
+        ("openclaw", VersionOutput::TimedOut),
+    ] {
+        let path = probe.which(name).unwrap().unwrap();
+        assert_eq!(probe.version(&path).unwrap(), output, "{name}");
+        let helper = tools.helper(name);
+        let gone = ends_soon(&helper);
+        kill(&helper);
+        assert!(gone, "{name}'s helper outlived the probe");
+    }
+    tools.assert_only_version();
+}
+
+#[test]
+fn stops_waiting_at_the_deadline_for_a_helper_that_keeps_stdout_open() {
+    let tools = Tools::new(&["claude"]);
+    tools.mode("claude", "escape");
+    let probe = LocalProbe::new(Some(tools.search_path(""))).with_timeout(Duration::from_secs(1));
+    let path = probe.which("claude").unwrap().unwrap();
+    let started = Instant::now();
+    let output = probe.version(&path).unwrap();
+    let took = started.elapsed();
+    // The helper left the tool's group, so only its process id reaches it.
+    let helper = tools.helper("claude");
+    let escaped = running(&helper);
+    kill(&helper);
+    assert_eq!(output, VersionOutput::TimedOut);
+    assert!(took < Duration::from_secs(3), "{took:?}");
+    assert!(escaped, "the helper was outside the group kill's reach");
+    assert!(ends_soon(&helper));
+    tools.assert_only_version();
+}
+
+#[test]
+fn never_runs_a_kill_from_the_current_directory() {
+    let trap = TempDir::new().unwrap();
+    let ran = trap.path().join("kill.ran");
+    let kill = trap.path().join("kill");
+    std::fs::write(
+        &kill,
+        format!("#!/bin/sh\necho \"$@\" >> '{}'\n", ran.display()),
+    )
+    .unwrap();
+    std::fs::set_permissions(&kill, std::fs::Permissions::from_mode(0o755)).unwrap();
+    rerun(
+        "kills_the_group_with_a_kill_from_an_absolute_path",
+        |command| {
+            command
+                .current_dir(trap.path())
+                .env("PATH", ":.:/usr/bin:/bin");
+        },
+    );
+    assert!(!ran.exists(), "./kill ran");
+}
+
+#[test]
+#[ignore = "run by never_runs_a_kill_from_the_current_directory, in a directory holding a kill"]
+fn kills_the_group_with_a_kill_from_an_absolute_path() {
+    let tools = Tools::new(&["claude"]);
+    tools.mode("claude", "group");
+    let probe = LocalProbe::new(Some(tools.search_path(":.:")));
+    let path = probe.which("claude").unwrap().unwrap();
+    assert_eq!(
+        probe.version(&path).unwrap(),
+        VersionOutput::Line("2.1.322 (Claude Code)".into())
+    );
+    let helper = tools.helper("claude");
+    let gone = ends_soon(&helper);
+    kill(&helper);
+    assert!(gone, "the group kill didn't run");
 }
 
 #[test]

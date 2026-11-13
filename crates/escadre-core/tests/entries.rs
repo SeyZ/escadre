@@ -2,6 +2,7 @@
 
 mod common;
 
+use std::os::unix::fs::PermissionsExt;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -182,7 +183,7 @@ impl SshRunner for Scripted {
     }
 }
 
-const VERSION: &str = r#"d=$(mktemp -d) && trap 'cd / && rm -rf "$d"' EXIT HUP INT TERM && cd "$d" && env -i PATH="$PATH" HOME="$d" '/opt/codex dir/codex' --version </dev/null 2>/dev/null"#;
+const VERSION: &str = r#"d=$(mktemp -d) && trap 'cd / && rm -rf "$d"' EXIT HUP INT TERM && cd "$d" && env -i PATH="$PATH" HOME="$d" '/opt/codex dir/codex' --version </dev/null 2>/dev/null || { s=$?; [ "$s" -ne 255 ] || s=254; exit "$s"; }"#;
 
 #[test]
 fn probes_a_host_with_one_ssh_invocation_per_call() {
@@ -250,16 +251,131 @@ fn reads_a_remote_tool_that_fails_prints_nothing_or_times_out() {
 }
 
 #[test]
+fn never_reads_a_tool_that_exits_255_as_a_lost_host() {
+    let bin = TempDir::new().unwrap();
+    let tool = bin.path().join("codex");
+    std::fs::write(&tool, "#!/bin/sh\nexit 255\n").unwrap();
+    std::fs::set_permissions(&tool, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let home = TempDir::new().unwrap();
+    // A host whose PATH holds the tool: each command runs in `sh`, as a login shell would.
+    let (path, cwd) = (
+        format!("{}:/usr/bin:/bin", bin.path().display()),
+        home.path().to_path_buf(),
+    );
+    let run = move |args: &[String], _: Option<&str>| {
+        let out = std::process::Command::new("/bin/sh")
+            .arg("-c")
+            .arg(args.last().unwrap())
+            .current_dir(&cwd)
+            .env_clear()
+            .env("PATH", &path)
+            .env("HOME", &cwd)
+            .output()
+            .unwrap();
+        SshOutput {
+            code: out.status.code().unwrap_or(255),
+            stdout: String::from_utf8(out.stdout).unwrap(),
+            stderr: String::from_utf8(out.stderr).unwrap(),
+        }
+    };
+    let fs = SshFs::new(ci1(), Arc::new(run), None);
+    let probe = SshProbe::new(&fs);
+    let found = probe.which("codex").unwrap().unwrap();
+    assert_eq!(found, tool.to_string_lossy());
+    assert_eq!(probe.version(&found).unwrap(), VersionOutput::Exited(254));
+    assert_eq!(fs.answers(), Ok(()), "the host still answers");
+}
+
+#[test]
+fn refuses_remote_entries_it_cant_read_as_a_listing() {
+    let run = Scripted::new(vec![
+        Some((0, "Welcome to /srv/ci\nd/review\0")),
+        Some((0, "x/review\0")),
+        Some((0, "d/review/SKILL.md\0")),
+        Some((0, "f/\0")),
+        Some((0, "d/review\0f/notes.md\0")),
+    ]);
+    let fs = SshFs::new(ci1(), run.clone(), None);
+    for _ in 0..4 {
+        assert_eq!(
+            fs.entries("/home/ci/skills"),
+            Err(Error::Message(
+                "can't list /home/ci/skills: unexpected output".into()
+            ))
+        );
+    }
+    assert_eq!(
+        fs.entries("/home/ci/skills").unwrap(),
+        Some(vec![
+            DirEntry::new("notes.md", EntryKind::File),
+            DirEntry::new("review", EntryKind::Dir),
+        ])
+    );
+}
+
+#[test]
+fn gives_up_on_a_host_that_doesnt_answer_in_time() {
+    let run = Scripted::new(vec![None, None, Some((0, "/usr/bin/codex\n"))]);
+    let fs = SshFs::new(ci1(), run.clone(), None);
+    let probe = SshProbe::new(&fs);
+    let failed = |result: escadre_provider::Result<()>| match result {
+        Err(Error::Diagnostic(d)) => (d.code, d.message),
+        other => panic!("{other:?}"),
+    };
+    let timed_out = (
+        "ssh/failed".to_string(),
+        "command failed on ci-1.internal: no answer within 15 seconds".to_string(),
+    );
+    assert_eq!(failed(probe.which("codex").map(drop)), timed_out);
+    assert_eq!(failed(fs.answers()), timed_out);
+    assert_eq!(
+        probe.which("codex").unwrap().as_deref(),
+        Some("/usr/bin/codex"),
+        "a slow answer never marks the host unreachable"
+    );
+}
+
+#[test]
+fn keeps_at_most_64_kib_of_what_ssh_prints() {
+    let out = SpawnSsh::new("/bin/sh")
+        .run_timed(
+            &["-c".into(), "yes | head -c 1000000; exit 3".into()],
+            None,
+            Duration::from_secs(5),
+        )
+        .unwrap();
+    assert_eq!((out.code, out.stdout.len()), (3, 64 * 1024));
+}
+
+#[test]
 fn kills_ssh_once_its_time_is_up() {
     let ssh = SpawnSsh::new("/bin/sh");
     let started = Instant::now();
     let out = ssh.run_timed(
-        &["-c".into(), "sleep 10".into()],
+        &["-c".into(), "exec /bin/sleep 10".into()],
         None,
         Duration::from_millis(200),
     );
     assert_eq!(out, None);
     assert!(started.elapsed() < Duration::from_secs(5));
+    // ssh exits, but something it started still holds its output at the deadline.
+    let dir = TempDir::new().unwrap();
+    let pid = dir.path().join("pid");
+    let started = Instant::now();
+    let out = ssh.run_timed(
+        &[
+            "-c".into(),
+            format!("/bin/sleep 3 & echo $! > '{}'; echo hi", pid.display()),
+        ],
+        None,
+        Duration::from_millis(500),
+    );
+    let took = started.elapsed();
+    let _ = std::process::Command::new("/bin/kill")
+        .args(["-KILL", std::fs::read_to_string(&pid).unwrap().trim()])
+        .status();
+    assert_eq!(out, None);
+    assert!(took < Duration::from_secs(2), "{took:?}");
     let out = ssh
         .run_timed(
             &["-c".into(), "echo hi; echo oops >&2; exit 3".into()],

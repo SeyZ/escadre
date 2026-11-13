@@ -5,14 +5,18 @@
 //! environment, so it can't come from there): the name, the arguments, the current directory,
 //! the names of every environment variable and the process id, separated by tabs. `--version`
 //! prints the tool's line and exits 0; anything else exits 64. A `<name>.mode` file next to the
-//! binary picks a variant: `sleep` (10 seconds, then answers), `silent` (prints nothing),
-//! `fail` (prints `needs Node 24.16.0`, exits 1), `stdin` (ignores its arguments, reads stdin
-//! to the end, prints nothing).
+//! binary holds variants, separated by spaces: `sleep` (10 seconds, then answers), `silent`
+//! (prints nothing), `fail` (prints `needs Node 24.16.0`, exits 1), `stdin` (ignores its
+//! arguments, reads stdin to the end, prints nothing). Before any of them, `group` starts a
+//! helper in the tool's own process group with its output discarded, and `escape` one in a
+//! process group of its own that holds the tool's stdout. A helper is `/bin/sleep 30`, and its
+//! process id goes to `<name>.helper` next to the binary.
 #![forbid(unsafe_code)]
 
 use std::io::{Read, Write};
+use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
-use std::process::ExitCode;
+use std::process::{Command, ExitCode, Stdio};
 use std::time::Duration;
 
 fn main() -> ExitCode {
@@ -25,18 +29,26 @@ fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
     log(&dir, &name, &args);
     let mode = std::fs::read_to_string(dir.join(format!("{name}.mode"))).unwrap_or_default();
-    match mode.trim() {
-        "sleep" => std::thread::sleep(Duration::from_secs(10)),
-        "silent" => return ExitCode::SUCCESS,
-        "fail" => {
-            println!("needs Node 24.16.0");
-            return ExitCode::from(1);
-        }
-        "stdin" => {
-            let _ = std::io::stdin().read_to_end(&mut Vec::new());
-            return ExitCode::SUCCESS;
-        }
-        _ => {}
+    let has = |variant: &str| mode.split_whitespace().any(|m| m == variant);
+    if has("group") {
+        helper(&dir, &name, false);
+    }
+    if has("escape") {
+        helper(&dir, &name, true);
+    }
+    if has("sleep") {
+        std::thread::sleep(Duration::from_secs(10));
+    }
+    if has("silent") {
+        return ExitCode::SUCCESS;
+    }
+    if has("fail") {
+        println!("needs Node 24.16.0");
+        return ExitCode::from(1);
+    }
+    if has("stdin") {
+        let _ = std::io::stdin().read_to_end(&mut Vec::new());
+        return ExitCode::SUCCESS;
     }
     if args != ["--version"] {
         return ExitCode::from(64);
@@ -50,6 +62,21 @@ fn main() -> ExitCode {
     };
     println!("{line}");
     ExitCode::SUCCESS
+}
+
+/// Starts `/bin/sleep 30` and writes its process id to `<name>.helper`: in this process's group
+/// with its output discarded, or, to `escape`, in a group of its own holding this stdout.
+fn helper(dir: &Path, name: &str, escape: bool) {
+    let mut sleep = Command::new("/bin/sleep");
+    sleep.arg("30");
+    if escape {
+        sleep.process_group(0);
+    } else {
+        sleep.stdout(Stdio::null());
+    }
+    if let Ok(child) = sleep.spawn() {
+        let _ = std::fs::write(dir.join(format!("{name}.helper")), child.id().to_string());
+    }
 }
 
 /// Appends `name\targs\tcwd\tvariables\tpid` to the log, if the test set one.
