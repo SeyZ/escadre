@@ -30,8 +30,9 @@ pub fn agent_name(native: &str) -> String {
     cut.trim_end_matches('-').to_string()
 }
 
-/// The words that make a tool `env` name a secret's (§7.4).
-const SECRET_WORDS: [&str; 12] = [
+/// The words that make a name a secret's (§7.4), with `PWD`, `CREDS` and the compounds tools
+/// write as one word.
+const SECRET_WORDS: &[&str] = &[
     "TOKEN",
     "KEY",
     "APIKEY",
@@ -44,35 +45,55 @@ const SECRET_WORDS: [&str; 12] = [
     "AUTHORIZATION",
     "CREDENTIAL",
     "CREDENTIALS",
+    "PWD",
+    "CREDS",
+    "APITOKEN",
+    "AUTHTOKEN",
+    "ACCESSTOKEN",
+    "SECRETKEY",
 ];
 
-/// True when `name`, split on `_`, `-` and where a lowercase letter or a digit meets an uppercase
-/// letter, then uppercased, holds one of §7.4's words: `GITHUB_PERSONAL_ACCESS_TOKEN`, `api-key`,
-/// `DB_PASS`, `accessToken`, `oauth2Token`; not `PATH`, `LOG_LEVEL` or `tokenizer`.
+/// True when one of `name`'s words, uppercased and without trailing digits, is a secret word:
+/// §7.4's, `PWD`, `CREDS`, or a compound such as `AUTHTOKEN`. Words split on `_`, `-` and `.`,
+/// and where camelCase starts a word: an uppercase letter after a lowercase letter or a digit
+/// (`accessToken`, `oauth2Token`), or before a lowercase one (`APIToken`, `XToken`), except
+/// inside `OAuth`. `AUTH0` names a vendor, not a secret.
+/// `GITHUB_PERSONAL_ACCESS_TOKEN`, `api-key`, `auth.token`, `MYSQL_PWD`, `TOKEN2`; not `PATH`,
+/// `LOG_LEVEL`, `tokenizer`, `APIHost`, `OAuthClientId` or `AUTH0_DOMAIN`.
 pub fn is_secret_name(name: &str) -> bool {
+    let chars: Vec<char> = name.chars().collect();
     let mut words = String::new();
-    let mut lower_or_digit = false;
-    for c in name.chars() {
-        if lower_or_digit && c.is_uppercase() {
+    for (i, &c) in chars.iter().enumerate() {
+        let starts_word = c.is_uppercase()
+            && match chars[..i] {
+                [] => false,
+                [.., before] if before.is_lowercase() || before.is_ascii_digit() => true,
+                [.., before] => {
+                    chars.get(i + 1).is_some_and(|next| next.is_lowercase())
+                        && !(before == 'O' && chars[i..].starts_with(&['A', 'u', 't', 'h']))
+                }
+            };
+        if starts_word {
             words.push('_');
         }
-        lower_or_digit = c.is_lowercase() || c.is_ascii_digit();
         words.push(c);
     }
-    words
-        .to_uppercase()
-        .split(['_', '-'])
-        .any(|word| SECRET_WORDS.contains(&word))
+    words.to_uppercase().split(['_', '-', '.']).any(|word| {
+        word != "AUTH0"
+            && SECRET_WORDS.contains(&word.trim_end_matches(|c: char| c.is_ascii_digit()))
+    })
 }
 
-/// True when `url` holds a literal credential (§7.4): userinfo (`https://user:pw@host`), or a
-/// query parameter whose name passes [`is_secret_name`] (`?api_key=…`). A value written as
-/// `${NAME}` isn't literal.
+/// True when `url` holds a literal credential (§7.4): userinfo (`https://user:pw@host`) whose
+/// user or password isn't only `${NAME}` references, or a query parameter whose name passes
+/// [`is_secret_name`] (`?api_key=…`) and whose value isn't one `${NAME}`.
 pub fn url_has_credential(url: &str) -> bool {
     let rest = url.split_once("://").map_or(url, |(_, rest)| rest);
     let authority = rest.split(['/', '?', '#']).next().unwrap_or_default();
     if let Some((userinfo, _)) = authority.rsplit_once('@')
-        && !is_variable(userinfo)
+        && !userinfo
+            .split(':')
+            .all(|part| part.is_empty() || only_references(part))
     {
         return true;
     }
@@ -124,44 +145,120 @@ pub fn literal_url(tool: &str, url: &str) -> Option<Diagnostic> {
         .then(|| literal_value(&format!("tools.{tool}.url")))
 }
 
-/// The flag in `args` that passes a secret, as written up to any `=`: `--token` for
-/// `--token=…`, or `--api-key` when the arg after it is its value, if the flag's name passes
-/// [`is_secret_name`] and the value holds literal text (it isn't empty, and isn't only `${NAME}`
-/// references after an optional `Bearer `). An arg after a flag is its value unless it starts
-/// with `-`. `--no-…` flags take no value, and a name ending in `-file`, `-path`, `_file` or
-/// `_path` names a path, not a secret. Never the value, so callers can print it.
+/// What in `args` passes a literal secret, named without its value, so callers can print it:
+/// - a flag whose name passes [`is_secret_name`], with its value in the same arg (`--token=…`,
+///   `--token:…`, `--api-key …`) or in the next one: the flag, `--api-key`;
+/// - an assignment whose name passes it, as an arg or a flag's value in the same arg
+///   (`GITHUB_TOKEN=…`, `-e GITHUB_TOKEN=…`, `--env=GITHUB_TOKEN=…`, `--set auth.token=…`): the
+///   name, `GITHUB_TOKEN`;
+/// - a header after `-H`, `--header` or `--headers`, or glued to `-H`, whose name passes it
+///   (`Authorization: Bearer …`): the header, `Authorization`;
+/// - an arg, or a flag's value in the same arg, that [`url_has_credential`] flags: `url`.
+///
+/// A value is literal unless it's blank or only `${NAME}` references after an optional
+/// `Bearer `. The next arg is a flag's value unless it starts with `--`; `--no-…` flags take
+/// none. A flag whose name ends in `file`, `path`, `stdin`, `mode`, `url`, `uri`, `type`,
+/// `method`, `endpoint`, `dir`, `limit`, `count`, `ttl`, `timeout`, `size` or `length` names
+/// something else, not a secret.
 pub fn secret_flag(args: &[String]) -> Option<&str> {
     args.iter().enumerate().find_map(|(i, arg)| {
-        let (flag, inline) = match arg.split_once('=') {
-            Some((flag, value)) => (flag, Some(value)),
-            None => (arg.as_str(), None),
-        };
-        let name = flag.strip_prefix('-')?.trim_start_matches('-');
-        if name.is_empty()
-            || name.starts_with("no-")
-            || PATH_SUFFIXES.iter().any(|suffix| name.ends_with(suffix))
-            || !is_secret_name(name)
+        // A header glued to `-H`: `-HAuthorization: …`. Without one, `arg` is still read as a
+        // flag below.
+        if let Some(header) = arg
+            .strip_prefix("-H")
+            .filter(|rest| rest.starts_with(is_name_char))
+            .and_then(secret_header)
         {
-            return None;
+            return Some(header);
         }
-        let value = match inline {
-            Some(value) => value,
-            None => args
-                .get(i + 1)
-                .map(String::as_str)
-                .filter(|next| !next.starts_with('-'))?,
+        let Some((flag, name, inline)) = split_flag(arg) else {
+            return secret_value(arg);
         };
-        (!value.is_empty() && !only_variables(value)).then_some(flag)
+        let value = inline.or_else(|| {
+            args.get(i + 1)
+                .map(String::as_str)
+                .filter(|next| !next.starts_with("--") && !name.starts_with("no-"))
+        });
+        if is_secret_flag(name) {
+            return value.is_some_and(is_literal).then_some(flag);
+        }
+        if HEADER_FLAGS.contains(&name)
+            && let Some(header) = value.and_then(secret_header)
+        {
+            return Some(header);
+        }
+        inline.and_then(secret_value)
     })
 }
 
-/// Flag name endings that name a path (`--token-file`), not a secret.
-const PATH_SUFFIXES: [&str; 4] = ["-file", "-path", "_file", "_path"];
+/// Flags whose value is a header.
+const HEADER_FLAGS: [&str; 3] = ["H", "header", "headers"];
 
-/// `value` is one or more `${NAME}` references and nothing else but blanks and a leading
-/// `Bearer `: `${T}`, `${A}${B}`, `Bearer ${T}`. Nothing literal to leak.
-fn only_variables(value: &str) -> bool {
-    let mut rest = value.strip_prefix("Bearer ").unwrap_or(value);
+/// Endings of flag names that name a path, a mode, a place or a number rather than a secret
+/// (`--token-file`, `--password-stdin`, `--auth-mode`, `--token-url`, `--token-limit`).
+const NOT_SECRET_ENDINGS: [&str; 16] = [
+    "file", "path", "stdin", "mode", "url", "uri", "type", "method", "endpoint", "dir", "limit",
+    "count", "ttl", "timeout", "size", "length",
+];
+
+fn is_secret_flag(name: &str) -> bool {
+    is_secret_name(name) && !NOT_SECRET_ENDINGS.iter().any(|end| name.ends_with(end))
+}
+
+/// `arg` as a flag: the dashes and the name (`--api-key`), the name alone (`api-key`), and what
+/// follows the character after the name in the same arg (`=`, `:`, a blank), if anything does.
+/// `None` when `arg` doesn't start with `-` and a name.
+fn split_flag(arg: &str) -> Option<(&str, &str, Option<&str>)> {
+    let start = arg.len() - arg.trim_start_matches('-').len();
+    let end = arg[start..]
+        .find(|c: char| !is_name_char(c))
+        .map_or(arg.len(), |len| start + len);
+    if start == 0 || end == start {
+        return None;
+    }
+    let mut rest = arg[end..].chars();
+    let inline = rest.next().map(|_| rest.as_str());
+    Some((&arg[..end], &arg[start..end], inline))
+}
+
+fn is_name_char(c: char) -> bool {
+    c.is_ascii_alphanumeric() || c == '_' || c == '-'
+}
+
+/// `name` is a key (`[A-Za-z0-9_.-]+`, `auth.token`) that passes [`is_secret_name`].
+fn is_secret_key(name: &str) -> bool {
+    !name.is_empty() && name.chars().all(|c| is_name_char(c) || c == '.') && is_secret_name(name)
+}
+
+/// The name of the secret `value` holds: `NAME` for `NAME=…` when `NAME` passes
+/// [`is_secret_name`] and the rest is literal, `url` when [`url_has_credential`] flags it.
+fn secret_value(value: &str) -> Option<&str> {
+    if let Some((name, rest)) = value.split_once('=')
+        && is_secret_key(name)
+        && is_literal(rest)
+    {
+        return Some(name);
+    }
+    (value.contains("://") && url_has_credential(value)).then_some("url")
+}
+
+/// The name of header `Name: value` when it passes [`is_secret_name`] and the value is literal.
+fn secret_header(header: &str) -> Option<&str> {
+    let (name, value) = header.split_once(':')?;
+    let name = name.trim();
+    (is_secret_key(name) && is_literal(value)).then_some(name)
+}
+
+/// `value` holds text a secret could hide in: it isn't blank, and isn't only `${NAME}`
+/// references after an optional `Bearer ` (`${T}`, `${A}${B}`, `Bearer ${T}`).
+fn is_literal(value: &str) -> bool {
+    let value = value.trim();
+    !value.is_empty() && !only_references(value.strip_prefix("Bearer ").unwrap_or(value))
+}
+
+/// `text` is one or more `${NAME}` references, with nothing else but blanks.
+fn only_references(text: &str) -> bool {
+    let mut rest = text;
     let mut any = false;
     loop {
         rest = rest.trim_start();
@@ -210,10 +307,11 @@ pub enum SecretSlot {
 /// The variable names import tries for a secret of agent `agent`, in order (§7.4):
 /// `K`, `<T>_K`, `<A>_<T>_K` for an `env` key; `<T>_<H>`, `<A>_<T>_<H>` for a header;
 /// `<T>_TOKEN`, `<A>_<T>_TOKEN` for a bearer token; `<C>_<suffix>`, `<A>_<C>_<suffix>` for a
-/// channel token.
+/// channel token. Each is a variable name: an empty one is left out, and one that starts with a
+/// digit gets a `_` in front.
 pub fn variable_candidates(agent: &str, slot: &SecretSlot) -> Vec<String> {
     let a = var_part(agent);
-    match slot {
+    let names = match slot {
         SecretSlot::Env { tool, key } => {
             let (t, k) = (var_part(tool), var_part(key));
             vec![k.clone(), format!("{t}_{k}"), format!("{a}_{t}_{k}")]
@@ -227,10 +325,21 @@ pub fn variable_candidates(agent: &str, slot: &SecretSlot) -> Vec<String> {
             vec![format!("{t}_TOKEN"), format!("{a}_{t}_TOKEN")]
         }
         SecretSlot::Channel { channel, suffix } => {
-            let c = var_part(channel);
-            vec![format!("{c}_{suffix}"), format!("{a}_{c}_{suffix}")]
+            let (c, s) = (var_part(channel), var_part(suffix));
+            vec![format!("{c}_{s}"), format!("{a}_{c}_{s}")]
         }
-    }
+    };
+    names
+        .into_iter()
+        .filter(|name| !name.is_empty())
+        .map(|name| {
+            if name.starts_with(|c: char| c.is_ascii_digit()) {
+                format!("_{name}")
+            } else {
+                name
+            }
+        })
+        .collect()
 }
 
 /// The body of an instruction file (§4's instruction rule): `text` without Escadre's header line
