@@ -961,7 +961,7 @@ pub(crate) fn channel_marks(
 
 /// The short name of an official provider written in its long form, `@escadre/<name>`, so state
 /// and output always use `<name>`. Any other name as written.
-fn official_name<'a>(written: &'a str, providers: &dyn ProviderResolver) -> &'a str {
+pub(crate) fn official_name<'a>(written: &'a str, providers: &dyn ProviderResolver) -> &'a str {
     match written.strip_prefix("@escadre/") {
         Some(short) if providers.builtins().iter().any(|b| b == short) => short,
         _ => written,

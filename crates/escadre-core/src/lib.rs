@@ -55,8 +55,8 @@ pub use resolve::{
 pub use rights::{format_right, parse_right};
 pub use schema::config_json_schema;
 pub use secrets::{
-    Secrets, ValueMode, Values, known_values, parse_dotenv, plan_texts, resolve_values,
-    values_of_names, written_names,
+    KeyUse, Secrets, ValueMode, Values, config_keys, key_variables, known_values, parse_dotenv,
+    plan_texts, resolve_values, state_keys, values_of_names, written_names,
 };
 pub use ssh::{
     ShowLine, SpawnSsh, SshFs, SshOutput, SshRunner, shell_quote, ssh_args, ssh_context,

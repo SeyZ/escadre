@@ -9,19 +9,20 @@ use escadre_provider::{ChannelKind, ChannelSpec, Diagnostic, Location, PathSegme
 use indexmap::IndexMap;
 
 use crate::channels::secret_key;
-use crate::grammar::variables_in;
-use crate::load::{LoadedConfig, RawTool};
+use crate::grammar::{VariableForm, variable_form, variables_in};
+use crate::load::{LoadedConfig, RawTarget, RawTool};
 use crate::plan::Plan;
-use crate::resolve::Resolution;
+use crate::resolve::{ProviderResolver, Resolution, ResolvedAgent, official_name};
 use crate::state::State;
 
 /// What a plan prints or writes besides values (M4 spec §2.1): the config's path, every name in
-/// the config, each local agent's placeholder render with its ids and labels, each planned
-/// resource's id, label, host and placeholder render, and state's names, providers, targets, ids,
-/// labels and hosts, tombstones included. `secret/collides` looks for values here.
+/// the config, the placeholder render of each of `agents` with its ids and labels (none for
+/// `destroy`), each planned resource's id, label, host and placeholder render, and state's names,
+/// providers, targets, ids, labels and hosts, tombstones included. `secret/collides` looks for
+/// values here.
 pub fn plan_texts(
     config: &LoadedConfig,
-    resolution: &Resolution,
+    agents: &[ResolvedAgent],
     plan: &Plan,
     state: &State,
 ) -> Vec<String> {
@@ -35,7 +36,7 @@ pub fn plan_texts(
         texts.push(name.clone());
         texts.extend(target.hosts.iter().flatten().cloned());
     }
-    for resource in resolution.agents.iter().flat_map(|a| &a.resources) {
+    for resource in agents.iter().flat_map(|a| &a.resources) {
         texts.extend([
             resource.id.clone(),
             resource.label.clone(),
@@ -71,10 +72,12 @@ pub fn plan_texts(
 
 /// What plugins' output is masked with, from the moment the first one starts, so whatever one
 /// prints is masked even before values are resolved, and in commands that resolve none
-/// (`validate`, `destroy`): each value of every variable `config` references (its channels'
-/// secrets, the `${NAME}`s of its tools) and every name `state` records (resources' `vars` and
-/// `bot`, tombstones' bots), from the environment, else from each line of `.env` that parses,
-/// that follows the rules. Nothing here is reported: resolution reports what it needs.
+/// (`validate`) or only keys (`destroy`): each value of every variable `config` references (its
+/// channels' secrets, the `${NAME}`s of its tools, its targets' `api_key`s) and every name
+/// `state` records (resources' `vars`, `bot` and `account`, tombstones' bots), from the
+/// environment, else from each line of `.env` that parses, that follows the rules. Nothing here is
+/// reported: resolution reports what it needs. The default key variables of API services are the
+/// caller's to add (DECISIONS 60).
 pub fn known_values(
     config: &LoadedConfig,
     state: Option<&State>,
@@ -84,10 +87,12 @@ pub fn known_values(
     let mut names: Vec<String> = channel_texts(config)
         .chain(tools)
         .flat_map(variables_in)
+        .chain(config.raw.targets.values().filter_map(api_key_name))
         .map(str::to_string)
         .collect();
     if let Some(state) = state {
         names.extend(recorded_names(state));
+        names.extend(recorded_accounts(state));
     }
     names.sort_unstable();
     names.dedup();
@@ -127,6 +132,139 @@ pub fn values_of_names(names: &[String], secrets: &Secrets) -> Vec<(String, Stri
         }
     }
     known
+}
+
+/// An account key a command needs (M6 spec §3.2): its variable, where `escadre.yaml` names it
+/// (the target's `api_key`, or the `provider` of the first agent on a default account; empty when
+/// only state names it) and the first agent using it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct KeyUse {
+    pub var: String,
+    pub path: Vec<PathSegment>,
+    pub agent: Option<String>,
+}
+
+/// The keys of the accounts `resolution`'s API agents use, in config order, each once.
+pub fn config_keys(resolution: &Resolution, providers: &dyn ProviderResolver) -> Vec<KeyUse> {
+    let mut uses: Vec<KeyUse> = Vec::new();
+    for agent in &resolution.agents {
+        let Some(service) = providers.api_service(&agent.spec.provider) else {
+            continue;
+        };
+        let name = agent.spec.name.as_str();
+        let named = agent
+            .target
+            .as_ref()
+            .and_then(|t| Some((t.name.as_str(), t.api_key.clone()?)));
+        let (var, path) = match named {
+            Some((target, var)) => (var, target_key_path(target)),
+            None => (service.key_env.to_string(), provider_path(name)),
+        };
+        if !uses.iter().any(|u| u.var == var) {
+            uses.push(KeyUse {
+                var,
+                path,
+                agent: Some(name.to_string()),
+            });
+        }
+    }
+    uses
+}
+
+/// The keys of the accounts `state` records, in state order, each once, for the first agent
+/// recorded in it: located at the target that names the variable, else at the `provider` of the
+/// first agent whose default account it is, else nowhere (plan Decision 14).
+pub fn state_keys(
+    state: &State,
+    config: &LoadedConfig,
+    providers: &dyn ProviderResolver,
+) -> Vec<KeyUse> {
+    let raw = &config.raw;
+    let mut uses: Vec<KeyUse> = Vec::new();
+    for (provider, var, _) in state.accounts() {
+        if uses.iter().any(|u| u.var == var) {
+            continue;
+        }
+        let named = raw
+            .targets
+            .iter()
+            .find(|(_, t)| api_key_name(t) == Some(var.as_str()))
+            .map(|(target, _)| target_key_path(target));
+        let default = || {
+            raw.agents
+                .iter()
+                .find(|(_, a)| {
+                    a.on.is_none()
+                        && providers
+                            .api_service(official_name(&a.provider, providers))
+                            .is_some_and(|s| s.key_env == var)
+                })
+                .map(|(agent, _)| provider_path(agent))
+        };
+        let agent = state.agents.iter().find_map(|(name, a)| {
+            a.records()
+                .filter(|r| r.provider == provider)
+                .flat_map(|r| r.resources.values())
+                .any(|r| r.account.as_ref() == Some(&var))
+                .then(|| name.clone())
+        });
+        uses.push(KeyUse {
+            path: named.or_else(default).unwrap_or_default(),
+            var,
+            agent,
+        });
+    }
+    uses
+}
+
+/// Every variable that may hold an account key, each once: each target's `api_key`, the default
+/// key variable of each built-in API provider, and each account `state` records. Child processes
+/// never get them (M6 spec §3.6).
+pub fn key_variables(
+    config: &LoadedConfig,
+    state: &State,
+    providers: &dyn ProviderResolver,
+) -> Vec<String> {
+    let written = config.raw.targets.values().filter_map(api_key_name);
+    let defaults = providers
+        .builtins()
+        .into_iter()
+        .filter_map(|b| providers.api_service(&b))
+        .map(|s| s.key_env);
+    let mut names: Vec<String> = Vec::new();
+    for name in written
+        .chain(defaults)
+        .map(str::to_string)
+        .chain(recorded_accounts(state))
+    {
+        if !names.contains(&name) {
+            names.push(name);
+        }
+    }
+    names
+}
+
+/// The variable `target`'s `api_key` names, when it's exactly one well-formed `${NAME}`.
+fn api_key_name(target: &RawTarget) -> Option<&str> {
+    match variable_form(target.api_key.as_deref()?) {
+        VariableForm::Exact(name) => Some(name),
+        _ => None,
+    }
+}
+
+/// `targets.<target>.api_key`.
+fn target_key_path(target: &str) -> Vec<PathSegment> {
+    vec!["targets".into(), target.into(), "api_key".into()]
+}
+
+/// `agents.<agent>.provider`: where a default account is named.
+fn provider_path(agent: &str) -> Vec<PathSegment> {
+    vec!["agents".into(), agent.into(), "provider".into()]
+}
+
+/// The key variable of every account `state` records, in state order.
+fn recorded_accounts(state: &State) -> impl Iterator<Item = String> {
+    state.accounts().into_iter().map(|(_, var, _)| var)
 }
 
 /// The texts of the config's channels a `${NAME}` can sit in: each one's token and app token.
@@ -509,8 +647,9 @@ impl Values {
         d
     }
 
-    /// Also resolves the variables state records on resources, quietly: masking a host's copy
-    /// then uses the values it was written with. Only a broken `.env` is reported, unless it
+    /// Also resolves the variables state records on resources and the keys of the accounts it
+    /// records, quietly: masking a host's copy then uses the values it was written with, and
+    /// `drift` reads the accounts it has keys for. Only a broken `.env` is reported, unless it
     /// already was. A value that breaks a rule isn't used; the errors saying why are returned,
     /// each for the first agent (state order) recording the variable, for `drift` to show.
     pub fn add_recorded(&mut self, state: &State, secrets: &Secrets) -> Vec<Diagnostic> {
@@ -519,7 +658,7 @@ impl Values {
             let names = recorded
                 .records()
                 .flat_map(|record| record.resources.values())
-                .flat_map(|resource| resource.vars.iter());
+                .flat_map(|resource| resource.vars.iter().chain(&resource.account));
             for name in names {
                 if self.values.contains_key(name) || self.unset.contains(name) {
                     continue;
@@ -541,6 +680,58 @@ impl Values {
             }
         }
         broken
+    }
+
+    /// Resolves the account keys of `uses` it doesn't know yet (M6 spec §2.1, §3.2), each read
+    /// and checked like a materialized value, at the key's place in `escadre.yaml`:
+    /// `secret/unresolved` warnings with `ValueMode::Plan`, `secret/missing` errors with
+    /// `ValueMode::Apply`, `secret/too-short` and `secret/charset` with either. `collisions` then
+    /// checks them with the other values.
+    pub fn resolve_keys(
+        &mut self,
+        uses: &[KeyUse],
+        secrets: &Secrets,
+        mode: ValueMode,
+        config: &LoadedConfig,
+    ) {
+        for key in uses {
+            if self.values.contains_key(&key.var) || self.unset.contains(&key.var) {
+                continue;
+            }
+            self.references
+                .insert(key.var.clone(), (key.path.clone(), key.agent.clone()));
+            self.resolve(&key.var, secrets, mode, config);
+        }
+    }
+
+    /// Reads `name` and checks its value (M4 spec §2.1): resolved, or in `unset` with the
+    /// diagnostics saying why, at its first reference.
+    fn resolve(&mut self, name: &str, secrets: &Secrets, mode: ValueMode, config: &LoadedConfig) {
+        let Some(value) = self.lookup(name, secrets) else {
+            let d = match mode {
+                ValueMode::Plan => Diagnostic::warning(
+                    "secret/unresolved",
+                    format!("{name} isn't set, so plan skips the checks that need its value"),
+                )
+                .with_fix("set it for a full plan; apply needs it"),
+                ValueMode::Apply => {
+                    Diagnostic::error("secret/missing", format!("{name} isn't set"))
+                        .with_fix("export it, or add it to .env next to escadre.yaml")
+                }
+            };
+            self.diagnostics.push(self.about(name, d, config));
+            self.unset.push(name.to_string());
+            return;
+        };
+        let errors = rule_errors(name, &value);
+        if errors.is_empty() {
+            self.values.insert(name.to_string(), value);
+        } else {
+            for d in errors {
+                self.diagnostics.push(self.about(name, d, config));
+            }
+            self.unset.push(name.to_string());
+        }
     }
 
     /// `secret/collides` for every value found in `texts`: the placeholder renders, names, ids,
@@ -615,31 +806,7 @@ pub fn resolve_values(
         }
     }
     for name in names {
-        let Some(value) = out.lookup(name, secrets) else {
-            let d = match mode {
-                ValueMode::Plan => Diagnostic::warning(
-                    "secret/unresolved",
-                    format!("{name} isn't set, so plan skips the checks that need its value"),
-                )
-                .with_fix("set it for a full plan; apply needs it"),
-                ValueMode::Apply => {
-                    Diagnostic::error("secret/missing", format!("{name} isn't set"))
-                        .with_fix("export it, or add it to .env next to escadre.yaml")
-                }
-            };
-            out.diagnostics.push(out.about(name, d, config));
-            out.unset.push(name.to_string());
-            continue;
-        };
-        let errors = rule_errors(name, &value);
-        if errors.is_empty() {
-            out.values.insert(name.to_string(), value);
-        } else {
-            for d in errors {
-                out.diagnostics.push(out.about(name, d, config));
-            }
-            out.unset.push(name.to_string());
-        }
+        out.resolve(name, secrets, mode, config);
     }
     let formats = token_formats(&resolution.channels, &out, config);
     out.diagnostics.extend(formats);

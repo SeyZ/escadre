@@ -621,6 +621,96 @@ fn masks_what_a_plugin_prints_before_any_value_is_resolved() {
     assert!(warns(&stdout, boot) && warns(&stdout, removing), "{stdout}");
 }
 
+/// `Chatty`'s project with a state file whose agent `old` lives in the `chatty` account whose
+/// key is in `OLD_CLOUD_API_KEY`, under `label`. A hand-written state: no plugin is an API
+/// provider, but the core reaches what state records.
+#[cfg(unix)]
+fn in_an_account(c: &Chatty, label: &str) -> String {
+    let state = serde_json::json!({
+        "version": 1,
+        "agents": { "old": {
+            "provider": "chatty",
+            "rights": { "allow": [], "ask": [], "deny": [] },
+            "resources": { "api://OLD_CLOUD_API_KEY/chatty://agents/old": {
+                "label": label,
+                "account": "OLD_CLOUD_API_KEY",
+                "hash": "sha256-0"
+            } }
+        } }
+    });
+    std::fs::create_dir_all(c.p.path(".escadre")).unwrap();
+    std::fs::write(c.p.path(".escadre/state.json"), state.to_string()).unwrap();
+    c.p.read(".escadre/state.json")
+}
+
+#[cfg(unix)]
+#[test]
+fn masks_the_api_keys_a_plugin_prints_whatever_the_command() {
+    // DECISIONS 60: a target's key, the default ones and one only state records, before any is
+    // resolved; `validate` resolves none.
+    let config = format!(
+        "targets:\n  prod:\n    api_key: ${{PROD_CLOUD_API_KEY}}\n{}",
+        Chatty::CONFIG
+    );
+    let c = Chatty::with(&config, "");
+    in_an_account(&c, "agents/old");
+    let keys = [
+        ("PROD_CLOUD_API_KEY", "sk-canary-prod-0a1b2c"),
+        ("ANTHROPIC_API_KEY", "sk-ant-canary-3d4e5f"),
+        ("ANTHROPIC_AUTH_TOKEN", "sk-ant-canary-6a7b8c"),
+        ("OLD_CLOUD_API_KEY", "sk-canary-old-9d0e1f"),
+    ];
+    for (name, value) in keys {
+        std::fs::write(c.p.path("plugin-token.txt"), value).unwrap();
+        let boot = format!("boot: loaded token ${{{name}}}\n");
+        let (code, _, stderr) = c.run_with(&["validate"], &[(name, value)]);
+        assert_eq!(code, Some(0), "{stderr}");
+        assert!(stderr.contains(&boot), "{name}: {stderr}");
+        std::fs::write(c.p.path(".env"), format!("{name}={value}\n")).unwrap();
+        let (code, _, stderr) = c.run_with(&["validate"], &[]);
+        assert_eq!(code, Some(0), "{stderr}");
+        assert!(stderr.contains(&boot), "{name} in .env: {stderr}");
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn refuses_to_change_an_account_without_its_key() {
+    let c = Chatty::new();
+    let before = in_an_account(&c, "agents/old");
+    let missing = "  ✕ old: OLD_CLOUD_API_KEY isn't set\n    → export it, or add it to .env next to escadre.yaml\n";
+    // `plan` reads the keys only state records quietly: removing needs none.
+    let (code, _, stderr) = c.run(&["plan"]);
+    assert_eq!(code, Some(0), "{stderr}");
+    assert!(!stderr.contains("OLD_CLOUD_API_KEY"), "{stderr}");
+    // `apply` and `destroy` may reach that account, so they need its key before anything is
+    // sent or written (M6 spec §3.2).
+    for args in [&["apply", "--yes"][..], &["destroy", "--yes"]] {
+        let (code, stdout, stderr) = c.run(args);
+        assert_eq!((code, stdout.as_str()), (Some(1), ""), "{args:?}: {stderr}");
+        assert!(stderr.contains(missing), "{args:?}: {stderr}");
+        assert!(!stderr.contains("removing"), "{args:?}: {stderr}");
+        assert_eq!(c.p.read(".escadre/state.json"), before, "{args:?}");
+    }
+    let requests = std::fs::read_to_string(&c.log).unwrap_or_default();
+    assert!(!requests.contains(r#""method":"write""#), "{requests}");
+    // A key `destroy` reads is masked from then on, so it can't sit in what destroy prints.
+    let before = in_an_account(&c, "agents/sk-test-collides-0a1b");
+    let (code, stdout, stderr) = c.run_with(
+        &["destroy", "--yes"],
+        &[
+            ("SLACK_BOT_TOKEN", "xoxb-canary-4f1d9c"),
+            ("OLD_CLOUD_API_KEY", "sk-test-collides-0a1b"),
+        ],
+    );
+    assert_eq!((code, stdout.as_str()), (Some(1), ""), "{stderr}");
+    assert!(
+        stderr.contains("  ✕ old: the value of OLD_CLOUD_API_KEY also appears in escadre.yaml or in what Escadre writes\n    → use the token your service issued\n"),
+        "{stderr}"
+    );
+    assert_eq!(c.p.read(".escadre/state.json"), before);
+}
+
 #[cfg(unix)]
 #[test]
 fn renders_values_only_to_apply_them() {

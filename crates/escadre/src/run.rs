@@ -8,9 +8,9 @@ use clap::Parser;
 use escadre_core::{
     DriftKind, HostPool, Hosts, LoadedConfig, LocalFs, PlanInputs, ProviderResolver, Resolution,
     Secrets, SpawnSsh, SshRunner, State, ValueMode, Values, apply_plan, compute_plan_with,
-    config_not_found, core_order, detect_drift_with, find_config, has_errors, known_hosts,
-    known_values, load_config, plan_columns, plan_texts, read_state, resolve_config,
-    resolve_values, ssh_exit_args, values_of_names, written_names,
+    config_keys, config_not_found, core_order, detect_drift_with, find_config, has_errors,
+    known_hosts, known_values, load_config, plan_columns, plan_texts, read_state, resolve_config,
+    resolve_values, ssh_exit_args, state_keys, values_of_names, written_names,
 };
 use escadre_provider::{Diagnostic, HostInfo, ProviderContext};
 
@@ -21,6 +21,11 @@ use crate::paths::{absolutize, display_path};
 use crate::prompt::confirm;
 use crate::providers::Providers;
 use crate::report::Report;
+
+/// Variables Claude tools read an Anthropic key from: what a plugin prints never shows their
+/// values, whatever the config uses (DECISIONS 60). The default key variable of every API service
+/// this CLI registers belongs here.
+const ANTHROPIC_KEYS: [&str; 2] = ["ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN"];
 
 /// Runs one command and returns the exit code: 0 success, 1 error, 2 drift found.
 pub fn main(args: impl IntoIterator<Item = OsString>) -> u8 {
@@ -88,8 +93,18 @@ fn run(cli: &Cli, env: BTreeMap<String, String>, report: &Report, masker: &Maske
     // Secret values come from this process's environment, then `.env` (M4 spec §2.1).
     let secrets = Arc::new(Secrets::new(host.env.clone(), &config));
     let state = read_state(&config.dir);
-    // Read when the first plugin starts, so whatever one prints is masked whatever the command.
-    let known = || known_values(&config, state.as_ref().ok(), &secrets);
+    // Read when the first plugin starts, so whatever one prints is masked whatever the command,
+    // API keys included (DECISIONS 60).
+    let known = || {
+        let mut known = known_values(&config, state.as_ref().ok(), &secrets);
+        let keys = ANTHROPIC_KEYS.map(String::from);
+        for pair in values_of_names(&keys, &secrets) {
+            if !known.contains(&pair) {
+                known.push(pair);
+            }
+        }
+        known
+    };
     let providers = Providers::new(
         std::env::var_os("PATH"),
         report.plugin_stderr(),
@@ -220,8 +235,10 @@ impl Run<'_> {
         let (cli, config, state, report) = (self.cli, self.config, self.state, self.report);
         let apply = matches!(cli.command, Command::Apply { .. });
         let handover = matches!(cli.command, Command::Apply { handover: true });
-        // `destroy` never reads values: it only removes.
+        // `destroy` reads no values, only the keys of the accounts it may remove from (M6 spec
+        // §3.2, DECISIONS 60).
         let mut values = Values::default();
+        let recorded_keys = state_keys(state, config, self.providers);
         let (agents, mut core, mut checks) = match resolution {
             Some(r) => {
                 let mode = if apply {
@@ -230,6 +247,13 @@ impl Run<'_> {
                     ValueMode::Plan
                 };
                 values = resolve_values(r, config, self.secrets, mode);
+                let mut keys = config_keys(r, self.providers);
+                // `apply` may reach every account state records (a move, a removal), so it needs
+                // their keys before anything is sent; `plan` reads those below, quietly.
+                if apply {
+                    keys.extend(recorded_keys);
+                }
+                values.resolve_keys(&keys, self.secrets, mode, config);
                 // Quietly: no agent in the config asks for these, and one that breaks a rule is
                 // just not used.
                 let _ = values.add_recorded(state, self.secrets);
@@ -239,7 +263,10 @@ impl Run<'_> {
                     r.diagnostics.clone(),
                 )
             }
-            None => (&[][..], Vec::new(), Vec::new()),
+            None => {
+                values.resolve_keys(&recorded_keys, self.secrets, ValueMode::Apply, config);
+                (&[][..], Vec::new(), Vec::new())
+            }
         };
         self.masker.add(&values.values);
         core.extend(values.diagnostics.iter().cloned());
@@ -251,11 +278,10 @@ impl Run<'_> {
         };
         let out = compute_plan_with(agents, state, self.providers, self.hosts, &inputs);
         core.extend(out.channel_diagnostics.iter().cloned());
-        if let Some(r) = resolution {
-            // The recorded values are masked with too, so they're checked like the others.
-            let texts = plan_texts(config, r, &out.plan, state);
-            core.extend(values.collisions(texts.iter().map(String::as_str), config));
-        }
+        // The recorded values and the keys are masked with too, so they're checked like the
+        // others: in `destroy` too, which reads keys.
+        let texts = plan_texts(config, agents, &out.plan, state);
+        core.extend(values.collisions(texts.iter().map(String::as_str), config));
         let mut found = core_order(core, &config.display_path);
         found.append(&mut checks);
         found.extend(out.diagnostics.iter().cloned());
