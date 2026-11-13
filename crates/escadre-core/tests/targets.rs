@@ -126,6 +126,7 @@ fn resolves_targets_into_effective_hosts() {
                 )
             },
         ],
+        api_key: None,
     };
     assert_eq!(out.targets, vec![ci.clone()]);
     assert_eq!(out.agents[0].target, Some(ci));

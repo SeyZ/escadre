@@ -80,7 +80,10 @@ fn keeps_the_readme_fleet_example_valid() {
     let raw = loaded.config.unwrap().raw;
     assert_eq!(
         raw.targets["ci"].hosts,
-        ["ci-1.internal", "deploy@ci-2.internal:2222"]
+        Some(vec![
+            "ci-1.internal".to_string(),
+            "deploy@ci-2.internal:2222".to_string()
+        ])
     );
     let reviewer = &raw.agents["reviewer"];
     assert_eq!(reviewer.on.as_deref(), Some("ci"));

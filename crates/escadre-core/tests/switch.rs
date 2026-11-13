@@ -612,6 +612,7 @@ fn on_ci(provider: &Arc<dyn Provider>, host: &Host) -> ResolvedAgent {
     let ci = ResolvedTarget {
         name: "ci".into(),
         hosts: vec![host.clone()],
+        api_key: None,
     };
     let mut agent = on_target("reviewer", ci, provider);
     agent.spec.provider = provider.name().into();

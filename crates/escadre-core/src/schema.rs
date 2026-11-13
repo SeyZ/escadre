@@ -3,6 +3,7 @@
 use escadre_provider::Diagnostic;
 use serde_json::{Map, Value as Json, json};
 
+#[derive(Clone)]
 pub enum Shape {
     /// A whole number.
     Int,
@@ -20,6 +21,8 @@ pub enum Shape {
     Object(&'static [Field]),
     /// A map whose `tag` key (a string) picks the branch that gives the other keys.
     Union(&'static Union),
+    /// A map with the keys of exactly one branch: the branch whose first key it has.
+    OneOf(&'static [&'static [Field]]),
 }
 
 pub struct Union {
@@ -55,11 +58,15 @@ const fn required(key: &'static str, shape: Shape) -> Field {
 /// `^[a-z_][a-z0-9_.-]{0,31}$`, the pattern `grammar::is_user` matches.
 const USER_PATTERN: &str = "^[a-z_][a-z0-9_.-]{0,31}$";
 
-const TARGET: Shape = Shape::Object(&[
-    required("hosts", Shape::List(&Shape::Str)),
-    optional("user", Shape::User),
-    optional("port", Shape::Int),
-    optional("identity", Shape::Str),
+/// Machines over SSH, or a provider account (M6 spec §2.1).
+const TARGET: Shape = Shape::OneOf(&[
+    &[
+        required("hosts", Shape::List(&Shape::Str)),
+        optional("user", Shape::User),
+        optional("port", Shape::Int),
+        optional("identity", Shape::Str),
+    ],
+    &[required("api_key", Shape::Str)],
 ]);
 
 const TOOL: Shape = Shape::Object(&[
@@ -172,6 +179,13 @@ fn shape_schema(shape: &Shape) -> Json {
             json!({ "type": "object", "additionalProperties": shape_schema(value) })
         }
         Shape::Object(fields) => object_schema(fields),
+        Shape::OneOf(branches) => {
+            let branches: Vec<Json> = branches
+                .iter()
+                .map(|fields| object_schema(fields))
+                .collect();
+            json!({ "oneOf": branches })
+        }
     }
 }
 

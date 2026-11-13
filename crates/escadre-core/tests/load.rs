@@ -262,13 +262,17 @@ fn orders_targets_and_the_on_key_in_the_schema() {
         keys(&schema),
         ["version", "targets", "tools", "channels", "agents"]
     );
-    let target = &schema["properties"]["targets"]["additionalProperties"];
-    assert_eq!(keys(target), ["hosts", "user", "port", "identity"]);
-    assert_eq!(target["required"], serde_json::json!(["hosts"]));
+    let target = &schema["properties"]["targets"]["additionalProperties"]["oneOf"];
+    assert_eq!(keys(&target[0]), ["hosts", "user", "port", "identity"]);
+    assert_eq!(target[0]["required"], serde_json::json!(["hosts"]));
     assert_eq!(
-        target["properties"]["user"],
+        target[0]["properties"]["user"],
         serde_json::json!({ "type": "string", "pattern": "^[a-z_][a-z0-9_.-]{0,31}$" })
     );
+    assert_eq!(keys(&target[1]), ["api_key"]);
+    assert_eq!(target[1]["required"], serde_json::json!(["api_key"]));
+    assert_eq!(target[1]["additionalProperties"], false);
+    assert_eq!(target.as_array().unwrap().len(), 2);
     let agent = &schema["properties"]["agents"]["additionalProperties"];
     assert_eq!(keys(agent)[..3], ["provider", "on", "role"]);
 }
@@ -276,6 +280,7 @@ fn orders_targets_and_the_on_key_in_the_schema() {
 #[test]
 fn suggests_target_keys_and_checks_target_types() {
     let target = |body: &str| load(&format!("targets:\n  ci:\n{body}{BASE}")).diagnostics;
+    // Without hosts or an api_key, the resolver says which one it needs (`target/empty`).
     assert_eq!(
         target("    hots: [x]\n"),
         vec![
@@ -283,9 +288,6 @@ fn suggests_target_keys_and_checks_target_types() {
                 .with_fix("did you mean \"hosts\"?")
                 .with_path(vec!["targets".into(), "ci".into(), "hots".into()])
                 .with_location(at(3, 5)),
-            Diagnostic::error("config/missing-key", "targets.ci is missing \"hosts\"")
-                .with_path(vec!["targets".into(), "ci".into()])
-                .with_location(at(2, 3)),
         ]
     );
     assert_eq!(

@@ -5,7 +5,7 @@ use std::collections::HashSet;
 
 use escadre_provider::{Capabilities, ChannelKind, ChannelSpec, Diagnostic, PathSegment, Support};
 
-use crate::grammar::{is_variable_name, malformed_variable};
+use crate::grammar::{first_variable, is_variable_name, malformed_variable};
 use crate::load::{RawChannel, RawId};
 
 fn at(channel: &str, rest: &[PathSegment]) -> Vec<PathSegment> {
@@ -70,13 +70,6 @@ fn secret_variable(
         .with_fix("remove the text around it, and keep the token in your environment or .env")
         .with_path(path),
     ))
-}
-
-/// The name of the first `${NAME}` in `value`.
-fn first_variable(value: &str) -> Option<&str> {
-    let start = value.find("${")? + 2;
-    let end = value[start..].find('}')? + start;
-    Some(&value[start..end])
 }
 
 /// `/^[CG][A-Z0-9]{6,}$/`, `/^[UW][A-Z0-9]{6,}$/` for Slack.

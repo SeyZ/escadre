@@ -52,12 +52,15 @@ impl RawId {
     }
 }
 
+/// Machines (`hosts`) or a provider account (`api_key`); the resolver checks it's exactly one.
 #[derive(Clone, Debug, Default, PartialEq, Deserialize)]
 pub struct RawTarget {
-    pub hosts: Vec<String>,
+    pub hosts: Option<Vec<String>>,
     pub user: Option<String>,
     pub port: Option<i64>,
     pub identity: Option<String>,
+    /// `${VAR}`: the variable holding the account's key.
+    pub api_key: Option<String>,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Deserialize)]
@@ -413,7 +416,33 @@ fn check(
         (Shape::Object(fields), Value::Map(entries)) => {
             check_fields(entries, fields, path, file, out)
         }
-        (Shape::MapOf(_) | Shape::Object(_) | Shape::Union(_), _) => out.push(wrong("a map", path)),
+        (Shape::OneOf(branches), Value::Map(entries)) => {
+            let has = |key: &str| entries.iter().any(|(k, _)| k.text == key);
+            let chosen: Vec<&&[Field]> = branches
+                .iter()
+                .filter(|fields| fields.first().is_some_and(|f| has(f.key)))
+                .collect();
+            match chosen.as_slice() {
+                [only] => check_fields(entries, only, path, file, out),
+                // Both kinds or neither: the keys of every branch, none required. The resolver
+                // says which kind is wanted.
+                _ => {
+                    let all: Vec<Field> = branches
+                        .iter()
+                        .flat_map(|fields| fields.iter())
+                        .map(|f| Field {
+                            key: f.key,
+                            shape: f.shape.clone(),
+                            required: false,
+                        })
+                        .collect();
+                    check_fields(entries, &all, path, file, out)
+                }
+            }
+        }
+        (Shape::MapOf(_) | Shape::Object(_) | Shape::Union(_) | Shape::OneOf(_), _) => {
+            out.push(wrong("a map", path))
+        }
     }
 }
 

@@ -33,7 +33,7 @@ pub fn plan_texts(
     texts.extend(raw.tools.keys().cloned());
     for (name, target) in &raw.targets {
         texts.push(name.clone());
-        texts.extend(target.hosts.iter().cloned());
+        texts.extend(target.hosts.iter().flatten().cloned());
     }
     for resource in resolution.agents.iter().flat_map(|a| &a.resources) {
         texts.extend([

@@ -295,11 +295,22 @@ impl Provider for FakeProvider {
     }
 }
 
-pub struct FakeResolver(Vec<Arc<dyn Provider>>);
+pub struct FakeResolver(Vec<Arc<dyn Provider>>, escadre_core::Registry);
 
 /// Resolves exactly these providers; they are also the built-ins.
 pub fn resolver(providers: impl IntoIterator<Item = Arc<dyn Provider>>) -> FakeResolver {
-    FakeResolver(providers.into_iter().collect())
+    FakeResolver(
+        providers.into_iter().collect(),
+        escadre_core::Registry::new(),
+    )
+}
+
+impl FakeResolver {
+    /// Registers `service`, so its provider is an API provider.
+    pub fn with_api(mut self, service: escadre_core::ApiService) -> FakeResolver {
+        self.1.register_api(service);
+        self
+    }
 }
 
 impl ProviderResolver for FakeResolver {
@@ -309,6 +320,33 @@ impl ProviderResolver for FakeResolver {
     fn resolve(&self, name: &str) -> Result<Option<Arc<dyn Provider>>> {
         Ok(self.0.iter().find(|p| p.name() == name).cloned())
     }
+    fn api_service(&self, provider: &str) -> Option<escadre_core::ApiService> {
+        self.1.service(provider)
+    }
+}
+
+/// The API service of the `cloud` provider in core tests.
+pub const CLOUD: escadre_core::ApiService = escadre_core::ApiService {
+    provider: "cloud",
+    base_url: "https://api.cloud.test",
+    base_url_env: "ESCADRE_CLOUD_BASE_URL",
+    key_env: "CLOUD_API_KEY",
+    auth: escadre_core::ApiAuth::Bearer,
+};
+
+/// `fake` named `cloud`, rendering one resource `cloud://agents/<agent>` (label
+/// `agents/<agent>`) whose content is the role. Register `CLOUD` to make it an API provider.
+pub fn cloud() -> FakeProvider {
+    fake().named("cloud").with_host_render(|a, host| {
+        assert_eq!(host, &HostInfo::default(), "an account has no host");
+        vec![Resource {
+            id: format!("cloud://agents/{}", a.name),
+            label: format!("agents/{}", a.name),
+            content: a.role.clone(),
+            channel: None,
+            uploads: Vec::new(),
+        }]
+    })
 }
 
 /// The host `ctx_for` describes: home `/home/test`, empty environment.
@@ -522,6 +560,7 @@ pub fn target(name: &str, hosts: &[&str]) -> ResolvedTarget {
             .iter()
             .map(|h| escadre_core::Host::new(h, None, None, None))
             .collect(),
+        api_key: None,
     }
 }
 

@@ -2,6 +2,7 @@
 #![forbid(unsafe_code)]
 
 mod ansi;
+mod api;
 mod apply;
 mod channels;
 mod diagnostics;
@@ -23,6 +24,7 @@ mod state;
 mod targets;
 mod yaml;
 
+pub use api::{ApiAuth, ApiService, Registry};
 pub use apply::apply_plan;
 pub use diagnostics::{format_diagnostic, has_errors};
 pub use drift::{DriftItem, DriftKind, DriftOutput, detect_drift, detect_drift_with, render_drift};

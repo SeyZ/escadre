@@ -8,29 +8,45 @@
     "targets": {
       "type": "object",
       "additionalProperties": {
-        "type": "object",
-        "properties": {
-          "hosts": {
-            "type": "array",
-            "items": {
-              "type": "string"
-            }
+        "oneOf": [
+          {
+            "type": "object",
+            "properties": {
+              "hosts": {
+                "type": "array",
+                "items": {
+                  "type": "string"
+                }
+              },
+              "user": {
+                "type": "string",
+                "pattern": "^[a-z_][a-z0-9_.-]{0,31}$"
+              },
+              "port": {
+                "type": "integer"
+              },
+              "identity": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "hosts"
+            ],
+            "additionalProperties": false
           },
-          "user": {
-            "type": "string",
-            "pattern": "^[a-z_][a-z0-9_.-]{0,31}$"
-          },
-          "port": {
-            "type": "integer"
-          },
-          "identity": {
-            "type": "string"
+          {
+            "type": "object",
+            "properties": {
+              "api_key": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "api_key"
+            ],
+            "additionalProperties": false
           }
-        },
-        "required": [
-          "hosts"
-        ],
-        "additionalProperties": false
+        ]
       }
     },
     "tools": {

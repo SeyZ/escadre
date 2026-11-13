@@ -57,6 +57,13 @@ pub fn malformed_variable(value: &str) -> Option<&str> {
     None
 }
 
+/// The name of the first `${NAME}` in `value`.
+pub fn first_variable(value: &str) -> Option<&str> {
+    let start = value.find("${")? + 2;
+    let end = value[start..].find('}')? + start;
+    Some(&value[start..end])
+}
+
 /// The name in each well-formed `${NAME}` of `value`, in order.
 pub fn variables_in(value: &str) -> Vec<&str> {
     let mut names = Vec::new();
