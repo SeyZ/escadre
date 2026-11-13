@@ -859,6 +859,188 @@ fn leaves_what_isnt_escadres_alone() {
     assert_keys_only_in_authorization(&server);
 }
 
+/// The ids of the custom skills the account holds.
+fn skill_ids(server: &FakeServer) -> Vec<String> {
+    server
+        .account()
+        .skills()
+        .iter()
+        .map(|s| s["id"].as_str().unwrap().to_string())
+        .collect()
+}
+
+/// The reference to §9's skill as its first upload, `skill_test0001`.
+fn first_skill() -> Value {
+    json!([{ "skill_id": "skill_test0001", "type": "custom", "version": "skver_test0001" }])
+}
+
+#[test]
+fn keeps_the_skills_of_an_agent_you_untagged() {
+    // §9's agent applied, then untagged in the account: it's yours now, and it still uses
+    // `skill_test0001`.
+    let untagged = || {
+        let f = managed(CONFIG);
+        let server = serve(FakeAccount::new());
+        assert_eq!(
+            SWEEP
+                .check(&mut escadre(&f, &server), &["apply", "--yes"])
+                .0,
+            Some(0)
+        );
+        server.account().edit_agent("agent_test0001", |c| {
+            c.insert("metadata".into(), json!({}));
+        });
+        (f, server)
+    };
+    let yours = |server: &FakeServer| {
+        let agents = server.account().agents();
+        let agent = agents.iter().find(|a| a["id"] == "agent_test0001").unwrap();
+        assert_eq!(
+            (&agent["archived"], &agent["skills"]),
+            (&json!(false), &first_skill()),
+            "{agent}"
+        );
+        assert!(
+            skill_ids(server).contains(&"skill_test0001".to_string()),
+            "the skill it uses is still there"
+        );
+    };
+
+    // `apply` creates another agent with the tag, and leaves the skill yours uses.
+    let (f, server) = untagged();
+    let before = server.calls().len();
+    let (code, stdout, _) = SWEEP.check(&mut escadre(&f, &server), &["apply", "--yes"]);
+    assert_eq!(code, Some(0));
+    assert!(stdout.contains("(deleted outside Escadre)"), "{stdout}");
+    assert_eq!(
+        since(&server, before),
+        [LISTING[0], LISTING[1], "POST /v1/skills", "POST /v1/agents"]
+    );
+    yours(&server);
+    let before = server.calls().len();
+    assert_eq!(
+        SWEEP
+            .check(&mut escadre(&f, &server), &["destroy", "--yes"])
+            .0,
+        Some(0)
+    );
+    assert_eq!(
+        since(&server, before),
+        [
+            LISTING[0],
+            LISTING[1],
+            "POST /v1/agents/agent_test0002/archive",
+            "DELETE /v1/skills/skill_test0002"
+        ]
+    );
+    yours(&server);
+    assert_eq!(skill_ids(&server), ["skill_test0001"]);
+    state(&f);
+    assert_keys_only_in_authorization(&server);
+
+    // `destroy` right after untagging has nothing to archive, and leaves the skill too.
+    let (f, server) = untagged();
+    let before = server.calls().len();
+    assert_eq!(
+        SWEEP
+            .check(&mut escadre(&f, &server), &["destroy", "--yes"])
+            .0,
+        Some(0)
+    );
+    assert_eq!(since(&server, before), LISTING);
+    yours(&server);
+    state(&f);
+    assert_keys_only_in_authorization(&server);
+}
+
+#[test]
+fn keeps_a_skill_another_agent_uses() {
+    // Your own agent, or one another Escadre state manages, pointed at researcher's skill by
+    // hand.
+    for (name, metadata) in [
+        ("mine", json!({})),
+        ("writer", json!({ "escadre_agent": "writer" })),
+    ] {
+        let f = managed(CONFIG);
+        let server = serve(FakeAccount::new());
+        assert_eq!(
+            SWEEP
+                .check(&mut escadre(&f, &server), &["apply", "--yes"])
+                .0,
+            Some(0)
+        );
+        let other = server.account().create_agent(json!({
+            "name": name,
+            "model": "claude-opus-5-5",
+            "metadata": metadata,
+            "skills": first_skill(),
+        }));
+        assert_eq!(other, "agent_test0002");
+        let untouched = |server: &FakeServer| {
+            let agents = server.account().agents();
+            let agent = agents.iter().find(|a| a["id"] == other).unwrap();
+            assert_eq!(
+                (&agent["archived"], &agent["version"], &agent["skills"]),
+                (&json!(false), &json!(1), &first_skill()),
+                "{name}: {agent}"
+            );
+            assert!(
+                skill_ids(server).contains(&"skill_test0001".to_string()),
+                "{name}: the skill it uses is still there"
+            );
+        };
+
+        // A changed skill replaces researcher's, and the old one stays while the other agent
+        // uses it.
+        std::fs::write(
+            f.project.path("skills/cite-sources/SKILL.md"),
+            SKILL_MD.replace("every claim", "each claim"),
+        )
+        .unwrap();
+        let before = server.calls().len();
+        assert_eq!(
+            SWEEP
+                .check(&mut escadre(&f, &server), &["apply", "--yes"])
+                .0,
+            Some(0),
+            "{name}"
+        );
+        assert_eq!(
+            since(&server, before),
+            [
+                LISTING[0],
+                LISTING[1],
+                "POST /v1/skills",
+                "POST /v1/agents/agent_test0001"
+            ],
+            "{name}"
+        );
+        untouched(&server);
+        let before = server.calls().len();
+        assert_eq!(
+            SWEEP
+                .check(&mut escadre(&f, &server), &["destroy", "--yes"])
+                .0,
+            Some(0),
+            "{name}"
+        );
+        assert_eq!(
+            since(&server, before),
+            [
+                LISTING[0],
+                LISTING[1],
+                "POST /v1/agents/agent_test0001/archive",
+                "DELETE /v1/skills/skill_test0002"
+            ],
+            "{name}"
+        );
+        untouched(&server);
+        assert_eq!(skill_ids(&server), ["skill_test0001"], "{name}");
+        state(&f);
+        assert_keys_only_in_authorization(&server);
+    }
+}
+
 /// The provider of `f`'s agent, and the provider of its `retiring` record (`None` without one).
 fn records(f: &Fleet) -> (String, Option<String>) {
     let state = state(f);

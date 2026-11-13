@@ -116,8 +116,10 @@ fn tried_again(_id: &str) -> String {
     "delete it in the account; the next apply tries again".into()
 }
 
-/// Deletes every listed skill of `agent` that `keep` doesn't hold. A failure is a `cleanup`
-/// warning, since the agent is already right, with the fix `fix` gives for that skill's id.
+/// Deletes every listed skill of `agent` that `keep` doesn't hold and no live agent in the
+/// listing references, tagged or not: an agent you untagged, or pointed at one of these skills by
+/// hand, keeps it. A failure is a `cleanup` warning, since the agent is already right, with the
+/// fix `fix` gives for that skill's id.
 fn clean_up(
     agent: &str,
     keep: &[String],
@@ -126,6 +128,12 @@ fn clean_up(
     ctx: &ProviderContext,
     warnings: &mut Vec<Diagnostic>,
 ) {
+    let used = skill_ids(
+        listing
+            .agents
+            .iter()
+            .flat_map(|a| a["skills"].as_array().into_iter().flatten()),
+    );
     let old: Vec<(String, String)> = listing
         .skills
         .iter()
@@ -135,7 +143,7 @@ fn clean_up(
             let id = path_id(&s["id"]).ok()?;
             Some((id.to_string(), s["display_name"].as_str()?.to_string()))
         })
-        .filter(|(id, _)| !keep.contains(id))
+        .filter(|(id, _)| !keep.contains(id) && !used.contains(id))
         .collect();
     for (id, label) in old {
         let path = format!("/v1/skills/{id}");
@@ -225,7 +233,7 @@ pub fn write(
         references.push(json!({ "skill_id": id, "type": "custom", "version": version }));
     }
     // The skills the agent references once this write is done stay, whatever the answer lists.
-    let mut keep = skill_ids(&references);
+    let keep = skill_ids(&references);
     // 2. The body: the document, each skill as its reference.
     let mut body = document.clone();
     body.insert("skills".into(), Value::Array(references));
@@ -255,8 +263,7 @@ pub fn write(
             if differs.is_empty() && !uploaded {
                 // Nothing to send, but a skill an earlier write couldn't delete still goes, unless
                 // the listing doesn't say which skills the agent uses: then none does.
-                if let Some(listed) = current["skills"].as_array() {
-                    keep.extend(skill_ids(listed));
+                if current["skills"].is_array() {
                     clean_up(agent, &keep, tried_again, listing, ctx, warnings);
                 }
                 return Ok(());
@@ -286,9 +293,9 @@ pub fn write(
         }
     };
     let saved = saved_agent(agent, saved)?;
-    keep.extend(skill_ids(saved["skills"].as_array().into_iter().flatten()));
     listing.put_agent(saved);
-    // 5. The skills the agent no longer references go.
+    // 5. The old skills go, unless a live agent references them: the listing holds the saved
+    // agent now.
     clean_up(agent, &keep, tried_again, listing, ctx, warnings);
     Ok(())
 }

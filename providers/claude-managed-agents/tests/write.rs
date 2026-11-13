@@ -1099,3 +1099,84 @@ fn deletes_nothing_when_the_listing_leaves_out_the_agents_skills() {
         ]
     );
 }
+
+/// A write or a remove through a provider.
+type Change = dyn Fn(&ClaudeManagedAgents, &ProviderContext) -> escadre_provider::Result<()>;
+
+#[test]
+fn keeps_every_skill_a_live_agent_uses() {
+    // Your own agent, or one another Escadre state manages, pointed by hand at a skill of
+    // researcher's: every cleanup leaves it while that agent uses it.
+    for metadata in [json!({}), json!({ "escadre_agent": "writer" })] {
+        let account = FakeAccount::new();
+        applied(&account);
+        // An earlier write replaced the skill, and couldn't delete the old one.
+        account.fail(Method::Delete, "/v1/skills/", 500, "internal error");
+        let earlier = ClaudeManagedAgents::default();
+        earlier
+            .write(&resource(&changed_skill()), &ctx(&account, KEY))
+            .unwrap();
+        assert_eq!(earlier.take_warnings().len(), 1);
+        let used = json!([{ "skill_id": "skill_test0001", "type": "custom", "version": "skver_test0001" }]);
+        let other = account.create_agent(json!({
+            "name": "writer",
+            "model": "claude-opus-5-5",
+            "metadata": metadata,
+            "skills": used,
+        }));
+        let listing = [
+            "GET /v1/agents?limit=100",
+            "GET /v1/skills?source=custom&limit=100",
+        ];
+        // One command's write or remove, and the requests it sent.
+        let run = |change: &Change| {
+            let before = account.calls().len();
+            let provider = ClaudeManagedAgents::default();
+            change(&provider, &ctx(&account, KEY)).unwrap();
+            assert_eq!(provider.take_warnings(), vec![], "{metadata}");
+            account.calls()[before..].to_vec()
+        };
+        // A write with nothing to send.
+        assert_eq!(
+            run(&|p, ctx| p.write(&resource(&changed_skill()), ctx)),
+            listing,
+            "{metadata}"
+        );
+        // A write that replaces the skill again.
+        assert_eq!(
+            run(&|p, ctx| p.write(&resource(&researcher()), ctx)),
+            [
+                &listing[..],
+                &[
+                    "POST /v1/skills",
+                    "POST /v1/agents/agent_test0001",
+                    "DELETE /v1/skills/skill_test0002"
+                ]
+            ]
+            .concat(),
+            "{metadata}"
+        );
+        // A remove.
+        assert_eq!(
+            run(&|p, ctx| p.remove(&resource(&researcher()).id, ctx)),
+            [
+                &listing[..],
+                &[
+                    "POST /v1/agents/agent_test0001/archive",
+                    "DELETE /v1/skills/skill_test0003"
+                ]
+            ]
+            .concat(),
+            "{metadata}"
+        );
+        let skills: Vec<Value> = account.skills().iter().map(|s| s["id"].clone()).collect();
+        assert_eq!(skills, [json!("skill_test0001")], "{metadata}");
+        let agents = account.agents();
+        let other = agents.iter().find(|a| a["id"] == other).unwrap();
+        assert_eq!(
+            (&other["archived"], &other["version"], &other["skills"]),
+            (&json!(false), &json!(1), &used),
+            "{metadata}"
+        );
+    }
+}
