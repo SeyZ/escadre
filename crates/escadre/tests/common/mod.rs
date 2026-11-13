@@ -96,6 +96,31 @@ impl Project {
     }
 }
 
+/// `cmd` with stdout and stderr in one pipe, so its output shows in the order it's written: the
+/// exit code and that output. `cmd` is the harness's, which starts from an empty environment.
+pub fn merged(cmd: &Command) -> (Option<i32>, String) {
+    use std::io::Read;
+    // The same command, environment included: the harness's `Command` can't take the pipe.
+    let mut piped = std::process::Command::new(cmd.get_program());
+    piped.env_clear().args(cmd.get_args());
+    if let Some(dir) = cmd.get_current_dir() {
+        piped.current_dir(dir);
+    }
+    for (name, value) in cmd.get_envs() {
+        if let Some(value) = value {
+            piped.env(name, value);
+        }
+    }
+    let (mut reader, writer) = std::io::pipe().unwrap();
+    piped.stdout(writer.try_clone().unwrap()).stderr(writer);
+    let mut child = piped.spawn().unwrap();
+    // This side's copies of the pipe go with `piped`, so the read ends with the child.
+    drop(piped);
+    let mut output = String::new();
+    reader.read_to_string(&mut output).unwrap();
+    (child.wait().unwrap().code(), output)
+}
+
 /// The value `hold_a_value` puts in `ws/CLAUDE.md`, obviously fake.
 pub const HELD_VALUE: &str = "xoxb-test-drift-0001";
 

@@ -294,6 +294,30 @@ fn warns_when_an_old_skill_cant_be_deleted() {
 }
 
 #[test]
+fn tells_you_to_delete_a_removed_agents_skill_yourself() {
+    let account = FakeAccount::new();
+    applied(&account);
+    account.fail(Method::Delete, "/v1/skills/", 500, "internal error");
+    let provider = ClaudeManagedAgents::default();
+    provider
+        .remove(&resource(&researcher()).id, &ctx(&account, KEY))
+        .unwrap();
+    // No later apply removes researcher again, so none tries again.
+    assert_eq!(
+        provider.take_warnings(),
+        [Diagnostic::warning(
+            "claude-managed-agents/cleanup",
+            "couldn't delete the old skill escadre:researcher/cite-sources@sha256-7171133cb720613d (skill_test0001): the Claude API answered 500 api_error: internal error (request req_test500)"
+        )
+        .with_fix("delete skill_test0001 in the account yourself; Escadre no longer manages researcher there")
+        .with_agent("researcher")
+        .with_path(vec!["agents".into(), "researcher".into(), "skills".into()])]
+    );
+    assert_eq!(account.agents()[0]["archived"], true);
+    assert_eq!(account.skills().len(), 1, "the skill is still there");
+}
+
+#[test]
 fn archives_on_remove_then_deletes_its_skills() {
     let account = FakeAccount::new();
     applied(&account);

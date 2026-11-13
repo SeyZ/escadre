@@ -4,9 +4,9 @@
 mod common;
 
 use std::collections::BTreeMap;
-use std::io::Read;
 
-use common::{Project, project_with};
+use assert_cmd::Command;
+use common::{Project, merged, project_with};
 use escadre_claude_managed_agents::testing::{FakeAccount, FakeServer, serve};
 use escadre_provider::http::Method;
 use serde_json::{Value, json};
@@ -26,15 +26,17 @@ fn project() -> Project {
     p
 }
 
+/// `escadre` with the key, against `server`.
+fn escadre(p: &Project, server: &FakeServer) -> Command {
+    let mut cmd = p.escadre();
+    cmd.env("ANTHROPIC_API_KEY", KEY)
+        .env("ESCADRE_ANTHROPIC_BASE_URL", server.url());
+    cmd
+}
+
 /// `escadre <args>` with the key, against `server`: exit code, stdout and stderr.
 fn run(p: &Project, server: &FakeServer, args: &[&str]) -> (Option<i32>, String, String) {
-    let out = p
-        .escadre()
-        .env("ANTHROPIC_API_KEY", KEY)
-        .env("ESCADRE_ANTHROPIC_BASE_URL", server.url())
-        .args(args)
-        .output()
-        .unwrap();
+    let out = escadre(p, server).args(args).output().unwrap();
     let (stdout, stderr) = (
         String::from_utf8(out.stdout).unwrap(),
         String::from_utf8(out.stderr).unwrap(),
@@ -48,27 +50,7 @@ fn run(p: &Project, server: &FakeServer, args: &[&str]) -> (Option<i32>, String,
 
 /// `run`, with stdout and stderr in one pipe, so the output shows in the order it's written.
 fn run_merged(p: &Project, server: &FakeServer, args: &[&str]) -> (Option<i32>, String) {
-    // The harness's command, environment included, with both streams on one pipe.
-    let built = p.escadre();
-    let mut cmd = std::process::Command::new(built.get_program());
-    cmd.env_clear().current_dir(p.dir.path());
-    for (name, value) in built.get_envs() {
-        if let Some(value) = value {
-            cmd.env(name, value);
-        }
-    }
-    let (mut reader, writer) = std::io::pipe().unwrap();
-    cmd.env("ANTHROPIC_API_KEY", KEY)
-        .env("ESCADRE_ANTHROPIC_BASE_URL", server.url())
-        .args(args)
-        .stdout(writer.try_clone().unwrap())
-        .stderr(writer);
-    let mut child = cmd.spawn().unwrap();
-    // This side's copies of the pipe go with `cmd`, so the read ends with the child.
-    drop(cmd);
-    let mut output = String::new();
-    reader.read_to_string(&mut output).unwrap();
-    let code = child.wait().unwrap().code();
+    let (code, output) = merged(escadre(p, server).args(args));
     assert!(!output.contains(KEY), "{args:?} shows the key");
     (code, output)
 }
@@ -123,6 +105,14 @@ fn two_agents_left_with_old_skills() -> (Project, FakeServer, BTreeMap<String, S
     (p, server, labels)
 }
 
+/// The change a `cleanup` warning follows.
+enum After {
+    /// A write: the next apply that writes the agent tries again.
+    Write,
+    /// A removal: nothing does.
+    Remove,
+}
+
 /// The `cleanup` warning for the old skill `id` of `agent`, pointing at the agent's skills on
 /// `line` when it has a place in `escadre.yaml`.
 fn cleanup(
@@ -130,12 +120,19 @@ fn cleanup(
     id: &str,
     labels: &BTreeMap<String, String>,
     line: Option<usize>,
+    after: After,
 ) -> String {
     let at = line
         .map(|line| format!("  escadre.yaml:{line}:5"))
         .unwrap_or_default();
+    let fix = match after {
+        After::Write => "delete it in the account; the next apply tries again".to_string(),
+        After::Remove => {
+            format!("delete {id} in the account yourself; Escadre no longer manages {agent} there")
+        }
+    };
     format!(
-        "  ! {agent}: couldn't delete the old skill {} ({id}): the Claude API answered 500 api_error: internal error (request req_test500){at}\n    → delete it in the account; the next apply tries again\n",
+        "  ! {agent}: couldn't delete the old skill {} ({id}): the Claude API answered 500 api_error: internal error (request req_test500){at}\n    → {fix}\n",
         labels[id]
     )
 }
@@ -173,7 +170,7 @@ fn shows_a_cleanup_warning_after_the_change_it_follows() {
         serde_json::Value::Null,
         "nothing left to change"
     );
-    // An apply that writes the agent tries again, even when nothing else differs.
+    // An apply that changes the agent tries again.
     std::fs::write(p.path("researcher.md"), "Research more.\n").unwrap();
     let (code, _, stderr) = run(&p, &server, &["apply", "--yes"]);
     assert_eq!((code, stderr.as_str()), (Some(0), EXPERIMENTAL));
@@ -213,10 +210,22 @@ fn prints_every_account_warning_right_after_its_change() {
     assert_eq!(code, Some(0), "{output}");
     let expected = [
         "\n  ✓ researcher  claude-managed-agents  updated\n      → agent_test0001 (version 2)\n",
-        &cleanup("researcher", "skill_test0001", &labels, Some(6)),
-        &cleanup("researcher", "skill_test0002", &labels, Some(6)),
+        &cleanup(
+            "researcher",
+            "skill_test0001",
+            &labels,
+            Some(6),
+            After::Write,
+        ),
+        &cleanup(
+            "researcher",
+            "skill_test0002",
+            &labels,
+            Some(6),
+            After::Write,
+        ),
         "  ✓ writer      claude-managed-agents  updated\n      → agent_test0002 (version 2)\n",
-        &cleanup("writer", "skill_test0003", &labels, Some(11)),
+        &cleanup("writer", "skill_test0003", &labels, Some(11), After::Write),
         "\n  Done. 2 updated.\n",
     ]
     .concat();
@@ -296,8 +305,8 @@ fn locates_warnings_only_for_agents_still_in_escadre_yaml() {
         stderr,
         [
             experimental,
-            &cleanup("researcher", "skill_test0001", &labels, None),
-            &cleanup("researcher", "skill_test0002", &labels, None),
+            &cleanup("researcher", "skill_test0001", &labels, None, After::Remove),
+            &cleanup("researcher", "skill_test0002", &labels, None, After::Remove),
         ]
         .concat(),
         "researcher has no place in escadre.yaml anymore"
@@ -310,7 +319,7 @@ fn locates_warnings_only_for_agents_still_in_escadre_yaml() {
         stderr,
         format!(
             "{experimental}{}",
-            cleanup("writer", "skill_test0003", &labels, Some(6))
+            cleanup("writer", "skill_test0003", &labels, Some(6), After::Remove)
         )
     );
 }

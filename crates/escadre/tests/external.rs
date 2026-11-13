@@ -953,28 +953,11 @@ impl Leaky {
 
     /// `run`, with stdout and stderr in one pipe, so the output shows in the order it's written.
     fn run_merged(&self, args: &[&str]) -> (Option<i32>, String) {
-        use std::io::Read;
-        // The harness's command, environment included, with both streams on one pipe.
-        let built = self.p.escadre();
-        let mut cmd = std::process::Command::new(built.get_program());
-        cmd.env_clear().current_dir(self.p.dir.path());
-        for (name, value) in built.get_envs() {
-            if let Some(value) = value {
-                cmd.env(name, value);
-            }
-        }
-        let (mut reader, writer) = std::io::pipe().unwrap();
+        let mut cmd = self.p.escadre();
         cmd.env("PATH", &self.path)
             .env("DOCS_TOKEN", LEAKED)
-            .args(args)
-            .stdout(writer.try_clone().unwrap())
-            .stderr(writer);
-        let mut child = cmd.spawn().unwrap();
-        // This side's copies of the pipe go with `cmd`, so the read ends with the child.
-        drop(cmd);
-        let mut output = String::new();
-        reader.read_to_string(&mut output).unwrap();
-        let code = child.wait().unwrap().code();
+            .args(args);
+        let (code, output) = common::merged(&cmd);
         assert!(!output.contains(LEAKED), "{args:?} shows the value");
         (code, output)
     }

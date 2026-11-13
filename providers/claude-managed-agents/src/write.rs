@@ -111,11 +111,17 @@ fn saved_agent(agent: &str, saved: Value) -> Result<Value> {
     }
 }
 
-/// Deletes every listed skill of `agent` that `keep` doesn't hold; a failure is a `cleanup`
-/// warning, since the agent is already right.
+/// The fix of a `cleanup` warning after a write: the next apply that writes the agent deletes it.
+fn tried_again(_id: &str) -> String {
+    "delete it in the account; the next apply tries again".into()
+}
+
+/// Deletes every listed skill of `agent` that `keep` doesn't hold. A failure is a `cleanup`
+/// warning, since the agent is already right, with the fix `fix` gives for that skill's id.
 fn clean_up(
     agent: &str,
     keep: &[String],
+    fix: impl Fn(&str) -> String,
     listing: &mut Listing,
     ctx: &ProviderContext,
     warnings: &mut Vec<Diagnostic>,
@@ -145,7 +151,7 @@ fn clean_up(
                         message_of(&error)
                     ),
                 )
-                .with_fix("delete it in the account; the next apply tries again")
+                .with_fix(fix(&id))
                 .with_agent(agent)
                 .with_path(vec!["agents".into(), agent.into(), "skills".into()]),
             ),
@@ -251,7 +257,7 @@ pub fn write(
                 // the listing doesn't say which skills the agent uses: then none does.
                 if let Some(listed) = current["skills"].as_array() {
                     keep.extend(skill_ids(listed));
-                    clean_up(agent, &keep, listing, ctx, warnings);
+                    clean_up(agent, &keep, tried_again, listing, ctx, warnings);
                 }
                 return Ok(());
             }
@@ -283,7 +289,7 @@ pub fn write(
     keep.extend(skill_ids(saved["skills"].as_array().into_iter().flatten()));
     listing.put_agent(saved);
     // 5. The skills the agent no longer references go.
-    clean_up(agent, &keep, listing, ctx, warnings);
+    clean_up(agent, &keep, tried_again, listing, ctx, warnings);
     Ok(())
 }
 
@@ -306,6 +312,10 @@ pub fn remove(
             .agents
             .retain(|a| a["id"].as_str() != Some(id.as_str()));
     }
-    clean_up(agent, &[], listing, ctx, warnings);
+    // Escadre forgets the agent here, so no later apply deletes what's left.
+    let yourself = |id: &str| {
+        format!("delete {id} in the account yourself; Escadre no longer manages {agent} there")
+    };
+    clean_up(agent, &[], yourself, listing, ctx, warnings);
     Ok(())
 }
