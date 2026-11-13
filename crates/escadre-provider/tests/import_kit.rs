@@ -190,35 +190,67 @@ fn finds_a_secret_passed_as_a_flag() {
         let args: Vec<String> = args.iter().map(|a| a.to_string()).collect();
         secret_flag(&args).map(str::to_string)
     };
-    // Each answer is a flag or a name, never the value.
-    let refused: &[(&[&str], &str)] = &[
+    // (args, the answer, the values in them). An answer is a flag, a name, a known header,
+    // `url` or a label, and never shares text with a value.
+    let refused: &[(&[&str], &str, &[&str])] = &[
         (
             &["-y", "server-github", "--api-key", "sk-test-1"],
             "--api-key",
+            &["sk-test-1"],
         ),
-        (&["--token=ghp-test-1"], "--token"),
-        (&["-key", "abc"], "-key"),
-        (&["--auth", "Bearer abc"], "--auth"),
-        (&["--port", "3000", "--accessToken", "abc"], "--accessToken"),
-        (&["--token", "test-${SUFFIX}"], "--token"),
-        (&["--tokenFile", "/run/secrets/token"], "--tokenFile"),
+        (&["--token=ghp-test-1"], "--token", &["ghp-test-1"]),
+        (&["-key", "abc"], "-key", &["abc"]),
+        (&["--auth", "Bearer abc"], "--auth", &["Bearer abc"]),
+        (
+            &["--port", "3000", "--accessToken", "abc"],
+            "--accessToken",
+            &["abc"],
+        ),
+        (
+            &["--token", "test-${SUFFIX}"],
+            "--token",
+            &["test-${SUFFIX}"],
+        ),
+        (
+            &["--tokenFile", "/run/secrets/token"],
+            "--tokenFile",
+            &["/run/secrets/token"],
+        ),
         // A flag and its value in one arg.
-        (&["--api-key sk-test-1"], "--api-key"),
-        (&["--secret-key c2VjcmV0IGtleQ=="], "--secret-key"),
-        (&["--auth-token sk-test-1"], "--auth-token"),
-        (&["--auth-token sk-test-1", "server.js"], "--auth-token"),
-        (&["--token:abc"], "--token"),
-        (&["--secret-key=xyz"], "--secret-key"),
+        (&["--api-key sk-test-1"], "--api-key", &["sk-test-1"]),
+        (
+            &["--secret-key c2VjcmV0IGtleQ=="],
+            "--secret-key",
+            &["c2VjcmV0IGtleQ=="],
+        ),
+        (&["--auth-token sk-test-1"], "--auth-token", &["sk-test-1"]),
+        (
+            &["--auth-token sk-test-1", "server.js"],
+            "--auth-token",
+            &["sk-test-1"],
+        ),
+        (&["--token:abc"], "--token", &["abc"]),
+        (&["--secret-key=xyz"], "--secret-key", &["xyz"]),
         // Assignments, headers and urls under neutral flags.
         (
             &["run", "-e", "GITHUB_TOKEN=ghp-test-1", "img"],
             "GITHUB_TOKEN",
+            &["ghp-test-1"],
         ),
-        (&["--env", "GITHUB_TOKEN=ghp-test-1"], "GITHUB_TOKEN"),
-        (&["--env=GITHUB_TOKEN=ghp-test-1"], "GITHUB_TOKEN"),
+        (
+            &["--env", "GITHUB_TOKEN=ghp-test-1"],
+            "GITHUB_TOKEN",
+            &["ghp-test-1"],
+        ),
+        (
+            &["--env=GITHUB_TOKEN=ghp-test-1"],
+            "GITHUB_TOKEN",
+            &["ghp-test-1"],
+        ),
         (
             &["GITHUB_TOKEN=ghp-test-1", "npx", "server"],
             "GITHUB_TOKEN",
+            &["ghp-test-1"],
         ),
         (
             &[
@@ -228,12 +260,18 @@ fn finds_a_secret_passed_as_a_flag() {
                 "Authorization: Bearer sk-test-1",
             ],
             "Authorization",
+            &["Bearer sk-test-1"],
         ),
-        (&["-H", "X-Api-Key: sk-test-1"], "X-Api-Key"),
-        (&["--headers=Authorization:sk-test-1"], "Authorization"),
+        (&["-H", "X-Api-Key: sk-test-1"], "X-Api-Key", &["sk-test-1"]),
+        (
+            &["--headers=Authorization:sk-test-1"],
+            "Authorization",
+            &["sk-test-1"],
+        ),
         (
             &["mcp-remote", "https://user:pw@mcp.example.com/sse"],
             "url",
+            &["user:pw"],
         ),
         (
             &[
@@ -241,27 +279,64 @@ fn finds_a_secret_passed_as_a_flag() {
                 "https://mcp.example.com/sse?api_key=sk-test-1",
             ],
             "url",
+            &["sk-test-1"],
         ),
-        (&["--url=https://user:pw@mcp.example.com"], "url"),
+        (
+            &["--url=https://user:pw@mcp.example.com"],
+            "url",
+            &["user:pw"],
+        ),
         // An acronym before the word, an inline value on a --no- flag, a value starting with -.
-        (&["--APIToken", "sk-test-1"], "--APIToken"),
-        (&["--no-token=sk-test-1"], "--no-token"),
-        (&["--token", "-Xy7test"], "--token"),
+        (&["--APIToken", "sk-test-1"], "--APIToken", &["sk-test-1"]),
+        (&["--no-token=sk-test-1"], "--no-token", &["sk-test-1"]),
+        (&["--token", "-Xy7test"], "--token", &["-Xy7test"]),
         // Dotted keys, a header glued to -H, a one-letter acronym.
-        (&["--set", "auth.token=sk-test-1"], "auth.token"),
-        (&["--set=auth.token=sk-test-1"], "auth.token"),
-        (&["-HAuthorization: Bearer sk-test-1"], "Authorization"),
-        (&["-HX-Api-Key: sk-test-1"], "X-Api-Key"),
-        (&["-HX-Api-Key:sk-test-1", "server.js"], "X-Api-Key"),
-        (&["-HAPI_KEY=sk-test-1"], "-HAPI_KEY"),
-        (&["--XToken", "sk-test-1"], "--XToken"),
-        (&["-e", "AUTH0_CLIENT_SECRET=test-1"], "AUTH0_CLIENT_SECRET"),
+        (
+            &["--set", "auth.token=sk-test-1"],
+            "auth.token",
+            &["sk-test-1"],
+        ),
+        (
+            &["--set=auth.token=sk-test-1"],
+            "auth.token",
+            &["sk-test-1"],
+        ),
+        (
+            &["-HAuthorization: Bearer sk-test-1"],
+            "Authorization",
+            &["Bearer sk-test-1"],
+        ),
+        (&["-HX-Api-Key: sk-test-1"], "X-Api-Key", &["sk-test-1"]),
+        (
+            &["-HX-Api-Key:sk-test-1", "server.js"],
+            "X-Api-Key",
+            &["sk-test-1"],
+        ),
+        (&["-HAPI_KEY=sk-test-1"], "-HAPI_KEY", &["sk-test-1"]),
+        (&["--XToken", "sk-test-1"], "--XToken", &["sk-test-1"]),
+        (
+            &["-e", "AUTH0_CLIENT_SECRET=test-1"],
+            "AUTH0_CLIENT_SECRET",
+            &["test-1"],
+        ),
         // Dotted flags, headers in two args, an arg that may be a value, -D properties, comma
         // lists, other header flags and cookies, passphrases.
-        (&["--redis.password", "hunter2"], "--redis.password"),
-        (&["-redis.password", "hunter2"], "-redis.password"),
-        (&["--github.token", "ghp-test-1"], "--github.token"),
-        (&["--db.password=x"], "--db.password"),
+        (
+            &["--redis.password", "hunter2"],
+            "--redis.password",
+            &["hunter2"],
+        ),
+        (
+            &["-redis.password", "hunter2"],
+            "-redis.password",
+            &["hunter2"],
+        ),
+        (
+            &["--github.token", "ghp-test-1"],
+            "--github.token",
+            &["ghp-test-1"],
+        ),
+        (&["--db.password=x"], "--db.password", &["x"]),
         (
             &[
                 "--headers",
@@ -270,30 +345,109 @@ fn finds_a_secret_passed_as_a_flag() {
                 "http://127.0.0.1:9/sse",
             ],
             "Authorization",
+            &["Bearer sk-test-1"],
         ),
         (
             &["-H", "Authorization", "Bearer sk-test-1"],
             "Authorization",
+            &["Bearer sk-test-1"],
         ),
-        (&["--headers", "Cookie", "session=test-1"], "Cookie"),
-        (&["--foo", "-Xy7SecretToken", "x"], "an argument"),
-        (&["--foo", "-abcKeyXyz", "x"], "an argument"),
-        (&["-Dpassword=hunter2"], "password"),
-        (&["-Dtoken=test-1"], "token"),
-        (&["--set", "image.tag=1,auth.token=test-1"], "auth.token"),
+        (
+            &["--headers", "Cookie", "session=test-1"],
+            "Cookie",
+            &["session=test-1"],
+        ),
+        (
+            &["--foo", "-Xy7SecretToken", "x"],
+            "an argument",
+            &["-Xy7SecretToken"],
+        ),
+        (
+            &["--foo", "-abcKeyXyz", "x"],
+            "an argument",
+            &["-abcKeyXyz"],
+        ),
+        (&["-Dpassword=hunter2"], "password", &["hunter2"]),
+        (&["-Dtoken=test-1"], "token", &["test-1"]),
+        (
+            &["--set", "image.tag=1,auth.token=test-1"],
+            "auth.token",
+            &["test-1"],
+        ),
         (
             &["--http-header", "Authorization: Bearer test-1"],
             "Authorization",
+            &["Bearer test-1"],
         ),
-        (&["--header", "Cookie: session=test-1"], "Cookie"),
-        (&["--passphrase", "hunter2"], "--passphrase"),
+        (
+            &["--header", "Cookie: session=test-1"],
+            "Cookie",
+            &["session=test-1"],
+        ),
+        (&["--passphrase", "hunter2"], "--passphrase", &["hunter2"]),
+        // Text in a value's place is never the answer: an unknown header name, a name that
+        // isn't plainly one, a -D or -H arg that may be a flag's value, a user:token pair.
+        (
+            &["-H", "SuperSecret2024", "x"],
+            "a header",
+            &["SuperSecret2024", "x"],
+        ),
+        (
+            &["--header", "ghp_aBcKeyXyz9", "x"],
+            "a header",
+            &["ghp_aBcKeyXyz9"],
+        ),
+        (
+            &["--auth-header", "MyPass123", "server.js"],
+            "a header",
+            &["MyPass123"],
+        ),
+        (
+            &["--auth-header", "aBcKeyXyZ123", "server.js"],
+            "a header",
+            &["aBcKeyXyZ123"],
+        ),
+        (&["--foo", "-DaBcKeyXyZ=,x"], "an argument", &["aBcKeyXyZ"]),
+        (&["--foo", "-HaBcKeyXyZ: x"], "a header", &["aBcKeyXyZ"]),
+        (
+            &["--auth-header", "user:ghp_abcdef"],
+            "a header",
+            &["user", "ghp_abcdef"],
+        ),
+        (
+            &["--foo", "-Dpassword=hunter2"],
+            "an argument",
+            &["hunter2"],
+        ),
+        (
+            &["--foo", "MyKeyPass=word99"],
+            "an argument",
+            &["MyKeyPass", "word99"],
+        ),
+        (&["2FA_TOKEN=test-1"], "an argument", &["test-1"]),
+        (&["AKIA_TOKEN=abc"], "an argument", &["abc"]),
+        (&["--token", "x--token"], "an argument", &["x--token"]),
+        // A header flag's value is judged on its value part.
+        (
+            &["--auth-header", "X: hunter2"],
+            "--auth-header",
+            &["hunter2"],
+        ),
     ];
-    let wrong_answers: Vec<(usize, &str)> = failing(refused, |(args, flag)| {
-        found(args).as_deref() != Some(*flag)
+    let wrong_answers: Vec<(usize, &str)> = failing(refused, |(args, answer, _)| {
+        found(args).as_deref() != Some(*answer)
     })
     .into_iter()
     .map(|i| (i, refused[i].1))
     .collect();
+    let shares_text = |answer: &str, values: &[&str]| {
+        values
+            .iter()
+            .any(|value| answer.contains(value) || value.contains(answer))
+    };
+    let leaking = failing(refused, |(args, _, values)| {
+        found(args).is_some_and(|answer| shares_text(&answer, values))
+    });
 
     let passed: &[&[&str]] = &[
         &["--api-key", "${API_KEY}"],
@@ -360,6 +514,13 @@ fn finds_a_secret_passed_as_a_flag() {
         &["--data", "aBcKeyXyZ=="],
         &["--region", "ASIA"],
         &["--model", "sky-1"],
+        // Base64 padding is never an assignment.
+        &["--keys", "aBcKeyXyZ==,dEfG=="],
+        &["--data", "aBcKeyXyZ== "],
+        &["--data", "aBcKeyXyZ=,x"],
+        // A header flag's value is judged on its value part.
+        &["--auth-header", "X: ${T}"],
+        &["--auth-header", "Authorization: Bearer ${T}"],
     ];
     let wrongly_refused = failing(passed, |args| found(args).is_some());
 
@@ -396,15 +557,20 @@ fn finds_a_secret_passed_as_a_flag() {
             vec!["--foo".to_string(), format!("Bearer {token}")],
         ];
         for (shape, args) in shapes.iter().enumerate() {
-            if secret_flag(args) != Some("an argument") {
+            let answer = secret_flag(args);
+            if answer != Some("an argument") || answer.is_some_and(|a| shares_text(a, &[&token])) {
                 missed_prefixes.push((prefix, shape));
             }
         }
     }
     assert!(
-        wrong_answers.is_empty() && wrongly_refused.is_empty() && missed_prefixes.is_empty(),
-        "wrong answers (case, expected): {wrong_answers:?}; refused cases: {wrongly_refused:?}; \
-         prefixes missed (prefix, shape): {missed_prefixes:?}"
+        wrong_answers.is_empty()
+            && leaking.is_empty()
+            && wrongly_refused.is_empty()
+            && missed_prefixes.is_empty(),
+        "wrong answers (case, expected): {wrong_answers:?}; answers sharing text with a value \
+         (case): {leaking:?}; refused cases: {wrongly_refused:?}; prefixes missed (prefix, \
+         shape): {missed_prefixes:?}"
     );
 }
 
