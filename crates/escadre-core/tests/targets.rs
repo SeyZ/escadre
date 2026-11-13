@@ -126,6 +126,7 @@ fn resolves_targets_into_effective_hosts() {
                 )
             },
         ],
+        api_key: None,
     };
     assert_eq!(out.targets, vec![ci.clone()]);
     assert_eq!(out.agents[0].target, Some(ci));
@@ -305,6 +306,14 @@ fn refuses_a_host_key_two_targets_reach_with_different_users_or_ports() {
     let at = [t("targets"), t("b"), t("hosts"), 1.into()];
     assert_rejected(&two("    user: deploy\n", ""), conflict.clone(), &at, 6, 16);
     assert_rejected(&two("", "    port: 2222\n"), conflict, &at, 5, 16);
+    // A bad target port is reported once, not also as a conflict with the default port.
+    assert_rejected(
+        &two("    port: 2222\n", "    port: 0\n"),
+        Diagnostic::error("target/bad-port", "port should be between 1 and 65535"),
+        &[t("targets"), t("b"), t("port")],
+        7,
+        5,
+    );
     // Port 22 is the default, so these reach the same user on the same port.
     let (_dir, out) = resolve(&two(
         "    user: deploy\n    port: 22\n",

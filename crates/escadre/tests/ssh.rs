@@ -851,6 +851,80 @@ fn starts_ssh_without_the_token_of_a_channel_nobody_listens_to() {
 }
 
 #[test]
+fn starts_ssh_without_any_api_key() {
+    // M6 spec §3.6: a target's key, the default ones and the ones state records, whatever
+    // uses them. A key only `.env` holds never reaches a child's environment either.
+    let f = Fleet::new(&format!(
+        "{TARGET}  prod:\n    api_key: ${{PROD_CLOUD_API_KEY}}\n  staging:\n    api_key: ${{STAGING_CLOUD_API_KEY}}\nagents:\n{REMOTE}"
+    ));
+    std::fs::write(
+        f.project.path(".env"),
+        "STAGING_CLOUD_API_KEY=sk-canary-staging-4b5c\n",
+    )
+    .unwrap();
+    // Set in the environment: the first three, and the fourth once state names it.
+    let keys = [
+        ("PROD_CLOUD_API_KEY", "sk-canary-prod-0a1b2c"),
+        ("ANTHROPIC_API_KEY", "sk-ant-canary-3d4e5f"),
+        ("ANTHROPIC_AUTH_TOKEN", "sk-ant-canary-6a7b8c"),
+        ("OLD_CLOUD_API_KEY", "sk-canary-old-9d0e1f"),
+        ("STAGING_CLOUD_API_KEY", "sk-canary-staging-4b5c"),
+    ];
+    let set = std::cell::Cell::new(3);
+    let run = |args: &[&str]| {
+        let out = f
+            .escadre()
+            .envs(keys[..set.get()].iter().copied())
+            .env("UNRELATED_SETTING", "1")
+            .args(args)
+            .output()
+            .unwrap();
+        (out.status.code(), String::from_utf8(out.stderr).unwrap())
+    };
+    let checked = |what: &str| {
+        let names = f.ssh_env();
+        assert!(
+            names.iter().any(|n| n == "UNRELATED_SETTING"),
+            "{what}: {names:?}"
+        );
+        for (name, _) in keys {
+            assert!(!names.iter().any(|n| n == name), "{what}: ssh got {name}");
+        }
+        common::sweep::assert_no_canary(&keys, "env.log", &f.env_log());
+        std::fs::remove_file(f.root.path().join("env.log")).unwrap();
+    };
+    for args in [
+        &["plan"][..],
+        &["apply", "--yes"],
+        &["drift"],
+        &["destroy", "--yes"],
+    ] {
+        let (code, stderr) = run(args);
+        assert_eq!(code, Some(0), "{args:?}: {stderr}");
+        checked(&format!("{args:?}"));
+    }
+    assert_eq!(run(&["apply", "--yes"]).0, Some(0));
+    // A hand-written record in an account (no built-in is an API provider yet): drift reads the
+    // host's files over ssh before it meets that account.
+    let mut state: serde_json::Value =
+        serde_json::from_str(&f.project.read(".escadre/state.json")).unwrap();
+    state["agents"]["old"] = serde_json::json!({
+        "provider": "claude-code",
+        "rights": { "allow": [], "ask": [], "deny": [] },
+        "resources": { "api://OLD_CLOUD_API_KEY/claude-code://agents/old": {
+            "label": "agents/old",
+            "account": "OLD_CLOUD_API_KEY",
+            "hash": "sha256-0"
+        } }
+    });
+    std::fs::write(f.project.path(".escadre/state.json"), state.to_string()).unwrap();
+    std::fs::remove_file(f.root.path().join("env.log")).unwrap();
+    set.set(4);
+    run(&["drift"]);
+    checked("drift with an account in state");
+}
+
+#[test]
 fn reaches_no_host_without_the_fake_ssh() {
     // `Project` alone puts no fake `ssh` on `PATH`: the one it has refuses to run.
     let p = common::project_with(

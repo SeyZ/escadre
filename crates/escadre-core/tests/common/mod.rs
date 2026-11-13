@@ -54,6 +54,9 @@ pub struct FakeProvider {
     gateway_name: Option<String>,
     gateway_hint: Option<String>,
     failing: Option<String>,
+    /// Whether each write leaves a warning, for `take_warnings`.
+    warns: bool,
+    warnings: std::sync::Mutex<Vec<Diagnostic>>,
 }
 
 /// Named `fake`. Renders `mem:/<agent>/role` (the role) and one `mem:/<agent>/skills/<skill>` per skill
@@ -74,6 +77,8 @@ pub fn fake() -> FakeProvider {
         gateway_name: None,
         gateway_hint: None,
         failing: None,
+        warns: false,
+        warnings: Default::default(),
     }
 }
 
@@ -135,6 +140,12 @@ impl FakeProvider {
     /// gone".
     pub fn failing(mut self, method: &str) -> Self {
         self.failing = Some(method.into());
+        self
+    }
+    /// Each write that succeeds leaves the warning `fake/wrote` "wrote <id>", which
+    /// `take_warnings` gives once.
+    pub fn warning_after_writes(mut self) -> Self {
+        self.warns = true;
         self
     }
     /// Materializes exactly these names, whatever the agent references.
@@ -241,6 +252,7 @@ impl Provider for FakeProvider {
             id: format!("mem:/{}/role", agent.name),
             label: "role".into(),
             content: agent.role.clone(),
+            uploads: Vec::new(),
         }];
         for skill in &agent.skills {
             resources.push(Resource {
@@ -248,6 +260,7 @@ impl Provider for FakeProvider {
                 id: format!("mem:/{}/skills/{}", agent.name, skill.name),
                 label: format!("skills/{}", skill.name),
                 content: skill.files.iter().map(|f| f.content.as_str()).collect(),
+                uploads: Vec::new(),
             });
         }
         for channel in &agent.channels {
@@ -264,6 +277,7 @@ impl Provider for FakeProvider {
                 label: format!("channels/{}", channel.name()),
                 content,
                 channel: Some(channel.name().to_string()),
+                uploads: Vec::new(),
             });
         }
         Ok(resources)
@@ -280,7 +294,17 @@ impl Provider for FakeProvider {
         {
             return Err(Error::Message("disk full".into()));
         }
-        ctx.fs.write(&resource.id, &resource.content)
+        ctx.fs.write(&resource.id, &resource.content)?;
+        if self.warns {
+            self.warnings.lock().unwrap().push(Diagnostic::warning(
+                "fake/wrote",
+                format!("wrote {}", resource.id),
+            ));
+        }
+        Ok(())
+    }
+    fn take_warnings(&self) -> Vec<Diagnostic> {
+        std::mem::take(&mut *self.warnings.lock().unwrap())
     }
     fn remove(&self, id: &str, ctx: &ProviderContext) -> Result<()> {
         if let Some(agent) = &self.fail_remove_for
@@ -292,11 +316,22 @@ impl Provider for FakeProvider {
     }
 }
 
-pub struct FakeResolver(Vec<Arc<dyn Provider>>);
+pub struct FakeResolver(Vec<Arc<dyn Provider>>, escadre_core::Registry);
 
 /// Resolves exactly these providers; they are also the built-ins.
 pub fn resolver(providers: impl IntoIterator<Item = Arc<dyn Provider>>) -> FakeResolver {
-    FakeResolver(providers.into_iter().collect())
+    FakeResolver(
+        providers.into_iter().collect(),
+        escadre_core::Registry::new(),
+    )
+}
+
+impl FakeResolver {
+    /// Registers `service`, so its provider is an API provider.
+    pub fn with_api(mut self, service: escadre_core::ApiService) -> FakeResolver {
+        self.1.register_api(service);
+        self
+    }
 }
 
 impl ProviderResolver for FakeResolver {
@@ -306,6 +341,34 @@ impl ProviderResolver for FakeResolver {
     fn resolve(&self, name: &str) -> Result<Option<Arc<dyn Provider>>> {
         Ok(self.0.iter().find(|p| p.name() == name).cloned())
     }
+    fn api_service(&self, provider: &str) -> Option<escadre_core::ApiService> {
+        self.1.service(provider)
+    }
+}
+
+/// The API service of the `cloud` provider in core tests.
+pub const CLOUD: escadre_core::ApiService = escadre_core::ApiService {
+    provider: "cloud",
+    base_url: "https://api.cloud.test",
+    base_url_env: "ESCADRE_CLOUD_BASE_URL",
+    key_env: "CLOUD_API_KEY",
+    auth: escadre_core::ApiAuth::Bearer,
+    routes: &["/v1/docs"],
+};
+
+/// `fake` named `cloud`, rendering one resource `cloud://agents/<agent>` (label
+/// `agents/<agent>`) whose content is the role. Register `CLOUD` to make it an API provider.
+pub fn cloud() -> FakeProvider {
+    fake().named("cloud").with_host_render(|a, host| {
+        assert_eq!(host, &HostInfo::default(), "an account has no host");
+        vec![Resource {
+            id: format!("cloud://agents/{}", a.name),
+            label: format!("agents/{}", a.name),
+            content: a.role.clone(),
+            channel: None,
+            uploads: Vec::new(),
+        }]
+    })
 }
 
 /// The host `ctx_for` describes: home `/home/test`, empty environment.
@@ -323,6 +386,8 @@ pub fn ctx_for(fs: &dyn FileSystem) -> ProviderContext<'_> {
         fs,
         home: "/home/test".into(),
         env: BTreeMap::new(),
+        http: None,
+        account: None,
     }
 }
 
@@ -399,6 +464,7 @@ pub fn fakes() -> (Arc<dyn Provider>, Arc<dyn Provider>) {
             id: format!("mem2:/{}/role", a.name),
             label: "role".into(),
             content: a.role.clone(),
+            uploads: Vec::new(),
         }]
     });
     (fake().arc(), fake2.arc())
@@ -414,6 +480,7 @@ pub fn by_workspace() -> Arc<dyn Provider> {
                 id: format!("mem:{}/role", a.workspace.as_deref().unwrap_or("")),
                 label: "role".into(),
                 content: a.role.clone(),
+                uploads: Vec::new(),
             }]
         })
         .arc()
@@ -501,6 +568,8 @@ impl Hosts for MemoryHosts {
                 .into_iter()
                 .filter(|(k, _)| env_keys.contains(k))
                 .collect(),
+            http: None,
+            account: None,
         })
     }
 }
@@ -513,6 +582,7 @@ pub fn target(name: &str, hosts: &[&str]) -> ResolvedTarget {
             .iter()
             .map(|h| escadre_core::Host::new(h, None, None, None))
             .collect(),
+        api_key: None,
     }
 }
 
@@ -525,6 +595,7 @@ pub fn in_workspace() -> Arc<dyn Provider> {
                 id: format!("mem:{}/role", a.workspace.clone().unwrap_or_default()),
                 label: "role".into(),
                 content: a.role.clone(),
+                uploads: Vec::new(),
             }]
         })
         .arc()

@@ -2,6 +2,7 @@
 #![forbid(unsafe_code)]
 
 mod ansi;
+mod api;
 mod apply;
 mod channels;
 mod diagnostics;
@@ -23,7 +24,11 @@ mod state;
 mod targets;
 mod yaml;
 
-pub use apply::apply_plan;
+pub use api::{
+    AccountTransport, AccountUse, Accounts, ApiAuth, ApiClient, ApiService, Connector, Registry,
+    Sleeper, ThreadSleeper, account_id, accounts_in_use, base_url, id_in_account, request_url,
+};
+pub use apply::{ChangeReport, apply_plan, apply_plan_with};
 pub use diagnostics::{format_diagnostic, has_errors};
 pub use drift::{DriftItem, DriftKind, DriftOutput, detect_drift, detect_drift_with, render_drift};
 pub use fs::LocalFs;
@@ -50,8 +55,8 @@ pub use resolve::{
 pub use rights::{format_right, parse_right};
 pub use schema::config_json_schema;
 pub use secrets::{
-    Secrets, ValueMode, Values, known_values, parse_dotenv, plan_texts, resolve_values,
-    values_of_names, written_names,
+    KeyUse, Secrets, ValueMode, Values, config_keys, key_variables, known_values, parse_dotenv,
+    plan_texts, resolve_values, state_keys, values_of_names, written_names,
 };
 pub use ssh::{
     ShowLine, SpawnSsh, SshFs, SshOutput, SshRunner, shell_quote, ssh_args, ssh_context,

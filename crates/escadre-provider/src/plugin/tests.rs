@@ -38,6 +38,7 @@ impl Provider for Echo {
             id: format!("{ws}/AGENT.md"),
             label: "AGENT.md".into(),
             content: agent.role.clone(),
+            uploads: Vec::new(),
         }])
     }
     fn read(&self, id: &str, ctx: &ProviderContext) -> Result<Option<String>> {
@@ -79,6 +80,8 @@ fn ctx(fs: &MemoryFs) -> ProviderContext<'_> {
         fs,
         home: "/home/test".into(),
         env: BTreeMap::new(),
+        http: None,
+        account: None,
     }
 }
 
@@ -154,6 +157,7 @@ fn answers_the_plugins_file_system_requests() {
         id: "/w/AGENT.md".into(),
         label: "AGENT.md".into(),
         content: "x".into(),
+        uploads: Vec::new(),
     };
     provider.write(&resource, &ctx(&fs)).unwrap();
     assert_eq!(fs.files().get("/w/AGENT.md").map(String::as_str), Some("x"));
@@ -493,6 +497,7 @@ fn asks_the_plugin_what_it_declares() {
         label: "a".into(),
         content: String::new(),
         channel: None,
+        uploads: Vec::new(),
     };
     let spec = listening("support");
     assert_eq!(provider.materializes(&spec), ["ALERTS_BOT_TOKEN"]);
@@ -528,6 +533,8 @@ fn uses_the_defaults_with_a_plugin_that_predates_them() {
         missing(3),
         missing(4),
         missing(5),
+        missing(6),
+        missing(7),
     ];
     let lines: Vec<&str> = lines.iter().map(String::as_str).collect();
     let provider =
@@ -537,6 +544,7 @@ fn uses_the_defaults_with_a_plugin_that_predates_them() {
         label: "AGENT.md".into(),
         content: String::new(),
         channel: None,
+        uploads: Vec::new(),
     };
     assert_eq!(provider.capabilities(), Capabilities::default());
     assert!(provider.env().is_empty() && provider.env_presence().is_empty());
@@ -544,6 +552,145 @@ fn uses_the_defaults_with_a_plugin_that_predates_them() {
     assert_eq!(provider.gateway_name("a"), Ok(None));
     assert_eq!(provider.gateway_hint("a", ChangeAction::Create), Ok(None));
     assert_eq!(provider.unmanaged_fix(&agent("x"), &resource), Ok(None));
+    let fs = MemoryFs::new();
+    assert_eq!(
+        provider.apply_note("a", ChangeAction::Create, &ctx(&fs)),
+        Ok(None)
+    );
+    assert_eq!(provider.take_warnings(), vec![]);
+}
+
+/// Notes each change and keeps one warning until it's taken.
+struct Noting;
+
+impl Provider for Noting {
+    fn name(&self) -> &str {
+        "noting"
+    }
+    fn check(&self, _agent: &AgentSpec) -> Vec<Diagnostic> {
+        Vec::new()
+    }
+    fn render(&self, _agent: &AgentSpec, _host: &HostInfo) -> Result<Vec<Resource>> {
+        Ok(Vec::new())
+    }
+    fn read(&self, _id: &str, _ctx: &ProviderContext) -> Result<Option<String>> {
+        Ok(None)
+    }
+    fn write(&self, _resource: &Resource, _ctx: &ProviderContext) -> Result<()> {
+        Ok(())
+    }
+    fn remove(&self, _id: &str, _ctx: &ProviderContext) -> Result<()> {
+        Ok(())
+    }
+    fn apply_note(
+        &self,
+        agent: &str,
+        action: ChangeAction,
+        ctx: &ProviderContext,
+    ) -> Result<Option<String>> {
+        assert!(ctx.http.is_none() && ctx.account.is_none() && ctx.home.is_empty());
+        Ok((action != ChangeAction::Destroy).then(|| format!("{agent} is ready")))
+    }
+    fn take_warnings(&self) -> Vec<Diagnostic> {
+        vec![Diagnostic::warning("noting/cleanup", "couldn't tidy up").with_agent("a")]
+    }
+}
+
+#[test]
+fn serves_apply_notes_and_warnings() {
+    let output = Shared::default();
+    let input = script(&[
+        r#"{"jsonrpc":"2.0","id":2,"method":"applyNote","params":{"agent":"a","action":"create"}}"#,
+        r#"{"jsonrpc":"2.0","id":3,"method":"applyNote","params":{"agent":"a","action":"destroy"}}"#,
+        r#"{"jsonrpc":"2.0","id":4,"method":"takeWarnings","params":{}}"#,
+    ]);
+    serve_io(&Noting, input, output.clone()).unwrap();
+    assert_eq!(
+        output.lines(),
+        [
+            r#"{"jsonrpc":"2.0","id":2,"result":{"note":"a is ready"}}"#,
+            r#"{"jsonrpc":"2.0","id":3,"result":{"note":null}}"#,
+            r#"{"jsonrpc":"2.0","id":4,"result":{"diagnostics":[{"severity":"warning","code":"noting/cleanup","message":"couldn't tidy up","agent":"a"}]}}"#,
+        ]
+    );
+}
+
+#[test]
+fn asks_the_plugin_for_notes_and_warnings() {
+    let output = Shared::default();
+    let input = script(&[
+        r#"{"jsonrpc":"2.0","id":1,"result":{"name":"noting","protocol":1}}"#,
+        r#"{"jsonrpc":"2.0","id":2,"result":{"note":"a is ready"}}"#,
+        r#"{"jsonrpc":"2.0","id":3,"result":{"diagnostics":[{"severity":"warning","code":"noting/cleanup","message":"couldn't tidy up"}]}}"#,
+    ]);
+    let provider = ExternalProvider::connect("noting", input, Box::new(output.clone())).unwrap();
+    let fs = MemoryFs::new();
+    assert_eq!(
+        provider.apply_note("a", ChangeAction::Update, &ctx(&fs)),
+        Ok(Some("a is ready".into()))
+    );
+    assert_eq!(
+        provider.take_warnings(),
+        [Diagnostic::warning("noting/cleanup", "couldn't tidy up")]
+    );
+    assert_eq!(
+        output.lines()[1..],
+        [
+            r#"{"jsonrpc":"2.0","id":2,"method":"applyNote","params":{"agent":"a","action":"update"}}"#,
+            r#"{"jsonrpc":"2.0","id":3,"method":"takeWarnings","params":{}}"#,
+        ]
+    );
+}
+
+#[test]
+fn keeps_a_plugins_warnings_warnings() {
+    let input = script(&[
+        HELLO,
+        r#"{"jsonrpc":"2.0","id":2,"result":{"diagnostics":[{"severity":"error","code":"echo/cleanup","message":"couldn't tidy up"},{"severity":"warning","code":"echo/late","message":"late"}]}}"#,
+    ]);
+    let provider = ExternalProvider::connect("echo", input, Box::new(Shared::default())).unwrap();
+    assert_eq!(
+        provider.take_warnings(),
+        [
+            Diagnostic::warning("echo/cleanup", "couldn't tidy up"),
+            Diagnostic::warning("echo/late", "late"),
+        ]
+    );
+}
+
+#[test]
+fn names_the_method_a_plugins_file_system_refuses() {
+    let output = Shared::default();
+    let input = script(&[
+        HELLO,
+        r#"{"jsonrpc":"2.0","id":7,"method":"fs/read","params":{"path":"/w/AGENT.md"}}"#,
+        r#"{"jsonrpc":"2.0","id":2,"result":{"note":null}}"#,
+        r#"{"jsonrpc":"2.0","id":8,"method":"fs/listDir","params":{"path":"/w"}}"#,
+        r#"{"jsonrpc":"2.0","id":3,"result":{"diagnostics":[]}}"#,
+        r#"{"jsonrpc":"2.0","id":9,"method":"fs/read","params":{"path":"/w/AGENT.md"}}"#,
+        r#"{"jsonrpc":"2.0","id":4,"result":{"diagnostics":[]}}"#,
+    ]);
+    let provider = ExternalProvider::connect("echo", input, Box::new(output.clone())).unwrap();
+    let fs = MemoryFs::new();
+    assert_eq!(
+        provider.apply_note("a", ChangeAction::Create, &ctx(&fs)),
+        Ok(None)
+    );
+    assert_eq!(provider.take_warnings(), vec![]);
+    assert_eq!(provider.check(&agent("x")), vec![]);
+    let refused: Vec<String> = output
+        .lines()
+        .into_iter()
+        .filter(|line| line.contains(r#""error""#))
+        .collect();
+    assert_eq!(
+        refused,
+        [
+            r#"{"jsonrpc":"2.0","id":7,"error":{"code":-32601,"message":"fs/read isn't available during applyNote"}}"#,
+            r#"{"jsonrpc":"2.0","id":8,"error":{"code":-32601,"message":"fs/listDir isn't available during takeWarnings"}}"#,
+            r#"{"jsonrpc":"2.0","id":9,"error":{"code":-32601,"message":"fs/read isn't available during check"}}"#,
+        ]
+    );
 }
 
 #[test]
@@ -582,6 +729,7 @@ fn answers_private_writes_and_directory_questions() {
         label: "config.json".into(),
         content: "{}".into(),
         channel: None,
+        uploads: Vec::new(),
     };
     provider.write(&resource, &ctx(&fs)).unwrap();
     assert_eq!(fs.mode("/h/.gateway/config.json"), Some(Mode::Private));
@@ -626,6 +774,7 @@ fn round_trips_m4_requests_through_serve_and_external_provider() {
         label: "config.json".into(),
         content: "{}".into(),
         channel: Some("alerts".into()),
+        uploads: Vec::new(),
     };
     provider.write(&resource, &ctx).unwrap();
     assert_eq!(fs.mode("/h/.gateway/config.json"), Some(Mode::Private));
@@ -895,6 +1044,7 @@ fn fails_unmanaged_fix_on_non_32601_error() {
         label: "AGENT.md".into(),
         content: String::new(),
         channel: None,
+        uploads: Vec::new(),
     };
     let err = provider
         .unmanaged_fix(&agent("test"), &resource)
@@ -916,6 +1066,7 @@ fn fails_unmanaged_fix_on_malformed_result() {
         label: "AGENT.md".into(),
         content: String::new(),
         channel: None,
+        uploads: Vec::new(),
     };
     let err = provider
         .unmanaged_fix(&agent("test"), &resource)
@@ -924,6 +1075,40 @@ fn fails_unmanaged_fix_on_malformed_result() {
         is_failed(&err, "unmanagedFix"),
         "expected decode error, got {err:?}"
     );
+}
+
+/// An error, a malformed result, then no answer at all.
+const BROKEN_ANSWERS: [&str; 3] = [
+    HELLO,
+    r#"{"jsonrpc":"2.0","id":2,"error":{"code":-32603,"message":"invalid params"}}"#,
+    r#"{"jsonrpc":"2.0","id":3,"result":{"note":["X"],"diagnostics":"X"}}"#,
+];
+
+#[test]
+fn fails_apply_note_unless_the_plugin_lacks_the_method() {
+    let input = script(&BROKEN_ANSWERS);
+    let provider = ExternalProvider::connect("echo", input, Box::new(Shared::default())).unwrap();
+    let fs = MemoryFs::new();
+    for _ in 0..3 {
+        let err = provider
+            .apply_note("a", ChangeAction::Create, &ctx(&fs))
+            .unwrap_err();
+        assert!(is_failed(&err, "applyNote"), "got {err:?}");
+    }
+}
+
+#[test]
+fn warns_when_take_warnings_fails() {
+    let input = script(&BROKEN_ANSWERS);
+    let provider = ExternalProvider::connect("echo", input, Box::new(Shared::default())).unwrap();
+    let failed = Diagnostic::warning(
+        "provider/failed",
+        "escadre-provider-echo failed on takeWarnings",
+    )
+    .with_fix("update the provider or report the problem to its author");
+    for _ in 0..3 {
+        assert_eq!(provider.take_warnings(), std::slice::from_ref(&failed));
+    }
 }
 
 /// A `provider/failed` diagnostic that names the plugin and the method and echoes nothing.

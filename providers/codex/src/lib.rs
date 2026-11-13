@@ -118,6 +118,7 @@ impl Provider for Codex {
             id: format!("file:{workspace}/{label}"),
             label,
             content,
+            uploads: Vec::new(),
         };
         let mut resources = vec![
             file(
@@ -143,6 +144,7 @@ impl Provider for Codex {
             ),
             label: format!("{}/config.toml (trust)", tilde(&codex, &host.home)),
             content: trust_table(workspace),
+            uploads: Vec::new(),
         });
         Ok(resources)
     }

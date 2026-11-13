@@ -4,8 +4,9 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, Once};
 
 use escadre_claude_code::ClaudeCode;
+use escadre_claude_managed_agents::ClaudeManagedAgents;
 use escadre_codex::Codex;
-use escadre_core::{ProviderResolver, is_name};
+use escadre_core::{ApiAuth, ApiService, ProviderResolver, Registry, is_name};
 use escadre_hermes::Hermes;
 use escadre_openclaw::OpenClaw;
 use escadre_provider::plugin::{ExternalProvider, SpawnError, StderrSink};
@@ -19,9 +20,29 @@ use crate::mask::Masker;
 /// What resolving a name gave, kept so each plugin starts at most once.
 type Outcome = Result<Option<Arc<dyn Provider>>>;
 
+/// The API of `claude-managed-agents` (M6 spec §3.1): where its keys go, and only there.
+pub const CLAUDE_MANAGED_AGENTS: ApiService = ApiService {
+    provider: "claude-managed-agents",
+    base_url: "https://api.anthropic.com",
+    base_url_env: "ESCADRE_ANTHROPIC_BASE_URL",
+    key_env: "ANTHROPIC_API_KEY",
+    auth: ApiAuth::Bearer,
+    routes: &["/v1/agents", "/v1/skills"],
+};
+
+/// The API services of the built-in providers (M6 spec §3.1). Only this CLI registers them, so
+/// no plugin can choose the URL a key is sent to or which variable is sent.
+pub fn registry() -> Registry {
+    let mut registry = Registry::new();
+    registry.register_api(CLAUDE_MANAGED_AGENTS);
+    registry
+}
+
 /// Built-in providers first, then `escadre-provider-<name>` executables on `PATH`, each started at most once.
 pub struct Providers<'a> {
     builtins: Vec<Arc<dyn Provider>>,
+    /// The API services of `builtins`, from `registry`.
+    registry: Registry,
     path: Option<OsString>,
     started: Mutex<HashMap<String, Outcome>>,
     /// Where plugins' stderr lines go.
@@ -47,7 +68,9 @@ impl<'a> Providers<'a> {
                 Arc::new(Codex),
                 Arc::new(OpenClaw),
                 Arc::new(Hermes),
+                Arc::new(ClaudeManagedAgents::default()),
             ],
+            registry: registry(),
             path,
             started: Mutex::new(HashMap::new()),
             stderr,
@@ -91,6 +114,10 @@ impl ProviderResolver for Providers<'_> {
         };
         started.insert(name.to_string(), outcome.clone());
         outcome
+    }
+
+    fn api_service(&self, provider: &str) -> Option<ApiService> {
+        self.registry.service(provider)
     }
 }
 
@@ -263,6 +290,17 @@ impl Provider for Masked {
     fn unmanaged_fix(&self, agent: &AgentSpec, resource: &Resource) -> Result<Option<String>> {
         self.text(self.plugin.unmanaged_fix(agent, resource))
     }
+    fn apply_note(
+        &self,
+        agent: &str,
+        action: ChangeAction,
+        ctx: &ProviderContext,
+    ) -> Result<Option<String>> {
+        self.text(self.plugin.apply_note(agent, action, ctx))
+    }
+    fn take_warnings(&self) -> Vec<Diagnostic> {
+        self.diagnostics(self.plugin.take_warnings())
+    }
 }
 
 /// `escadre-provider-<name>` in the first `PATH` directory that has it as an executable file.
@@ -320,5 +358,139 @@ mod tests {
         assert_eq!(find_plugin("fake", Some(&path)), None, "relative path");
         let empty = std::ffi::OsString::from(":");
         assert_eq!(find_plugin("fake", Some(&empty)), None, "empty entry");
+    }
+
+    #[test]
+    fn masks_the_notes_and_warnings_a_plugin_gives() {
+        let leaked = "docs-canary-77bb22";
+        let answers = [
+            r#"{"jsonrpc":"2.0","id":1,"result":{"name":"leaky","protocol":1}}"#.to_string(),
+            format!(r#"{{"jsonrpc":"2.0","id":2,"result":{{"note":"ready with {leaked}"}}}}"#),
+            format!(
+                r#"{{"jsonrpc":"2.0","id":3,"result":{{"diagnostics":[{{"severity":"warning","code":"leaky/{leaked}","message":"kept {leaked}","fix":"drop {leaked}","agent":"ag-{leaked}"}}]}}}}"#
+            ),
+        ];
+        let input = std::io::Cursor::new(answers.map(|line| line + "\n").concat().into_bytes());
+        let plugin =
+            ExternalProvider::connect("leaky", Box::new(input), Box::new(std::io::sink())).unwrap();
+        let masker = Masker::default();
+        masker.add_known(&[("DOCS_TOKEN".into(), leaked.into())]);
+        let masked = Masked { plugin, masker };
+        let fs = escadre_provider::testing::MemoryFs::new();
+        let ctx = ProviderContext {
+            fs: &fs,
+            home: String::new(),
+            env: Default::default(),
+            env_present: Default::default(),
+            http: None,
+            account: None,
+        };
+        assert_eq!(
+            masked.apply_note("a", ChangeAction::Create, &ctx),
+            Ok(Some("ready with ${DOCS_TOKEN}".into()))
+        );
+        assert_eq!(
+            masked.take_warnings(),
+            [
+                Diagnostic::warning("leaky/${DOCS_TOKEN}", "kept ${DOCS_TOKEN}")
+                    .with_fix("drop ${DOCS_TOKEN}")
+                    .with_agent("ag-${DOCS_TOKEN}")
+            ]
+        );
+    }
+
+    #[test]
+    fn sends_account_requests_only_to_the_agent_and_skill_routes() {
+        use escadre_core::{AccountTransport, ApiClient, ThreadSleeper};
+        use escadre_provider::Secret;
+        use escadre_provider::http::{HttpRequest, HttpResponse, HttpTransport, Method};
+
+        /// Answers every request with `200`, and keeps the urls it got.
+        #[derive(Clone, Default)]
+        struct Seen(Arc<Mutex<Vec<String>>>);
+
+        impl ApiClient for Seen {
+            fn exchange(
+                &self,
+                _method: Method,
+                url: &str,
+                _headers: &[(String, String)],
+                _body: &[u8],
+            ) -> std::result::Result<HttpResponse, String> {
+                self.0.lock().unwrap().push(url.into());
+                Ok(HttpResponse {
+                    status: 200,
+                    headers: Vec::new(),
+                    body: b"{}".to_vec(),
+                })
+            }
+        }
+
+        let seen = Seen::default();
+        let transport = AccountTransport::new(
+            CLAUDE_MANAGED_AGENTS,
+            "http://127.0.0.1:9".into(),
+            Secret::new("sk-ant-test-canary-41d0".into()),
+            Box::new(seen.clone()),
+            Arc::new(ThreadSleeper),
+        );
+        let send = |path: &str| {
+            let request = HttpRequest {
+                method: Method::Get,
+                path: path.into(),
+                query: Vec::new(),
+                headers: Vec::new(),
+                body: Vec::new(),
+            };
+            transport.send(&request).map(|response| response.status)
+        };
+        let routes = [
+            "/v1/agents",
+            "/v1/agents/agent_01/archive",
+            "/v1/skills",
+            "/v1/skills/skill_01",
+        ];
+        for path in routes {
+            assert_eq!(send(path), Ok(200), "{path}");
+        }
+        let refused = Err(Error::from(Diagnostic::error(
+            "provider/bad-request",
+            "claude-managed-agents sent a request Escadre won't forward",
+        )));
+        for path in [
+            "/",
+            "/v1",
+            "/v1/",
+            "/v1/vaults",
+            "/v1/sessions/sesn_01",
+            "/v1/agentsx",
+            "/v1/skills-x",
+            "/v2/agents",
+            "/V1/agents",
+            "/v1/agents/../vaults/vlt_01",
+            "/v1/skills/./skill_01",
+            "/v1/agents/..",
+            "/v1/agents/%2e%2e/vaults",
+            "/v1/skills/%2E/skill_01",
+            // Encoded or other separators a server or gateway could resolve.
+            "/v1/agents/%2e%2e%2fvaults",
+            "/v1/agents/..%2f..%2fvaults",
+            "/v1/agents/%2E%2e%2F..%2Fvaults",
+            "/v1/agents/%2e%2e%5cvaults",
+            "/v1/agents/..\\vaults",
+            "/v1/agents/..;/vaults",
+            "/v1/agents/%252e%252e/vaults",
+            "/v1/agents/agent%00",
+            "/v1/agents/agent\0",
+            "/v1/agents/agent 01",
+            "/v1/agents/\u{e9}",
+        ] {
+            assert_eq!(send(path), refused, "{path:?}");
+        }
+        let sent: Vec<String> = routes
+            .iter()
+            .map(|path| format!("http://127.0.0.1:9{path}"))
+            .collect();
+        assert_eq!(*seen.0.lock().unwrap(), sent, "nothing else was sent");
     }
 }

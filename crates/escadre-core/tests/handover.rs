@@ -12,7 +12,7 @@ use common::{
 };
 use escadre_core::{
     AgentAction, LoadedConfig, PlanInputs, PlanOutput, Released, ResourceAction, State, apply_plan,
-    compute_plan_with, load_config, read_state, render_plan, resolve_config,
+    apply_plan_with, compute_plan_with, load_config, read_state, render_plan, resolve_config,
 };
 use escadre_provider::{Diagnostic, Location, Provider, Resource};
 use tempfile::TempDir;
@@ -43,6 +43,7 @@ pub fn bots_writing(name: &str, files: &str) -> FakeProvider {
                 label: "role".into(),
                 content: agent.role.clone(),
                 channel: None,
+                uploads: Vec::new(),
             }];
             for channel in &agent.channels {
                 let mut content = format!("agent={}\n", agent.name);
@@ -58,6 +59,7 @@ pub fn bots_writing(name: &str, files: &str) -> FakeProvider {
                     label: format!("bots ({})", channel.name()),
                     content,
                     channel: Some(channel.name().to_string()),
+                    uploads: Vec::new(),
                 });
             }
             resources
@@ -597,6 +599,70 @@ fn gives_each_change_of_an_agent_with_channels_its_gateway_hint() {
             Some("on ci-1.internal: restart the gateway so it loads the changes"),
             Some("restart the gateway so it loads the changes"),
             None,
+        ]
+    );
+}
+
+#[test]
+fn gives_each_change_the_warnings_its_own_steps_left() {
+    let mut fleet = Fleet::new(MemoryHosts::new(&[]));
+    fleet.providers = vec![
+        bots("bots").warning_after_writes().arc(),
+        bots("relay").arc(),
+        fake().arc(),
+    ];
+    let out = fleet.applicable(&format!(
+        "{CHANNELS}agents:\n{}{}",
+        agent("helper", "bots", "support"),
+        agent("pager", "bots", "alerts")
+    ));
+    // Both changes have channel work: their roles are written in phase 1, their bots in phase 3,
+    // and only then do both report.
+    let mut reports = Vec::new();
+    apply_plan_with(
+        &out.plan,
+        &fleet.state,
+        fleet.dir.path(),
+        &resolver(fleet.providers.clone()),
+        &fleet.hosts,
+        &mut |change, report| {
+            let warned: Vec<String> = report
+                .warnings
+                .iter()
+                .map(|w| {
+                    format!(
+                        "{} {}: {}",
+                        w.agent.as_deref().unwrap_or("-"),
+                        w.code,
+                        w.message
+                    )
+                })
+                .collect();
+            reports.push((change.agent.clone(), warned));
+        },
+    )
+    .unwrap();
+    let wrote = |agent: &str, ids: [&str; 2]| {
+        let lines = ids.map(|id| format!("{agent} fake/wrote: wrote {id}"));
+        (agent.to_string(), lines.to_vec())
+    };
+    assert_eq!(
+        reports,
+        [
+            wrote(
+                "helper",
+                [
+                    "mem:/home/test/helper/bots.md",
+                    "mem:/home/test/bots#/support"
+                ]
+            ),
+            wrote(
+                "pager",
+                [
+                    "mem:/home/test/pager/bots.md",
+                    "mem:/home/test/bots#/alerts"
+                ]
+            ),
         ]
     );
 }
@@ -1431,6 +1497,7 @@ fn links() -> FakeProvider {
                 label: "role".into(),
                 content: agent.role.clone(),
                 channel: None,
+                uploads: Vec::new(),
             }];
             for channel in &agent.channels {
                 let name = channel.name();
@@ -1444,6 +1511,7 @@ fn links() -> FakeProvider {
                     label: format!("links (accounts.{name})"),
                     content: account,
                     channel: Some(name.to_string()),
+                    uploads: Vec::new(),
                 });
                 let users = channel.users();
                 let bindings = if users.is_empty() {
@@ -1457,6 +1525,7 @@ fn links() -> FakeProvider {
                         label: format!("links (bindings: {binding})"),
                         content: format!("agent={}\n", agent.name),
                         channel: Some(name.to_string()),
+                        uploads: Vec::new(),
                     });
                 }
             }

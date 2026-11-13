@@ -140,7 +140,7 @@ fn still_names_unknown_providers() {
         .arg("validate")
         .assert()
         .code(1)
-        .stderr("  ✕ a: unknown provider \"nope\"  escadre.yaml:3:5\n    → available providers: claude-code, codex, openclaw, hermes\n");
+        .stderr("  ✕ a: unknown provider \"nope\"  escadre.yaml:3:5\n    → available providers: claude-code, codex, openclaw, hermes, claude-managed-agents\n");
 }
 
 #[test]
@@ -157,7 +157,7 @@ fn rejects_names_longer_than_63_characters() {
         .arg("validate")
         .assert()
         .code(1)
-        .stderr(format!("  ✕ a: unknown provider \"{long}\"  escadre.yaml:3:5\n    → available providers: claude-code, codex, openclaw, hermes\n"));
+        .stderr(format!("  ✕ a: unknown provider \"{long}\"  escadre.yaml:3:5\n    → available providers: claude-code, codex, openclaw, hermes, claude-managed-agents\n"));
 }
 
 #[test]
@@ -174,7 +174,7 @@ fn ignores_relative_path_entries() {
         .arg("validate")
         .assert()
         .code(1)
-        .stderr("  ✕ a: unknown provider \"fake\"  escadre.yaml:3:5\n    → available providers: claude-code, codex, openclaw, hermes\n");
+        .stderr("  ✕ a: unknown provider \"fake\"  escadre.yaml:3:5\n    → available providers: claude-code, codex, openclaw, hermes, claude-managed-agents\n");
 }
 
 /// A community provider with Slack channels, in `sh`: it materializes both Slack secrets and
@@ -621,6 +621,134 @@ fn masks_what_a_plugin_prints_before_any_value_is_resolved() {
     assert!(warns(&stdout, boot) && warns(&stdout, removing), "{stdout}");
 }
 
+/// `Chatty`'s project with a state file whose agent `old` lives in the `chatty` account whose
+/// key is in `OLD_CLOUD_API_KEY`, under `label`. A hand-written state: no plugin is an API
+/// provider, but the core reaches what state records.
+#[cfg(unix)]
+fn in_an_account(c: &Chatty, label: &str) -> String {
+    let state = serde_json::json!({
+        "version": 1,
+        "agents": { "old": {
+            "provider": "chatty",
+            "rights": { "allow": [], "ask": [], "deny": [] },
+            "resources": { "api://OLD_CLOUD_API_KEY/chatty://agents/old": {
+                "label": label,
+                "account": "OLD_CLOUD_API_KEY",
+                "hash": "sha256-0"
+            } }
+        } }
+    });
+    std::fs::create_dir_all(c.p.path(".escadre")).unwrap();
+    std::fs::write(c.p.path(".escadre/state.json"), state.to_string()).unwrap();
+    c.p.read(".escadre/state.json")
+}
+
+#[cfg(unix)]
+#[test]
+fn masks_the_api_keys_a_plugin_prints_whatever_the_command() {
+    // DECISIONS 60: a target's key, the default ones and one only state records, from the
+    // environment or from `.env`. The plugin prints it as it starts, before any key is resolved,
+    // and `validate` resolves none.
+    let config = format!(
+        "targets:\n  prod:\n    api_key: ${{PROD_CLOUD_API_KEY}}\n{}",
+        Chatty::CONFIG
+    );
+    let c = Chatty::with(&config, "");
+    in_an_account(&c, "agents/old");
+    let keys = [
+        ("PROD_CLOUD_API_KEY", "sk-canary-prod-0a1b2c"),
+        ("ANTHROPIC_API_KEY", "sk-ant-canary-3d4e5f"),
+        ("ANTHROPIC_AUTH_TOKEN", "sk-ant-canary-6a7b8c"),
+        ("OLD_CLOUD_API_KEY", "sk-canary-old-9d0e1f"),
+    ];
+    let commands = [
+        &["validate"][..],
+        &["plan"],
+        &["apply", "--yes"],
+        &["drift"],
+        &["destroy", "--yes"],
+    ];
+    let dotenv = c.p.path(".env");
+    for (name, value) in keys {
+        std::fs::write(c.p.path("plugin-token.txt"), value).unwrap();
+        let boot = format!("boot: loaded token ${{{name}}}");
+        for through_dotenv in [false, true] {
+            let env: &[(&str, &str)] = if through_dotenv {
+                std::fs::write(&dotenv, format!("{name}={value}\n")).unwrap();
+                &[]
+            } else {
+                let _ = std::fs::remove_file(&dotenv);
+                &[(name, value)]
+            };
+            let from = if through_dotenv {
+                ".env"
+            } else {
+                "the environment"
+            };
+            // Only what the plugin prints is checked here: `apply`, `destroy` and `drift` stop
+            // on values this project doesn't set, or on an account no client reaches yet.
+            for args in commands {
+                let (code, _, stderr) = c.run_with(args, env);
+                if matches!(args, ["validate"] | ["plan"]) {
+                    assert_eq!(code, Some(0), "{args:?}: {stderr}");
+                }
+                assert!(
+                    stderr.contains(&format!("{boot}\n")),
+                    "{name} from {from}, {args:?}: {stderr}"
+                );
+            }
+            let (_, stdout, stderr) = c.run_with(&["destroy", "--yes", "--json"], env);
+            assert_eq!(stderr, "", "{name} from {from}");
+            assert!(warns(&stdout, &boot), "{name} from {from}: {stdout}");
+        }
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn refuses_to_change_an_account_without_its_key() {
+    let c = Chatty::new();
+    let before = in_an_account(&c, "agents/old");
+    let missing = "  ✕ old: OLD_CLOUD_API_KEY isn't set\n    → export it, or add it to .env next to escadre.yaml\n";
+    // `plan` reads the keys only state records quietly: removing needs none.
+    let (code, _, stderr) = c.run(&["plan"]);
+    assert_eq!(code, Some(0), "{stderr}");
+    assert!(!stderr.contains("OLD_CLOUD_API_KEY"), "{stderr}");
+    // `apply` and `destroy` may reach that account, so they need its key before anything is
+    // sent or written (M6 spec §3.2).
+    for args in [&["apply", "--yes"][..], &["destroy", "--yes"]] {
+        let (code, stdout, stderr) = c.run(args);
+        assert_eq!((code, stdout.as_str()), (Some(1), ""), "{args:?}: {stderr}");
+        assert!(stderr.contains(missing), "{args:?}: {stderr}");
+        assert!(!stderr.contains("removing"), "{args:?}: {stderr}");
+        assert_eq!(c.p.read(".escadre/state.json"), before, "{args:?}");
+    }
+    let requests = std::fs::read_to_string(&c.log).unwrap();
+    assert!(requests.contains(r#""method":"render""#), "{requests}");
+    assert!(!requests.contains(r#""method":"write""#), "{requests}");
+}
+
+#[cfg(unix)]
+#[test]
+fn refuses_a_key_that_sits_in_what_destroy_or_drift_prints() {
+    // A key `destroy` or `drift` reads is masked from then on, so it can't sit in what they
+    // print (M6 spec §2.1).
+    let c = Chatty::new();
+    let before = in_an_account(&c, "agents/sk-canary-collides-0a1b");
+    let collides = "  ✕ old: the value of OLD_CLOUD_API_KEY also appears in escadre.yaml or in what Escadre writes\n    → use the token your service issued\n";
+    let env = [
+        ("SLACK_BOT_TOKEN", "xoxb-canary-4f1d9c"),
+        ("OLD_CLOUD_API_KEY", "sk-canary-collides-0a1b"),
+    ];
+    for args in [&["destroy", "--yes"][..], &["drift"]] {
+        let (code, stdout, stderr) = c.run_with(args, &env);
+        assert_eq!((code, stdout.as_str()), (Some(1), ""), "{args:?}: {stderr}");
+        assert!(stderr.contains(collides), "{args:?}: {stderr}");
+        assert!(!stderr.contains("removing"), "{args:?}: {stderr}");
+        assert_eq!(c.p.read(".escadre/state.json"), before, "{args:?}");
+    }
+}
+
 #[cfg(unix)]
 #[test]
 fn renders_values_only_to_apply_them() {
@@ -742,9 +870,11 @@ const LEAKED: &str = "docs-canary-99aa11";
 
 /// A plugin with Slack channels that puts `LEAKED` in every string it gives Escadre to print: each
 /// field of its `check` and `inspect` diagnostics, its listening feature, its resource's label,
-/// its gateway name and hint and its unmanaged fix. Flags in `flags`: `exists` makes its file one
-/// Escadre doesn't manage; `refuse` fails each `remove` with a diagnostic in `data`; `names` holds
-/// the JSON list `materializes` answers; `channel` the channel its resource is marked with.
+/// its gateway name and hint, its unmanaged fix, its note after a change and the warning a change
+/// leaves. Flags in `flags`: `exists` makes its file one Escadre doesn't manage; `refuse` fails
+/// each `remove` with a diagnostic in `data`; `names` holds the JSON list `materializes` answers;
+/// `channel` the channel its resource is marked with; `warn` makes the next `takeWarnings` give
+/// the diagnostic `check` gives, once.
 #[cfg(unix)]
 fn leaky_plugin(flags: &std::path::Path) -> String {
     let v = LEAKED;
@@ -773,6 +903,9 @@ while IFS= read -r line; do
     *'"method":"gatewayName"'*) r='{{"name":"gw-{v}"}}' ;;
     *'"method":"gatewayHint"'*) r='{{"hint":"restart gw holding {v}"}}' ;;
     *'"method":"unmanagedFix"'*) r='{{"fix":"delete the file holding {v}"}}' ;;
+    *'"method":"applyNote"'*) r='{{"note":"note holding {v}"}}' ;;
+    *'"method":"takeWarnings"'*)
+      if [ -e '{flags}/warn' ]; then rm '{flags}/warn'; r="{{\"diagnostics\":[$d]}}"; else r='{{"diagnostics":[]}}'; fi ;;
     *) printf '{{"jsonrpc":"2.0","id":%s,"error":{{"code":-32601,"message":"unknown method"}}}}\n' "$id"; continue ;;
   esac
   printf '{{"jsonrpc":"2.0","id":%s,"result":%s}}\n' "$id" "$r"
@@ -816,6 +949,17 @@ impl Leaky {
     /// `escadre <args>`: exit code, stdout and stderr, which never show `LEAKED`.
     fn run(&self, args: &[&str]) -> (Option<i32>, String, String) {
         self.run_with(args, &[])
+    }
+
+    /// `run`, with stdout and stderr in one pipe, so the output shows in the order it's written.
+    fn run_merged(&self, args: &[&str]) -> (Option<i32>, String) {
+        let mut cmd = self.p.escadre();
+        cmd.env("PATH", &self.path)
+            .env("DOCS_TOKEN", LEAKED)
+            .args(args);
+        let (code, output) = common::merged(&cmd);
+        assert!(!output.contains(LEAKED), "{args:?} shows the value");
+        (code, output)
     }
 
     /// `run` with `env` set too.
@@ -896,13 +1040,29 @@ fn masks_every_string_a_plugin_gives_escadre_to_print() {
         .map(|d| d["location"]["file"].clone())
         .collect();
     assert!(files.contains(&"f-${DOCS_TOKEN}".into()), "{stdout}");
-    // Its hint after apply, its gateway's name when a channel file must be written again.
-    let (code, stdout, _) = l.run(&["apply", "--yes"]);
+    // After apply, its note, its hint and the warning the change left; its gateway's name when a
+    // channel file must be written again.
+    l.flag("warn");
+    let (code, output) = l.run_merged(&["apply", "--yes"]);
     assert_eq!(code, Some(0));
-    assert!(
-        stdout.contains("      → restart gw holding ${DOCS_TOKEN}\n"),
-        "{stdout}"
+    let after = format!(
+        "      → note holding ${{DOCS_TOKEN}}\n      → restart gw holding ${{DOCS_TOKEN}}\n{line}f-${{DOCS_TOKEN}}:1:1\n    → fix ${{DOCS_TOKEN}}\n"
     );
+    let (before, _) = output.split_once(&after).unwrap_or_default();
+    assert!(
+        before.ends_with(" created\n") && before.lines().last().unwrap().contains("✓ a "),
+        "the note, the hint and the warning follow the ✓ line: {output}"
+    );
+    let fresh = Leaky::new();
+    fresh.flag("warn");
+    let (_, stdout, _) = fresh.run(&["apply", "--yes", "--json"]);
+    let document: serde_json::Value = serde_json::from_str(&stdout).unwrap();
+    assert_eq!(document["applied"][0]["note"], "note holding ${DOCS_TOKEN}");
+    let alike = diagnostics(&stdout)
+        .iter()
+        .filter(|d| without_location(d) == masked)
+        .count();
+    assert_eq!(alike, 3, "check's, inspect's and the change's: {stdout}");
     let (_, _, stderr) = l.run(&["plan"]);
     assert!(
         stderr.contains("→ restart gw-${DOCS_TOKEN} right after apply\n"),

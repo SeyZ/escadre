@@ -7,8 +7,9 @@ use std::io::Write;
 use std::sync::{Arc, Mutex, PoisonError};
 
 use escadre_core::{
-    AgentAction, AgentChange, Columns, DriftItem, Plan, Summary, format_diagnostic, has_errors,
-    render_apply_line, render_apply_summary, render_drift, render_hint, render_plan, render_valid,
+    AgentAction, AgentChange, ChangeReport, Columns, DriftItem, Plan, Summary, format_diagnostic,
+    has_errors, render_apply_line, render_apply_summary, render_drift, render_hint, render_plan,
+    render_valid,
 };
 use escadre_provider::Diagnostic;
 use escadre_provider::plugin::StderrSink;
@@ -53,6 +54,9 @@ struct Applied {
     /// The hint line's text after `→ `.
     #[serde(skip_serializing_if = "Option::is_none")]
     hint: Option<String>,
+    /// The provider's note: the text after `→ ` of the line right under the `✓` line.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    note: Option<String>,
 }
 
 /// Writes to stdout, ignoring a closed pipe.
@@ -169,21 +173,24 @@ impl Report {
         self.document(|d| d.applied = Some(Vec::new()));
     }
 
-    /// The `✓` line, then the provider's hint for an agent with channels (M4 spec §6.6).
-    pub fn applied(&self, change: &AgentChange, columns: &Columns) {
+    /// The `✓` line, the provider's note (M6 spec §3.7), its hint for an agent with channels
+    /// (M4 spec §6.6), then on stderr the warnings the change left.
+    pub fn applied(&self, change: &AgentChange, columns: &Columns, after: &ChangeReport) {
         self.out(&format!(
             "{}\n",
             render_apply_line(change, columns, self.color)
         ));
-        if let Some(hint) = &change.hint {
-            self.out(&format!("{}\n", render_hint(hint, self.color)));
+        for line in after.note.iter().chain(&change.hint) {
+            self.out(&format!("{}\n", render_hint(line, self.color)));
         }
+        self.diagnostics(&after.warnings);
         self.document(|d| {
             d.applied.get_or_insert_with(Vec::new).push(Applied {
                 agent: change.agent.clone(),
                 provider: change.provider.clone(),
                 action: change.action,
                 hint: change.hint.clone(),
+                note: after.note.clone(),
             })
         });
     }
@@ -232,7 +239,44 @@ fn mask_strings(value: &mut serde_json::Value, masker: &Masker) {
 mod tests {
     use std::collections::BTreeMap;
 
+    use escadre_core::plan_columns;
+
     use super::*;
+
+    #[test]
+    fn puts_notes_in_applied_and_warnings_in_diagnostics_with_json() {
+        let report = Report::json("apply", Masker::default());
+        let change = AgentChange {
+            agent: "researcher".into(),
+            provider: "claude-managed-agents".into(),
+            ..AgentChange::default()
+        };
+        let plan = Plan {
+            changes: vec![change.clone()],
+            ..Plan::default()
+        };
+        report.applying();
+        let warning = Diagnostic::warning("claude-managed-agents/cleanup", "couldn't delete it");
+        report.applied(
+            &change,
+            &plan_columns(&plan),
+            &ChangeReport {
+                note: Some("agent_test0001 (version 1)".into()),
+                warnings: vec![warning.clone()],
+            },
+        );
+        report.applied(&change, &plan_columns(&plan), &ChangeReport::default());
+        let document = report.json.as_ref().unwrap().borrow();
+        let applied = serde_json::to_value(document.applied.as_ref().unwrap()).unwrap();
+        assert_eq!(
+            applied,
+            serde_json::json!([
+                { "agent": "researcher", "provider": "claude-managed-agents", "action": "create", "note": "agent_test0001 (version 1)" },
+                { "agent": "researcher", "provider": "claude-managed-agents", "action": "create" }
+            ])
+        );
+        assert_eq!(document.diagnostics, [warning]);
+    }
 
     #[test]
     fn turns_plugin_stderr_into_masked_warnings_with_json() {

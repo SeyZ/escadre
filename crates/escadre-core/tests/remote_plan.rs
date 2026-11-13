@@ -70,6 +70,7 @@ fn creates_the_agent_on_every_host_with_tilde_expanded_on_each() {
                 id: format!("mem:{}/role", a.workspace.clone().unwrap()),
                 label: "role".into(),
                 content: a.role.clone(),
+                uploads: Vec::new(),
             }]
         })
         .with_inspect(|a| {
@@ -558,6 +559,7 @@ fn takes_over_a_file_another_key_for_the_same_machine_recorded() {
     let ci = ResolvedTarget {
         name: "ci".into(),
         hosts: vec![parse_host("deploy@ci-1.internal").unwrap()],
+        api_key: None,
     };
     let mut reviewer = on_target("reviewer", ci, &provider);
     reviewer.spec.workspace = Some("/srv/reviewer".into());
@@ -698,6 +700,7 @@ fn replan(
     let ci = ResolvedTarget {
         name: "ci".into(),
         hosts: vec![parse_host(entry).unwrap().with_defaults(None, port, None)],
+        api_key: None,
     };
     let mut reviewer = on_target("reviewer", ci, &provider);
     reviewer.spec.workspace = Some("/srv/reviewer".into());
@@ -791,6 +794,7 @@ fn renders_each_host_for_its_own_home_and_environment() {
                 id: format!("mem:{dir}/{}", a.name),
                 label: "role".into(),
                 content: a.role.clone(),
+                uploads: Vec::new(),
             }]
         })
         .arc();

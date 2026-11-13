@@ -67,6 +67,8 @@ fn a_provider_only_implements_the_required_methods() {
         fs: &NoFs,
         home: "/home/test".into(),
         env: Default::default(),
+        http: None,
+        account: None,
     };
     assert_eq!(provider.name(), "minimal");
     assert_eq!(provider.inspect(&agent(), &ctx), Ok(vec![]));
@@ -206,6 +208,8 @@ fn renders_for_the_host_a_context_describes() {
         fs: &NoFs,
         home: "/home/test".into(),
         env: env.clone(),
+        http: None,
+        account: None,
     };
     let host = ctx.host();
     assert_eq!(
@@ -297,10 +301,11 @@ fn never_shows_a_secret() {
         label: "a.json".into(),
         content: "xoxb-canary-4f1d9c".into(),
         channel: Some("support".into()),
+        uploads: Vec::new(),
     };
     assert_eq!(
         format!("{resource:?}"),
-        r#"Resource { id: "file:/w/a.json", label: "a.json", content: <18 bytes>, channel: Some("support") }"#
+        r#"Resource { id: "file:/w/a.json", label: "a.json", content: <18 bytes>, channel: Some("support"), uploads: <0 uploads> }"#
     );
     let mut spec = agent();
     spec.vars.insert("SLACK_BOT_TOKEN".into(), token);
@@ -330,6 +335,7 @@ fn adds_channels_and_vars_to_the_agent_only_when_set() {
         label: "a".into(),
         content: "x".into(),
         channel: None,
+        uploads: Vec::new(),
     };
     assert_eq!(
         serde_json::to_value(&resource).unwrap(),
@@ -390,6 +396,7 @@ fn providers_have_no_channels_secrets_or_gateway_unless_they_say_so() {
         label: "a".into(),
         content: String::new(),
         channel: None,
+        uploads: Vec::new(),
     };
     assert_eq!(provider.capabilities(), Capabilities::default());
     assert!(provider.materializes(&agent()).is_empty());

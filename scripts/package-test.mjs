@@ -40,6 +40,15 @@ writeFileSync(
   join(hermes, "escadre.yaml"),
   "channels:\n  help:\n    type: slack\n    token: ${SLACK_BOT_TOKEN}\n    app_token: ${SLACK_APP_TOKEN}\n    users: [U024BE7LH]\nagents:\n  support:\n    provider: hermes\n    role: ./support.md\n    listens: [help]\n",
 );
+// A claude-managed-agents agent, so the installed binary proves it ships that provider. validate
+// never reads its key and sends nothing.
+const managed = join(temp, "managed");
+mkdirSync(managed);
+writeFileSync(join(managed, "researcher.md"), "Research questions.\n");
+writeFileSync(
+  join(managed, "escadre.yaml"),
+  "agents:\n  researcher:\n    provider: claude-managed-agents\n    model: claude-opus-5-5\n    role: ./researcher.md\n",
+);
 
 function fail(message) {
   console.error(`package test failed: ${message}`);
@@ -73,11 +82,13 @@ function check(label, binary, extraEnv = {}) {
   delete env.OPENCLAW_STATE_DIR;
   delete env.OPENCLAW_PROFILE;
   delete env.HERMES_HOME;
+  delete env.ANTHROPIC_API_KEY;
   expect(`${label} --version`, run(binary, ["--version"], { env }), 0, `escadre ${launcher.version}\n`);
   expect(`${label} validate`, run(binary, ["validate", "--config", example], { env }), 0, "\n  ✓ escadre.yaml is valid (1 agent)\n");
   expect(`${label} validate (codex)`, run(binary, ["validate", "--config", join(codex, "escadre.yaml")], { env }), 0, "\n  ✓ escadre.yaml is valid (1 agent)\n");
   expect(`${label} validate (openclaw)`, run(binary, ["validate", "--config", join(openclaw, "escadre.yaml")], { env }), 0, "\n  ✓ escadre.yaml is valid (1 agent)\n");
   expect(`${label} validate (hermes)`, run(binary, ["validate", "--config", join(hermes, "escadre.yaml")], { env }), 0, "\n  ✓ escadre.yaml is valid (1 agent)\n");
+  expect(`${label} validate (claude-managed-agents)`, run(binary, ["validate", "--config", join(managed, "escadre.yaml")], { env }), 0, "\n  ✓ escadre.yaml is valid (1 agent)\n");
   expect(`${label} validate (missing config)`, run(binary, ["validate", "--config", join(temp, "missing.yaml")], { env }), 1);
 }
 

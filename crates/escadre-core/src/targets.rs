@@ -56,11 +56,14 @@ impl Host {
     }
 }
 
-/// A target whose checks passed, its hosts in `hosts` order.
+/// A target whose checks passed: machines, its hosts in `hosts` order, or a provider account.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ResolvedTarget {
     pub name: String,
+    /// Empty for a provider account.
     pub hosts: Vec<Host>,
+    /// M6: the variable holding the account's key, for a target with an `api_key`.
+    pub api_key: Option<String>,
 }
 
 /// Why a host string was rejected.

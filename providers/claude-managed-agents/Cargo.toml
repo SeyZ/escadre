@@ -1,0 +1,21 @@
+[package]
+name = "escadre-claude-managed-agents"
+description = "The claude-managed-agents provider for Escadre"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[features]
+testing = []
+
+[dependencies]
+escadre-provider.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+
+[dev-dependencies]
+escadre-claude-managed-agents = { path = ".", features = ["testing"] }
+escadre-provider = { workspace = true, features = ["testing"] }
+indexmap.workspace = true

@@ -155,6 +155,7 @@ fn renders_drift() {
         host: None,
         label: label.into(),
         kind,
+        account: None,
     };
     assert_eq!(
         render_drift(
@@ -288,6 +289,7 @@ fn renders_drift_on_hosts() {
         host: host.map(Into::into),
         label: label.into(),
         kind,
+        account: None,
     };
     assert_eq!(
         render_drift(
@@ -333,6 +335,7 @@ fn serializes_changes_and_drift_for_json_output() {
         host: None,
         label: ".mcp.json".into(),
         kind: DriftKind::Deleted,
+        account: None,
     };
     assert_eq!(
         serde_json::to_value(&item).unwrap(),

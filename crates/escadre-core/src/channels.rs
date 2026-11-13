@@ -5,7 +5,7 @@ use std::collections::HashSet;
 
 use escadre_provider::{Capabilities, ChannelKind, ChannelSpec, Diagnostic, PathSegment, Support};
 
-use crate::grammar::{is_variable_name, malformed_variable};
+use crate::grammar::{VariableForm, variable_form};
 use crate::load::{RawChannel, RawId};
 
 fn at(channel: &str, rest: &[PathSegment]) -> Vec<PathSegment> {
@@ -14,8 +14,8 @@ fn at(channel: &str, rest: &[PathSegment]) -> Vec<PathSegment> {
     path
 }
 
-/// The variable a secret key holds, or why it can't be used. Messages quote at most the
-/// `${...}` part, never the text around it.
+/// The variable a secret key holds, or why it can't be used. Messages never quote the value, at
+/// most a well-formed variable name in it.
 fn secret_variable(
     channel: &str,
     key: &str,
@@ -27,56 +27,33 @@ fn secret_variable(
         (ChannelKind::Slack, _) => "SLACK_BOT_TOKEN",
         (ChannelKind::Telegram, _) => "TELEGRAM_BOT_TOKEN",
     };
-    let path = at(channel, &[key.into()]);
-    if !value.contains("${") {
-        return Err(Box::new(
-            Diagnostic::error(
-                "channel/literal-secret",
-                format!(
-                    "channels.{channel}.{key} should be a variable, so the token stays out of your repo"
-                ),
-            )
-            .with_fix(format!(
-                "use {key}: ${{{example}}} and set its value in your environment or .env"
-            ))
-            .with_path(path),
-        ));
-    }
-    if malformed_variable(value).is_some() {
-        return Err(Box::new(
-            Diagnostic::error(
-                "channel/bad-variable",
-                format!("malformed variable in channels.{channel}.{key}"),
-            )
-            .with_fix("use ${NAME} with uppercase letters, digits and underscores")
-            .with_path(path),
-        ));
-    }
-    if let Some(name) = value
-        .strip_prefix("${")
-        .and_then(|rest| rest.strip_suffix('}'))
-        .filter(|name| is_variable_name(name))
-    {
-        return Ok(name.to_string());
-    }
-    // Text around the variable, or a `${` that never closes: name the first whole variable, or
-    // the example when there's none.
-    let shown = first_variable(value).unwrap_or(example);
-    Err(Box::new(
-        Diagnostic::error(
-            "channel/bad-variable",
-            format!("channels.{channel}.{key} should hold ${{{shown}}} and nothing else"),
+    let d = match variable_form(value) {
+        VariableForm::Exact(name) => return Ok(name.to_string()),
+        VariableForm::Literal => Diagnostic::error(
+            "channel/literal-secret",
+            format!(
+                "channels.{channel}.{key} should be a variable, so the token stays out of your repo"
+            ),
         )
-        .with_fix("remove the text around it, and keep the token in your environment or .env")
-        .with_path(path),
-    ))
-}
-
-/// The name of the first `${NAME}` in `value`.
-fn first_variable(value: &str) -> Option<&str> {
-    let start = value.find("${")? + 2;
-    let end = value[start..].find('}')? + start;
-    Some(&value[start..end])
+        .with_fix(format!(
+            "use {key}: ${{{example}}} and set its value in your environment or .env"
+        )),
+        VariableForm::Malformed => Diagnostic::error(
+            "channel/bad-variable",
+            format!("malformed variable in channels.{channel}.{key}"),
+        )
+        .with_fix("use ${NAME} with uppercase letters, digits and underscores"),
+        // Name the first whole variable, or the example when there's none.
+        VariableForm::Around(name) => Diagnostic::error(
+            "channel/bad-variable",
+            format!(
+                "channels.{channel}.{key} should hold ${{{}}} and nothing else",
+                name.unwrap_or(example)
+            ),
+        )
+        .with_fix("remove the text around it, and keep the token in your environment or .env"),
+    };
+    Err(Box::new(d.with_path(at(channel, &[key.into()]))))
 }
 
 /// `/^[CG][A-Z0-9]{6,}$/`, `/^[UW][A-Z0-9]{6,}$/` for Slack.

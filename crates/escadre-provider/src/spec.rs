@@ -204,6 +204,34 @@ impl AgentSpec {
     }
 }
 
+/// A file a provider uploads when it writes a resource (M6 spec §4.3). `Debug` shows the
+/// content's length only.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Upload {
+    /// Posix path, e.g. `cite-sources/SKILL.md`.
+    pub path: String,
+    pub content: String,
+}
+
+impl fmt::Debug for Upload {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Upload")
+            .field("path", &self.path)
+            .field("content", &Bytes(self.content.len()))
+            .finish()
+    }
+}
+
+/// `<N bytes>` in a `Debug`.
+pub(crate) struct Bytes(pub(crate) usize);
+
+impl fmt::Debug for Bytes {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "<{} bytes>", self.0)
+    }
+}
+
 /// `Debug` shows the content's length only: it may hold secret values.
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -214,14 +242,18 @@ pub struct Resource {
     /// This resource binds the agent to that channel (a "channel resource").
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub channel: Option<String>,
+    /// M6: files the provider uploads when it writes this resource. Not compared and not hashed:
+    /// `content` names them by hash, so changing them changes `content`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub uploads: Vec<Upload>,
 }
 
 impl fmt::Debug for Resource {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        struct Bytes(usize);
-        impl fmt::Debug for Bytes {
+        struct Uploads(usize);
+        impl fmt::Debug for Uploads {
             fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-                write!(f, "<{} bytes>", self.0)
+                write!(f, "<{} uploads>", self.0)
             }
         }
         f.debug_struct("Resource")
@@ -229,6 +261,7 @@ impl fmt::Debug for Resource {
             .field("label", &self.label)
             .field("content", &Bytes(self.content.len()))
             .field("channel", &self.channel)
+            .field("uploads", &Uploads(self.uploads.len()))
             .finish()
     }
 }

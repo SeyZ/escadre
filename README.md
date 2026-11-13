@@ -111,6 +111,8 @@ Escadre connects with the `ssh` you already use, so your keys and `~/.ssh/config
 
 If a host is gone for good, remove its resources from `.escadre/state.json`, since Escadre can't reach it to delete them.
 
+Agents that run in a provider account use a target with an `api_key` instead of `hosts`.
+
 ## Channels
 
 Declare where work comes from once, then attach it to an agent. A channel is one bot, and only one agent can listen to it, so a message never gets two answers.
@@ -195,7 +197,7 @@ Stop the OpenClaw gateway, then run `npx escadre apply --handover`. Escadre sets
 | Codex | `@escadre/codex` | Available |
 | OpenClaw | `@escadre/openclaw` | Available |
 | Hermes Agent | `@escadre/hermes` | Available |
-| Claude Managed Agents | `@escadre/claude-managed-agents` | Planned |
+| Claude Managed Agents | `@escadre/claude-managed-agents` | Available |
 
 OpenClaw agents live in your existing `openclaw.json`. Escadre adds each agent's entry, its channel accounts and their bindings, keeps the rest of the file (rewritten as plain JSON, as OpenClaw does), and tells you when to restart the gateway. Agents that listen to channels need every channel routed through a binding:
 
@@ -212,6 +214,35 @@ hermes -p support gateway
 ```
 
 `apply` tells you when to start, restart or stop it; Escadre never runs `hermes` itself. Parts of Hermes support are experimental, channels included, and `plan` warns about each one. Put your model API key in the profile's `.env` (`~/.hermes/profiles/support/.env`), outside Escadre's blocks. Tool tokens are written into the profile when you apply, so set them where you run Escadre.
+
+Claude Managed Agents run in your Anthropic account, so there's no machine to target. Escadre creates and updates them through the API with the key in `ANTHROPIC_API_KEY`. `plan` works without it; `apply` needs it.
+
+```yaml
+tools:
+  docs:
+    url: https://mcp.example.com/mcp
+
+agents:
+  researcher:
+    provider: claude-managed-agents
+    model: claude-opus-5-5
+    role: ./roles/researcher.md
+    tools: [docs]
+```
+
+To manage another account, give it a target, then add `on: prod` to the agent:
+
+```yaml
+targets:
+  prod:
+    api_key: ${PROD_ANTHROPIC_API_KEY}
+```
+
+Use a full model id, so the same `model` line works on Claude Code too. Rights you don't list ask before running (reads are allowed and web search is off), so moving an agent here never gives it more than it had. The agent keeps only each tool's url: put tool tokens in a vault and pass it when your app starts a session. `apply` prints the agent's id and version after each create or update, and removing an agent archives it. Sessions already running, sessions your app pins to an older version, and sessions started with overrides keep the configuration they started with.
+
+Each skill becomes a custom skill in the agent's account, and Escadre deletes the ones the agent stops using. Skills and rights are experimental here, and `plan` warns when you use them. Escadre never starts a session and never creates an environment, a vault or a credential.
+
+Escadre sends the key only in the `authorization` header, over HTTPS. Behind a proxy, set `HTTPS_PROXY` or `ALL_PROXY`: Escadre opens a tunnel through it, so the proxy sees the host name but never the key. It honors `NO_PROXY`, ignores `HTTP_PROXY` and refuses SOCKS proxies. It also ignores `ANTHROPIC_BASE_URL`, so a gateway you set up for Claude Code never sees the key. To reach the API at another URL, set `ESCADRE_ANTHROPIC_BASE_URL`: it takes `https://` URLs, and `http://` only on `127.0.0.1` or `[::1]`.
 
 Official providers ship inside the `escadre` binary. You can name one by its package too, as in `provider: "@escadre/codex"` (keep the quotes, YAML reserves a leading `@`). Anyone can publish one: `provider: acme` runs `escadre-provider-acme` from your `PATH`. A guide is coming.
 
@@ -251,6 +282,8 @@ Escadre records what it manages in `.escadre/state.json`, next to your `escadre.
 ```gitignore
 .escadre/
 ```
+
+An agent in a provider account belongs to the state that created it: another checkout or a CI job can't manage it until you share that state, and without the key its `plan` can't see the account, so it shows the agent as new.
 
 ## Contributing
 

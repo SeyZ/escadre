@@ -5,10 +5,11 @@ use std::path::Path;
 
 use escadre_provider::{
     AgentSpec, ChangeAction, Diagnostic, Error, HostInfo, PathSegment, Provider, ProviderContext,
-    Resource, Rights, Secret, mask,
+    Resource, Rights, Secret, Upload, mask,
 };
 use serde::Serialize;
 
+use crate::api::{account_id, agent_account, id_in_account};
 use crate::handover::{
     Handover, Holder, Known, Wanted, file_of, gateway, handover_diagnostic, holders, known,
 };
@@ -118,7 +119,7 @@ impl RightsState {
     }
 }
 
-/// `Debug` shows `values` by length only: it holds secret values.
+/// `Debug` shows `values` by length only, since it holds secret values, and `uploads` by count.
 #[derive(Clone, Default, PartialEq, Eq, Serialize)]
 pub struct ResourceChange {
     /// The located id, the resource's key in state.
@@ -126,6 +127,9 @@ pub struct ResourceChange {
     /// The host key of a remote resource; `None` on this machine.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub host: Option<String>,
+    /// M6: the key variable of the account an API resource lives in.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub account: Option<String>,
     /// The provider's label; output shows `<host>:<label>` for a remote resource.
     pub label: String,
     pub action: ResourceAction,
@@ -150,6 +154,9 @@ pub struct ResourceChange {
     /// The materialized variables it holds. Never serialized.
     #[serde(skip)]
     pub vars: Vec<String>,
+    /// M6: the files the provider uploads when it writes the resource. Never serialized.
+    #[serde(skip)]
+    pub uploads: Vec<Upload>,
 }
 
 impl fmt::Debug for ResourceChange {
@@ -160,9 +167,16 @@ impl fmt::Debug for ResourceChange {
                 write!(f, "<{} bytes>", self.0)
             }
         }
+        struct Uploads(usize);
+        impl fmt::Debug for Uploads {
+            fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                write!(f, "<{} uploads>", self.0)
+            }
+        }
         f.debug_struct("ResourceChange")
             .field("id", &self.id)
             .field("host", &self.host)
+            .field("account", &self.account)
             .field("label", &self.label)
             .field("action", &self.action)
             .field("outside", &self.outside)
@@ -172,6 +186,7 @@ impl fmt::Debug for ResourceChange {
             .field("values", &self.values.as_ref().map(|v| Bytes(v.len())))
             .field("bot", &self.bot)
             .field("vars", &self.vars)
+            .field("uploads", &Uploads(self.uploads.len()))
             .finish()
     }
 }
@@ -335,6 +350,8 @@ pub fn diff_rights(previous: &RightsState, next: &RightsState) -> Vec<RightsChan
 /// The resources an agent renders on one placement.
 struct Placement<'a> {
     host: Option<&'a Host>,
+    /// The key variable of the account an API agent is placed in.
+    account: Option<String>,
     /// The placeholder render.
     rendered: Vec<Resource>,
     /// The value render's contents, by provider id, when the agent materializes variables and
@@ -342,9 +359,16 @@ struct Placement<'a> {
     values: HashMap<String, String>,
 }
 
-/// The place of `resource`, rendered on `host`.
-fn rendered_place(host: Option<&Host>, resource: &Resource) -> Place {
-    (host.map(machine), resource.id.clone())
+/// The located id of `resource`, rendered on `host` or in the account whose key is in `account`,
+/// and its place: its machine and provider id, or, in an account, no machine and that located id,
+/// as `recorded_place` gives an account's record.
+fn locate(host: Option<&Host>, account: Option<&str>, resource: &Resource) -> (String, Place) {
+    if let Some(var) = account {
+        let id = account_id(var, &resource.id);
+        return (id.clone(), (None, id));
+    }
+    let id = located_id(host.map(|h| h.key.as_str()), &resource.id);
+    (id, (host.map(machine), resource.id.clone()))
 }
 
 /// Where a recorded resource sits: its key's host, on the port it was reached on, else its
@@ -375,23 +399,14 @@ impl<'h> Desired<'h> {
         }
     }
 
-    /// Records `resource`, rendered for `agent` on `provider` on `host`, and returns its located id.
-    fn insert(
-        &mut self,
-        agent: &str,
-        provider: &str,
-        host: Option<&Host>,
-        resource: &Resource,
-    ) -> String {
-        let id = located_id(host.map(|h| h.key.as_str()), &resource.id);
-        let place = rendered_place(host, resource);
+    /// Records the resource at `id` and `place` (see `locate`), rendered for `agent` on `provider`.
+    fn insert(&mut self, agent: &str, provider: &str, id: String, place: Place) {
         self.renderers
             .entry(place.clone())
             .or_default()
             .push((agent.to_string(), provider.to_string()));
         self.places.insert(place);
-        self.ids.insert(id.clone());
-        id
+        self.ids.insert(id);
     }
 
     /// The rendered places a record's file may sit at: where it was recorded, and where its key
@@ -494,6 +509,9 @@ pub fn compute_plan_with(
     let mut placements_map: HashMap<&str, Vec<Placement>> = HashMap::new();
     // Agents an error keeps out of the plan, in whole or in part.
     let mut blocked_agents: HashSet<String> = HashSet::new();
+    // Account failures already reported, as (key variable, code, message): an account that fails
+    // once fails the same way for every agent in it (M6 spec §5.1).
+    let mut account_errors: HashSet<(String, String, String)> = HashSet::new();
 
     // One pass: inspect and render each placement, record what it renders, buffer diagnostics.
     for agent in agents {
@@ -513,12 +531,60 @@ pub fn compute_plan_with(
                 .iter()
                 .all(|n| inputs.values.contains_key(n));
 
-        for host in placements(agent) {
+        let spots = placements(agent, providers);
+        // A move between accounts reads the old one first, so two variables reaching one
+        // workspace stop the plan before anything reaches the new one (M6 spec §5.1).
+        if let Some(new) = spots.first().and_then(Spot::account) {
+            let record = state
+                .agents
+                .get(name)
+                .and_then(|p| p.records().find(|r| r.provider == provider));
+            for (id, recorded) in record.iter().flat_map(|r| r.resources) {
+                let Some(old) = recorded.account.as_deref() else {
+                    continue;
+                };
+                if old == new || !inputs.values.contains_key(old) {
+                    continue;
+                }
+                let read = hosts
+                    .account(provider, old)
+                    .and_then(|ctx| agent.provider.read(id_in_account(old, id), &ctx));
+                if let Err(error) = read {
+                    let d = failed(error, name, None);
+                    push_failure(&mut agent_diags, &mut account_errors, Some(old), d);
+                    blocked = true;
+                }
+            }
+        }
+        // Nothing more is read for an agent whose old account can't be.
+        let spots = if blocked { Vec::new() } else { spots };
+
+        for spot in spots {
+            let (host, account) = (spot.host(), spot.account());
             let key = host.map(|h| h.key.as_str());
-            let ctx = match context(hosts, agent, key) {
+            // Without its key, an account is compared with state only, and nothing is sent to it
+            // (M6 spec §3.2).
+            if let Some(var) = account
+                && !inputs.values.contains_key(var)
+            {
+                for resource in &agent.resources {
+                    let (id, place) = locate(None, account, resource);
+                    desired.insert(name, provider, id.clone(), place);
+                    agent_renders.push(id);
+                }
+                placements_list.push(Placement {
+                    host: None,
+                    account: Some(var.to_string()),
+                    rendered: agent.resources.clone(),
+                    values: HashMap::new(),
+                });
+                continue;
+            }
+            let ctx = match context(hosts, agent, key, account) {
                 Ok(ctx) => ctx,
                 Err(error) => {
-                    agent_diags.push(failed(error, name, key));
+                    let d = failed(error, name, key);
+                    push_failure(&mut agent_diags, &mut account_errors, account, d);
                     blocked = true;
                     continue;
                 }
@@ -534,9 +600,10 @@ pub fn compute_plan_with(
                     if let Some(key) = key {
                         d.host.get_or_insert_with(|| key.to_string());
                     }
-                    // Located for agents that listen to channels; M1 to M3's stay unlocated.
+                    // Located for agents that listen to channels or live in an account; M1 to
+                    // M3's stay unlocated.
                     if let Some(config) = inputs.config
-                        && !agent.spec.channels.is_empty()
+                        && (!agent.spec.channels.is_empty() || account.is_some())
                         && d.location.is_none()
                         && !d.path.is_empty()
                     {
@@ -544,6 +611,13 @@ pub fn compute_plan_with(
                     }
                     d
                 })),
+                // An account that can't be listed isn't read either.
+                Err(error) if account.is_some() => {
+                    let d = failed(error, name, key);
+                    push_failure(&mut agent_diags, &mut account_errors, account, d);
+                    blocked = true;
+                    continue;
+                }
                 Err(error) => agent_diags.push(failed(error, name, key)),
             }
             let rendered: Vec<Resource> = match key {
@@ -577,7 +651,8 @@ pub fn compute_plan_with(
                 HashMap::new()
             };
             for resource in &rendered {
-                let id = desired.insert(name, provider, host, resource);
+                let (id, place) = locate(host, account, resource);
+                desired.insert(name, provider, id.clone(), place);
                 if key.is_some() {
                     let owner = owners.entry(id.clone()).or_insert(name);
                     if *owner != name {
@@ -588,6 +663,7 @@ pub fn compute_plan_with(
             }
             placements_list.push(Placement {
                 host,
+                account: account.map(str::to_string),
                 rendered,
                 values,
             });
@@ -667,17 +743,53 @@ pub fn compute_plan_with(
 
         for placement in placements_list {
             let key = placement.host.map(|h| h.key.as_str());
-            let ctx = match context(hosts, agent, key) {
+            let account = placement.account.as_deref();
+            // Without its key, an account is compared with state only (M6 spec §3.2): what it
+            // renders against the hash its record holds, as M4 compares a resource whose values
+            // aren't set.
+            if let Some(var) = account
+                && !inputs.values.contains_key(var)
+            {
+                for resource in &placement.rendered {
+                    let id = account_id(var, &resource.id);
+                    let (action, outside, unset) =
+                        match same_provider.and_then(|r| r.resources.get(&id)) {
+                            Some(recorded) if hash_content(&resource.content) == recorded.hash => {
+                                continue;
+                            }
+                            Some(_) => (
+                                ResourceAction::Update,
+                                Some(Outside::Unchecked),
+                                vec![var.to_string()],
+                            ),
+                            None => (ResourceAction::Create, None, Vec::new()),
+                        };
+                    resources.push(ResourceChange {
+                        id,
+                        account: Some(var.to_string()),
+                        label: resource.label.clone(),
+                        action,
+                        outside,
+                        unset,
+                        content: Some(resource.content.clone()),
+                        uploads: resource.uploads.clone(),
+                        ..ResourceChange::default()
+                    });
+                }
+                continue;
+            }
+            let ctx = match context(hosts, agent, key, account) {
                 Ok(ctx) => ctx,
                 Err(error) => {
-                    diagnostics.push(failed(error, name, key));
+                    let d = failed(error, name, key);
+                    push_failure(&mut diagnostics, &mut account_errors, account, d);
                     blocked = true;
                     continue;
                 }
             };
 
             for resource in &placement.rendered {
-                let id = located_id(key, &resource.id);
+                let (id, place) = locate(placement.host, account, resource);
                 let label = display_label(key, &resource.label);
                 // An earlier agent in the file renders this id on this host: a duplicate,
                 // whether or not either side changed.
@@ -695,12 +807,13 @@ pub fn compute_plan_with(
                 let actual = match agent.provider.read(&resource.id, &ctx) {
                     Ok(actual) => actual,
                     Err(error) => {
-                        diagnostics.push(failed(error, name, key));
+                        let d = failed(error, name, key);
+                        push_failure(&mut diagnostics, &mut account_errors, account, d);
                         blocked = true;
                         continue;
                     }
                 };
-                let replaced = superseded.get(&rendered_place(placement.host, resource));
+                let replaced = superseded.get(&place);
                 let recorded = same_provider.and_then(|r| r.resources.get(&id));
                 // The materialized variables it holds, and those of them that aren't set.
                 let vars: Vec<String> = agent
@@ -843,6 +956,7 @@ pub fn compute_plan_with(
                 resources.push(ResourceChange {
                     id,
                     host: key.map(str::to_string),
+                    account: account.map(str::to_string),
                     label: resource.label.clone(),
                     action,
                     outside,
@@ -856,6 +970,7 @@ pub fn compute_plan_with(
                         .cloned(),
                     bot,
                     vars,
+                    uploads: resource.uploads.clone(),
                 });
             }
         }
@@ -926,7 +1041,10 @@ pub fn compute_plan_with(
         // A retiring record has no rights: they always diff against the agent's own.
         let no_rights = RightsState::default();
         let rights = diff_rights(previous.map_or(&no_rights, |p| &p.rights), &next_rights);
-        let moved = previous.is_some_and(|p| p.target != target);
+        // Targets naming one key variable are one account: changing `on` between them is no change,
+        // and a move between two accounts shows in the resources it creates and deletes.
+        let api = providers.api_service(provider).is_some();
+        let moved = !api && previous.is_some_and(|p| p.target != target);
         let listens: Vec<String> = agent
             .spec
             .channels
@@ -1299,12 +1417,7 @@ fn hint(
     let Some(provider) = providers.resolve(&change.provider)? else {
         return Ok(None);
     };
-    let action = match change.action {
-        AgentAction::Create => ChangeAction::Create,
-        AgentAction::Update => ChangeAction::Update,
-        AgentAction::Destroy => ChangeAction::Destroy,
-    };
-    let Some(text) = provider.gateway_hint(&change.agent, action)? else {
+    let Some(text) = provider.gateway_hint(&change.agent, change_action(change.action))? else {
         return Ok(None);
     };
     let host = change.resources.iter().find_map(|r| r.host.as_deref());
@@ -1312,6 +1425,15 @@ fn hint(
         Some(host) => format!("on {host}: {text}"),
         None => text,
     }))
+}
+
+/// What a change did, as a provider's `gateway_hint` and `apply_note` are told.
+pub(crate) fn change_action(action: AgentAction) -> ChangeAction {
+    match action {
+        AgentAction::Create => ChangeAction::Create,
+        AgentAction::Update => ChangeAction::Update,
+        AgentAction::Destroy => ChangeAction::Destroy,
+    }
 }
 
 /// `provider/failed` for `agent`, on `host` unless the error names its own.
@@ -1335,7 +1457,11 @@ fn refuse_foreign(
         .filter(|r| r.action == ResourceAction::Delete)
     {
         let host = resource.host.as_deref();
-        let id = provider_id(host, &resource.id);
+        // In an account, the id within it (DECISIONS 58).
+        let id = match resource.account.as_deref() {
+            Some(var) => id_in_account(var, &resource.id),
+            None => provider_id(host, &resource.id),
+        };
         if !provider.owns(id) {
             let message = format!("{} doesn't manage {id}", provider.name());
             return Err(Box::new(failed(Error::Message(message), agent, host)));
@@ -1344,21 +1470,72 @@ fn refuse_foreign(
     Ok(())
 }
 
-/// The hosts an agent is placed on: this machine (`None`), or every host of its target, in order.
-fn placements(agent: &ResolvedAgent) -> Vec<Option<&Host>> {
-    match &agent.target {
-        None => vec![None],
-        Some(target) => target.hosts.iter().map(Some).collect(),
+/// Where an agent's resources live.
+enum Spot<'a> {
+    Local,
+    Host(&'a Host),
+    /// The account whose key is in this variable.
+    Account(String),
+}
+
+impl<'a> Spot<'a> {
+    fn host(&self) -> Option<&'a Host> {
+        match self {
+            Spot::Host(host) => Some(*host),
+            _ => None,
+        }
+    }
+
+    /// The key variable of an account.
+    fn account(&self) -> Option<&str> {
+        match self {
+            Spot::Account(var) => Some(var),
+            _ => None,
+        }
     }
 }
 
-/// The context of `agent` on `key`.
+/// Where an agent is placed: this machine, every host of its target in order, or, for an API
+/// provider, its account: its target's `api_key` variable, else the service's default (M6 spec
+/// §3.1).
+fn placements<'a>(agent: &'a ResolvedAgent, providers: &dyn ProviderResolver) -> Vec<Spot<'a>> {
+    if let Some(service) = providers.api_service(&agent.spec.provider) {
+        let (var, _) = agent_account(&service, agent.target.as_ref());
+        return vec![Spot::Account(var)];
+    }
+    match &agent.target {
+        None => vec![Spot::Local],
+        Some(target) => target.hosts.iter().map(Spot::Host).collect(),
+    }
+}
+
+/// Pushes `d`, a failure to reach or read a placement, unless it's a failure of the account whose
+/// key is in `account` that was already reported with this code and message: an account that
+/// fails once fails the same way for everything in it.
+pub(crate) fn push_failure(
+    diagnostics: &mut Vec<Diagnostic>,
+    seen: &mut HashSet<(String, String, String)>,
+    account: Option<&str>,
+    d: Diagnostic,
+) {
+    let first =
+        account.is_none_or(|var| seen.insert((var.to_string(), d.code.clone(), d.message.clone())));
+    if first {
+        diagnostics.push(d);
+    }
+}
+
+/// The context of `agent` on `key`, or in the account whose key is in `account`.
 fn context<'h>(
     hosts: &'h dyn Hosts,
     agent: &ResolvedAgent,
     key: Option<&str>,
+    account: Option<&str>,
 ) -> escadre_provider::Result<ProviderContext<'h>> {
-    provider_context(hosts, key, agent.provider.as_ref(), &agent.materialized)
+    match account {
+        Some(var) => hosts.account(&agent.spec.provider, var),
+        None => provider_context(hosts, key, agent.provider.as_ref(), &agent.materialized),
+    }
 }
 
 /// `spec` on `key`: as resolved on this machine, `on_host` on a remote host whose home is `home`.
@@ -1384,6 +1561,7 @@ fn deleted(id: &str, recorded: &ResourceState) -> ResourceChange {
     ResourceChange {
         id: id.to_string(),
         host: recorded.host.clone(),
+        account: recorded.account.clone(),
         label: recorded.label.clone(),
         action: ResourceAction::Delete,
         channel: recorded.channel.clone(),

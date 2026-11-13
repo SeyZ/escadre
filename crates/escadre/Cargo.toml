@@ -13,13 +13,16 @@ escadre-claude-code.workspace = true
 escadre-codex.workspace = true
 escadre-openclaw.workspace = true
 escadre-hermes.workspace = true
+escadre-claude-managed-agents.workspace = true
 escadre-core.workspace = true
 escadre-provider.workspace = true
 serde.workspace = true
 serde_json.workspace = true
+ureq.workspace = true
 
 [dev-dependencies]
 assert_cmd.workspace = true
+escadre-claude-managed-agents = { workspace = true, features = ["testing"] }
 escadre-provider = { workspace = true, features = ["testing"] }
 predicates.workspace = true
 serde_json.workspace = true

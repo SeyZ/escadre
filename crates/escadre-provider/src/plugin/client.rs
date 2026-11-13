@@ -18,12 +18,12 @@ use super::wire::{
     AgentNameParams, AgentParams, ContentResult, DiagnosticsResult, FixResult, FsRemoveParams,
     FsWriteParams, HintParams, HintResult, INVALID_PARAMS, IdParams, InitializeParams,
     InitializeResult, InspectParams, METHOD_NOT_FOUND, Message, NameResult, NamesResult,
-    PathParams, RenderParams, ResourcesResult, RpcError, UnmanagedFixParams, WriteParams, receive,
-    send,
+    NoteResult, PathParams, RenderParams, ResourcesResult, RpcError, UnmanagedFixParams,
+    WriteParams, receive, send,
 };
 use crate::{
     AgentSpec, Capabilities, ChangeAction, Diagnostic, Error, FileSystem, HostInfo, Provider,
-    ProviderContext, Resource, Result,
+    ProviderContext, Resource, Result, Severity,
 };
 
 /// Where a plugin's stderr goes, one line at a time, without its newline. Escadre masks each
@@ -199,8 +199,11 @@ impl ExternalProvider {
     }
 
     /// `call_new` for the optional methods whose answer decorates output (`gatewayName`,
-    /// `gatewayHint`, `unmanagedFix`): any failure but "method not found" stops the plan. The
-    /// diagnostic names the plugin and the method and never echoes what the plugin sent.
+    /// `gatewayHint`, `unmanagedFix`, `applyNote`, `takeWarnings`): any failure but "method not
+    /// found" is a `provider/failed` error, which stops the plan. After a change that's done it
+    /// can only warn: `take_warnings` makes it a warning itself, and `apply_note` returns the
+    /// error for the core to report as one. The diagnostic names the plugin and the method and
+    /// never echoes what the plugin sent.
     fn optional<R: DeserializeOwned>(
         &self,
         method: &str,
@@ -250,7 +253,8 @@ impl ExternalProvider {
                 .map_err(|e| broken(format!("sent an {e}")))?
                 .ok_or_else(|| broken(format!("stopped before answering {method}")))?;
             if let Some(request) = message.method.take() {
-                let reply = answer_fs(&request, message.params.take().unwrap_or(Value::Null), fs);
+                let params = message.params.take().unwrap_or(Value::Null);
+                let reply = answer_fs(&request, method, params, fs);
                 if message.id.is_some() {
                     send(
                         &mut *connection.output,
@@ -310,15 +314,18 @@ fn wait_for_stderr(reader: JoinHandle<()>, done: Receiver<()>) {
     }
 }
 
+/// Answers the `fs/*` request `method`, which the plugin made while answering `during`. Without
+/// `fs`, the request is refused, naming `during`.
 fn answer_fs(
     method: &str,
+    during: &str,
     params: Value,
     fs: Option<&dyn FileSystem>,
 ) -> std::result::Result<Value, RpcError> {
     let Some(fs) = fs else {
         return Err(RpcError::new(
             METHOD_NOT_FOUND,
-            format!("{method} isn't available during check or render"),
+            format!("{method} isn't available during {during}"),
         ));
     };
     fn parse<T: DeserializeOwned>(params: Value) -> std::result::Result<T, RpcError> {
@@ -526,6 +533,40 @@ impl Provider for ExternalProvider {
             Some(result) => Ok(result.fix),
             None => Ok(None),
         }
+    }
+
+    /// A plugin's note never depends on a context: plugins get no account (M6 spec §4.4).
+    fn apply_note(
+        &self,
+        agent: &str,
+        action: ChangeAction,
+        _ctx: &ProviderContext,
+    ) -> Result<Option<String>> {
+        let params = HintParams {
+            agent: agent.into(),
+            action,
+        };
+        match self.optional::<NoteResult>("applyNote", params)? {
+            Some(result) => Ok(result.note),
+            None => Ok(None),
+        }
+    }
+
+    /// The change these warnings follow is done, so each is a warning whatever the plugin says,
+    /// and failing to give them is one too.
+    fn take_warnings(&self) -> Vec<Diagnostic> {
+        let warnings = match self.optional::<DiagnosticsResult>("takeWarnings", json!({})) {
+            Ok(Some(result)) => result.diagnostics,
+            Ok(None) => Vec::new(),
+            Err(error) => vec![error.into_diagnostic("provider/failed")],
+        };
+        warnings
+            .into_iter()
+            .map(|warning| Diagnostic {
+                severity: Severity::Warning,
+                ..warning
+            })
+            .collect()
     }
 }
 

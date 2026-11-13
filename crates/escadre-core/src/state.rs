@@ -115,6 +115,9 @@ pub struct ResourceState {
     pub user: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub port: Option<u16>,
+    /// M6: the variable holding the key of the account an API resource lives in. Never its value.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub account: Option<String>,
     /// The channel a channel resource binds its agent to.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub channel: Option<String>,
@@ -129,6 +132,27 @@ pub struct ResourceState {
 }
 
 impl State {
+    /// The accounts API resources live in: provider, key variable and target, each pair once, in
+    /// state order (a pending switch's included).
+    pub fn accounts(&self) -> Vec<(String, String, Option<String>)> {
+        let mut found: Vec<(String, String, Option<String>)> = Vec::new();
+        for record in self.agents.values().flat_map(AgentState::records) {
+            for key in record.resources.values().filter_map(|r| r.account.as_ref()) {
+                if !found
+                    .iter()
+                    .any(|(p, k, _)| p == record.provider && k == key)
+                {
+                    found.push((
+                        record.provider.to_string(),
+                        key.clone(),
+                        record.target.map(str::to_string),
+                    ));
+                }
+            }
+        }
+        found
+    }
+
     pub fn empty() -> State {
         State {
             version: 1,

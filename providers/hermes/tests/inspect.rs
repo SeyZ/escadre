@@ -39,6 +39,8 @@ fn inspect_on(
             .map(|(k, v)| (k.to_string(), v.to_string()))
             .collect::<BTreeMap<_, _>>(),
         env_present: present.iter().map(|n| n.to_string()).collect(),
+        http: None,
+        account: None,
     };
     let found = Hermes.inspect(agent, &ctx).unwrap();
     for d in &found {

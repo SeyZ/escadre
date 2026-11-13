@@ -252,6 +252,12 @@ pub(crate) struct HintResult {
     pub hint: Option<String>,
 }
 
+/// `applyNote` (M6): `{ "note": string | null }`. Its params are `gatewayHint`'s.
+#[derive(Serialize, Deserialize)]
+pub(crate) struct NoteResult {
+    pub note: Option<String>,
+}
+
 #[derive(Serialize, Deserialize)]
 pub(crate) struct UnmanagedFixParams {
     pub agent: AgentSpec,

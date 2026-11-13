@@ -57,6 +57,45 @@ pub fn malformed_variable(value: &str) -> Option<&str> {
     None
 }
 
+/// How a value that must be exactly one `${NAME}` (a secret's variable) is written. Only a
+/// well-formed name is ever kept, so a message built from it can't show a pasted secret.
+#[derive(Debug, PartialEq, Eq)]
+pub enum VariableForm<'a> {
+    /// No `${` at all: most likely the secret itself.
+    Literal,
+    /// A `${...}` whose inside isn't a valid name.
+    Malformed,
+    /// `${NAME}` and nothing else.
+    Exact(&'a str),
+    /// Text around a variable, or a `${` that never closes: the first whole variable's name,
+    /// when there's one.
+    Around(Option<&'a str>),
+}
+
+/// Sorts `value` into a `VariableForm`, trying the forms in the order the enum lists them.
+pub fn variable_form(value: &str) -> VariableForm<'_> {
+    if !value.contains("${") {
+        return VariableForm::Literal;
+    }
+    if malformed_variable(value).is_some() {
+        return VariableForm::Malformed;
+    }
+    match value
+        .strip_prefix("${")
+        .and_then(|rest| rest.strip_suffix('}'))
+    {
+        Some(name) if is_variable_name(name) => VariableForm::Exact(name),
+        _ => VariableForm::Around(first_variable(value)),
+    }
+}
+
+/// The name of the first `${NAME}` in `value`.
+fn first_variable(value: &str) -> Option<&str> {
+    let start = value.find("${")? + 2;
+    let end = value[start..].find('}')? + start;
+    Some(&value[start..end])
+}
+
 /// The name in each well-formed `${NAME}` of `value`, in order.
 pub fn variables_in(value: &str) -> Vec<&str> {
     let mut names = Vec::new();
@@ -112,6 +151,22 @@ mod tests {
         assert_eq!(malformed_variable("a ${OK} b ${1X}"), Some("${1X}"));
         assert_eq!(malformed_variable("${}"), Some("${}"));
         assert_eq!(malformed_variable("$HOME and ${UNCLOSED"), None);
+    }
+
+    #[test]
+    fn classifies_secret_variables_without_keeping_what_was_pasted() {
+        use VariableForm::*;
+        assert_eq!(variable_form("xoxb-123"), Literal);
+        assert_eq!(
+            variable_form("${SLACK_BOT_TOKEN}"),
+            Exact("SLACK_BOT_TOKEN")
+        );
+        // A malformed variable carries no text, so a secret pasted into it is never shown.
+        assert_eq!(variable_form("${xoxb-123}"), Malformed);
+        assert_eq!(variable_form("${OK}${xoxb 123}"), Malformed);
+        assert_eq!(variable_form("Bearer ${TOKEN}"), Around(Some("TOKEN")));
+        assert_eq!(variable_form("${A}${B}"), Around(Some("A")));
+        assert_eq!(variable_form("${TOKEN"), Around(None));
     }
 
     #[test]

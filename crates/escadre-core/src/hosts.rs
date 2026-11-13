@@ -5,6 +5,7 @@ use std::sync::{Arc, Mutex};
 
 use escadre_provider::{Diagnostic, Error, Provider, ProviderContext, Result};
 
+use crate::api::Accounts;
 use crate::ssh::{SshFs, SshRunner, ssh_context};
 use crate::state::State;
 use crate::targets::{Host, ResolvedTarget, parse_host};
@@ -23,6 +24,13 @@ pub trait Hosts {
     /// How the remote host `key` is reached, when this knows it.
     fn host(&self, _key: &str) -> Option<&Host> {
         None
+    }
+
+    /// The context of `provider`'s account whose key is in `key_var` (M6 spec §3.1).
+    fn account(&self, provider: &str, key_var: &str) -> Result<ProviderContext<'_>> {
+        Err(Error::Message(format!(
+            "{key_var} isn't a known {provider} account"
+        )))
     }
 }
 
@@ -68,6 +76,8 @@ impl Hosts for ProviderContext<'_> {
                     .filter(|key| self.env.contains_key(*key) || self.env_present.contains(*key))
                     .cloned()
                     .collect(),
+                http: None,
+                account: None,
             }),
             Some(key) => Err(Error::Message(format!("{key} isn't a known host"))),
         }
@@ -79,12 +89,14 @@ type Found = (String, BTreeMap<String, String>, BTreeSet<String>);
 /// Each remote host's context, by host key, environment keys and presence keys.
 type Contexts = HashMap<(String, Vec<String>, Vec<String>), Result<Found>>;
 
-/// This machine and every host a command may reach. Each remote context is created once (one
-/// `ssh` invocation per host, set of environment keys and set of presence keys) and reused.
+/// This machine, every host and every account a command may reach. Each remote context is
+/// created once (one `ssh` invocation per host, set of environment keys and set of presence keys)
+/// and reused, and so is each account's transport.
 pub struct HostPool<'a> {
     local: ProviderContext<'a>,
     remotes: Vec<SshFs>,
     contexts: Mutex<Contexts>,
+    accounts: Accounts,
 }
 
 impl<'a> HostPool<'a> {
@@ -101,7 +113,18 @@ impl<'a> HostPool<'a> {
                 .map(|host| SshFs::new(host, run.clone(), control_path.clone()))
                 .collect(),
             contexts: Mutex::new(HashMap::new()),
+            accounts: Accounts::none(),
         }
+    }
+
+    /// The pool, reaching `accounts` too.
+    pub fn with_accounts(mut self, accounts: Accounts) -> HostPool<'a> {
+        self.accounts = accounts;
+        self
+    }
+
+    pub fn accounts(&self) -> &Accounts {
+        &self.accounts
     }
 
     /// The hosts `ssh` ran for, in the order the pool knows them.
@@ -148,11 +171,17 @@ impl Hosts for HostPool<'_> {
             home,
             env,
             env_present,
+            http: None,
+            account: None,
         })
     }
 
     fn host(&self, key: &str) -> Option<&Host> {
         self.remote(key).map(SshFs::host)
+    }
+
+    fn account(&self, provider: &str, key_var: &str) -> Result<ProviderContext<'_>> {
+        self.accounts.context(provider, key_var)
     }
 }
 

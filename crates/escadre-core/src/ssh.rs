@@ -446,5 +446,7 @@ pub fn ssh_context<'a>(
         home,
         env,
         env_present,
+        http: None,
+        account: None,
     })
 }

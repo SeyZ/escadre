@@ -31,6 +31,7 @@ pub fn render(agent: &AgentSpec, host: &HostInfo) -> Result<Vec<Resource>> {
         label: format!("{shown}/{relative}"),
         content,
         channel: None,
+        uploads: Vec::new(),
     };
     let mut resources = vec![
         file(
@@ -42,6 +43,7 @@ pub fn render(agent: &AgentSpec, host: &HostInfo) -> Result<Vec<Resource>> {
             label: format!("{shown}/config.yaml ({SETTINGS})"),
             content: yaml::mapping(&settings(agent, dir)),
             channel: None,
+            uploads: Vec::new(),
         },
     ];
     for (index, skill) in agent.skills.iter().enumerate() {
@@ -64,6 +66,7 @@ pub fn render(agent: &AgentSpec, host: &HostInfo) -> Result<Vec<Resource>> {
             label: format!("{shown}/.env ({block})"),
             content: env_block(channel, &agent.vars),
             channel: Some(channel.name().to_string()),
+            uploads: Vec::new(),
         });
     }
     Ok(resources)

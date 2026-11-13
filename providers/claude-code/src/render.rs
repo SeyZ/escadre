@@ -29,6 +29,7 @@ pub fn render(agent: &AgentSpec) -> Result<Vec<Resource>> {
         id: format!("file:{workspace}/{label}"),
         label,
         content,
+        uploads: Vec::new(),
     };
 
     let mut resources = Vec::new();

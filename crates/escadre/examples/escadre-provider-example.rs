@@ -38,6 +38,7 @@ impl Provider for Example {
             id: format!("file:{workspace}/AGENT.md"),
             label: "AGENT.md".into(),
             content: agent.role.clone(),
+            uploads: Vec::new(),
         }])
     }
 

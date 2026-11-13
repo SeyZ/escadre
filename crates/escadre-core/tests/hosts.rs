@@ -23,6 +23,8 @@ fn pool<'a>(fs: &'a MemoryFs, run: Arc<FakeSsh>, hosts: &[&str]) -> HostPool<'a>
         home: "/home/test".into(),
         env,
         env_present: ["ODD_VALUE".to_string()].into(),
+        http: None,
+        account: None,
     };
     let hosts = hosts
         .iter()
@@ -179,10 +181,12 @@ fn knows_the_hosts_of_targets_then_the_hosts_in_state() {
         ResolvedTarget {
             name: "ci".into(),
             hosts: vec![ci1.clone()],
+            api_key: None,
         },
         ResolvedTarget {
             name: "also".into(),
             hosts: vec![Host::new("ci-1.internal", Some("deploy"), None, None)],
+            api_key: None,
         },
     ];
     let mut resources = IndexMap::new();

@@ -992,6 +992,7 @@ fn owns_only_the_ids_it_renders() {
             label: "x".into(),
             content: "x\n".into(),
             channel: None,
+            uploads: Vec::new(),
         };
         assert!(!Hermes.owns(&id), "{id}");
         assert_eq!(

@@ -8,8 +8,11 @@ use escadre_provider::{
 };
 use indexmap::IndexMap;
 
+use crate::api::{ApiService, agent_account};
 use crate::channels::{capability_diagnostics, check_channel, shared_variables};
-use crate::grammar::{RESERVED_TOOL_NAMES, is_name, malformed_variable, parse_budget};
+use crate::grammar::{
+    RESERVED_TOOL_NAMES, VariableForm, is_name, malformed_variable, parse_budget, variable_form,
+};
 use crate::load::{LoadedConfig, RawAgent, RawTarget, RawTool, dotted};
 use crate::paths::resolve_path;
 use crate::rights::parse_right;
@@ -21,17 +24,25 @@ pub trait ProviderResolver {
     fn builtins(&self) -> Vec<String>;
     /// `Ok(None)` when no provider has this name.
     fn resolve(&self, name: &str) -> Result<Option<Arc<dyn Provider>>>;
+    /// The API service the CLI registered for `provider` (M6 spec §3.1); `None` for every
+    /// provider that runs on a machine, plugins included.
+    fn api_service(&self, _provider: &str) -> Option<ApiService> {
+        None
+    }
 }
 
 pub struct ResolvedAgent {
-    /// For an agent on a target, `workspace` is as written (`/...` or `~/...`) until plan time.
+    /// For an agent on a target with hosts, `workspace` is as written (`/...` or `~/...`) until
+    /// plan time.
     /// `vars` holds a placeholder for each materialized name.
     pub spec: AgentSpec,
     pub provider: Arc<dyn Provider>,
-    /// `provider.render(&spec, host)` for a local agent, with this machine's `host`: the
-    /// placeholder render. Empty for an agent on a target, which is rendered per host at plan time.
+    /// `provider.render(&spec, host)` for a local agent, with this machine's `host`, or for an
+    /// agent in a provider account, with `HostInfo::default()`: the placeholder render. Empty for
+    /// an agent on a target with hosts, which is rendered per host at plan time.
     pub resources: Vec<Resource>,
-    /// The target the agent runs on; `None` for this machine.
+    /// The target the agent runs on; `None` for this machine, or for an agent on an API provider,
+    /// its provider's default account.
     pub target: Option<ResolvedTarget>,
     /// What `provider.materializes` returned: the variables whose values it writes, in order.
     pub materialized: Vec<String>,
@@ -94,6 +105,7 @@ pub fn by_location(mut diagnostics: Vec<Diagnostic>) -> Vec<Diagnostic> {
 
 /// Checks the config and builds each agent's spec. `host` is this machine: `~/` expands against
 /// its home, and local agents render for it, seeing only the variables their provider declares.
+/// Agents in a provider account render for a host with neither home nor environment.
 pub fn resolve_config(
     config: &LoadedConfig,
     providers: &dyn ProviderResolver,
@@ -116,10 +128,11 @@ pub fn resolve_config(
                     .is_some_and(|p| p.capabilities().channels.is_some())
             })
             .collect(),
+        key_owners: Vec::new(),
     };
     let mut targets = Vec::new();
     for (name, target) in &config.raw.targets {
-        if let Some(target) = r.target(name, target, home, &targets) {
+        if let Some(target) = r.target(name, target, home, &targets, providers) {
             targets.push(target);
         }
     }
@@ -157,6 +170,8 @@ struct Resolver<'a> {
     channels: IndexMap<String, ChannelSpec>,
     /// Built-in providers that declare channels, in built-in order.
     with_channels: Vec<String>,
+    /// Each API key variable in use and the provider whose agents use it first (config order).
+    key_owners: Vec<(String, String)>,
 }
 
 impl<'a> Resolver<'a> {
@@ -261,7 +276,8 @@ impl<'a> Resolver<'a> {
             let on = raw.on.as_deref().filter(|on| *on != "local");
             let hosts = on
                 .and_then(|on| self.config.raw.targets.get(on))
-                .map(|t| t.hosts.len());
+                .and_then(|t| t.hosts.as_ref())
+                .map(Vec::len);
             if let (false, Some(on), Some(count @ 2..)) = (raw.listens.is_empty(), on, hosts) {
                 failed.insert(agent.clone());
                 found.push(
@@ -317,6 +333,7 @@ impl<'a> Resolver<'a> {
         raw: &RawTarget,
         home: &str,
         targets: &[ResolvedTarget],
+        providers: &dyn ProviderResolver,
     ) -> Option<ResolvedTarget> {
         let at = |segments: &[PathSegment]| {
             let mut p = vec!["targets".into(), name.into()];
@@ -335,8 +352,45 @@ impl<'a> Resolver<'a> {
             self.push(d, at(&[]));
             return None;
         }
+        let entries = match (&raw.hosts, &raw.api_key) {
+            (Some(_), Some(_)) => {
+                let d = Diagnostic::error(
+                    "target/two-kinds",
+                    format!("target \"{name}\" can't have both hosts and an api_key"),
+                )
+                .with_fix("use hosts for machines, or api_key for a provider account");
+                self.push(d, at(&[]));
+                return None;
+            }
+            (None, None) => {
+                let d = Diagnostic::error(
+                    "target/empty",
+                    format!("target \"{name}\" needs hosts or an api_key"),
+                )
+                .with_fix(
+                    "add hosts for machines over SSH, or api_key: ${VAR} for a provider account",
+                );
+                self.push(d, at(&[]));
+                return None;
+            }
+            (None, Some(api_key)) => {
+                let example = key_example(name, self.config, providers);
+                return match key_variable(name, api_key, &example) {
+                    Ok(variable) => Some(ResolvedTarget {
+                        name: name.to_string(),
+                        hosts: Vec::new(),
+                        api_key: Some(variable),
+                    }),
+                    Err(d) => {
+                        self.push(*d, at(&["api_key".into()]));
+                        None
+                    }
+                };
+            }
+            (Some(entries), None) => entries,
+        };
         let errors_before = self.diagnostics.len();
-        if raw.hosts.is_empty() {
+        if entries.is_empty() {
             let d = Diagnostic::error(
                 "target/no-hosts",
                 format!("target \"{name}\" needs at least one host"),
@@ -356,7 +410,7 @@ impl<'a> Resolver<'a> {
                 .into_owned()
         });
         let mut hosts: Vec<Host> = Vec::new();
-        for (i, written) in raw.hosts.iter().enumerate() {
+        for (i, written) in entries.iter().enumerate() {
             let here = at(&["hosts".into(), i.into()]);
             let parsed = match parse_host(written) {
                 Ok(parsed) => parsed,
@@ -428,6 +482,7 @@ impl<'a> Resolver<'a> {
         (self.diagnostics.len() == errors_before).then(|| ResolvedTarget {
             name: name.to_string(),
             hosts,
+            api_key: None,
         })
     }
 
@@ -586,8 +641,19 @@ impl<'a> Resolver<'a> {
                 return None;
             }
         };
+        let service = providers.api_service(name_of_provider);
         let target = match raw.on.as_deref() {
-            None | Some("local") => None,
+            None => None,
+            Some("local") if service.is_some() => {
+                let d = Diagnostic::error(
+                    "target/api-local",
+                    format!("{name} uses {name_of_provider}, which doesn't run on a machine"),
+                )
+                .with_fix("remove on: local");
+                self.push(d, at(&["on".into()]));
+                return None;
+            }
+            Some("local") => None,
             Some(on) => match targets.iter().find(|t| t.name == on) {
                 Some(target) => Some(target.clone()),
                 // A target with errors was already reported.
@@ -603,6 +669,59 @@ impl<'a> Resolver<'a> {
                 }
             },
         };
+        match (&service, &target) {
+            (Some(service), Some(t)) if t.api_key.is_none() => {
+                let d = Diagnostic::error(
+                    "target/needs-api",
+                    format!(
+                        "{name} uses {name_of_provider}, which runs in a provider account, but target {} lists hosts",
+                        t.name
+                    ),
+                )
+                .with_fix(format!(
+                    "point on at a target with an api_key, or remove on to use {}",
+                    service.key_env
+                ));
+                self.push(d, at(&["on".into()]));
+                return None;
+            }
+            (None, Some(t)) if t.api_key.is_some() => {
+                let d = Diagnostic::error(
+                    "target/needs-hosts",
+                    format!(
+                        "{name} uses {name_of_provider}, which runs on a machine, but target {} is a provider account",
+                        t.name
+                    ),
+                )
+                .with_fix("point on at a target with hosts, or remove on");
+                self.push(d, at(&["on".into()]));
+                return None;
+            }
+            _ => {}
+        }
+        if let Some(service) = &service {
+            let (key, _) = agent_account(service, target.as_ref());
+            match self.key_owners.iter().find(|(k, _)| *k == key) {
+                Some((_, owner)) if owner != name_of_provider => {
+                    let d = Diagnostic::error(
+                        "target/shared-key",
+                        format!("{key} is used by {owner} and {name_of_provider} agents"),
+                    )
+                    .with_fix("give each provider its own key variable")
+                    .with_agent(name);
+                    let here = match &target {
+                        Some(t) => vec!["targets".into(), t.name.as_str().into(), "api_key".into()],
+                        None => at(&["provider".into()]),
+                    };
+                    self.push(d, here);
+                    return None;
+                }
+                Some(_) => {}
+                None => self.key_owners.push((key, name_of_provider.to_string())),
+            }
+        }
+        // An agent in a provider account renders like a local one: the account has no host.
+        let on_hosts = target.as_ref().is_some_and(|t| t.api_key.is_none());
 
         let role_path = resolve_path(&raw.role, &self.config.dir, home);
         let role = match std::fs::read_to_string(&role_path) {
@@ -626,6 +745,7 @@ impl<'a> Resolver<'a> {
         let budget = self.resolve_budget(&raw.budget, &at(&[]));
 
         if let (Some(target), Some(workspace)) = (&target, &raw.workspace)
+            && on_hosts
             && !(workspace.starts_with('/') || workspace.starts_with("~/"))
         {
             let d = Diagnostic::error(
@@ -671,7 +791,7 @@ impl<'a> Resolver<'a> {
             return None;
         }
 
-        let workspace = if target.is_some() {
+        let workspace = if on_hosts {
             // Expanded per host at plan time, against that host's home.
             raw.workspace.clone()
         } else {
@@ -730,7 +850,7 @@ impl<'a> Resolver<'a> {
             .iter()
             .map(|n| (n.clone(), Secret::placeholder(n)))
             .collect();
-        if target.is_some() {
+        if on_hosts {
             return Some(ResolvedAgent {
                 spec,
                 provider,
@@ -740,15 +860,19 @@ impl<'a> Resolver<'a> {
             });
         }
         // Like every context, the host a local agent renders for holds only the declared variables.
+        // A provider account has neither a home nor an environment.
         let declared = provider.env();
-        let local = HostInfo {
-            home: host.home.clone(),
-            env: host
-                .env
-                .iter()
-                .filter(|(key, _)| declared.contains(key))
-                .map(|(key, value)| (key.clone(), value.clone()))
-                .collect(),
+        let local = match service {
+            Some(_) => HostInfo::default(),
+            None => HostInfo {
+                home: host.home.clone(),
+                env: host
+                    .env
+                    .iter()
+                    .filter(|(key, _)| declared.contains(key))
+                    .map(|(key, value)| (key.clone(), value.clone()))
+                    .collect(),
+            },
         };
         match provider.render(&spec, &local) {
             Ok(resources) => {
@@ -760,7 +884,7 @@ impl<'a> Resolver<'a> {
                     spec,
                     provider,
                     resources,
-                    target: None,
+                    target,
                     materialized,
                 })
             }
@@ -834,11 +958,66 @@ pub(crate) fn channel_marks(
 
 /// The short name of an official provider written in its long form, `@escadre/<name>`, so state
 /// and output always use `<name>`. Any other name as written.
-fn official_name<'a>(written: &'a str, providers: &dyn ProviderResolver) -> &'a str {
+pub(crate) fn official_name<'a>(written: &'a str, providers: &dyn ProviderResolver) -> &'a str {
     match written.strip_prefix("@escadre/") {
         Some(short) if providers.builtins().iter().any(|b| b == short) => short,
         _ => written,
     }
+}
+
+/// The variable an `api_key` holds (M6 spec §5.9), or why it can't be used. Messages never quote
+/// the value, at most a well-formed variable name in it (DECISIONS 61): a pasted key is never
+/// echoed.
+fn key_variable(
+    target: &str,
+    value: &str,
+    example: &str,
+) -> std::result::Result<String, Box<Diagnostic>> {
+    let d = match variable_form(value) {
+        VariableForm::Exact(name) => return Ok(name.to_string()),
+        VariableForm::Literal => Diagnostic::error(
+            "target/literal-secret",
+            format!(
+                "targets.{target}.api_key should be a variable, so the key stays out of your repo"
+            ),
+        )
+        .with_fix(format!(
+            "use api_key: ${{{example}}} and set its value in your environment or .env"
+        )),
+        VariableForm::Malformed => Diagnostic::error(
+            "target/bad-variable",
+            format!("malformed variable in targets.{target}.api_key"),
+        )
+        .with_fix("use ${NAME} with uppercase letters, digits and underscores"),
+        // Name the first whole variable, or the example when there's none.
+        VariableForm::Around(name) => Diagnostic::error(
+            "target/bad-variable",
+            format!(
+                "targets.{target}.api_key should hold ${{{}}} and nothing else",
+                name.unwrap_or(example)
+            ),
+        )
+        .with_fix("remove the text around it, and keep the key in your environment or .env"),
+    };
+    Err(Box::new(d))
+}
+
+/// The variable `target/literal-secret` suggests: `PROD_ANTHROPIC_API_KEY` for target `prod`,
+/// after the default key variable of the first API provider an agent on it uses (or the first
+/// built-in API provider), `PROD_API_KEY` when none is known.
+fn key_example(target: &str, config: &LoadedConfig, providers: &dyn ProviderResolver) -> String {
+    let builtins = providers.builtins();
+    let key = config
+        .raw
+        .agents
+        .values()
+        .filter(|a| a.on.as_deref() == Some(target))
+        .filter_map(|a| providers.api_service(official_name(&a.provider, providers)))
+        .chain(builtins.iter().filter_map(|b| providers.api_service(b)))
+        .map(|s| s.key_env)
+        .next()
+        .unwrap_or("API_KEY");
+    format!("{}_{key}", target.to_uppercase().replace('-', "_"))
 }
 
 impl<'a> Resolver<'a> {
