@@ -439,3 +439,24 @@ fn names_a_lock_it_cant_create() {
     );
     assert!(!dir.path().join(".escadre").exists());
 }
+
+/// A check that finds the holder gone, after the command that made `.escadre` removed it.
+struct RemovedMeanwhile(PathBuf);
+
+impl ProcessCheck for RemovedMeanwhile {
+    fn is_running(&self, _pid: u32) -> Option<bool> {
+        std::fs::remove_dir_all(&self.0).unwrap();
+        Some(false)
+    }
+}
+
+#[test]
+fn reads_a_takeover_whose_escadre_went_away_as_contention() {
+    let dir = write_fixture(&[(".escadre/state.lock", record(4242, "destroy").as_str())]);
+    let check = RemovedMeanwhile(dir.path().join(".escadre"));
+    assert_eq!(
+        error_of(StateLock::acquire(dir.path(), "apply", &check)),
+        escadre_core::locked("escadre destroy (pid 4242)")
+    );
+    assert!(!dir.path().join(".escadre").exists());
+}

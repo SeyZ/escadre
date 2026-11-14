@@ -240,8 +240,10 @@ impl StateLock {
         }
         let _takeover = match create(&takeover_path(&state_dir), &record) {
             Ok(file) => file,
-            // Another command is taking it over.
-            Err(e) if e.kind() == ErrorKind::AlreadyExists => return Err(locked(&who).into()),
+            // Another command is taking it over, or the one that made `.escadre` removed it.
+            Err(e) if e.kind() == ErrorKind::AlreadyExists || removed(&state_dir) => {
+                return Err(locked(&who).into());
+            }
             Err(e) => return Err(failed("can't create .escadre/state.lock.takeover", &e)),
         };
         paused();
@@ -252,8 +254,9 @@ impl StateLock {
         std::fs::remove_file(&path).map_err(|e| failed("can't remove .escadre/state.lock", &e))?;
         let file = match create(&path, &record) {
             Ok(file) => file,
-            // A command that never saw the stale lock took the free one first.
-            Err(e) if e.kind() == ErrorKind::AlreadyExists => {
+            // A command that never saw the stale lock took the free one first, or removed
+            // `.escadre` on its way out.
+            Err(e) if e.kind() == ErrorKind::AlreadyExists || removed(&state_dir) => {
                 return Err(locked(&holding(&path)).into());
             }
             Err(e) => return Err(failed(CREATE, &e)),
@@ -286,8 +289,11 @@ fn try_create(state_dir: &Path, path: &Path, record: &str) -> Result<Attempt> {
             }));
         }
         Err(e) if e.kind() == ErrorKind::AlreadyExists => {}
-        // `.escadre` went away with the command that made it. A link to nowhere is a failure.
-        Err(e) if e.kind() == ErrorKind::NotFound && !dangling(state_dir) => {
+        // `.escadre` went away with the command that made it: macOS can say EINVAL rather than
+        // NotFound while it goes. A link to nowhere is a failure.
+        Err(e)
+            if removed(state_dir) || (e.kind() == ErrorKind::NotFound && !dangling(state_dir)) =>
+        {
             return Ok(Attempt::Gone);
         }
         Err(e) => return Err(failed(CREATE, &e)),
@@ -297,6 +303,12 @@ fn try_create(state_dir: &Path, path: &Path, record: &str) -> Result<Attempt> {
         Err(e) if e.kind() == ErrorKind::NotFound => Ok(Attempt::Gone),
         Err(_) => Err(locked(SOMEONE).into()),
     }
+}
+
+/// Whether `dir` is gone: a create in it that failed meanwhile is contention, not a failure.
+fn removed(dir: &Path) -> bool {
+    dir.symlink_metadata()
+        .is_err_and(|e| e.kind() == ErrorKind::NotFound)
 }
 
 /// Whether `dir` is there but isn't a directory: a link to nowhere, say.
@@ -311,7 +323,10 @@ fn takeover_path(state_dir: &Path) -> PathBuf {
 /// Removes a takeover file a killed taker left (DECISIONS 76): one that doesn't parse, or whose
 /// process `check` says is gone, read the same twice. Called while this command holds the lock,
 /// when no takeover can succeed anyway: a taker's re-read never matches the stale record it
-/// judged. Without this, the file would block every later stale takeover.
+/// judged. Without this, the file would block every later stale takeover. A live taker's file is
+/// empty between its `create_new` and `write_all`, so the heal may remove it then too: harmless,
+/// since that taker's re-read fails while this lock is held, and its drop leaves alone a newer
+/// file holding another record.
 fn heal_takeover(state_dir: &Path, check: &dyn ProcessCheck) {
     let path = takeover_path(state_dir);
     let Ok(left) = std::fs::read(&path) else {
