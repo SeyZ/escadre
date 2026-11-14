@@ -43,6 +43,8 @@ pub enum Command {
     },
     /// Show changes made outside Escadre
     Drift,
+    /// Show every agent and whether it matches escadre.yaml
+    Status,
     /// Remove agents
     Destroy,
 }
@@ -55,6 +57,7 @@ impl Command {
             Command::Plan => "plan",
             Command::Apply { .. } => "apply",
             Command::Drift => "drift",
+            Command::Status => "status",
             Command::Destroy => "destroy",
         }
     }

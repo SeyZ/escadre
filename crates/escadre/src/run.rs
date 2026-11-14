@@ -8,10 +8,11 @@ use clap::Parser;
 use escadre_core::{
     Accounts, DriftKind, HostPool, Hosts, LoadedConfig, LocalFs, PlanInputs, ProviderResolver,
     Registry, Resolution, Secrets, SpawnSsh, SshRunner, State, StateLock, ThreadSleeper, ValueMode,
-    Values, accounts_in_use, apply_plan_with, compute_plan_with, config_keys, config_not_found,
-    core_order, detect_drift_with, find_config, has_errors, key_variables, known_hosts,
-    known_values, load_config, plan_columns, plan_texts, read_state, resolve_config,
-    resolve_values, ssh_exit_args, state_keys, system_processes, values_of_names, written_names,
+    Values, accounts_in_use, agent_statuses, apply_plan_with, compute_plan_with, config_keys,
+    config_not_found, core_order, detect_drift_with, find_config, has_errors, key_variables,
+    known_hosts, known_values, load_config, plan_columns, plan_texts, read_state, resolve_config,
+    resolve_values, ssh_exit_args, state_keys, status_exit_code, system_processes, values_of_names,
+    written_names,
 };
 use escadre_provider::{Diagnostic, HostInfo, ProviderContext};
 
@@ -146,9 +147,12 @@ fn run(cli: &Cli, env: BTreeMap<String, String>, report: &Report, masker: &Maske
     );
     let resolution = resolve_config(&config, &providers, &host);
     let checks = resolution.all_diagnostics();
-    // Without errors, `plan` and `apply` show these with the secret checks, in M4 spec §3's order.
-    let later =
-        matches!(cli.command, Command::Plan | Command::Apply { .. }) && !has_errors(&checks);
+    // Without errors, `plan`, `apply` and `status` show these with the secret checks, in M4 spec
+    // §3's order.
+    let later = matches!(
+        cli.command,
+        Command::Plan | Command::Apply { .. } | Command::Status
+    ) && !has_errors(&checks);
     if !later {
         report.diagnostics(&checks);
         if has_errors(&checks) {
@@ -234,6 +238,7 @@ fn run(cli: &Cli, env: BTreeMap<String, String>, report: &Report, masker: &Maske
     };
     let code = match cli.command {
         Command::Drift => run.drift(),
+        Command::Status => run.status(&resolution),
         Command::Destroy => run.change(None),
         _ => run.change(Some(&resolution)),
     };
@@ -286,6 +291,50 @@ impl Run<'_> {
         // Only what changed exits 2; a resource left unchecked doesn't.
         let changed = out.items.iter().any(|i| i.kind != DriftKind::Unchecked);
         if changed { 2 } else { 0 }
+    }
+
+    /// `status` (M7 spec §8): what `plan` and `drift` would find, one word per agent. It reads
+    /// like `plan` (values in plan mode, the keys of configured accounts, recorded values) and
+    /// never writes, locks, prompts or makes the value render.
+    fn status(&self, r: &Resolution) -> u8 {
+        let (config, state) = (self.config, self.state);
+        let mut values = resolve_values(r, config, self.secrets, ValueMode::Plan);
+        let keys = config_keys(r, self.providers);
+        values.resolve_keys(&keys, self.secrets, ValueMode::Plan, config);
+        // Reported as `drift` reports it: a recorded value that breaks a rule isn't used.
+        let broken = values.add_recorded(state, self.secrets);
+        self.masker.add(&values.values);
+        self.accounts.add_keys(&values.values);
+        let mut core = r.channel_diagnostics.clone();
+        core.extend(values.diagnostics.iter().cloned());
+        let inputs = PlanInputs {
+            values: values.values.clone(),
+            refuse_handovers: false,
+            for_apply: false,
+            config: Some(config),
+        };
+        let plan = compute_plan_with(&r.agents, state, self.providers, self.hosts, &inputs);
+        core.extend(plan.channel_diagnostics.iter().cloned());
+        let texts = plan_texts(config, &r.agents, &plan.plan, state);
+        core.extend(values.collisions(texts.iter().map(String::as_str), config));
+        let mut found = core_order(core, &config.display_path);
+        found.extend(r.diagnostics.iter().cloned());
+        found.extend(plan.diagnostics.iter().cloned());
+        let drift = detect_drift_with(state, self.providers, self.hosts, &values.values);
+        // Then what only `drift` finds, each once.
+        let drifted = broken
+            .into_iter()
+            .chain(values.key_collisions(state, config))
+            .chain(drift.diagnostics.iter().cloned());
+        for d in drifted {
+            if !found.contains(&d) {
+                found.push(d);
+            }
+        }
+        self.report.diagnostics(&found);
+        let lines = agent_statuses(&r.agents, state, &plan, &drift, &found);
+        self.report.status(&lines);
+        status_exit_code(&lines, &found)
     }
 
     /// `plan`, `apply` and, without a resolution, `destroy` (M1 spec §8, §9, §11, M4 spec §6).

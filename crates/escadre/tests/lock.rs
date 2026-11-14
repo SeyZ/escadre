@@ -1,5 +1,5 @@
-//! `apply` and `destroy` hold the state lock; `plan`, `drift` and `validate` never take it (M7
-//! spec §10).
+//! `apply` and `destroy` hold the state lock; `plan`, `drift`, `validate` and `status` never take
+//! it (M7 spec §10).
 
 mod common;
 
@@ -86,6 +86,7 @@ fn never_takes_the_lock_to_plan_or_check_drift() {
         .stderr("");
     p.escadre().arg("drift").assert().code(0).stderr("");
     p.escadre().arg("validate").assert().code(0);
+    p.escadre().arg("status").assert().code(0).stderr("");
     assert_eq!(p.read(".escadre/state.lock"), record(me, "apply"));
 }
 

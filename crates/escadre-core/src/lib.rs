@@ -25,6 +25,7 @@ mod schema;
 mod secrets;
 mod ssh;
 mod state;
+mod status;
 mod targets;
 mod yaml;
 
@@ -79,4 +80,5 @@ pub use state::{
     AgentState, Released, ResourceState, RetiringState, RightsState, State, hash_content,
     read_state, write_state,
 };
+pub use status::{AgentStatus, StatusLine, agent_statuses, render_status, status_exit_code};
 pub use targets::{BadHost, Host, ResolvedTarget, parse_host};

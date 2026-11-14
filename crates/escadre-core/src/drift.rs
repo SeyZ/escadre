@@ -39,6 +39,9 @@ pub struct DriftItem {
 pub struct DriftOutput {
     pub items: Vec<DriftItem>,
     pub diagnostics: Vec<Diagnostic>,
+    /// Agents with a resource that couldn't be read, in state order. Failures are reported once
+    /// per host and account, so some have no diagnostic naming them.
+    pub unread: Vec<String>,
 }
 
 /// Every resource in state whose content no longer matches its hash, whatever the config says
@@ -66,6 +69,7 @@ pub fn detect_drift_with(
 ) -> DriftOutput {
     let mut items = Vec::new();
     let mut diagnostics = Vec::new();
+    let mut unread: Vec<String> = Vec::new();
     // Account failures already reported, as (key variable, code, message): an account that fails
     // once fails the same way for every resource in it.
     let mut failed_accounts: HashSet<(String, String, String)> = HashSet::new();
@@ -74,10 +78,12 @@ pub fn detect_drift_with(
             Ok(Some(provider)) => provider,
             Ok(None) => {
                 diagnostics.push(unavailable(agent, &recorded.provider));
+                unread.push(agent.clone());
                 continue;
             }
             Err(error) => {
                 diagnostics.push(error.into_diagnostic("provider/failed").with_agent(agent));
+                unread.push(agent.clone());
                 continue;
             }
         };
@@ -126,6 +132,9 @@ pub fn detect_drift_with(
                         d.host = resource.host.clone();
                     }
                     push_failure(&mut diagnostics, &mut failed_accounts, account, d);
+                    if !unread.contains(agent) {
+                        unread.push(agent.clone());
+                    }
                     continue;
                 }
             };
@@ -133,7 +142,11 @@ pub fn detect_drift_with(
         }
     }
     dedupe_unreachable(&mut diagnostics);
-    DriftOutput { items, diagnostics }
+    DriftOutput {
+        items,
+        diagnostics,
+        unread,
+    }
 }
 
 /// M1 spec §10; a remote resource is labeled `<host key>:<label>` (M2 spec §5). A resource that

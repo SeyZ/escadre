@@ -295,6 +295,10 @@ pub struct PlanOutput {
     pub channel_diagnostics: Vec<Diagnostic>,
     /// `inspect` warnings and any errors; an error means the plan must not be applied.
     pub diagnostics: Vec<Diagnostic>,
+    /// Agents an error kept out of the plan, in name order: their own, or the other side of a
+    /// handover. Failures are reported once per host and account, so some have no diagnostic
+    /// naming them.
+    pub blocked: Vec<String>,
 }
 
 /// What a plan knows beyond agents and state. `Debug` shows names only.
@@ -1205,6 +1209,9 @@ pub fn compute_plan_with(
         }
     }
     dedupe_unreachable(&mut diagnostics);
+    let mut blocked: Vec<String> = blocked_agents.into_iter().chain(stopped).collect();
+    blocked.sort();
+    blocked.dedup();
     PlanOutput {
         plan: Plan {
             changes,
@@ -1212,6 +1219,7 @@ pub fn compute_plan_with(
         },
         channel_diagnostics: by_location(channel_diagnostics),
         diagnostics,
+        blocked,
     }
 }
 

@@ -7,9 +7,9 @@ use std::io::Write;
 use std::sync::{Arc, Mutex, PoisonError};
 
 use escadre_core::{
-    AgentAction, AgentChange, ChangeReport, Columns, DriftItem, Found, Plan, Summary,
-    format_diagnostic, has_errors, render_apply_line, render_apply_summary, render_drift,
-    render_hint, render_plan, render_valid,
+    AgentAction, AgentChange, AgentStatus, ChangeReport, Columns, DriftItem, DriftKind, Found,
+    Plan, StatusLine, Summary, format_diagnostic, has_errors, render_apply_line,
+    render_apply_summary, render_drift, render_hint, render_plan, render_status, render_valid,
 };
 use escadre_provider::Diagnostic;
 use escadre_provider::plugin::StderrSink;
@@ -49,6 +49,35 @@ struct Document {
     /// M7: `init`.
     #[serde(skip_serializing_if = "Option::is_none")]
     detected: Option<Vec<JsonDetection>>,
+    /// M7: `status`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    status: Option<Vec<JsonStatus>>,
+}
+
+/// One agent's line of `status` (M7 spec §11).
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct JsonStatus {
+    agent: String,
+    provider: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    target: Option<String>,
+    state: AgentStatus,
+    /// Drifted and missing resources.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    resources: Vec<JsonDrift>,
+}
+
+/// One of those resources.
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct JsonDrift {
+    label: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    host: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    account: Option<String>,
+    kind: DriftKind,
 }
 
 /// One provider as `init` found it (M7 spec §11).
@@ -107,6 +136,7 @@ impl Report {
             drift: None,
             written: None,
             detected: None,
+            status: None,
         };
         Report {
             color: false,
@@ -235,6 +265,34 @@ impl Report {
                     })
                     .collect()
             });
+        });
+    }
+
+    /// `status`'s lines.
+    pub fn status(&self, lines: &[StatusLine]) {
+        self.out(&render_status(lines, self.color));
+        self.document(|d| {
+            d.status = Some(
+                lines
+                    .iter()
+                    .map(|l| JsonStatus {
+                        agent: l.agent.clone(),
+                        provider: l.provider.clone(),
+                        target: l.target.clone(),
+                        state: l.state,
+                        resources: l
+                            .resources
+                            .iter()
+                            .map(|r| JsonDrift {
+                                label: r.label.clone(),
+                                host: r.host.clone(),
+                                account: r.account.clone(),
+                                kind: r.kind,
+                            })
+                            .collect(),
+                    })
+                    .collect(),
+            )
         });
     }
 
