@@ -596,6 +596,9 @@ pub struct Values {
     pub values: BTreeMap<String, String>,
     /// In first-use order.
     pub unset: Vec<String>,
+    /// The names in `unset` that may be set but can't be used: their value breaks a rule, or
+    /// they'd come from a `.env` that can't be read. In first-use order.
+    pub unusable: Vec<String>,
     /// `secret/*`, `dotenv/*` and `channel/shared-token`, located.
     pub diagnostics: Vec<Diagnostic>,
     /// Where each name is first referenced, and the first agent that materializes it.
@@ -610,6 +613,7 @@ impl std::fmt::Debug for Values {
         f.debug_struct("Values")
             .field("values", &names)
             .field("unset", &self.unset)
+            .field("unusable", &self.unusable)
             .field("diagnostics", &self.diagnostics)
             .finish()
     }
@@ -631,6 +635,7 @@ impl Values {
                     self.diagnostics.extend(found);
                     self.dotenv_reported = true;
                 }
+                self.unusable.push(name.to_string());
                 None
             }
         }
@@ -678,6 +683,7 @@ impl Values {
                 } else {
                     broken.extend(errors.into_iter().map(|d| d.with_agent(agent)));
                     self.unset.push(name.clone());
+                    self.unusable.push(name.clone());
                 }
             }
         }
@@ -733,6 +739,7 @@ impl Values {
                 self.diagnostics.push(self.about(name, d, config));
             }
             self.unset.push(name.to_string());
+            self.unusable.push(name.to_string());
         }
     }
 

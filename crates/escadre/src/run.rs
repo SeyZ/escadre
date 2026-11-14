@@ -321,18 +321,24 @@ impl Run<'_> {
         found.extend(r.diagnostics.iter().cloned());
         found.extend(plan.diagnostics.iter().cloned());
         let drift = detect_drift_with(state, self.providers, self.hosts, &values.values);
-        // Then what only `drift` finds, each once.
+        // Then what only `drift` finds, each once. `plan` and `drift` each name the first agent
+        // a down host or failing account stops, and config and state may list them in another
+        // order: the same failure for another agent isn't new.
+        let anyone = |d: &Diagnostic| Diagnostic {
+            agent: None,
+            ..d.clone()
+        };
         let drifted = broken
             .into_iter()
             .chain(values.key_collisions(state, config))
             .chain(drift.diagnostics.iter().cloned());
         for d in drifted {
-            if !found.contains(&d) {
+            if !found.iter().any(|f| anyone(f) == anyone(&d)) {
                 found.push(d);
             }
         }
         self.report.diagnostics(&found);
-        let lines = agent_statuses(&r.agents, state, &plan, &drift, &found);
+        let lines = agent_statuses(&r.agents, state, &plan, &drift, &found, &values.unusable);
         self.report.status(&lines);
         status_exit_code(&lines, &found)
     }
