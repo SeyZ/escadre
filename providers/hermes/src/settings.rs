@@ -47,10 +47,21 @@ fn typed(text: &str) -> bool {
 
 /// A character M5 always escapes (`yaml::string`), since YAML 1.1 reads it otherwise when it's
 /// raw: U+0085, U+2028 and U+2029 are line breaks there, and its parsers refuse U+FEFF inside a
-/// document and every control character but tab, LF and CR.
+/// document, the noncharacters U+FFFE and U+FFFF, and every control character but tab, LF and
+/// CR.
 fn read_otherwise(c: char) -> bool {
-    matches!(c, '\u{85}' | '\u{2028}' | '\u{2029}' | '\u{feff}')
-        || (c.is_control() && !matches!(c, '\t' | '\n' | '\r'))
+    matches!(
+        c,
+        '\u{85}' | '\u{2028}' | '\u{2029}' | '\u{feff}' | '\u{fffe}' | '\u{ffff}'
+    ) || (c.is_control() && !matches!(c, '\t' | '\n' | '\r'))
+}
+
+/// A `...` line: inside `config.yaml` it ends the document, so what follows (other keys, or
+/// Escadre's end marker) would start another. Saphyr doesn't say whether an end was written.
+fn ends_document(line: &str) -> bool {
+    line.trim_end_matches('\r')
+        .strip_prefix("...")
+        .is_some_and(|rest| rest.is_empty() || rest.starts_with([' ', '\t', '#']))
 }
 
 struct Reader<'a> {
@@ -147,7 +158,7 @@ impl<'a> Reader<'a> {
 /// top-level keys of `config.yaml`, so anything but one block mapping whose keys start their
 /// lines (a flow mapping, indented keys, a document marker, several documents) is `Other`.
 pub fn parse(text: &str) -> Result<Node, Invalid> {
-    if text.chars().any(read_otherwise) {
+    if text.chars().any(read_otherwise) || text.lines().any(ends_document) {
         return Ok(Node::Other);
     }
     let mut reader = Reader {

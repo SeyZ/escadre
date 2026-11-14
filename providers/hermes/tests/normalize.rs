@@ -99,6 +99,10 @@ fn keeps_what_the_model_doesnt_hold_as_a_difference() {
         "  model:\n    default: a\n",
         "---\nmodel:\n  default: a\n",
         "model:\n  default: a\n---\nmodel:\n  default: b\n",
+        "terminal:\n  cwd: /x # c\n...\n",
+        "terminal:\n  cwd: /x\n... # end\n",
+        "# c\u{fffe}\nterminal:\n  cwd: /srv\n",
+        "terminal:\n  cwd: '/srv\u{ffff}x'\n",
     ] {
         assert_eq!(normalize(text), text, "{text}");
     }
@@ -115,6 +119,11 @@ fn keeps_what_the_model_doesnt_hold_as_a_difference() {
         }
     }
     assert_eq!(normalize(""), "", "an empty block is empty");
+    assert_eq!(
+        normalize("terminal:\n  cwd: '/srv/a'\n"),
+        "terminal:\n  cwd: \"/srv/a\"\n",
+        "a slash is written as it is, never as \\/"
+    );
     assert_eq!(
         normalize("terminal: {cwd: /srv}\n"),
         "terminal:\n  cwd: \"/srv\"\n"

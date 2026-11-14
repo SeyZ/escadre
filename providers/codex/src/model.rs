@@ -123,6 +123,8 @@ fn value_is_newer(value: &toml_edit::Value) -> bool {
         toml_edit::Value::InlineTable(inline) => {
             let mut bare = inline.clone();
             bare.decor_mut().clear();
+            // Also flags a multi-line string or array inside the inline table, which TOML 1.0
+            // allows: M3 never writes one, and a difference is the safe side to err on.
             inline.trailing_comma() || bare.to_string().contains('\n') || table_is_newer(inline)
         }
         _ => false,
