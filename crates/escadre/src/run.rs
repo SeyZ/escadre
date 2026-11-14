@@ -7,11 +7,11 @@ use std::sync::{Arc, Mutex};
 use clap::Parser;
 use escadre_core::{
     Accounts, DriftKind, HostPool, Hosts, LoadedConfig, LocalFs, PlanInputs, ProviderResolver,
-    Registry, Resolution, Secrets, SpawnSsh, SshRunner, State, ThreadSleeper, ValueMode, Values,
-    accounts_in_use, apply_plan_with, compute_plan_with, config_keys, config_not_found, core_order,
-    detect_drift_with, find_config, has_errors, key_variables, known_hosts, known_values,
-    load_config, plan_columns, plan_texts, read_state, resolve_config, resolve_values,
-    ssh_exit_args, state_keys, values_of_names, written_names,
+    Registry, Resolution, Secrets, SpawnSsh, SshRunner, State, StateLock, ThreadSleeper, ValueMode,
+    Values, accounts_in_use, apply_plan_with, compute_plan_with, config_keys, config_not_found,
+    core_order, detect_drift_with, find_config, has_errors, key_variables, known_hosts,
+    known_values, load_config, plan_columns, plan_texts, read_state, resolve_config,
+    resolve_values, ssh_exit_args, state_keys, system_processes, values_of_names, written_names,
 };
 use escadre_provider::{Diagnostic, HostInfo, ProviderContext};
 
@@ -92,6 +92,20 @@ fn run(cli: &Cli, env: BTreeMap<String, String>, report: &Report, masker: &Maske
     report.diagnostics(&loaded.diagnostics);
     let Some(config) = loaded.config else {
         return 1;
+    };
+    // `apply` and `destroy` hold the state lock from before they read state until they end, on
+    // success or error (M7 spec §10). It drops last, once everything below is done.
+    let _lock = match cli.command {
+        Command::Apply { .. } | Command::Destroy => {
+            match StateLock::acquire(&config.dir, cli.command.name(), &*system_processes()) {
+                Ok((lock, warning)) => {
+                    report.diagnostics(warning.as_slice());
+                    Some(lock)
+                }
+                Err(error) => return report.fail(error.into_diagnostic("state/locked")),
+            }
+        }
+        _ => None,
     };
     let Some(home) = std::env::home_dir() else {
         return report.fail(

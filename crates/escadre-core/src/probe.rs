@@ -229,16 +229,21 @@ impl Probe for LocalProbe {
     }
 }
 
-/// `kill -KILL -- -<group>`: std can't signal a process group without `unsafe`. `kill` is the
-/// system's (`/bin/kill`, `/usr/bin/kill`), else the one `which`'s rule finds in `path`, so neither
-/// a `kill` in the current directory nor one a package puts first on `PATH` ever runs.
-fn kill_group(group: u32, path: Option<&OsStr>) {
-    let found = ["/bin/kill", "/usr/bin/kill"]
-        .map(PathBuf::from)
+/// The system's `name` (`/bin/<name>`, `/usr/bin/<name>`), else the one `which`'s rule finds in
+/// `path`, so neither one in the current directory nor one a package puts first on `PATH` ever
+/// runs.
+pub(crate) fn system_tool(name: &str, path: Option<&OsStr>) -> Option<PathBuf> {
+    [Path::new("/bin"), Path::new("/usr/bin")]
         .into_iter()
-        .find(|kill| is_executable(kill))
-        .or_else(|| path.and_then(|path| find_executable(path, "kill")));
-    let Some(kill) = found else {
+        .map(|dir| dir.join(name))
+        .find(|tool| is_executable(tool))
+        .or_else(|| path.and_then(|path| find_executable(path, name)))
+}
+
+/// `kill -KILL -- -<group>`: std can't signal a process group without `unsafe`. `kill` is the
+/// system's, as `system_tool` finds it.
+fn kill_group(group: u32, path: Option<&OsStr>) {
+    let Some(kill) = system_tool("kill", path) else {
         return;
     };
     let _ = Command::new(kill)

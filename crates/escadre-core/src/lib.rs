@@ -12,6 +12,7 @@ mod grammar;
 mod handover;
 mod hosts;
 mod load;
+mod lock;
 mod paths;
 mod plan;
 mod probe;
@@ -39,6 +40,9 @@ pub use hosts::{HostPool, Hosts, display_label, known_hosts, located_id, provide
 pub use load::{
     LoadOutcome, LoadedConfig, RawAgent, RawChannel, RawConfig, RawId, RawRights, RawTarget,
     RawTool, config_not_found, find_config, load_config,
+};
+pub use lock::{
+    LockStatus, ProcFs, ProcessCheck, Ps, StateLock, lock_status, locked, system_processes,
 };
 pub use plan::{
     AgentAction, AgentChange, Level, ListensChange, Outside, Plan, PlanInputs, PlanOutput,

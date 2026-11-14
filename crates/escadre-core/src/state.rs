@@ -196,11 +196,19 @@ pub fn read_state(dir: &Path) -> Result<State> {
             )));
         }
     };
+    // M7 §12: a line and a column only, never text from the file.
     let invalid = |e: serde_json::Error| {
-        Error::from(Diagnostic::error(
-            "state/invalid",
-            format!(".escadre/state.json isn't valid: {e}"),
-        ))
+        Error::from(
+            Diagnostic::error(
+                "state/invalid",
+                format!(
+                    "can't read .escadre/state.json: line {}, column {}",
+                    e.line(),
+                    e.column()
+                ),
+            )
+            .with_fix("restore it from git or a backup"),
+        )
     };
     let value: serde_json::Value = serde_json::from_str(&text).map_err(invalid)?;
     if value
@@ -215,7 +223,8 @@ pub fn read_state(dir: &Path) -> Result<State> {
         .with_fix("upgrade escadre")
         .into());
     }
-    serde_json::from_value(value).map_err(invalid)
+    // Parsed again from the text, so a shape error has its position too.
+    serde_json::from_str(&text).map_err(invalid)
 }
 
 /// Writes `state.json.tmp`, then renames it over `state.json`.
