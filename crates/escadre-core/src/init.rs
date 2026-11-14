@@ -209,8 +209,8 @@ pub fn starter_config(agents: &[StarterAgent]) -> String {
 }
 
 /// `init/exists` for the config file (`edit it`), then for each of `others` that exists
-/// (`move it`), all relative to `dir`; `init/outside` for one that doesn't exist but would be
-/// written through a link leading out of `dir`.
+/// (`move it`), all relative to `dir`; `init/outside` or `init/dangling-link` for one that
+/// doesn't exist but would be written through a link leading out of `dir` or to nothing.
 pub fn existing(dir: &Path, config: &str, others: &[String]) -> Vec<Diagnostic> {
     std::iter::once((config, "edit"))
         .chain(others.iter().map(|f| (f.as_str(), "move")))
@@ -222,36 +222,66 @@ pub fn existing(dir: &Path, config: &str, others: &[String]) -> Vec<Diagnostic> 
                     ),
                 );
             }
-            let link = leaving_link(dir, file)?;
+            let (code, message) = link_in_the_way(dir, file)?;
             Some(
-                Diagnostic::error("init/outside", outside(&link, file))
+                Diagnostic::error(code, message)
                     .with_fix("remove the link, or run escadre init in an empty directory"),
             )
         })
         .collect()
 }
 
-fn outside(link: &str, file: &str) -> String {
-    format!("{link} leads outside this project, so init won't write {file} through it")
-}
-
-/// The first directory of `file` (relative to `dir`) that is a link to somewhere outside `dir`.
-/// A link that leads nowhere is left to `create_files`, which can't create through it.
-fn leaving_link(dir: &Path, file: &str) -> Option<String> {
+/// The first directory of `file` (relative to `dir`) that `init` won't or can't write through,
+/// as a code and a message: a link to somewhere outside `dir` (`init/outside`), or a link to
+/// nothing (`init/dangling-link`), whose target is judged by its path alone.
+fn link_in_the_way(dir: &Path, file: &str) -> Option<(&'static str, String)> {
     let root = std::fs::canonicalize(dir).ok()?;
     let parent = Path::new(file).parent()?;
     let mut at = PathBuf::new();
     for part in parent.components() {
         at.push(part);
-        let meta = std::fs::symlink_metadata(dir.join(&at)).ok()?;
-        if meta.is_symlink()
-            && let Ok(target) = std::fs::canonicalize(dir.join(&at))
-            && !target.starts_with(&root)
-        {
-            return Some(at.to_string_lossy().into_owned());
+        let link = dir.join(&at);
+        let meta = std::fs::symlink_metadata(&link).ok()?;
+        if !meta.is_symlink() {
+            continue;
+        }
+        let name = at.to_string_lossy();
+        let target = match std::fs::canonicalize(&link) {
+            Ok(target) => target,
+            Err(_) => {
+                // Where it would lead, from the project's real path, without following anything.
+                let written = std::fs::read_link(&link).ok()?;
+                let from = root.join(&at);
+                lexical(&from.parent().unwrap_or(&root).join(written))
+            }
+        };
+        if !target.starts_with(&root) {
+            let message =
+                format!("{name} leads outside this project, so init won't write {file} through it");
+            return Some(("init/outside", message));
+        }
+        if !target.exists() {
+            let message =
+                format!("{name} is a link to nothing, so init can't write {file} through it");
+            return Some(("init/dangling-link", message));
         }
     }
     None
+}
+
+/// `path` with `.` and `..` resolved by name.
+fn lexical(path: &Path) -> PathBuf {
+    let mut out = PathBuf::new();
+    for part in path.components() {
+        match part {
+            std::path::Component::CurDir => {}
+            std::path::Component::ParentDir => {
+                out.pop();
+            }
+            other => out.push(other),
+        }
+    }
+    out
 }
 
 /// `init/nested` when an `escadre.yaml` sits in a parent of `dir`, named relative to `dir`.
@@ -304,8 +334,8 @@ fn create_file(
     created: &mut Vec<PathBuf>,
     dirs: &mut Vec<PathBuf>,
 ) -> std::result::Result<(), String> {
-    if let Some(link) = leaving_link(dir, relative) {
-        return Err(outside(&link, relative));
+    if let Some((_, message)) = link_in_the_way(dir, relative) {
+        return Err(message);
     }
     let path = dir.join(relative);
     if let Some(parent) = path.parent() {

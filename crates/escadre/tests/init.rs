@@ -466,3 +466,33 @@ fn never_writes_through_a_link_that_leaves_the_project() {
         assert!(tools.runs().is_empty(), "nothing detected");
     }
 }
+
+#[test]
+fn names_a_link_to_nothing_it_cant_write_through() {
+    let fix = "    → remove the link, or run escadre init in an empty directory\n";
+    for (target, message) in [
+        (
+            "./missing",
+            "roles is a link to nothing, so init can't write roles/assistant.md through it",
+        ),
+        (
+            "/nonexistent-escadre-test/roles",
+            "roles leads outside this project, so init won't write roles/assistant.md through it",
+        ),
+        (
+            "../../elsewhere",
+            "roles leads outside this project, so init won't write roles/assistant.md through it",
+        ),
+    ] {
+        let (p, tools) = machine(1);
+        std::os::unix::fs::symlink(target, p.path("roles")).unwrap();
+        p.escadre_with(&tools)
+            .arg("init")
+            .assert()
+            .code(1)
+            .stdout("")
+            .stderr(format!("  ✕ {message}\n{fix}"));
+        assert!(!p.path("escadre.yaml").exists(), "{target}");
+        assert!(tools.runs().is_empty(), "nothing detected");
+    }
+}
