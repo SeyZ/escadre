@@ -9,8 +9,9 @@ repository.workspace = true
 
 [dependencies]
 escadre-provider.workspace = true
+saphyr-parser.workspace = true
 serde_json.workspace = true
 
 [dev-dependencies]
 escadre-provider = { workspace = true, features = ["testing"] }
-saphyr-parser.workspace = true
+indexmap.workspace = true

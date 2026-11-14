@@ -3,8 +3,10 @@
 
 mod detect;
 mod inspect;
+pub mod model;
 mod render;
 
+use escadre_provider::kit::import::instruction_normal_form;
 use escadre_provider::{
     AgentSpec, DetectContext, Detection, Diagnostic, Error, HostInfo, Provider, ProviderContext,
     Resource, Result, Starter,
@@ -26,6 +28,23 @@ impl Provider for ClaudeCode {
 
     fn detect(&self, ctx: &DetectContext) -> Detection {
         detect::detect(ctx)
+    }
+
+    /// M7 §4: the instruction rule for `CLAUDE.md`, the model rule for the two JSON files, the
+    /// text itself for skill files, and for any id that could be one (a skill can hold a file
+    /// named `CLAUDE.md`). Import only: `plan` and `drift` compare bytes.
+    fn normalize(&self, id: &str, text: &str) -> Result<String> {
+        Ok(if id.contains("/.claude/skills/") {
+            text.to_string()
+        } else if id.ends_with("/CLAUDE.md") {
+            instruction_normal_form(text)
+        } else if id.ends_with("/.claude/settings.json") {
+            model::normalize_settings(text)?
+        } else if id.ends_with("/.mcp.json") {
+            model::normalize_servers(text)?
+        } else {
+            text.to_string()
+        })
     }
 
     /// Reads allowed; writes, shell and fetches asked (M7 spec §6.2).

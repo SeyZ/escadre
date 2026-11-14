@@ -63,7 +63,8 @@ pub fn string(value: &str) -> String {
 }
 
 /// Words YAML 1.1 reads as booleans or null, whatever their case.
-const RESERVED: [&str; 9] = ["y", "n", "yes", "no", "on", "off", "true", "false", "null"];
+pub(crate) const RESERVED: [&str; 9] =
+    ["y", "n", "yes", "no", "on", "off", "true", "false", "null"];
 
 /// A mapping key: bare when it matches `^[A-Za-z_][A-Za-z0-9_-]*$` and isn't one of
 /// [`RESERVED`], otherwise quoted like a string.

@@ -9,6 +9,7 @@ mod inspect;
 mod paths;
 mod render;
 mod rights;
+pub mod settings;
 pub mod yaml;
 
 use escadre_provider::{
@@ -37,6 +38,20 @@ impl Provider for Hermes {
 
     fn detect(&self, ctx: &DetectContext) -> Detection {
         detect::detect(ctx)
+    }
+
+    /// M7 §4: the instruction rule for `SOUL.md`, the model rule for the settings block's
+    /// content, the text itself for skill files (and any id that could be one) and `.env`
+    /// blocks. Import only: `plan` and `drift` compare bytes.
+    fn normalize(&self, id: &str, text: &str) -> Result<String> {
+        Ok(if id.ends_with("/config.yaml#escadre:settings") {
+            settings::normalize(text)
+        } else if !id.contains('#') && !id.contains("/escadre-skills/") && id.ends_with("/SOUL.md")
+        {
+            escadre_provider::kit::import::instruction_normal_form(text)
+        } else {
+            text.to_string()
+        })
     }
 
     /// No workspace and no rights: allowing writes nothing on hermes, and denying is

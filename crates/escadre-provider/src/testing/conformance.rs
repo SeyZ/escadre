@@ -1,5 +1,6 @@
-//! The checks every provider passes (M3 spec §2, M4 spec §9, M6 spec §4.3). Call [`conformance`],
-//! or [`conformance_api`] for a provider that reaches an account, from a `#[test]`.
+//! The checks every provider passes (M3 spec §2, M4 spec §9, M6 spec §4.3, M7 spec §3.5). Call
+//! [`conformance`], or [`conformance_api`] for a provider that reaches an account, from a
+//! `#[test]`.
 
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::sync::Mutex;
@@ -18,6 +19,9 @@ pub struct Case {
     pub agent: AgentSpec,
     /// Defaults to home `/home/test` and an empty environment.
     pub host: Option<HostInfo>,
+    /// Native texts, each with its resource id, that must normalize to the placeholder render of
+    /// that resource (rule 12).
+    pub variants: Vec<(String, String)>,
 }
 
 impl Case {
@@ -26,7 +30,14 @@ impl Case {
             name: name.into(),
             agent,
             host: None,
+            variants: Vec::new(),
         }
+    }
+
+    /// Adds `text`, a native text of resource `id` that must normalize to its rendered content.
+    pub fn with_variant(mut self, id: impl Into<String>, text: impl Into<String>) -> Case {
+        self.variants.push((id.into(), text.into()));
+        self
     }
 
     /// Renders and runs the case on `host`.
@@ -118,10 +129,12 @@ fn check_case(provider: &dyn Provider, case: &Case) -> Result<(), String> {
     check_removes(provider, &resources, &ctx)?;
     check_codes(provider, &bare)?;
     check_channels(agent, &resources)?;
-    check_values(agent, &resources, &render(&placeholders)?)
+    let placeholder = render(&placeholders)?;
+    check_normal_forms(provider, &placeholder, &case.variants)?;
+    check_values(agent, &resources, &placeholder)
 }
 
-/// Runs rules 1 to 6 and 9 to 11 on every case, plus (M6 spec §4.3): (A1) no request carries a
+/// Runs rules 1 to 6 and 9 to 12 on every case, plus (M6 spec §4.3): (A1) no request carries a
 /// header the core's transport refuses; (A2) every path is one it forwards; (A3) `read` and
 /// `inspect` send only `GET`s; (A4) a second identical `write` sends only `GET`s. Each case gets
 /// a fresh account from `new_account` (`CONFORMANCE_API_KEY` at
@@ -266,7 +279,9 @@ fn check_api_case(
 
     check_removes(provider, &resources, &ctx)?;
     check_codes(provider, &bare)?;
-    check_values(agent, &resources, &render(&placeholders)?)?;
+    let placeholder = render(&placeholders)?;
+    check_normal_forms(provider, &placeholder, &case.variants)?;
+    check_values(agent, &resources, &placeholder)?;
 
     // A1 and A2: every request is one the core's transport forwards (M6 spec §3.4 step 1), its
     // headers and its path checked apart so the rule names which one it refuses.
@@ -400,6 +415,45 @@ fn check_channels(agent: &AgentSpec, resources: &[Resource]) -> Result<(), Strin
     Ok(())
 }
 
+/// Rule 12 (M7 spec §3.5): `normalize` returns each rendered content unchanged, every variant
+/// normalizes to the rendered content of its id, and normalizing that again changes nothing. A
+/// `normalize` that fails breaks the rule: import blocks a file it can't normalize.
+fn check_normal_forms(
+    provider: &dyn Provider,
+    rendered: &[Resource],
+    variants: &[(String, String)],
+) -> Result<(), String> {
+    let normalize = |id: &str, text: &str, what: &str| {
+        provider
+            .normalize(id, text)
+            .map_err(|_| format!("rule 12, normalize fails on {what}"))
+    };
+    for resource in rendered {
+        let what = format!("the rendered content of {}", resource.id);
+        if normalize(&resource.id, &resource.content, &what)? != resource.content {
+            return Err(format!("rule 12, normalize changes {what}"));
+        }
+    }
+    for (i, (id, text)) in variants.iter().enumerate() {
+        let Some(resource) = rendered.iter().find(|r| &r.id == id) else {
+            return Err(format!(
+                "rule 12, variant {i} is for {id}, which isn't rendered"
+            ));
+        };
+        let what = format!("variant {i} of {id}");
+        let once = normalize(id, text, &what)?;
+        if once != resource.content {
+            return Err(format!(
+                "rule 12, {what} doesn't normalize to its rendered content"
+            ));
+        }
+        if normalize(id, &once, &what)? != once {
+            return Err(format!("rule 12, normalize isn't idempotent on {what}"));
+        }
+    }
+    Ok(())
+}
+
 /// Rule 9: no value shows up in an id or a label. Rule 10: masking the value render gives the
 /// placeholder render, with the same resources, labels and channel marks. Rule 11: the value
 /// render never holds `${NAME}` for a name it materializes, nor do the files it uploads.
@@ -491,6 +545,8 @@ mod tests {
         OtherMark,
         WritesPlaceholder,
         UploadsPlaceholder,
+        Reformats,
+        FailsToNormalize,
     }
 
     /// Renders `/w/A.md` (the role), `/w/B.md` (the host's home) and `/w/<channel>.txt` (its bot
@@ -629,6 +685,18 @@ mod tests {
             };
             ctx.fs.write(&resource.id, &content)
         }
+        /// Trailing newlines of the role don't count; `Reformats` also uppercases it.
+        fn normalize(&self, id: &str, text: &str) -> Result<String> {
+            if id != "/w/A.md" {
+                return Ok(text.to_string());
+            }
+            let text = format!("{}\n", text.trim_end_matches('\n'));
+            match self.flaw {
+                Flaw::Reformats => Ok(text.to_uppercase()),
+                Flaw::FailsToNormalize => Err(Error::Message("can't read it".into())),
+                _ => Ok(text),
+            }
+        }
         fn remove(&self, id: &str, ctx: &ProviderContext) -> Result<()> {
             match self.flaw {
                 Flaw::Lingers => Ok(()),
@@ -764,6 +832,43 @@ mod tests {
             assert_eq!(
                 check_all(&sample(flaw), &[Case::new("listening", listening())]),
                 Err(format!("sample conformance, listening: {what}")),
+                "{flaw:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn checks_normal_forms_against_the_placeholder_render() {
+        let ok = Case::new("bare agent", agent())
+            .with_variant("/w/A.md", "Review.")
+            .with_variant("/w/A.md", "Review.\n\n\n");
+        assert_eq!(check_all(&sample(Flaw::None), &[ok]), Ok(()));
+        let failures = [
+            (
+                Flaw::Reformats,
+                Case::new("bare agent", agent()),
+                "rule 12, normalize changes the rendered content of /w/A.md",
+            ),
+            (
+                Flaw::FailsToNormalize,
+                Case::new("bare agent", agent()),
+                "rule 12, normalize fails on the rendered content of /w/A.md",
+            ),
+            (
+                Flaw::None,
+                Case::new("bare agent", agent()).with_variant("/w/A.md", "Review it."),
+                "rule 12, variant 0 of /w/A.md doesn't normalize to its rendered content",
+            ),
+            (
+                Flaw::None,
+                Case::new("bare agent", agent()).with_variant("/w/C.md", "Review."),
+                "rule 12, variant 0 is for /w/C.md, which isn't rendered",
+            ),
+        ];
+        for (flaw, case, what) in failures {
+            assert_eq!(
+                check_all(&sample(flaw), &[case]),
+                Err(format!("sample conformance, bare agent: {what}")),
                 "{flaw:?}"
             );
         }

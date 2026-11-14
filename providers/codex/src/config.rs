@@ -6,7 +6,7 @@ use crate::toml::{self, Table, Value};
 use crate::{rights, tools};
 
 /// The first line of the file, after `# `.
-const HEADER: &str = "Managed by Escadre. Edit escadre.yaml instead.";
+pub(crate) const HEADER: &str = "Managed by Escadre. Edit escadre.yaml instead.";
 
 pub fn render(agent: &AgentSpec) -> String {
     let sandbox = rights::sandbox(&agent.rights);

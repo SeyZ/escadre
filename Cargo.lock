@@ -323,6 +323,7 @@ name = "escadre-hermes"
 version = "0.1.0"
 dependencies = [
  "escadre-provider",
+ "indexmap",
  "saphyr-parser",
  "serde_json",
 ]

@@ -6,12 +6,14 @@
 mod config;
 mod detect;
 mod inspect;
+pub mod model;
 mod rights;
 mod toml;
 mod tools;
 
 use std::collections::BTreeMap;
 
+use escadre_provider::kit::import::instruction_normal_form;
 use escadre_provider::{
     AgentSpec, DetectContext, Detection, Diagnostic, Error, HostInfo, Provider, ProviderContext,
     Resource, Result, Starter,
@@ -35,6 +37,21 @@ impl Provider for Codex {
 
     fn detect(&self, ctx: &DetectContext) -> Detection {
         detect::detect(ctx)
+    }
+
+    /// M7 §4: the instruction rule for `AGENTS.md`, the model rule for `.codex/config.toml`, the
+    /// text itself for the trust table, skill files and any id that could be one. Import only:
+    /// `plan` and `drift` compare bytes.
+    fn normalize(&self, id: &str, text: &str) -> Result<String> {
+        Ok(if id.contains('#') || id.contains("/.agents/skills/") {
+            text.to_string()
+        } else if id.ends_with("/AGENTS.md") {
+            instruction_normal_form(text)
+        } else if id.ends_with("/.codex/config.toml") {
+            model::normalize(text)
+        } else {
+            text.to_string()
+        })
     }
 
     /// Reads and shell allowed, writes asked: no M3 error and no `codex/shell-unlisted` (M7 spec
@@ -287,7 +304,7 @@ fn parse(text: &str, shown: &str) -> Result<DocumentMut> {
 }
 
 /// The 1-based line and column (in characters) of byte `offset` in `text`, as toml_edit counts them.
-fn line_and_column(text: &str, offset: usize) -> (usize, usize) {
+pub(crate) fn line_and_column(text: &str, offset: usize) -> (usize, usize) {
     let before = text.get(..offset).unwrap_or(text);
     let line_start = before.rfind('\n').map_or(0, |i| i + 1);
     (

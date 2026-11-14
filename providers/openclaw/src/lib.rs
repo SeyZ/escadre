@@ -37,6 +37,18 @@ impl Provider for OpenClaw {
         detect::detect(ctx)
     }
 
+    /// M7 §4: the instruction rule for `AGENTS.md`, the text itself for everything else: its keys
+    /// already read as M4's canonical text. Import only: `plan` and `drift` compare bytes.
+    fn normalize(&self, id: &str, text: &str) -> Result<String> {
+        Ok(
+            if id.starts_with("file:") && !id.contains('#') && id.ends_with("/AGENTS.md") {
+                escadre_provider::kit::import::instruction_normal_form(text)
+            } else {
+                text.to_string()
+            },
+        )
+    }
+
     /// No rights: openclaw rejects every right (M4 §7.4, DECISIONS 21; M7 spec §6.2).
     fn starter(&self) -> Option<Starter> {
         Some(Starter {
