@@ -188,9 +188,8 @@ enum Attempt {
     Taken(StateLock),
     /// Another command's lock, as its bytes were read.
     Held(Vec<u8>),
-    /// The lock, or `.escadre` with it, went away between two steps: what to report should it
-    /// happen again.
-    Gone(Error),
+    /// The lock, or `.escadre` with it, went away between two steps.
+    Gone,
 }
 
 impl StateLock {
@@ -223,37 +222,41 @@ impl StateLock {
         );
         // A lock released meanwhile, maybe with its directory, is tried once more.
         let mut attempt = try_create(&state_dir, &path, &record)?;
-        if matches!(attempt, Attempt::Gone(_)) {
+        if matches!(attempt, Attempt::Gone) {
             attempt = try_create(&state_dir, &path, &record)?;
         }
         let seen = match attempt {
-            Attempt::Taken(lock) => return Ok((lock, None)),
+            Attempt::Taken(lock) => {
+                heal_takeover(&state_dir, check);
+                return Ok((lock, None));
+            }
             Attempt::Held(bytes) => bytes,
-            Attempt::Gone(error) => return Err(error),
+            // Released and taken again twice while this command looked: it's busy.
+            Attempt::Gone => return Err(locked(SOMEONE).into()),
         };
         let (who, gone) = judge(&seen, check);
         if !gone {
             return Err(locked(&who).into());
         }
-        let _takeover = match create(&state_dir.join("state.lock.takeover"), &record) {
+        let _takeover = match create(&takeover_path(&state_dir), &record) {
             Ok(file) => file,
             // Another command is taking it over.
             Err(e) if e.kind() == ErrorKind::AlreadyExists => return Err(locked(&who).into()),
-            Err(e) => return Err(failed(&e)),
+            Err(e) => return Err(failed("can't create .escadre/state.lock.takeover", &e)),
         };
         paused();
         // Removed only while it still holds the stale record judged above.
         if std::fs::read(&path).ok().as_ref() != Some(&seen) {
             return Err(locked(&holding(&path)).into());
         }
-        std::fs::remove_file(&path).map_err(|e| failed(&e))?;
+        std::fs::remove_file(&path).map_err(|e| failed("can't remove .escadre/state.lock", &e))?;
         let file = match create(&path, &record) {
             Ok(file) => file,
             // A command that never saw the stale lock took the free one first.
             Err(e) if e.kind() == ErrorKind::AlreadyExists => {
                 return Err(locked(&holding(&path)).into());
             }
-            Err(e) => return Err(failed(&e)),
+            Err(e) => return Err(failed(CREATE, &e)),
         };
         let warning = Diagnostic::warning(
             "state/stale-lock",
@@ -273,7 +276,7 @@ fn try_create(state_dir: &Path, path: &Path, record: &str) -> Result<Attempt> {
     let made = match std::fs::create_dir(state_dir) {
         Ok(()) => MadeDir(Some(state_dir.to_path_buf())),
         Err(e) if e.kind() == ErrorKind::AlreadyExists => MadeDir(None),
-        Err(e) => return Err(failed(&e)),
+        Err(e) => return Err(failed(CREATE, &e)),
     };
     match create(path, record) {
         Ok(file) => {
@@ -283,13 +286,41 @@ fn try_create(state_dir: &Path, path: &Path, record: &str) -> Result<Attempt> {
             }));
         }
         Err(e) if e.kind() == ErrorKind::AlreadyExists => {}
-        Err(e) if e.kind() == ErrorKind::NotFound => return Ok(Attempt::Gone(failed(&e))),
-        Err(e) => return Err(failed(&e)),
+        // `.escadre` went away with the command that made it. A link to nowhere is a failure.
+        Err(e) if e.kind() == ErrorKind::NotFound && !dangling(state_dir) => {
+            return Ok(Attempt::Gone);
+        }
+        Err(e) => return Err(failed(CREATE, &e)),
     }
     match std::fs::read(path) {
         Ok(bytes) => Ok(Attempt::Held(bytes)),
-        Err(e) if e.kind() == ErrorKind::NotFound => Ok(Attempt::Gone(locked(SOMEONE).into())),
+        Err(e) if e.kind() == ErrorKind::NotFound => Ok(Attempt::Gone),
         Err(_) => Err(locked(SOMEONE).into()),
+    }
+}
+
+/// Whether `dir` is there but isn't a directory: a link to nowhere, say.
+fn dangling(dir: &Path) -> bool {
+    dir.symlink_metadata().is_ok() && !dir.is_dir()
+}
+
+fn takeover_path(state_dir: &Path) -> PathBuf {
+    state_dir.join("state.lock.takeover")
+}
+
+/// Removes a takeover file a killed taker left (DECISIONS 76): one that doesn't parse, or whose
+/// process `check` says is gone, read the same twice. Called while this command holds the lock,
+/// when no takeover can succeed anyway: a taker's re-read never matches the stale record it
+/// judged. Without this, the file would block every later stale takeover.
+fn heal_takeover(state_dir: &Path, check: &dyn ProcessCheck) {
+    let path = takeover_path(state_dir);
+    let Ok(left) = std::fs::read(&path) else {
+        return;
+    };
+    let (_, pid) = holder(&left);
+    let dead = pid.is_none_or(|pid| check.is_running(pid) == Some(false));
+    if dead && std::fs::read(&path).is_ok_and(|again| again == left) {
+        let _ = std::fs::remove_file(&path);
     }
 }
 
@@ -339,6 +370,12 @@ fn create(path: &Path, content: &str) -> std::io::Result<Owned> {
     })
 }
 
-fn failed(e: &std::io::Error) -> Error {
-    Error::Message(format!("can't lock .escadre/state.json: {e}"))
+/// What a lock that can't be created reads as: `.escadre` included, since the lock is in it.
+const CREATE: &str = "can't create .escadre/state.lock";
+
+/// `state/lock-failed` (DECISIONS 76): no one holds the lock, this command can't make it.
+fn failed(what: &str, e: &std::io::Error) -> Error {
+    Diagnostic::error("state/lock-failed", format!("{what}: {e}"))
+        .with_fix("check that you can write to the directory of escadre.yaml")
+        .into()
 }

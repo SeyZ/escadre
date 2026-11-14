@@ -102,7 +102,7 @@ fn run(cli: &Cli, env: BTreeMap<String, String>, report: &Report, masker: &Maske
                     report.diagnostics(warning.as_slice());
                     Some(lock)
                 }
-                Err(error) => return report.fail(error.into_diagnostic("state/locked")),
+                Err(error) => return report.fail(error.into_diagnostic("state/lock-failed")),
             }
         }
         _ => None,

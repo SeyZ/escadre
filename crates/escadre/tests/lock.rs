@@ -121,3 +121,29 @@ fn removes_the_lock_after_a_failed_apply() {
     assert!(!p.path(".escadre/state.lock").exists());
     assert!(p.path(".escadre/state.json").is_file(), "state stays");
 }
+
+#[test]
+fn names_a_lock_it_cant_create() {
+    let p = project(REVIEWER);
+    let mode = |mode| {
+        std::fs::set_permissions(p.dir.path(), std::fs::Permissions::from_mode(mode)).unwrap();
+    };
+    mode(0o500);
+    let text = p.escadre().args(["apply", "--yes"]).output().unwrap();
+    let json = p
+        .escadre()
+        .args(["destroy", "--yes", "--json"])
+        .output()
+        .unwrap();
+    mode(0o700);
+    assert_eq!(text.status.code(), Some(1));
+    assert_eq!(String::from_utf8(text.stdout).unwrap(), "");
+    assert_eq!(
+        String::from_utf8(text.stderr).unwrap(),
+        "  ✕ can't create .escadre/state.lock: Permission denied (os error 13)\n    → check that you can write to the directory of escadre.yaml\n"
+    );
+    assert_eq!(json.status.code(), Some(1));
+    let doc: serde_json::Value = serde_json::from_slice(&json.stdout).unwrap();
+    assert_eq!(doc["diagnostics"][0]["code"], "state/lock-failed");
+    assert!(!p.path(".escadre").exists());
+}
