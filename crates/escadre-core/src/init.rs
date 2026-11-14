@@ -4,7 +4,7 @@
 use std::io::{ErrorKind, Write};
 use std::path::{Path, PathBuf};
 
-use escadre_provider::{AgentSpec, Diagnostic, Provider, Result, Rights, Starter};
+use escadre_provider::{AgentSpec, Diagnostic, Provider, ReadOnlyFs, Rights, Starter};
 
 use crate::ansi::green;
 use crate::detect::detect_on;
@@ -170,7 +170,9 @@ fn first_error(
         Ok(ctx) => ctx,
         Err(error) => return Some(error.into_diagnostic("provider/failed")),
     };
-    match provider.inspect(&spec, &ctx) {
+    // Read-only like `detect`: `inspect` only looks, and here nothing has been asked to change.
+    let fs = ReadOnlyFs::new(ctx.fs, provider.name(), "inspecting");
+    match provider.inspect(&spec, &ctx.with_fs(&fs)) {
         Ok(found) => found.into_iter().find(Diagnostic::is_error),
         Err(error) => Some(error.into_diagnostic("provider/failed")),
     }
@@ -207,17 +209,49 @@ pub fn starter_config(agents: &[StarterAgent]) -> String {
 }
 
 /// `init/exists` for the config file (`edit it`), then for each of `others` that exists
-/// (`move it`), all relative to `dir`.
+/// (`move it`), all relative to `dir`; `init/outside` for one that doesn't exist but would be
+/// written through a link leading out of `dir`.
 pub fn existing(dir: &Path, config: &str, others: &[String]) -> Vec<Diagnostic> {
     std::iter::once((config, "edit"))
         .chain(others.iter().map(|f| (f.as_str(), "move")))
-        .filter(|(file, _)| std::fs::symlink_metadata(dir.join(file)).is_ok())
-        .map(|(file, verb)| {
-            Diagnostic::error("init/exists", format!("{file} already exists")).with_fix(format!(
-                "{verb} it, or run escadre init in an empty directory"
-            ))
+        .filter_map(|(file, verb)| {
+            if std::fs::symlink_metadata(dir.join(file)).is_ok() {
+                return Some(
+                    Diagnostic::error("init/exists", format!("{file} already exists")).with_fix(
+                        format!("{verb} it, or run escadre init in an empty directory"),
+                    ),
+                );
+            }
+            let link = leaving_link(dir, file)?;
+            Some(
+                Diagnostic::error("init/outside", outside(&link, file))
+                    .with_fix("remove the link, or run escadre init in an empty directory"),
+            )
         })
         .collect()
+}
+
+fn outside(link: &str, file: &str) -> String {
+    format!("{link} leads outside this project, so init won't write {file} through it")
+}
+
+/// The first directory of `file` (relative to `dir`) that is a link to somewhere outside `dir`.
+/// A link that leads nowhere is left to `create_files`, which can't create through it.
+fn leaving_link(dir: &Path, file: &str) -> Option<String> {
+    let root = std::fs::canonicalize(dir).ok()?;
+    let parent = Path::new(file).parent()?;
+    let mut at = PathBuf::new();
+    for part in parent.components() {
+        at.push(part);
+        let meta = std::fs::symlink_metadata(dir.join(&at)).ok()?;
+        if meta.is_symlink()
+            && let Ok(target) = std::fs::canonicalize(dir.join(&at))
+            && !target.starts_with(&root)
+        {
+            return Some(at.to_string_lossy().into_owned());
+        }
+    }
+    None
 }
 
 /// `init/nested` when an `escadre.yaml` sits in a parent of `dir`, named relative to `dir`.
@@ -242,51 +276,87 @@ pub fn nested(dir: &Path) -> Option<Diagnostic> {
 }
 
 /// Creates each of `files` (path relative to `dir`, content) with `create_new`, in order, and
-/// the directories they need. On a failure, deletes every file and directory it created, newest
-/// first, and fails naming the file.
-pub fn create_files(dir: &Path, files: &[(String, String)]) -> Result<()> {
+/// the directories they need, never through a link leading out of `dir`. On a failure, deletes
+/// every file and directory it created, newest first, and fails with `init/failed` naming the
+/// file, then an `init/left-behind` warning for each one it couldn't delete.
+pub fn create_files(
+    dir: &Path,
+    files: &[(String, String)],
+) -> std::result::Result<(), Vec<Diagnostic>> {
     let mut created: Vec<PathBuf> = Vec::new();
     let mut dirs: Vec<PathBuf> = Vec::new();
-    let undo = |created: &[PathBuf], dirs: &[PathBuf]| {
-        for file in created.iter().rev() {
-            let _ = std::fs::remove_file(file);
-        }
-        for made in dirs.iter().rev() {
-            let _ = std::fs::remove_dir(made);
-        }
-    };
     for (relative, content) in files {
-        let path = dir.join(relative);
-        let outcome = (|| {
-            if let Some(parent) = path.parent() {
-                let missing: Vec<PathBuf> = parent
-                    .ancestors()
-                    .take_while(|a| !a.exists())
-                    .map(Path::to_path_buf)
-                    .collect();
-                std::fs::create_dir_all(parent)
-                    .map_err(|e| format!("can't write {relative}: {e}"))?;
-                dirs.extend(missing.into_iter().rev());
-            }
-            let mut file = std::fs::OpenOptions::new()
-                .write(true)
-                .create_new(true)
-                .open(&path)
-                .map_err(|e| match e.kind() {
-                    // It appeared since the check: still never overwritten.
-                    ErrorKind::AlreadyExists => format!("{relative} already exists"),
-                    _ => format!("can't write {relative}: {e}"),
-                })?;
-            created.push(path.clone());
-            file.write_all(content.as_bytes())
-                .map_err(|e| format!("can't write {relative}: {e}"))
-        })();
-        if let Err(message) = outcome {
-            undo(&created, &dirs);
-            return Err(Diagnostic::error("init/failed", message).into());
+        if let Err(message) = create_file(dir, relative, content, &mut created, &mut dirs) {
+            let mut found = vec![Diagnostic::error("init/failed", message)];
+            found.extend(undo(dir, &created, &dirs));
+            return Err(found);
         }
     }
     Ok(())
+}
+
+/// Creates `relative` and its missing directories, recording what it made in `created` and
+/// `dirs`, even when it fails partway.
+fn create_file(
+    dir: &Path,
+    relative: &str,
+    content: &str,
+    created: &mut Vec<PathBuf>,
+    dirs: &mut Vec<PathBuf>,
+) -> std::result::Result<(), String> {
+    if let Some(link) = leaving_link(dir, relative) {
+        return Err(outside(&link, relative));
+    }
+    let path = dir.join(relative);
+    if let Some(parent) = path.parent() {
+        let missing: Vec<PathBuf> = parent
+            .ancestors()
+            .take_while(|a| std::fs::symlink_metadata(a).is_err())
+            .map(Path::to_path_buf)
+            .collect();
+        let made = std::fs::create_dir_all(parent);
+        // Outermost first, and only the levels that now exist: a deeper one may have failed.
+        dirs.extend(
+            missing
+                .into_iter()
+                .rev()
+                .filter(|d| std::fs::symlink_metadata(d).is_ok_and(|m| m.is_dir())),
+        );
+        made.map_err(|e| format!("can't write {relative}: {e}"))?;
+    }
+    let mut file = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&path)
+        .map_err(|e| match e.kind() {
+            // It appeared since the check: still never overwritten.
+            ErrorKind::AlreadyExists => format!("{relative} already exists"),
+            _ => format!("can't write {relative}: {e}"),
+        })?;
+    created.push(path);
+    file.write_all(content.as_bytes())
+        .map_err(|e| format!("can't write {relative}: {e}"))
+}
+
+/// Deletes `created`, then `dirs`, newest first: an `init/left-behind` warning for each one that
+/// stays, named relative to `dir`.
+fn undo(dir: &Path, created: &[PathBuf], dirs: &[PathBuf]) -> Vec<Diagnostic> {
+    let files = created.iter().rev().map(|f| (f, std::fs::remove_file(f)));
+    let dirs = dirs.iter().rev().map(|d| (d, std::fs::remove_dir(d)));
+    files
+        .chain(dirs)
+        .filter_map(|(path, removed)| {
+            let error = removed.err()?;
+            let name = path.strip_prefix(dir).unwrap_or(path).display().to_string();
+            Some(
+                Diagnostic::warning(
+                    "init/left-behind",
+                    format!("couldn't remove {name}: {error}"),
+                )
+                .with_fix("remove it yourself before you rerun escadre init"),
+            )
+        })
+        .collect()
 }
 
 /// §6.5: one `✓` line per agent, padded like a plan, then where the files went.
@@ -326,4 +396,52 @@ pub fn render_example(name: &str, files: &[String], color: bool) -> String {
         green(color, "✓"),
         files.join(", ")
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use std::os::unix::fs::PermissionsExt;
+
+    use super::*;
+
+    #[test]
+    fn says_which_file_it_couldnt_remove() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let roles = dir.path().join("roles");
+        std::fs::create_dir(&roles).unwrap();
+        let file = roles.join("assistant.md");
+        std::fs::write(&file, "x\n").unwrap();
+        // A file in a directory you can't write to can't be removed.
+        std::fs::set_permissions(&roles, std::fs::Permissions::from_mode(0o500)).unwrap();
+        let left = undo(
+            dir.path(),
+            std::slice::from_ref(&file),
+            std::slice::from_ref(&roles),
+        );
+        std::fs::set_permissions(&roles, std::fs::Permissions::from_mode(0o700)).unwrap();
+        assert_eq!(left.len(), 2, "{left:?}");
+        assert!(
+            left[0]
+                .message
+                .starts_with("couldn't remove roles/assistant.md: "),
+            "{left:?}"
+        );
+        assert!(
+            left[1].message.starts_with("couldn't remove roles: "),
+            "{left:?}"
+        );
+        assert_eq!(
+            (
+                left[0].code.as_str(),
+                left[0].is_error(),
+                left[0].fix.as_deref()
+            ),
+            (
+                "init/left-behind",
+                false,
+                Some("remove it yourself before you rerun escadre init")
+            )
+        );
+        assert!(file.is_file());
+    }
 }

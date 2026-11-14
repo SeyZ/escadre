@@ -122,6 +122,10 @@ fn leaves_out_a_tool_whose_starter_wouldnt_plan() {
         p.read("escadre.yaml")
             .contains("    provider: claude-code\n")
     );
+    let names: Vec<String> = tools.runs().into_iter().map(|r| r.name).collect();
+    assert_eq!(names.len(), 2, "claude and openclaw both ran: {names:?}");
+    assert!(names.contains(&"claude".into()) && names.contains(&"openclaw".into()));
+    tools.assert_only_version();
     let (p, tools) = machine(4);
     std::fs::remove_file(p.home.path().join(".openclaw/openclaw.json")).unwrap();
     p.escadre_with(&tools)
@@ -132,6 +136,7 @@ fn leaves_out_a_tool_whose_starter_wouldnt_plan() {
         .stderr(format!(
             "  ! left openclaw out: can't find ~/.openclaw/openclaw.json\n    → set up OpenClaw on this machine first, then rerun\n{NONE}"
         ));
+    assert_eq!(tools.runs().len(), 1, "openclaw ran once");
     tools.assert_only_version();
 }
 
@@ -380,7 +385,84 @@ fn prints_one_json_document() {
     assert_eq!(out.status.code(), Some(1));
     let document: Value = serde_json::from_slice(&out.stdout).unwrap();
     assert_eq!(
-        (document["ok"].clone(), document.get("written")),
-        (json!(false), None)
+        (
+            document["ok"].clone(),
+            document.get("written"),
+            document.get("detected")
+        ),
+        (json!(false), None, None)
     );
+    assert_eq!(
+        document["diagnostics"][0]["code"],
+        json!("init/exists"),
+        "{document}"
+    );
+    assert_eq!(tools.runs().len(), 2, "the refused run detected nothing");
+    tools.assert_only_version();
+}
+
+#[test]
+fn copies_an_example_with_json() {
+    let p = empty_project();
+    let tools = Tools::new(&["claude"]);
+    let out = p
+        .escadre_with(&tools)
+        .args(["init", "--example", "basic", "--json"])
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(0));
+    assert!(out.stderr.is_empty());
+    assert_eq!(
+        serde_json::from_slice::<Value>(&out.stdout).unwrap(),
+        json!({
+            "version": 1,
+            "command": "init",
+            "ok": true,
+            "diagnostics": [],
+            "written": ["escadre.yaml", "roles/reviewer.md", "skills/code-review/SKILL.md"]
+        })
+    );
+    assert!(!p.path(".gitignore").exists() && !p.path("README.md").exists());
+    assert!(tools.runs().is_empty(), "no detection");
+}
+
+#[test]
+fn refuses_a_config_path_that_names_no_file() {
+    let p = empty_project();
+    let tools = Tools::new(&["claude"]);
+    for config in ["/", "."] {
+        p.escadre_with(&tools)
+            .args(["init", "--config", config])
+            .assert()
+            .code(1)
+            .stdout("")
+            .stderr(format!("  ✕ --config {config} doesn't name a file\n    → name the file to create, like --config ./escadre.yaml\n"));
+    }
+    assert_eq!(std::fs::read_dir(p.dir.path()).unwrap().count(), 0);
+    assert!(tools.runs().is_empty(), "nothing detected");
+}
+
+#[test]
+fn never_writes_through_a_link_that_leaves_the_project() {
+    let outside = tempfile::TempDir::new().unwrap();
+    for example in [None, Some("basic")] {
+        let (p, tools) = machine(1);
+        std::os::unix::fs::symlink(outside.path(), p.path("roles")).unwrap();
+        let mut cmd = p.escadre_with(&tools);
+        cmd.arg("init");
+        if let Some(name) = example {
+            cmd.args(["--example", name]);
+        }
+        let file = if example.is_some() {
+            "reviewer"
+        } else {
+            "assistant"
+        };
+        cmd.assert().code(1).stdout("").stderr(format!(
+            "  ✕ roles leads outside this project, so init won't write roles/{file}.md through it\n    → remove the link, or run escadre init in an empty directory\n"
+        ));
+        assert_eq!(std::fs::read_dir(outside.path()).unwrap().count(), 0);
+        assert!(!p.path("escadre.yaml").exists());
+        assert!(tools.runs().is_empty(), "nothing detected");
+    }
 }

@@ -1,32 +1,55 @@
-//! Every shipped example validates and plans exactly as recorded (M7 spec §6.6, §13), and holds
-//! only what an example may: `escadre.yaml`, role files, skills, a `README.md` and a `.gitignore`,
-//! no scripts.
+//! Every shipped example validates and plans exactly as recorded (M7 spec §6.6, §13), holds only
+//! what an example may (`escadre.yaml`, role files, skills and a `README.md`; dotfiles such as its
+//! `.gitignore` aside; never a script or a symlink), and is embedded exactly: `init --example`
+//! writes every one of those files but the `README.md`, and nothing else.
 
 mod common;
 
 use std::path::{Path, PathBuf};
 
 use common::empty_project;
+use serde_json::Value;
+
+/// Every entry of `dir`, never following a symlink, dotfiles left out, sorted.
+fn entries(dir: &Path) -> Vec<(PathBuf, std::fs::Metadata)> {
+    let mut found: Vec<(PathBuf, std::fs::Metadata)> = std::fs::read_dir(dir)
+        .unwrap()
+        .map(|e| e.unwrap())
+        .filter(|e| !e.file_name().to_string_lossy().starts_with('.'))
+        .map(|e| {
+            let path = e.path();
+            let meta = std::fs::symlink_metadata(&path).unwrap();
+            assert!(!meta.is_symlink(), "{} is a symlink", path.display());
+            (path, meta)
+        })
+        .collect();
+    found.sort_by(|a, b| a.0.cmp(&b.0));
+    found
+}
 
 fn examples() -> Vec<PathBuf> {
     let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../examples");
-    let mut dirs: Vec<PathBuf> = std::fs::read_dir(root)
-        .unwrap()
-        .map(|e| e.unwrap().path())
-        .filter(|p| p.is_dir())
-        .collect();
-    dirs.sort();
-    dirs
+    entries(&root)
+        .into_iter()
+        .filter(|(_, meta)| meta.is_dir())
+        .map(|(path, _)| path)
+        .collect()
 }
 
-fn files(dir: &Path) -> Vec<PathBuf> {
+/// Every regular file under `dir`, relative to `top`, with its metadata.
+fn files(top: &Path, dir: &Path) -> Vec<(String, std::fs::Metadata)> {
     let mut found = Vec::new();
-    for entry in std::fs::read_dir(dir).unwrap() {
-        let path = entry.unwrap().path();
-        if path.is_dir() {
-            found.extend(files(&path));
+    for (path, meta) in entries(dir) {
+        if meta.is_dir() {
+            found.extend(files(top, &path));
         } else {
-            found.push(path);
+            assert!(meta.is_file(), "{} isn't a regular file", path.display());
+            let relative = path
+                .strip_prefix(top)
+                .unwrap()
+                .to_string_lossy()
+                .into_owned();
+            found.push((relative, meta));
         }
     }
     found
@@ -39,16 +62,33 @@ fn validates_and_plans_every_example_as_recorded() {
     for dir in dirs {
         let name = dir.file_name().unwrap().to_string_lossy().into_owned();
         assert!(dir.join("README.md").is_file(), "{name} has a README.md");
-        for file in files(&dir) {
+        let mut copied = Vec::new();
+        for (file, meta) in files(&dir, &dir) {
             use std::os::unix::fs::PermissionsExt;
-            let mode = file.metadata().unwrap().permissions().mode();
-            assert_eq!(mode & 0o111, 0, "{} is executable", file.display());
-            // `.gitignore` keeps a tried example's state out of git; `init` never copies it.
+            assert_eq!(meta.permissions().mode() & 0o111, 0, "{file} is executable");
             assert!(
-                file.extension().is_some_and(|e| e == "md" || e == "yaml")
-                    || file.file_name().is_some_and(|n| n == ".gitignore"),
-                "{}",
-                file.display()
+                file.ends_with(".md") || file.ends_with(".yaml"),
+                "{name}/{file}"
+            );
+            if file != "README.md" {
+                copied.push(file);
+            }
+        }
+        copied.sort();
+        let p = empty_project();
+        let out = p
+            .escadre()
+            .args(["init", "--json", "--example", &name])
+            .output()
+            .unwrap();
+        assert_eq!(out.status.code(), Some(0), "{name}");
+        let document: Value = serde_json::from_slice(&out.stdout).unwrap();
+        assert_eq!(document["written"], serde_json::json!(copied), "{name}");
+        for file in &copied {
+            assert_eq!(
+                std::fs::read(p.path(file)).unwrap(),
+                std::fs::read(dir.join(file)).unwrap(),
+                "{name}/{file}"
             );
         }
         let config = dir.join("escadre.yaml");

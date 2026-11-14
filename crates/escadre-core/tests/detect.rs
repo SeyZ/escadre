@@ -9,13 +9,13 @@ use std::sync::{Arc, Mutex};
 use common::{CLOUD, ctx_for};
 use escadre_core::{
     AccountUse, Accounts, ApiClient, Connector, HostPool, Hosts, Sleeper, SshOutput, SshRunner,
-    create_files, detect_account, detect_on,
+    create_files, detect_account, detect_on, detect_starters,
 };
 use escadre_provider::http::{HttpResponse, Method};
 use escadre_provider::testing::{FakeProbe, MemoryFs};
 use escadre_provider::{
     AgentSpec, DetectContext, Detection, Diagnostic, Error, HostInfo, Probe, Provider,
-    ProviderContext, Resource, Result,
+    ProviderContext, Resource, Result, Starter,
 };
 
 /// An API provider whose `detect` reports its account installed when its key variable is
@@ -269,10 +269,10 @@ fn never_overwrites_a_file_that_appeared_since_the_check() {
     ];
     assert_eq!(
         create_files(dir.path(), &files),
-        Err(Error::from(Diagnostic::error(
+        Err(vec![Diagnostic::error(
             "init/failed",
             "roles/assistant.md already exists"
-        )))
+        )])
     );
     assert!(!dir.path().join("escadre.yaml").exists());
     assert_eq!(
@@ -287,4 +287,81 @@ fn never_overwrites_a_file_that_appeared_since_the_check() {
     assert!(create_files(dir.path(), &files).is_err());
     assert!(!dir.path().join("a").exists());
     assert!(dir.path().join("roles").is_dir());
+}
+
+#[test]
+fn removes_the_directories_it_made_when_a_deeper_one_cant_be_made() {
+    let dir = tempfile::TempDir::new().unwrap();
+    // `new` is made, then the name below it is too long for any file system.
+    let relative = format!("new/{}/f.md", "x".repeat(300));
+    let found = create_files(dir.path(), &[(relative.clone(), "x\n".to_string())]).unwrap_err();
+    assert_eq!(found.len(), 1, "{found:?}");
+    assert!(
+        found[0]
+            .message
+            .starts_with(&format!("can't write {relative}: ")),
+        "{found:?}"
+    );
+    assert!(!dir.path().join("new").exists());
+}
+
+/// `tool`, installed, with a starter, whose `inspect` tries to write.
+struct Writer;
+
+impl Provider for Writer {
+    fn name(&self) -> &str {
+        "tool"
+    }
+    fn check(&self, _agent: &AgentSpec) -> Vec<Diagnostic> {
+        Vec::new()
+    }
+    fn render(&self, _agent: &AgentSpec, _host: &HostInfo) -> Result<Vec<Resource>> {
+        Ok(Vec::new())
+    }
+    fn read(&self, _id: &str, _ctx: &ProviderContext) -> Result<Option<String>> {
+        Ok(None)
+    }
+    fn write(&self, _resource: &Resource, _ctx: &ProviderContext) -> Result<()> {
+        Ok(())
+    }
+    fn remove(&self, _id: &str, _ctx: &ProviderContext) -> Result<()> {
+        Ok(())
+    }
+    fn detect(&self, _ctx: &DetectContext) -> Detection {
+        Detection {
+            installed: true,
+            ..Detection::default()
+        }
+    }
+    fn starter(&self) -> Option<Starter> {
+        Some(Starter::default())
+    }
+    fn inspect(&self, _agent: &AgentSpec, ctx: &ProviderContext) -> Result<Vec<Diagnostic>> {
+        ctx.fs.write("/home/test/inspected", "x")?;
+        Ok(Vec::new())
+    }
+}
+
+#[test]
+fn inspects_a_starter_read_only() {
+    let fs = MemoryFs::new();
+    let hosts = TwoHosts(&fs);
+    let providers = common::resolver([Arc::new(Writer) as Arc<dyn Provider>]);
+    let detected = detect_starters(
+        &providers,
+        &hosts,
+        std::path::Path::new("/p"),
+        "escadre.yaml",
+    );
+    assert_eq!(
+        escadre_provider::FileSystem::read(&fs, "/home/test/inspected").unwrap(),
+        None
+    );
+    assert_eq!(
+        detected.diagnostics[0],
+        Diagnostic::warning(
+            "init/not-ready",
+            "left tool out: tool tried to write while inspecting"
+        )
+    );
 }

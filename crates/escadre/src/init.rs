@@ -2,7 +2,7 @@
 //! machine, or a copy of a shipped example. Never overwrites a file and never asks anything.
 
 use std::collections::BTreeMap;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use escadre_core::{
@@ -39,18 +39,24 @@ pub fn run(
             ));
         }
     };
+    let no_file = |path: &Path| {
+        Diagnostic::error(
+            "init/config-path",
+            format!("--config {} doesn't name a file", path.display()),
+        )
+        .with_fix("name the file to create, like --config ./escadre.yaml")
+    };
     let path: PathBuf = match &cli.config {
+        // `/`, `.` and `..` name a directory, never the file to create.
+        Some(path) if path.file_name().is_none() => return report.fail(no_file(path)),
         Some(path) => absolutize(&cwd, path),
         None => cwd.join("escadre.yaml"),
     };
-    let dir = path
-        .parent()
-        .map(PathBuf::from)
-        .unwrap_or_else(|| cwd.clone());
-    let config_name = path
-        .file_name()
-        .map(|n| n.to_string_lossy().into_owned())
-        .unwrap_or_else(|| "escadre.yaml".into());
+    let (Some(dir), Some(config_name)) = (path.parent(), path.file_name()) else {
+        return report.fail(no_file(&path));
+    };
+    let dir = dir.to_path_buf();
+    let config_name = config_name.to_string_lossy().into_owned();
     if let Some(name) = example {
         return copy_example(name, &dir, &config_name, report);
     }
@@ -96,8 +102,9 @@ pub fn run(
         (config_name.clone(), starter_config(&detected.agents)),
         (STARTER_ROLE_PATH.to_string(), STARTER_ROLE.to_string()),
     ];
-    if let Err(error) = create_files(&dir, &files) {
-        return report.fail(error.into_diagnostic("init/failed"));
+    if let Err(found) = create_files(&dir, &files) {
+        report.diagnostics(&found);
+        return 1;
     }
     report.init(
         &render_init(&detected.agents, &config_name, report.color),
@@ -109,7 +116,7 @@ pub fn run(
 
 /// `--example <name>`: every file of the example next to the config path, its `escadre.yaml`
 /// at that path, with `create_new`.
-fn copy_example(name: &str, dir: &std::path::Path, config_name: &str, report: &Report) -> u8 {
+fn copy_example(name: &str, dir: &Path, config_name: &str, report: &Report) -> u8 {
     let Some((_, files)) = EXAMPLES.iter().find(|(n, _)| *n == name) else {
         let mut names: Vec<&str> = EXAMPLES.iter().map(|(n, _)| *n).collect();
         names.sort();
@@ -140,8 +147,9 @@ fn copy_example(name: &str, dir: &std::path::Path, config_name: &str, report: &R
         .iter()
         .map(|(path, content)| (target(path), content.to_string()))
         .collect();
-    if let Err(error) = create_files(dir, &files) {
-        return report.fail(error.into_diagnostic("init/failed"));
+    if let Err(found) = create_files(dir, &files) {
+        report.diagnostics(&found);
+        return 1;
     }
     let written: Vec<String> = files.into_iter().map(|(path, _)| path).collect();
     report.init(&render_example(name, &written, report.color), written, None);
