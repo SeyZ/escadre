@@ -2,7 +2,7 @@
 //! parsed with `toml_edit`: `normalize` renders what fits with M3's serializer, and `import`
 //! names what doesn't.
 
-use toml_edit::{DocumentMut, Item, TableLike};
+use toml_edit::{DocumentMut, Item, Key, TableLike};
 
 use crate::config::HEADER;
 use crate::line_and_column;
@@ -45,6 +45,8 @@ pub struct Config {
     pub servers: Vec<Server>,
     /// Top-level tables M3 never writes, in file order.
     pub other_tables: Vec<String>,
+    /// The file uses syntax only TOML 1.1 has (see `table_is_newer`).
+    pub newer_syntax: bool,
 }
 
 impl Config {
@@ -89,13 +91,74 @@ fn entries(table: &dyn TableLike) -> Vec<(String, Scalar)> {
         .collect()
 }
 
+/// TOML 1.1 syntax, which `toml_edit` reads but a Codex built on a TOML 1.0 parser refuses: a
+/// `\x` or `\e` escape in a basic string or key, and an inline table that spans lines or ends
+/// with a comma. (1.1's times without seconds aren't a value M3 writes, so they stay outside the
+/// model anyway.) A parsed document holds the text as written, so the raw forms tell.
+fn table_is_newer(table: &dyn TableLike) -> bool {
+    table.iter().any(|(name, item)| {
+        table
+            .get_key_value(name)
+            .is_some_and(|(key, _)| key_is_newer(key))
+            || item_is_newer(item)
+    })
+}
+
+fn item_is_newer(item: &Item) -> bool {
+    match item {
+        Item::Value(value) => value_is_newer(value),
+        Item::Table(table) => table_is_newer(table),
+        Item::ArrayOfTables(tables) => tables.iter().any(|t| table_is_newer(t)),
+        Item::None => false,
+    }
+}
+
+fn value_is_newer(value: &toml_edit::Value) -> bool {
+    match value {
+        toml_edit::Value::String(text) => text
+            .as_repr()
+            .and_then(|repr| repr.as_raw().as_str())
+            .is_some_and(newer_escape),
+        toml_edit::Value::Array(items) => items.iter().any(value_is_newer),
+        toml_edit::Value::InlineTable(inline) => {
+            let mut bare = inline.clone();
+            bare.decor_mut().clear();
+            inline.trailing_comma() || bare.to_string().contains('\n') || table_is_newer(inline)
+        }
+        _ => false,
+    }
+}
+
+fn key_is_newer(key: &Key) -> bool {
+    key.as_repr()
+        .and_then(|repr| repr.as_raw().as_str())
+        .is_some_and(newer_escape)
+}
+
+/// A basic string (`"…"` or `"""…"""`) as written, holding a `\x` or `\e` escape.
+fn newer_escape(raw: &str) -> bool {
+    if !raw.starts_with('"') {
+        return false;
+    }
+    let mut chars = raw.chars();
+    while let Some(c) = chars.next() {
+        if c == '\\' && matches!(chars.next(), Some('x' | 'e')) {
+            return true;
+        }
+    }
+    false
+}
+
 /// Reads `text`. Key order inside each table is the file's; tables are sorted into M3's parts.
 pub fn parse(text: &str) -> Result<Config, Invalid> {
     let doc: DocumentMut = text.parse().map_err(|e: toml_edit::TomlError| {
         let (line, column) = line_and_column(text, e.span().map_or(0, |span| span.start));
         Invalid { line, column }
     })?;
-    let mut config = Config::default();
+    let mut config = Config {
+        newer_syntax: table_is_newer(doc.as_table()),
+        ..Config::default()
+    };
     for (key, item) in doc.as_table().iter() {
         match (key, item.as_table_like()) {
             ("sandbox_workspace_write", Some(t)) => config.sandbox_workspace_write = entries(t),
@@ -188,7 +251,7 @@ fn to_value(value: &Scalar) -> Option<Value> {
 /// `config` as M3's serializer writes it, header included; `None` when it holds anything M3
 /// never writes: another key or table, or another value.
 pub fn render(config: &Config) -> Option<String> {
-    if !config.other_tables.is_empty() {
+    if !config.other_tables.is_empty() || config.newer_syntax {
         return None;
     }
     let mut top = Vec::new();

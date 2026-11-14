@@ -441,14 +441,15 @@ fn check_normal_forms(
             ));
         };
         let what = format!("variant {i} of {id}");
+        // Idempotence first: once a variant matches, the first loop already shows it.
         let once = normalize(id, text, &what)?;
+        if normalize(id, &once, &what)? != once {
+            return Err(format!("rule 12, normalize isn't idempotent on {what}"));
+        }
         if once != resource.content {
             return Err(format!(
                 "rule 12, {what} doesn't normalize to its rendered content"
             ));
-        }
-        if normalize(id, &once, &what)? != once {
-            return Err(format!("rule 12, normalize isn't idempotent on {what}"));
         }
     }
     Ok(())
@@ -547,6 +548,7 @@ mod tests {
         UploadsPlaceholder,
         Reformats,
         FailsToNormalize,
+        TrimsOneNewline,
     }
 
     /// Renders `/w/A.md` (the role), `/w/B.md` (the host's home) and `/w/<channel>.txt` (its bot
@@ -689,6 +691,9 @@ mod tests {
         fn normalize(&self, id: &str, text: &str) -> Result<String> {
             if id != "/w/A.md" {
                 return Ok(text.to_string());
+            }
+            if self.flaw == Flaw::TrimsOneNewline && text.ends_with("\n\n") {
+                return Ok(text[..text.len() - 1].to_string());
             }
             let text = format!("{}\n", text.trim_end_matches('\n'));
             match self.flaw {
@@ -863,6 +868,11 @@ mod tests {
                 Flaw::None,
                 Case::new("bare agent", agent()).with_variant("/w/C.md", "Review."),
                 "rule 12, variant 0 is for /w/C.md, which isn't rendered",
+            ),
+            (
+                Flaw::TrimsOneNewline,
+                Case::new("bare agent", agent()).with_variant("/w/A.md", "Review.\n\n\n"),
+                "rule 12, normalize isn't idempotent on variant 0 of /w/A.md",
             ),
         ];
         for (flaw, case, what) in failures {

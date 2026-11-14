@@ -102,6 +102,18 @@ fn keeps_what_the_model_doesnt_hold_as_a_difference() {
     ] {
         assert_eq!(normalize(text), text, "{text}");
     }
+    // Characters YAML 1.1 reads otherwise (line breaks) or refuses (controls), which M5 always
+    // escapes: one per class.
+    for c in [
+        '\u{1}', '\u{7f}', '\u{85}', '\u{9b}', '\u{2028}', '\u{2029}', '\u{feff}',
+    ] {
+        for text in [
+            format!("terminal:\n  cwd: \"/srv{c}x\"\n"),
+            format!("terminal:\n  cwd: /srv{c}x\n"),
+        ] {
+            assert_eq!(normalize(&text), text, "{text:?}");
+        }
+    }
     assert_eq!(normalize(""), "", "an empty block is empty");
     assert_eq!(
         normalize("terminal: {cwd: /srv}\n"),
@@ -113,6 +125,10 @@ fn keeps_what_the_model_doesnt_hold_as_a_difference() {
         "A=1\n",
         "env blocks as they are"
     );
+    let rendered =
+        "<!-- Managed by Escadre. Edit escadre.yaml instead. -->\n\nAnswer support questions.\n";
+    let soul = Hermes.normalize(&format!("{P}/SOUL.md"), &rendered.replace('\n', "\r\n"));
+    assert_ne!(soul.unwrap(), rendered, "CRLF stays a difference");
     let skill = format!("{P}/escadre-skills/x/SOUL.md");
     assert_eq!(Hermes.normalize(&skill, " a\n\n").unwrap(), " a\n\n");
 }

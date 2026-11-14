@@ -117,6 +117,18 @@ fn keeps_what_the_model_doesnt_hold_as_a_difference() {
     ] {
         assert_eq!(normalize(text), text, "{text}");
     }
+    // TOML 1.1 syntax: the installed Codex may read TOML 1.0 only, so these stay a difference.
+    for text in [
+        "model = \"gpt-5.\\x35\"\n",
+        "model = \"gpt\\e\"\n",
+        "\"\\x6dodel\" = \"o3\"\n",
+        "[mcp_servers.\"\\x78\"]\ncommand = \"x\"\n",
+        "[mcp_servers.x]\ncommand = \"x\"\nenv = {\n  A = \"b\"\n}\n",
+        "[mcp_servers.x]\ncommand = \"x\"\nenv = { A = \"b\", }\n",
+        "[mcp_servers.x]\ncommand = \"x\"\nenv = { A = \"\\e\" }\n",
+    ] {
+        assert_eq!(normalize(text), text, "{text}");
+    }
     assert_eq!(
         normalize("web_search = \"live\"\n[mcp_servers.x]\ncommand = \"x\"\nargs = []\n"),
         "# Managed by Escadre. Edit escadre.yaml instead.\n\nweb_search = \"live\"\n\n[mcp_servers.x]\ncommand = \"x\"\n",
@@ -128,6 +140,9 @@ fn keeps_what_the_model_doesnt_hold_as_a_difference() {
         " x\n",
         "the trust table as it is"
     );
+    let rendered = "<!-- Managed by Escadre. Edit escadre.yaml instead. -->\n\nHelp.\n";
+    let agents = Codex.normalize(&id("AGENTS.md"), &rendered.replace('\n', "\r\n"));
+    assert_ne!(agents.unwrap(), rendered, "CRLF stays a difference");
     let skill = id(".agents/skills/x/AGENTS.md");
     assert_eq!(Codex.normalize(&skill, " a\n\n").unwrap(), " a\n\n");
 }

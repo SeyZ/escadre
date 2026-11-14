@@ -45,6 +45,14 @@ fn typed(text: &str) -> bool {
         || (unsigned.starts_with('.') && digit_at(unsigned, 1))
 }
 
+/// A character M5 always escapes (`yaml::string`), since YAML 1.1 reads it otherwise when it's
+/// raw: U+0085, U+2028 and U+2029 are line breaks there, and its parsers refuse U+FEFF inside a
+/// document and every control character but tab, LF and CR.
+fn read_otherwise(c: char) -> bool {
+    matches!(c, '\u{85}' | '\u{2028}' | '\u{2029}' | '\u{feff}')
+        || (c.is_control() && !matches!(c, '\t' | '\n' | '\r'))
+}
+
 struct Reader<'a> {
     parser: Parser<'a, StrInput<'a>>,
 }
@@ -139,6 +147,9 @@ impl<'a> Reader<'a> {
 /// top-level keys of `config.yaml`, so anything but one block mapping whose keys start their
 /// lines (a flow mapping, indented keys, a document marker, several documents) is `Other`.
 pub fn parse(text: &str) -> Result<Node, Invalid> {
+    if text.chars().any(read_otherwise) {
+        return Ok(Node::Other);
+    }
     let mut reader = Reader {
         parser: Parser::new_from_str(text),
     };
