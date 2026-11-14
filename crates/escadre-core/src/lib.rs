@@ -8,6 +8,7 @@ mod channels;
 mod detect;
 mod diagnostics;
 mod drift;
+mod edit;
 mod fs;
 mod grammar;
 mod handover;
@@ -37,6 +38,7 @@ pub use apply::{ChangeReport, apply_plan, apply_plan_with};
 pub use detect::{detect_account, detect_on};
 pub use diagnostics::{format_diagnostic, has_errors};
 pub use drift::{DriftItem, DriftKind, DriftOutput, detect_drift, detect_drift_with, render_drift};
+pub use edit::{Field, NewEntry, Section, add_entries, scalar};
 pub use fs::LocalFs;
 pub use grammar::{is_name, variables_in};
 pub use handover::Handover;
@@ -47,7 +49,7 @@ pub use init::{
 };
 pub use load::{
     LoadOutcome, LoadedConfig, RawAgent, RawChannel, RawConfig, RawId, RawRights, RawTarget,
-    RawTool, config_not_found, find_config, load_config,
+    RawTool, config_not_found, find_config, load_config, load_config_source,
 };
 pub use lock::{
     LockStatus, ProcFs, ProcessCheck, Ps, StateLock, lock_status, locked, system_processes,

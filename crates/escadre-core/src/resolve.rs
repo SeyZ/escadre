@@ -1,5 +1,5 @@
-use std::collections::{HashMap, HashSet};
-use std::path::Path;
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;
 
 use escadre_provider::{
@@ -724,7 +724,11 @@ impl<'a> Resolver<'a> {
         let on_hosts = target.as_ref().is_some_and(|t| t.api_key.is_none());
 
         let role_path = resolve_path(&raw.role, &self.config.dir, home);
-        let role = match std::fs::read_to_string(&role_path) {
+        let role = match self.config.overlay.get(&role_path) {
+            Some(content) => Ok(content.clone()),
+            None => std::fs::read_to_string(&role_path),
+        };
+        let role = match role {
             Ok(content) => content,
             Err(_) => {
                 self.push(
@@ -1037,7 +1041,9 @@ impl<'a> Resolver<'a> {
                 .and_then(|n| n.to_str())
                 .unwrap_or("")
                 .to_string();
-            if !dir.join("SKILL.md").exists() {
+            let pending = overlay_skill(&self.config.overlay, &dir);
+            let in_overlay = pending.iter().any(|f| f.path == "SKILL.md");
+            if !in_overlay && !dir.join("SKILL.md").exists() {
                 self.push(
                     Diagnostic::error("skill/no-skill-md", format!("{} has no SKILL.md", written)),
                     skill_path.clone(),
@@ -1054,7 +1060,12 @@ impl<'a> Resolver<'a> {
                 );
                 continue;
             }
-            let error = match read_skill(&dir) {
+            let read = if in_overlay {
+                Ok(pending)
+            } else {
+                read_skill(&dir)
+            };
+            let error = match read {
                 Ok(files) => {
                     result.push(SkillSpec { name, files });
                     continue;
@@ -1230,6 +1241,33 @@ enum SkillError {
     NotText(String),
     /// A file or directory that can't be read; `""` is the skill directory itself.
     Unreadable(String, std::io::Error),
+}
+
+/// The files `overlay` holds under the skill folder `dir`, as `read_skill` would read them once
+/// written: posix paths relative to `dir`, hidden entries left out, sorted by path.
+fn overlay_skill(overlay: &BTreeMap<PathBuf, String>, dir: &Path) -> Vec<SkillFile> {
+    let mut files: Vec<SkillFile> = overlay
+        .iter()
+        .filter_map(|(path, content)| {
+            let mut parts = Vec::new();
+            for part in path.strip_prefix(dir).ok()?.components() {
+                let Component::Normal(part) = part else {
+                    return None;
+                };
+                let part = part.to_str()?;
+                if part.starts_with('.') {
+                    return None;
+                }
+                parts.push(part);
+            }
+            (!parts.is_empty()).then(|| SkillFile {
+                path: parts.join("/"),
+                content: content.clone(),
+            })
+        })
+        .collect();
+    files.sort_by(|a, b| a.path.cmp(&b.path));
+    files
 }
 
 /// Every file under `dir`, posix paths relative to it, sorted. Hidden entries (`.git`, `.DS_Store`)
