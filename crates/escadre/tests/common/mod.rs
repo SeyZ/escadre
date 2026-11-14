@@ -152,7 +152,8 @@ pub fn hold_a_value(p: &Project) {
 /// argument on its own line to `args.log` and the environment it was started with to `env.log`,
 /// skips the options up to `--` (`-O exit` exits 0), then runs the command with `sh`, stdin
 /// passed through, in `HOME=$ESCADRE_FAKE_SSH_ROOT/<host>/home`. Like a real host, the command
-/// sees only `HOME`, `PATH` and what `<host>/env` sets, never this machine's environment.
+/// sees only `HOME`, `PATH` (`<host>/bin`, then `/usr/bin:/bin`, M7 spec §13) and what
+/// `<host>/env` sets, never this machine's environment or tools.
 /// `down.internal` is unreachable. `echo.internal`, and a host `Fleet::echo_writes` marks, fail
 /// every write whose content holds a token (`Token"` in OpenClaw's JSON, a `_TOKEN` key in
 /// Hermes's YAML and dotenv), copying that content to stderr on one line. For a host
@@ -201,7 +202,7 @@ if [ "$echoes" = yes ] || [ -d "$dir/writes" ]; then
 fi
 HOME="$ESCADRE_FAKE_SSH_ROOT/$host/home"
 mkdir -p "$HOME" && cd "$HOME" || exit 255
-exec env -i HOME="$HOME" PATH="$PATH" sh -c '
+exec env -i HOME="$HOME" PATH="$ESCADRE_FAKE_SSH_ROOT/$host/bin:/usr/bin:/bin" sh -c '
 if [ -f "$1" ]; then set -a; . "$1"; set +a; fi
 eval "$2"' sh "$ESCADRE_FAKE_SSH_ROOT/$host/env" "$1"
 "#;
@@ -244,6 +245,11 @@ impl Fleet {
         cmd.env("PATH", path)
             .env("ESCADRE_FAKE_SSH_ROOT", self.root.path());
         cmd
+    }
+
+    /// The directory of the fake `ssh`, for a test that sets its own `PATH`.
+    pub fn bin_path(&self) -> String {
+        self.bin.path().display().to_string()
     }
 
     /// `host`'s home, as the fake `ssh` sets it.
@@ -401,7 +407,20 @@ impl Tools {
 
     /// Copies (never symlinks) the fake tool in as `name`.
     pub fn add(&self, name: &str) {
-        std::fs::copy(Tools::binary(), self.bin.path().join(name)).unwrap();
+        self.install(self.bin.path(), name);
+    }
+
+    /// Copies the fake tool into `dir` (a fake host's `bin`, say) as `name`, logging to this log.
+    pub fn install(&self, dir: &Path, name: &str) {
+        std::fs::create_dir_all(dir).unwrap();
+        std::fs::copy(Tools::binary(), dir.join(name)).unwrap();
+        if dir != self.bin.path() {
+            std::fs::copy(
+                self.bin.path().join("fake-tool.log-path"),
+                dir.join("fake-tool.log-path"),
+            )
+            .unwrap();
+        }
     }
 
     /// `sleep`, `silent`, `fail` or `stdin` for `name` (M7 spec §13's variants).

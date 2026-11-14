@@ -352,7 +352,7 @@ pub fn diff_rights(previous: &RightsState, next: &RightsState) -> Vec<RightsChan
 }
 
 /// The resources an agent renders on one placement.
-struct Placement<'a> {
+struct Rendered<'a> {
     host: Option<&'a Host>,
     /// The key variable of the account an API agent is placed in.
     account: Option<String>,
@@ -510,7 +510,7 @@ pub fn compute_plan_with(
     // Diagnostics buffered per agent, so M1 order is kept (agent A's inspect, then A's resources, then B's).
     let mut agent_diagnostics: HashMap<&str, Vec<Diagnostic>> = HashMap::new();
     // The rendered resources for each agent and placement, so the main loop doesn't render again.
-    let mut placements_map: HashMap<&str, Vec<Placement>> = HashMap::new();
+    let mut placements_map: HashMap<&str, Vec<Rendered>> = HashMap::new();
     // Agents an error keeps out of the plan, in whole or in part.
     let mut blocked_agents: HashSet<String> = HashSet::new();
     // Account failures already reported, as (key variable, code, message): an account that fails
@@ -576,7 +576,7 @@ pub fn compute_plan_with(
                     desired.insert(name, provider, id.clone(), place);
                     agent_renders.push(id);
                 }
-                placements_list.push(Placement {
+                placements_list.push(Rendered {
                     host: None,
                     account: Some(var.to_string()),
                     rendered: agent.resources.clone(),
@@ -598,23 +598,8 @@ pub fn compute_plan_with(
                 Some(with) => placed(with, key, &ctx.home),
                 None => Cow::Borrowed(spec.as_ref()),
             };
-            match agent.provider.inspect(&valued, &ctx) {
-                Ok(found) => agent_diags.extend(found.into_iter().map(|mut d| {
-                    d.agent.get_or_insert_with(|| name.to_string());
-                    if let Some(key) = key {
-                        d.host.get_or_insert_with(|| key.to_string());
-                    }
-                    // Located for agents that listen to channels or live in an account; M1 to
-                    // M3's stay unlocated.
-                    if let Some(config) = inputs.config
-                        && (!agent.spec.channels.is_empty() || account.is_some())
-                        && d.location.is_none()
-                        && !d.path.is_empty()
-                    {
-                        d.location = Some(config.locate(&d.path));
-                    }
-                    d
-                })),
+            match inspect_placed(agent, &valued, &ctx, key, account.is_some(), inputs.config) {
+                Ok(found) => agent_diags.extend(found),
                 // An account that can't be listed isn't read either.
                 Err(error) if account.is_some() => {
                     let d = failed(error, name, key);
@@ -665,7 +650,7 @@ pub fn compute_plan_with(
                 }
                 agent_renders.push(id);
             }
-            placements_list.push(Placement {
+            placements_list.push(Rendered {
                 host,
                 account: account.map(str::to_string),
                 rendered,
@@ -1476,6 +1461,89 @@ fn refuse_foreign(
         }
     }
     Ok(())
+}
+
+/// `inspect` of `agent` as `spec` (placed on `key`, values written in) in `ctx`, the way `plan`
+/// runs it: each diagnostic naming the agent and the host, and located for agents that listen to
+/// channels or live in an account (`in_account`); M1 to M3's stay unlocated.
+fn inspect_placed(
+    agent: &ResolvedAgent,
+    spec: &AgentSpec,
+    ctx: &ProviderContext,
+    key: Option<&str>,
+    in_account: bool,
+    config: Option<&LoadedConfig>,
+) -> escadre_provider::Result<Vec<Diagnostic>> {
+    let name = agent.spec.name.as_str();
+    let located = !agent.spec.channels.is_empty() || in_account;
+    Ok(agent
+        .provider
+        .inspect(spec, ctx)?
+        .into_iter()
+        .map(|mut d| {
+            d.agent.get_or_insert_with(|| name.to_string());
+            if let Some(key) = key {
+                d.host.get_or_insert_with(|| key.to_string());
+            }
+            if let Some(config) = config
+                && located
+                && d.location.is_none()
+                && !d.path.is_empty()
+            {
+                d.location = Some(config.locate(&d.path));
+            }
+            d
+        })
+        .collect())
+}
+
+/// Where an agent runs (M7): this machine, one host of its target, or its account.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub enum Placement {
+    Local,
+    /// A host key.
+    Host(String),
+    /// The variable holding the account's key.
+    Account(String),
+}
+
+/// Every placement of `agent`, in the order `plan` reaches them.
+pub fn agent_placements(agent: &ResolvedAgent, providers: &dyn ProviderResolver) -> Vec<Placement> {
+    placements(agent, providers)
+        .into_iter()
+        .map(|spot| match spot {
+            Spot::Local => Placement::Local,
+            Spot::Host(host) => Placement::Host(host.key.clone()),
+            Spot::Account(var) => Placement::Account(var),
+        })
+        .collect()
+}
+
+/// `inspect` of `agent` on `placement` exactly as `plan` runs it (M7 `doctor` check 6, `import`
+/// step 4): the resolved ones of `values` written in, the workspace expanded against a host's
+/// home, each diagnostic naming the agent and the host, and located like `plan` locates them. A
+/// failure to reach the placement or to inspect is one `provider/failed` error.
+pub fn inspect_on(
+    agent: &ResolvedAgent,
+    placement: &Placement,
+    values: &BTreeMap<String, String>,
+    hosts: &dyn Hosts,
+    config: Option<&LoadedConfig>,
+) -> Vec<Diagnostic> {
+    let name = agent.spec.name.as_str();
+    let (key, account) = match placement {
+        Placement::Local => (None, None),
+        Placement::Host(key) => (Some(key.as_str()), None),
+        Placement::Account(var) => (None, Some(var.as_str())),
+    };
+    let ctx = match context(hosts, agent, key, account) {
+        Ok(ctx) => ctx,
+        Err(error) => return vec![failed(error, name, key)],
+    };
+    let with_values = (!agent.materialized.is_empty()).then(|| agent.spec_with(values));
+    let spec = placed(with_values.as_ref().unwrap_or(&agent.spec), key, &ctx.home);
+    inspect_placed(agent, &spec, &ctx, key, account.is_some(), config)
+        .unwrap_or_else(|error| vec![failed(error, name, key)])
 }
 
 /// Where an agent's resources live.

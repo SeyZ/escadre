@@ -31,7 +31,7 @@ const ANTHROPIC_KEYS: [&str; 2] = ["ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN"];
 /// Every variable that may hold a key whatever the config and state name: the default key
 /// variable of each service in `registry`, then `ANTHROPIC_KEYS`, each once. What a plugin prints
 /// never shows their values (DECISIONS 60), and `ssh` starts without them (M6 spec §3.6).
-fn default_keys(registry: &Registry) -> Vec<String> {
+pub(crate) fn default_keys(registry: &Registry) -> Vec<String> {
     let defaults = registry.services().iter().map(|s| s.key_env);
     let mut names: Vec<String> = Vec::new();
     for name in defaults.chain(ANTHROPIC_KEYS) {
@@ -40,6 +40,65 @@ fn default_keys(registry: &Registry) -> Vec<String> {
         }
     }
     names
+}
+
+/// Every value Escadre could know before a plugin starts: the config's, state's and `.env`'s,
+/// then those of `defaults` (DECISIONS 46, 60). `Providers` reads it when the first plugin starts,
+/// so whatever one prints is masked whatever the command, API keys included.
+pub(crate) fn known<'a>(
+    config: &'a LoadedConfig,
+    state: Option<&'a State>,
+    secrets: &'a Secrets,
+    defaults: &'a [String],
+) -> impl Fn() -> Vec<(String, String)> + 'a {
+    move || {
+        let mut known = known_values(config, state, secrets);
+        for pair in values_of_names(defaults, secrets) {
+            if !known.contains(&pair) {
+                known.push(pair);
+            }
+        }
+        known
+    }
+}
+
+/// `ssh` for a command that may reach hosts (M2 spec §4, M4 spec §2.4, M6 spec §3.6): started
+/// without every variable whose value Escadre could have written on a host, so a `SendEnv` line
+/// in your ssh config can't forward one, and what a host prints is masked with their values,
+/// found the first time a host's line is shown. Nor any variable that may hold an API key
+/// (`defaults` included): keys are never written to a host, so host output isn't masked with them.
+pub(crate) fn host_ssh(
+    config: &LoadedConfig,
+    resolution: &Resolution,
+    state: &State,
+    providers: &dyn ProviderResolver,
+    defaults: &[String],
+    masker: &Masker,
+    secrets: &Arc<Secrets>,
+) -> Arc<dyn SshRunner> {
+    let names = written_names(config, resolution, state);
+    let mut hidden = names.clone();
+    let keys = key_variables(config, state, providers);
+    for name in keys.into_iter().chain(defaults.iter().cloned()) {
+        if !hidden.contains(&name) {
+            hidden.push(name);
+        }
+    }
+    let shown = masker.clone();
+    let ssh: Arc<dyn SshRunner> = Arc::new(
+        SpawnSsh::default()
+            .without_env(hidden)
+            .masking(Arc::new(move |line: &str| shown.apply_to_host_output(line))),
+    );
+    let found = secrets.clone();
+    masker.add_host_values_later(Box::new(move || values_of_names(&names, &found)));
+    ssh
+}
+
+/// One master connection per host for the whole run, closed before exiting (M2 spec §4).
+pub(crate) fn control_path(env: &BTreeMap<String, String>) -> Option<String> {
+    (env.get("ESCADRE_SSH_MULTIPLEX").map(String::as_str) != Some("0"))
+        .then(|| format!("/tmp/escadre-{}-%C", std::process::id()))
 }
 
 /// Runs one command and returns the exit code: 0 success, 1 error, 2 drift found.
@@ -71,6 +130,7 @@ pub fn main(args: impl IntoIterator<Item = OsString>) -> u8 {
         Command::Init { example } => {
             crate::init::run(&cli, example.as_deref(), &env, &report, &masker)
         }
+        Command::Doctor => crate::doctor::run(&cli, env, &report, &masker),
         _ => run(&cli, env, &report, &masker),
     };
     report.finish(code)
@@ -128,22 +188,11 @@ fn run(cli: &Cli, env: BTreeMap<String, String>, report: &Report, masker: &Maske
     let secrets = Arc::new(Secrets::new(host.env.clone(), &config));
     let state = read_state(&config.dir);
     let defaults = default_keys(&registry());
-    // Read when the first plugin starts, so whatever one prints is masked whatever the command,
-    // API keys included (DECISIONS 60).
-    let known = || {
-        let mut known = known_values(&config, state.as_ref().ok(), &secrets);
-        for pair in values_of_names(&defaults, &secrets) {
-            if !known.contains(&pair) {
-                known.push(pair);
-            }
-        }
-        known
-    };
     let providers = Providers::new(
         std::env::var_os("PATH"),
         report.plugin_stderr(),
         masker.clone(),
-        Box::new(known),
+        Box::new(known(&config, state.as_ref().ok(), &secrets, &defaults)),
     );
     let resolution = resolve_config(&config, &providers, &host);
     let checks = resolution.all_diagnostics();
@@ -173,31 +222,16 @@ fn run(cli: &Cli, env: BTreeMap<String, String>, report: &Report, masker: &Maske
             return report.fail(error.clone().into_diagnostic("state/invalid"));
         }
     };
-    // One master connection per host for the whole run, closed before exiting (M2 spec §4).
-    let control_path = (host.env.get("ESCADRE_SSH_MULTIPLEX").map(String::as_str) != Some("0"))
-        .then(|| format!("/tmp/escadre-{}-%C", std::process::id()));
-    // Every variable whose value Escadre could have written on a host (M4 spec §2.4): `ssh` starts
-    // without them, so a `SendEnv` line in your ssh config can't forward one, and what a host
-    // prints is masked with their values, found the first time a host's line is shown (`destroy`
-    // resolves none).
-    let names = written_names(&config, &resolution, state);
-    // Nor any variable that may hold an API key (M6 spec §3.6). Keys are never written to a host,
-    // so what a host prints isn't masked with them.
-    let mut hidden = names.clone();
-    let keys = key_variables(&config, state, &providers);
-    for name in keys.into_iter().chain(defaults.iter().cloned()) {
-        if !hidden.contains(&name) {
-            hidden.push(name);
-        }
-    }
-    let shown = masker.clone();
-    let ssh: Arc<dyn SshRunner> = Arc::new(
-        SpawnSsh::default()
-            .without_env(hidden)
-            .masking(Arc::new(move |line: &str| shown.apply_to_host_output(line))),
+    let control_path = control_path(&host.env);
+    let ssh = host_ssh(
+        &config,
+        &resolution,
+        state,
+        &providers,
+        &defaults,
+        masker,
+        &secrets,
     );
-    let found = secrets.clone();
-    masker.add_host_values_later(Box::new(move || values_of_names(&names, &found)));
     // Every variable set here, by name: `env_present` reports names only, values ignored.
     let present = std::env::vars_os()
         .filter_map(|(key, _)| key.into_string().ok())

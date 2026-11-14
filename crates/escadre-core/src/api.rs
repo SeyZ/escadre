@@ -240,6 +240,8 @@ pub struct AccountTransport {
     key: Secret,
     client: Box<dyn ApiClient>,
     sleeper: Arc<dyn Sleeper>,
+    /// Sends `GET`s only: a command that only reads (M7 `doctor`, DECISIONS 73 R11).
+    get_only: bool,
 }
 
 impl AccountTransport {
@@ -256,7 +258,14 @@ impl AccountTransport {
             key,
             client,
             sleeper,
+            get_only: false,
         }
+    }
+
+    /// The transport, refusing every request but a `GET` before it's sent.
+    pub fn get_only(mut self) -> AccountTransport {
+        self.get_only = true;
+        self
     }
 
     fn unreachable(&self, error: &str) -> Diagnostic {
@@ -294,6 +303,17 @@ impl HttpTransport for AccountTransport {
     /// `529` is retried twice, after 1 then 2 seconds; `429` twice at most, only with a
     /// `retry-after` of 0 to 10 seconds, after that many seconds.
     fn send(&self, request: &HttpRequest) -> Result<HttpResponse> {
+        if self.get_only && request.method != Method::Get {
+            return Err(Diagnostic::error(
+                "provider/bad-request",
+                format!(
+                    "{} sent a {} request, and this command only reads",
+                    self.service.provider,
+                    request.method.as_str()
+                ),
+            )
+            .into());
+        }
         if !is_forwardable(request) || !self.service.serves(&request.path) {
             return Err(Diagnostic::error(
                 "provider/bad-request",
@@ -467,6 +487,8 @@ pub struct Accounts {
     sleeper: Arc<dyn Sleeper>,
     /// Resolved keys, by variable. Never printed.
     keys: Mutex<BTreeMap<String, Secret>>,
+    /// Every transport sends `GET`s only.
+    get_only: bool,
 }
 
 impl Accounts {
@@ -492,7 +514,15 @@ impl Accounts {
             connector,
             sleeper,
             keys: Mutex::new(BTreeMap::new()),
+            get_only: false,
         }
+    }
+
+    /// The accounts of a command that only reads, like `doctor` (M7 spec §9.1):
+    /// every transport refuses a request that isn't a `GET` before sending it (DECISIONS 73, R11).
+    pub fn get_only(mut self) -> Accounts {
+        self.get_only = true;
+        self
     }
 
     /// No account: every API placement is unknown.
@@ -550,13 +580,18 @@ impl Accounts {
                         .connector
                         .connect(&base_url)
                         .map_err(|error| refused(&slot.account.service, &base_url, error))?;
-                    Ok(AccountTransport::new(
+                    let transport = AccountTransport::new(
                         slot.account.service,
                         base_url.clone(),
                         key,
                         client,
                         self.sleeper.clone(),
-                    ))
+                    );
+                    Ok(if self.get_only {
+                        transport.get_only()
+                    } else {
+                        transport
+                    })
                 });
                 Some(transport.as_ref().map_err(Clone::clone)?)
             }

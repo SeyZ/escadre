@@ -45,6 +45,8 @@ pub enum Command {
     Drift,
     /// Show every agent and whether it matches escadre.yaml
     Status,
+    /// Check your setup and point at fixes
+    Doctor,
     /// Remove agents
     Destroy,
 }
@@ -58,6 +60,7 @@ impl Command {
             Command::Apply { .. } => "apply",
             Command::Drift => "drift",
             Command::Status => "status",
+            Command::Doctor => "doctor",
             Command::Destroy => "destroy",
         }
     }

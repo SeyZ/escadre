@@ -52,6 +52,28 @@ struct Document {
     /// M7: `status`.
     #[serde(skip_serializing_if = "Option::is_none")]
     status: Option<Vec<JsonStatus>>,
+    /// M7: `doctor`, every check.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    checks: Option<Vec<JsonCheck>>,
+}
+
+/// One line of `doctor` (M7 spec §11).
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct JsonCheck {
+    /// `config`, `state`, `variables`, `ssh`, `provider` or `agents`.
+    pub check: &'static str,
+    /// `ok`, `warning` or `failed`.
+    pub status: &'static str,
+    pub message: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub fix: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub agent: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub host: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub provider: Option<String>,
 }
 
 /// One agent's line of `status` (M7 spec §11).
@@ -137,6 +159,7 @@ impl Report {
             written: None,
             detected: None,
             status: None,
+            checks: None,
         };
         Report {
             color: false,
@@ -294,6 +317,37 @@ impl Report {
                     .collect(),
             )
         });
+    }
+
+    /// `doctor`'s report starts with an empty line.
+    pub fn doctor_start(&self) {
+        self.out("\n");
+    }
+
+    /// A passing check: `  ✓ <text>` (`✓` green).
+    pub fn doctor_pass(&self, text: &str) {
+        let check = if self.color {
+            "\x1b[32m✓\x1b[39m"
+        } else {
+            "✓"
+        };
+        self.out(&format!("  {check} {text}\n"));
+    }
+
+    /// A failure or a warning, on stdout right where its check found it (M7 spec §9.2), or in
+    /// the document's `diagnostics`.
+    pub fn doctor_found(&self, d: Diagnostic) {
+        if self.json.is_some() {
+            self.document(|doc| doc.diagnostics.push(d));
+        } else {
+            self.out(&format!("{}\n", format_diagnostic(&d, self.color)));
+        }
+    }
+
+    /// The summary line, and every check in the document.
+    pub fn doctor_end(&self, line: &str, checks: Vec<JsonCheck>) {
+        self.out(&format!("\n  {line}\n"));
+        self.document(|d| d.checks = Some(checks));
     }
 
     pub fn drift(&self, items: &[DriftItem]) {

@@ -10,7 +10,7 @@ use std::time::{Duration, Instant};
 
 use common::write_fixture;
 use escadre_core::{
-    LockStatus, ProcFs, ProcessCheck, Ps, StateLock, lock_status, system_processes,
+    LockStatus, ProcFs, ProcessCheck, Ps, StateLock, lock_status, system_processes, takeover_status,
 };
 use escadre_provider::{Diagnostic, Error};
 use tempfile::TempDir;
@@ -328,6 +328,46 @@ fn reports_the_lock_without_touching_it() {
         LockStatus::Live("an escadre command".into())
     );
     assert!(dir.path().join(".escadre/state.lock").exists());
+}
+
+/// DECISIONS 76: a takeover file reads as the next command holding the lock judges it, and is
+/// never touched.
+#[test]
+fn reports_a_takeover_file_the_way_the_next_lock_judges_it() {
+    let dir = write_fixture(&[]);
+    let check = system_processes();
+    let takeover = dir.path().join(".escadre/state.lock.takeover");
+    assert_eq!(takeover_status(dir.path(), &*check), LockStatus::Free);
+    std::fs::create_dir_all(dir.path().join(".escadre")).unwrap();
+    let me = std::process::id();
+    std::fs::write(&takeover, record(me, "apply")).unwrap();
+    assert_eq!(
+        takeover_status(dir.path(), &*check),
+        LockStatus::Live(format!("escadre apply (pid {me})"))
+    );
+    let pid = gone();
+    std::fs::write(&takeover, record(pid, "destroy")).unwrap();
+    assert_eq!(
+        takeover_status(dir.path(), &*check),
+        LockStatus::Stale(format!("escadre destroy (pid {pid})"))
+    );
+    assert_eq!(
+        takeover_status(dir.path(), &Unknown),
+        LockStatus::Live(format!("escadre destroy (pid {pid})"))
+    );
+    // Half a record is healed, unlike a lock that can't be read.
+    std::fs::write(&takeover, "").unwrap();
+    assert_eq!(
+        takeover_status(dir.path(), &*check),
+        LockStatus::Stale("an escadre command".into())
+    );
+    assert!(takeover.exists());
+    let (lock, _) = StateLock::acquire(dir.path(), "apply", &*check).unwrap();
+    assert!(
+        !takeover.exists(),
+        "the next command holding the lock removed it"
+    );
+    drop(lock);
 }
 
 const LOCK_FAILED_FIX: &str = "check that you can write to the directory of escadre.yaml";

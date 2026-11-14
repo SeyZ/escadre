@@ -1,0 +1,381 @@
+//! `escadre doctor` (M7 spec §9, §11, §13): six checks in order, one failure per check, and
+//! nothing written, nothing repaired, nothing but `--version` run.
+
+mod common;
+
+use std::collections::BTreeMap;
+use std::path::Path;
+
+use common::{Fleet, Project, Tools, project_with};
+use escadre_claude_managed_agents::testing::{FakeAccount, serve};
+use escadre_provider::http::Method;
+use serde_json::{Value, json};
+
+/// Every file under `root` with its bytes, to prove `doctor` wrote nothing.
+fn snapshot(root: &Path) -> BTreeMap<String, Vec<u8>> {
+    let mut files = BTreeMap::new();
+    let mut stack = vec![root.to_path_buf()];
+    while let Some(dir) = stack.pop() {
+        for entry in std::fs::read_dir(&dir).into_iter().flatten().flatten() {
+            let path = entry.path();
+            if path.is_dir() {
+                stack.push(path);
+            } else {
+                files.insert(
+                    path.display().to_string(),
+                    std::fs::read(&path).unwrap_or_default(),
+                );
+            }
+        }
+    }
+    files
+}
+
+const REVIEWER: &str = "agents:\n  reviewer:\n    provider: claude-code\n    workspace: ./ws\n    role: ./reviewer.md\n";
+
+fn doctor(p: &Project, tools: &Tools) -> (Option<i32>, String, String) {
+    let out = p.escadre_with(tools).arg("doctor").output().unwrap();
+    (
+        out.status.code(),
+        String::from_utf8(out.stdout).unwrap(),
+        String::from_utf8(out.stderr).unwrap(),
+    )
+}
+
+/// The pid of a process that has ended.
+fn gone_pid() -> u32 {
+    let mut child = std::process::Command::new("true").spawn().unwrap();
+    let gone = child.id();
+    child.wait().unwrap();
+    gone
+}
+
+#[test]
+fn passes_every_check_on_a_healthy_project() {
+    let p = project_with(REVIEWER);
+    let tools = Tools::new(&["claude"]);
+    p.escadre_with(&tools)
+        .args(["apply", "--yes"])
+        .assert()
+        .code(0);
+    let before = (snapshot(p.dir.path()), snapshot(p.home.path()));
+    let runs = tools.runs().len();
+    assert_eq!(
+        doctor(&p, &tools),
+        (
+            Some(0),
+            "\n  ✓ escadre.yaml is valid (1 agent)\n  ✓ .escadre/state.json is readable (1 agent) and not in use\n  ✓ claude-code 2.1.322 on this machine\n  ✓ 1 agent checked where they run, nothing to report\n\n  All checks passed.\n".to_string(),
+            String::new()
+        )
+    );
+    assert_eq!(
+        (snapshot(p.dir.path()), snapshot(p.home.path())),
+        before,
+        "nothing written"
+    );
+    assert_eq!(tools.runs().len(), runs + 1);
+    tools.assert_only_version();
+}
+
+#[test]
+fn reports_the_spec_example_where_each_check_finds_it() {
+    let fleet = Fleet::new(
+        "targets:\n  ci:\n    hosts: [ci-1.internal]\nchannels:\n  help:\n    type: slack\n    token: ${SLACK_BOT_TOKEN}\n    app_token: ${SLACK_APP_TOKEN}\nagents:\n  reviewer:\n    provider: claude-code\n    workspace: ./ws\n    role: ./reviewer.md\n  triager:\n    provider: codex\n    on: ci\n    workspace: ~/agents/triager\n    role: ./reviewer.md\n    rights:\n      allow: [shell]\n  support:\n    provider: openclaw\n    workspace: ./support\n    role: ./reviewer.md\n    listens: [help]\n  researcher:\n    provider: claude-managed-agents\n    model: claude-opus-5-5\n    role: ./reviewer.md\n",
+    );
+    let tools = Tools::new(&["claude", "openclaw"]);
+    tools.install(&fleet.root.path().join("ci-1.internal/bin"), "codex");
+    let oc = fleet.project.home.path().join(".openclaw");
+    std::fs::create_dir_all(&oc).unwrap();
+    std::fs::write(
+        oc.join("openclaw.json"),
+        "{\"agents\": {\"ownership\": \"explicit\"}}\n",
+    )
+    .unwrap();
+    let codex_home = fleet.home("ci-1.internal").join(".codex");
+    std::fs::create_dir_all(&codex_home).unwrap();
+    std::fs::write(codex_home.join("AGENTS.md"), "Be terse.\n").unwrap();
+    let before = (
+        snapshot(fleet.project.dir.path()),
+        snapshot(fleet.project.home.path()),
+        snapshot(&fleet.home("ci-1.internal")),
+    );
+    let server = serve(FakeAccount::new());
+    let out = fleet
+        .escadre()
+        .env(
+            "PATH",
+            format!(
+                "{}:{}",
+                fleet.bin_path(),
+                tools.search_path("").to_string_lossy()
+            ),
+        )
+        .env("SLACK_APP_TOKEN", "xapp-1-canary-app-token-0001")
+        .env("ANTHROPIC_API_KEY", "sk-ant-canary-5e1b7c")
+        .env("ESCADRE_ANTHROPIC_BASE_URL", server.url())
+        .arg("doctor")
+        .output()
+        .unwrap();
+    let url = server.url();
+    let stdout = String::from_utf8(out.stdout).unwrap();
+    assert_eq!(
+        stdout,
+        format!(
+            "\n  ✓ escadre.yaml is valid (4 agents)\n  ✓ no state yet, nothing applied\n  ✓ variables are set: SLACK_APP_TOKEN, ANTHROPIC_API_KEY\n  ✕ support: SLACK_BOT_TOKEN isn't set  escadre.yaml:7:5\n    → export it, or add it to .env next to escadre.yaml\n  ✓ ci-1.internal answers over SSH\n  ✓ claude-code 2.1.322 on this machine\n  ✓ openclaw 2026.11.2 on this machine\n  ✓ codex 0.167.0 on ci-1.internal\n  ✓ claude-managed-agents answers with ANTHROPIC_API_KEY at {url}\n  ! ESCADRE_ANTHROPIC_BASE_URL is set, so Escadre talks to {url}\n    → unset it to use https://api.anthropic.com\n  ! triager on ci-1.internal: ~/.codex/AGENTS.md adds instructions to every agent on this machine\n    → empty it, or move its content into a role file\n\n  1 check failed, 2 warnings.\n"
+        )
+    );
+    assert_eq!(out.status.code(), Some(1));
+    assert!(out.stderr.is_empty());
+    for value in ["xapp-1-canary-app-token-0001", "sk-ant-canary-5e1b7c"] {
+        assert!(!stdout.contains(value), "never a value");
+    }
+    assert_eq!(
+        server.account().calls(),
+        [
+            "GET /v1/agents?limit=1",
+            "GET /v1/agents?limit=100",
+            "GET /v1/skills?source=custom&limit=100"
+        ]
+    );
+    assert!(
+        server
+            .account()
+            .requests()
+            .iter()
+            .all(|r| r.method == Method::Get)
+    );
+    assert_eq!(tools.runs().len(), 3);
+    tools.assert_only_version();
+    assert_eq!(
+        (
+            snapshot(fleet.project.dir.path()),
+            snapshot(fleet.project.home.path()),
+            snapshot(&fleet.home("ci-1.internal")),
+        ),
+        before,
+        "nothing written here or on the host"
+    );
+}
+
+#[test]
+fn fails_one_check_at_a_time() {
+    let tools = Tools::new(&["claude"]);
+    let run = |p: &Project| doctor(p, &tools);
+    // 1. An invalid config: its diagnostics, and checks 3 to 6 skipped.
+    let p = project_with("agents:\n  reviewer:\n    provider: claude-code\n");
+    let (code, stdout, _) = run(&p);
+    assert_eq!(code, Some(1));
+    assert!(stdout.starts_with("\n  ✕ reviewer: "), "{stdout}");
+    assert!(
+        stdout.ends_with("  ✓ no state yet, nothing applied\n\n  1 check failed.\n"),
+        "{stdout}"
+    );
+    // 2. Unreadable state, then a live lock, then a stale one (a warning only).
+    let p = project_with(REVIEWER);
+    std::fs::create_dir_all(p.path(".escadre")).unwrap();
+    std::fs::write(p.path(".escadre/state.json"), "{ not json").unwrap();
+    let (code, stdout, _) = run(&p);
+    assert_eq!(code, Some(1));
+    assert!(stdout.contains("  ✕ can't read .escadre/state.json: line 1, column 3\n    → restore it from git or a backup\n"), "{stdout}");
+    std::fs::remove_file(p.path(".escadre/state.json")).unwrap();
+    let me = std::process::id();
+    std::fs::write(
+        p.path(".escadre/state.lock"),
+        format!("{{\"pid\": {me}, \"command\": \"apply\"}}\n"),
+    )
+    .unwrap();
+    let (code, stdout, _) = run(&p);
+    assert_eq!(code, Some(1));
+    assert!(
+        stdout.contains(&format!(
+            "  ✕ escadre apply (pid {me}) is using .escadre/state.json\n"
+        )),
+        "{stdout}"
+    );
+    let gone = gone_pid();
+    let lock = format!("{{\"pid\": {gone}, \"command\": \"apply\"}}\n");
+    std::fs::write(p.path(".escadre/state.lock"), &lock).unwrap();
+    let (code, stdout, _) = run(&p);
+    assert_eq!(code, Some(0));
+    assert!(stdout.contains(&format!("  ✓ no state yet, nothing applied\n  ! .escadre/state.lock was left by escadre apply (pid {gone}), which isn't running\n    → delete .escadre/state.lock, or let the next apply remove it\n")), "{stdout}");
+    assert!(stdout.ends_with("\n  All checks passed, 1 warning.\n"));
+    assert_eq!(p.read(".escadre/state.lock"), lock, "never removed");
+    // 3. A value too short.
+    let p = project_with(
+        "channels:\n  alerts:\n    type: telegram\n    token: ${ALERTS_BOT_TOKEN}\nagents:\n  support:\n    provider: openclaw\n    workspace: ./ws\n    role: ./reviewer.md\n    listens: [alerts]\n",
+    );
+    let out = p
+        .escadre_with(&tools)
+        .env("ALERTS_BOT_TOKEN", "x9z")
+        .arg("doctor")
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(1));
+    let stdout = String::from_utf8(out.stdout).unwrap();
+    assert!(stdout.contains("ALERTS_BOT_TOKEN"), "{stdout}");
+    assert!(!stdout.contains("x9z"), "never the value");
+    assert!(!stdout.contains("checked where they run"), "{stdout}");
+    // 5. A missing binary, on this machine.
+    let p = project_with(
+        "agents:\n  helper:\n    provider: codex\n    workspace: ./ws\n    role: ./reviewer.md\n  fixer:\n    provider: codex\n    workspace: ./fx\n    role: ./reviewer.md\n",
+    );
+    let (code, stdout, _) = run(&p);
+    assert_eq!(code, Some(1));
+    assert!(stdout.contains("  ✕ codex isn't installed on this machine (helper, fixer use it)\n    → install it, or change the provider of helper, fixer\n"), "{stdout}");
+    assert!(!stdout.contains("checked where they run"));
+    assert!(
+        stdout.ends_with("\n  1 check failed, 2 warnings.\n"),
+        "{stdout}"
+    );
+    // 6. An unmanaged file is plan's business, not inspect's.
+    let p = project_with(REVIEWER);
+    let ws = std::fs::canonicalize(p.dir.path()).unwrap().join("ws");
+    std::fs::create_dir_all(&ws).unwrap();
+    std::fs::write(ws.join("CLAUDE.md"), "mine\n").unwrap();
+    let (code, stdout, _) = run(&p);
+    assert_eq!(code, Some(0), "{stdout}");
+    assert!(
+        stdout.contains("  ✓ 1 agent checked where they run, nothing to report\n"),
+        "{stdout}"
+    );
+    tools.assert_only_version();
+}
+
+/// DECISIONS 76: a takeover file a killed command left blocks every stale takeover until someone
+/// deletes it, and is healed by the next command that holds the lock. `doctor` says which.
+#[test]
+fn says_what_removes_a_lock_left_behind() {
+    let tools = Tools::new(&["claude"]);
+    let p = project_with(REVIEWER);
+    std::fs::create_dir_all(p.path(".escadre")).unwrap();
+    let (dead, taker) = (gone_pid(), gone_pid());
+    let lock = format!("{{\"pid\": {dead}, \"command\": \"apply\"}}\n");
+    let takeover = format!("{{\"pid\": {taker}, \"command\": \"apply\"}}\n");
+    std::fs::write(p.path(".escadre/state.lock"), &lock).unwrap();
+    std::fs::write(p.path(".escadre/state.lock.takeover"), &takeover).unwrap();
+    // A stale lock behind a dead takeover: the next apply can't remove it.
+    let (code, stdout, _) = doctor(&p, &tools);
+    assert_eq!(code, Some(0), "{stdout}");
+    assert!(stdout.contains(&format!("  ✓ no state yet, nothing applied\n  ! .escadre/state.lock was left by escadre apply (pid {dead}), which isn't running, and .escadre/state.lock.takeover by escadre apply (pid {taker}), which isn't running either\n    → delete both: the next apply can't take over while .escadre/state.lock.takeover is there\n")), "{stdout}");
+    assert!(!stdout.contains("let the next apply remove it"), "{stdout}");
+    assert_eq!(
+        (
+            p.read(".escadre/state.lock"),
+            p.read(".escadre/state.lock.takeover")
+        ),
+        (lock.clone(), takeover.clone()),
+        "never removed"
+    );
+    let refused = p
+        .escadre_with(&tools)
+        .args(["apply", "--yes"])
+        .output()
+        .unwrap();
+    assert_eq!(refused.status.code(), Some(1), "what doctor said is true");
+    // Only the takeover file: the next apply heals it, as doctor says.
+    std::fs::remove_file(p.path(".escadre/state.lock")).unwrap();
+    let (code, stdout, _) = doctor(&p, &tools);
+    assert_eq!(code, Some(0), "{stdout}");
+    assert!(stdout.contains(&format!("  ✓ no state yet, nothing applied\n  ! .escadre/state.lock.takeover was left by escadre apply (pid {taker}), which isn't running\n    → delete it, or let the next apply remove it\n")), "{stdout}");
+    assert_eq!(p.read(".escadre/state.lock.takeover"), takeover);
+    p.escadre_with(&tools)
+        .args(["apply", "--yes"])
+        .assert()
+        .code(0);
+    assert!(
+        !p.path(".escadre/state.lock.takeover").exists(),
+        "the next apply removed it"
+    );
+    let (_, stdout, _) = doctor(&p, &tools);
+    assert!(!stdout.contains("state.lock"), "{stdout}");
+}
+
+#[test]
+fn checks_hosts_and_accounts() {
+    let fleet = Fleet::new(
+        "targets:\n  lab:\n    hosts: [down.internal]\n  prod:\n    api_key: ${PROD_ANTHROPIC_API_KEY}\nagents:\n  lost:\n    provider: claude-code\n    on: lab\n    workspace: ~/agents/lost\n    role: ./reviewer.md\n  research:\n    provider: claude-managed-agents\n    on: prod\n    model: claude-opus-5-5\n    role: ./reviewer.md\n",
+    );
+    let server = serve(FakeAccount::new());
+    server
+        .account()
+        .fail(Method::Get, "/v1/agents", 401, "invalid x-api-key");
+    let out = fleet
+        .escadre()
+        .env("PROD_ANTHROPIC_API_KEY", "sk-ant-canary-5e1b7c")
+        .env("ESCADRE_ANTHROPIC_BASE_URL", server.url())
+        .arg("doctor")
+        .output()
+        .unwrap();
+    let stdout = String::from_utf8(out.stdout).unwrap();
+    assert_eq!(out.status.code(), Some(1));
+    assert!(stdout.contains("  ✕ down.internal: can't reach down.internal: ssh: connect to host down.internal port 22: Connection refused\n"), "{stdout}");
+    assert!(stdout.contains("  ✕ the Claude API rejected the key in PROD_ANTHROPIC_API_KEY\n    → check its value in your environment or .env\n"), "{stdout}");
+    assert!(!stdout.contains("isn't installed"));
+    assert!(!stdout.contains("sk-ant-canary-5e1b7c"), "never the key");
+    assert_eq!(server.account().calls(), ["GET /v1/agents?limit=1"]);
+    // Without the key: no ping and no not-installed, only the missing variable.
+    let server = serve(FakeAccount::new());
+    let out = fleet
+        .escadre()
+        .env("ESCADRE_ANTHROPIC_BASE_URL", server.url())
+        .arg("doctor")
+        .output()
+        .unwrap();
+    let stdout = String::from_utf8(out.stdout).unwrap();
+    assert!(
+        stdout.contains("  ✕ research: PROD_ANTHROPIC_API_KEY isn't set"),
+        "{stdout}"
+    );
+    assert!(!stdout.contains("isn't installed") && !stdout.contains("answers with"));
+    assert!(server.account().requests().is_empty(), "nothing sent");
+}
+
+#[test]
+fn warns_about_variables_a_tool_reads_when_it_runs() {
+    let p = project_with(
+        "tools:\n  github:\n    command: npx\n    env:\n      GITHUB_PERSONAL_ACCESS_TOKEN: ${MY_GITHUB_TOKEN}\nagents:\n  reviewer:\n    provider: claude-code\n    workspace: ./ws\n    role: ./reviewer.md\n    tools: [github]\n",
+    );
+    let tools = Tools::new(&["claude"]);
+    let (code, stdout, _) = doctor(&p, &tools);
+    assert_eq!(code, Some(0));
+    assert!(stdout.contains("  ! MY_GITHUB_TOKEN isn't set here, and reviewer's tool github reads it when it runs  escadre.yaml:5:7\n    → export it where you run claude\n"), "{stdout}");
+    assert!(stdout.ends_with("\n  All checks passed, 1 warning.\n"));
+    let out = p
+        .escadre_with(&tools)
+        .env("MY_GITHUB_TOKEN", "ghp_test_runtime_0001")
+        .arg("doctor")
+        .output()
+        .unwrap();
+    let stdout = String::from_utf8(out.stdout).unwrap();
+    assert!(stdout.ends_with("\n  All checks passed.\n"), "{stdout}");
+}
+
+#[test]
+fn prints_every_check_in_json() {
+    let p = project_with(REVIEWER);
+    let tools = Tools::new(&[]);
+    let out = p
+        .escadre_with(&tools)
+        .args(["doctor", "--json"])
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(1));
+    assert!(out.stderr.is_empty());
+    let document: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(
+        document["checks"],
+        json!([
+            { "check": "config", "status": "ok", "message": "escadre.yaml is valid (1 agent)" },
+            { "check": "state", "status": "ok", "message": "no state yet, nothing applied" },
+            { "check": "provider", "status": "failed", "message": "claude-code isn't installed on this machine (reviewer uses it)", "fix": "install it, or change the provider of reviewer", "provider": "claude-code" }
+        ])
+    );
+    assert_eq!(
+        document["diagnostics"][0]["code"],
+        json!("doctor/not-installed")
+    );
+    assert_eq!(
+        (document["command"].clone(), document["ok"].clone()),
+        (json!("doctor"), json!(false))
+    );
+}

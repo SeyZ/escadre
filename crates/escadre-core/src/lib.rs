@@ -38,7 +38,7 @@ pub use detect::{detect_account, detect_on};
 pub use diagnostics::{format_diagnostic, has_errors};
 pub use drift::{DriftItem, DriftKind, DriftOutput, detect_drift, detect_drift_with, render_drift};
 pub use fs::LocalFs;
-pub use grammar::is_name;
+pub use grammar::{is_name, variables_in};
 pub use handover::Handover;
 pub use hosts::{HostPool, Hosts, display_label, known_hosts, located_id, provider_id};
 pub use init::{
@@ -51,11 +51,12 @@ pub use load::{
 };
 pub use lock::{
     LockStatus, ProcFs, ProcessCheck, Ps, StateLock, lock_status, locked, system_processes,
+    takeover_status,
 };
 pub use plan::{
-    AgentAction, AgentChange, Level, ListensChange, Outside, Plan, PlanInputs, PlanOutput,
-    ResourceAction, ResourceChange, RightsChange, Sign, StaleHash, Summary, compute_plan,
-    compute_plan_with, diff_rights,
+    AgentAction, AgentChange, Level, ListensChange, Outside, Placement, Plan, PlanInputs,
+    PlanOutput, ResourceAction, ResourceChange, RightsChange, Sign, StaleHash, Summary,
+    agent_placements, compute_plan, compute_plan_with, diff_rights, inspect_on,
 };
 pub use probe::{LocalProbe, VERSION_TIMEOUT};
 pub use render::{

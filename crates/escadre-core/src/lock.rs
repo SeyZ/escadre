@@ -164,6 +164,27 @@ pub fn lock_status(dir: &Path, check: &dyn ProcessCheck) -> LockStatus {
     }
 }
 
+/// What `doctor` sees of `.escadre/state.lock.takeover` (DECISIONS 76): none, one a running
+/// command holds (or one that can't be read, which no command removes), or one a takeover that
+/// didn't finish left, judged as the next command holding the lock judges it before removing it.
+/// Never removes it.
+pub fn takeover_status(dir: &Path, check: &dyn ProcessCheck) -> LockStatus {
+    match std::fs::read(takeover_path(&dir.join(".escadre"))) {
+        Ok(bytes) if dead_taker(&bytes, check) => LockStatus::Stale(holder(&bytes).0),
+        Ok(bytes) => LockStatus::Live(holder(&bytes).0),
+        Err(e) if e.kind() == ErrorKind::NotFound => LockStatus::Free,
+        Err(_) => LockStatus::Live(SOMEONE.into()),
+    }
+}
+
+/// Whether the takeover file holding `bytes` was left by a taker that's gone: one that doesn't
+/// parse, or whose process `check` says isn't running.
+fn dead_taker(bytes: &[u8], check: &dyn ProcessCheck) -> bool {
+    holder(bytes)
+        .1
+        .is_none_or(|pid| check.is_running(pid) == Some(false))
+}
+
 /// `state/locked` for a lock `who` holds.
 pub fn locked(who: &str) -> Diagnostic {
     Diagnostic::error(
@@ -332,9 +353,7 @@ fn heal_takeover(state_dir: &Path, check: &dyn ProcessCheck) {
     let Ok(left) = std::fs::read(&path) else {
         return;
     };
-    let (_, pid) = holder(&left);
-    let dead = pid.is_none_or(|pid| check.is_running(pid) == Some(false));
-    if dead && std::fs::read(&path).is_ok_and(|again| again == left) {
+    if dead_taker(&left, check) && std::fs::read(&path).is_ok_and(|again| again == left) {
         let _ = std::fs::remove_file(&path);
     }
 }
