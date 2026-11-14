@@ -507,4 +507,7 @@ fn reads_a_file_with_a_byte_order_mark_like_one_without() {
     let broken = load("\u{feff}agents:\n  reviewer:\n    provider: [\n");
     let unmarked = load("agents:\n  reviewer:\n    provider: [\n");
     assert_eq!(broken.diagnostics, unmarked.diagnostics);
+    let first_line = load("\u{feff}agents: 'x\n");
+    assert!(!first_line.diagnostics.is_empty());
+    assert_eq!(first_line.diagnostics, load("agents: 'x\n").diagnostics);
 }

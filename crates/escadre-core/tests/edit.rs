@@ -117,6 +117,10 @@ fn adds_missing_sections_at_their_place_in_the_root_order() {
         "version: 1\n\ntools:\n  github:\n    command: npx\n    args: [-y, \"@modelcontextprotocol/server-github\"]\n    env:\n      GITHUB_PERSONAL_ACCESS_TOKEN: ${GITHUB_TOKEN}\n      LOG_LEVEL: debug\n\nchannels:\n  support:\n    type: slack\n    token: ${SUPPORT_SLACK_BOT_TOKEN}\n    app_token: ${SUPPORT_SLACK_APP_TOKEN}\n    users: [U024BE7LH]\n\n# The agents.\nagents:\n  helper:\n    provider: codex\n    workspace: ./w\n    role: ./r.md\n"
     );
     assert_eq!(
+        added("agents: {}  # none yet\n", &[reviewer()]),
+        "agents:  # none yet\n  reviewer:\n    provider: claude-code\n    workspace: ~/agents/reviewer\n    role: ./roles/reviewer.md\n    tools: [github]\n    rights:\n      allow: [files.read]\n      deny: [shell]\n"
+    );
+    assert_eq!(
         added("version: 1\nagents: {}\n", &[reviewer()]),
         "version: 1\nagents:\n  reviewer:\n    provider: claude-code\n    workspace: ~/agents/reviewer\n    role: ./roles/reviewer.md\n    tools: [github]\n    rights:\n      allow: [files.read]\n      deny: [shell]\n"
     );
@@ -134,8 +138,42 @@ fn keeps_line_endings_and_a_byte_order_mark() {
         ],
     };
     assert_eq!(
-        added(text, &[entry]),
+        added(text, std::slice::from_ref(&entry)),
         "\u{feff}version: 1\r\nagents:\r\n  helper:\r\n    provider: codex\r\n    workspace: ./w\r\n    role: ./r.md\r\n  docs:\r\n    provider: hermes\r\n    role: ./d.md\r\n"
+    );
+    // Each line keeps its own ending; new lines take the ending of the line they follow.
+    let helper = "  helper:\n    provider: codex\n    workspace: ./w\n    role: ./r.md\n";
+    let docs = "  docs:\n    provider: hermes\n    role: ./d.md\n";
+    assert_eq!(
+        added(
+            &format!("version: 1\r\nagents:\n{helper}"),
+            std::slice::from_ref(&entry)
+        ),
+        format!("version: 1\r\nagents:\n{helper}{docs}")
+    );
+    let crlf = |t: &str| t.replace('\n', "\r\n");
+    assert_eq!(
+        added(
+            &format!("version: 1\nagents:\r\n{}", crlf(helper)),
+            std::slice::from_ref(&entry)
+        ),
+        format!("version: 1\nagents:\r\n{}{}", crlf(helper), crlf(docs))
+    );
+    // A file without a final newline keeps it that way.
+    assert_eq!(
+        added(
+            &format!("agents:\n{helper}# end"),
+            std::slice::from_ref(&entry)
+        ),
+        format!("agents:\n{helper}{docs}# end")
+    );
+    assert_eq!(
+        added(&format!("agents:\n{}", helper.trim_end()), &[entry]),
+        format!("agents:\n{helper}{}", docs.trim_end())
+    );
+    assert_eq!(
+        added("agents: {}", &[github()]),
+        "tools:\n  github:\n    command: npx\n    args: [-y, \"@modelcontextprotocol/server-github\"]\n    env:\n      GITHUB_PERSONAL_ACCESS_TOKEN: ${GITHUB_TOKEN}\n      LOG_LEVEL: debug\n\nagents: {}"
     );
 }
 
@@ -195,9 +233,29 @@ fn refuses_to_edit_where_it_cant_do_it_safely() {
         "escadre.yaml writes agents in flow style, so import can't add to it",
         "rewrite agents as a block mapping",
     );
-    // A block scalar that isn't last, then an empty line and a comment, is fine.
+    // A block scalar that is a list item, last.
+    refused(
+        &format!("{base}    role: ./r.md\n    skills:\n      - |+\n        x\n\n\n"),
+        "import/cant-edit",
+        "can't add to agents after a block scalar",
+        move_it,
+    );
+    // A section holding a scalar (M1 refuses such a file before import gets here).
+    for text in ["agents: ~\n", "agents: null\n"] {
+        refused(
+            text,
+            "import/cant-edit",
+            "can't add to agents after a multi-line value",
+            move_it,
+        );
+    }
+    // A block scalar that isn't last is fine: moving it up is the fix.
     added(
         "tools:\n  docs:\n    url: https://x.example.com\nagents:\n  helper:\n    provider: codex\n    role: ./r.md\n",
+        &[reviewer()],
+    );
+    added(
+        "agents:\n  helper:\n    provider: codex\n    role: |\n      ./r.md\n  other:\n    provider: codex\n    role: ./o.md\n",
         &[reviewer()],
     );
 }
@@ -219,10 +277,25 @@ fn writes_scalars_plain_only_when_they_read_back_the_same() {
         ("@scope/pkg", "\"@scope/pkg\""),
         ("a b", "\"a b\""),
         ("", "\"\""),
+        ("-", "\"-\""),
+        ("-y", "-y"),
     ] {
         assert_eq!(scalar(value, false), plain, "{value}");
+        // Read back as a value and as a list item, it is the same text.
+        let text = format!(
+            "agents: {{}}\ntools:\n  t:\n    command: {}\n    args: [{}]\n",
+            scalar(value, false),
+            scalar(value, true)
+        );
+        let tool = &parse(&text).tools["t"];
+        assert_eq!(
+            (tool.command.as_deref(), tool.args.as_deref()),
+            (Some(value), Some([value.to_string()].as_slice())),
+            "{text}"
+        );
     }
     assert_eq!(scalar("${GITHUB_TOKEN}", true), "\"${GITHUB_TOKEN}\"");
+    assert_eq!(scalar("-", true), "\"-\"");
 }
 
 #[test]

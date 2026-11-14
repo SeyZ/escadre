@@ -74,9 +74,11 @@ fn is_number(s: &str) -> bool {
 }
 
 /// A scalar as §7.7.1 writes it: plain when it matches `^[A-Za-z0-9_./~-]+$` and isn't a number
-/// or a reserved word, plain as one `${NAME}` outside flow lists, otherwise a JSON string.
+/// or a reserved word, plain as one `${NAME}` outside flow lists, otherwise a JSON string. A lone
+/// `-` is quoted too: plain, it starts a block sequence or can't end a flow item.
 pub fn scalar(value: &str, in_list: bool) -> String {
     let plain = !value.is_empty()
+        && value != "-"
         && value
             .chars()
             .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '.' | '/' | '~' | '-'))
@@ -121,6 +123,35 @@ fn entry_lines(entry: &NewEntry, indent: &str) -> Vec<String> {
 /// One line of the file, its ending kept apart.
 struct Line<'a> {
     text: &'a str,
+}
+
+/// A line of the file as it will be written: its text and its own ending (`\r\n`, `\n`, or
+/// nothing for a last line without one).
+struct Row {
+    text: String,
+    ending: &'static str,
+}
+
+/// Inserts `texts` before row `at`. New rows take the ending of the row they follow (`default`
+/// at the start). After a last row without an ending, that row gets one and the last new row
+/// goes without, so the file still ends as it did.
+fn insert(rows: &mut Vec<Row>, at: usize, texts: Vec<String>, default: &'static str) {
+    let Some(last) = texts.len().checked_sub(1) else {
+        return;
+    };
+    let (ending, final_ending) = match at.checked_sub(1).map(|i| &mut rows[i]) {
+        Some(previous) if previous.ending.is_empty() => {
+            previous.ending = default;
+            (default, "")
+        }
+        Some(previous) => (previous.ending, previous.ending),
+        None => (default, default),
+    };
+    let new = texts.into_iter().enumerate().map(|(i, text)| Row {
+        text,
+        ending: if i == last { final_ending } else { ending },
+    });
+    rows.splice(at..at, new);
 }
 
 impl Line<'_> {
@@ -225,17 +256,30 @@ pub fn add_entries(
         Some(rest) => ("\u{feff}", rest),
         None => ("", source),
     };
-    let crlf = body.find('\n').is_some_and(|i| body[..i].ends_with('\r'));
-    let ending = if crlf { "\r\n" } else { "\n" };
-    let mut lines: Vec<String> = body
-        .split('\n')
-        .map(|l| l.strip_suffix('\r').unwrap_or(l).to_string())
+    let mut rows: Vec<Row> = body
+        .split_inclusive('\n')
+        .map(|piece| {
+            let (text, ending) = match piece.strip_suffix("\r\n") {
+                Some(text) => (text, "\r\n"),
+                None => match piece.strip_suffix('\n') {
+                    Some(text) => (text, "\n"),
+                    None => (piece, ""),
+                },
+            };
+            Row {
+                text: text.to_string(),
+                ending,
+            }
+        })
         .collect();
-    // A file ending with a newline splits into a last empty piece.
-    if lines.last().is_some_and(String::is_empty) {
-        lines.pop();
-    }
-    let marker = lines.iter().any(|l| {
+    // New lines after the first row take its ending, unless they follow another one.
+    let default = rows
+        .iter()
+        .map(|r| r.ending)
+        .find(|e| !e.is_empty())
+        .unwrap_or("\n");
+    let marker = rows.iter().any(|r| {
+        let l = &r.text;
         (l.starts_with("---") || l.starts_with("..."))
             && l[3..].chars().next().is_none_or(char::is_whitespace)
     });
@@ -251,26 +295,27 @@ pub fn add_entries(
                 REMOVE_THEM,
             ));
         }
-        add_section(&mut lines, section, &adding, file)?;
+        add_section(&mut rows, section, &adding, file, default)?;
     }
     let mut out = String::from(bom);
-    for line in &lines {
-        out.push_str(line);
-        out.push_str(ending);
+    for row in &rows {
+        out.push_str(&row.text);
+        out.push_str(row.ending);
     }
     Ok(out)
 }
 
 fn add_section(
-    lines: &mut Vec<String>,
+    lines: &mut Vec<Row>,
     section: Section,
     adding: &[&NewEntry],
     file: &str,
+    default: &'static str,
 ) -> Result<(), Box<Diagnostic>> {
     let key = section.key();
-    fn view(lines: &[String], i: usize) -> Line<'_> {
+    fn view(lines: &[Row], i: usize) -> Line<'_> {
         Line {
-            text: lines[i].as_str(),
+            text: lines[i].text.as_str(),
         }
     }
     let start = (0..lines.len()).find(|&i| view(lines, i).root_key().as_deref() == Some(key));
@@ -303,7 +348,7 @@ fn add_section(
         if before.is_some() {
             block.push(String::new());
         }
-        lines.splice(at..at, block);
+        insert(lines, at, block, default);
         return Ok(());
     };
     let value = view(lines, start).value().to_string();
@@ -313,8 +358,11 @@ fn add_section(
         .and_then(|inside| inside.strip_suffix('}'))
         .is_some_and(|inside| inside.trim().is_empty());
     if empty_map {
-        // `agents: {}` becomes a block.
-        lines[start] = format!("{key}:");
+        // `agents: {}` becomes a block; a comment after it stays.
+        let text = &lines[start].text;
+        let open = text.find('{').unwrap_or(text.len());
+        let close = text[open..].find('}').map_or(text.len(), |i| open + i + 1);
+        lines[start].text = format!("{}{}", text[..open].trim_end(), &text[close..]);
     } else if flow {
         return Err(Box::new(
             Diagnostic::error(
@@ -324,7 +372,8 @@ fn add_section(
             .with_fix(format!("rewrite {key} as a block mapping"))
             .with_path(vec![key.into()]),
         ));
-    } else if !value.is_empty() && value != "~" && value != "null" {
+    } else if !value.is_empty() {
+        // A scalar section (`agents: ~` included), which M1 refuses before import gets here.
         return Err(cant_edit(section, "after a multi-line value", MOVE_IT));
     }
     let end = (start + 1..lines.len())
@@ -336,13 +385,13 @@ fn add_section(
     let body: Vec<usize> = (start + 1..end).collect();
     if body
         .iter()
-        .any(|&i| lines[i][..view(lines, i).indent()].contains('\t'))
+        .any(|&i| lines[i].text[..view(lines, i).indent()].contains('\t'))
     {
         return Err(cant_edit(section, "where tabs indent", REMOVE_THEM));
     }
     if std::iter::once(start)
         .chain(body.iter().copied())
-        .any(|i| anchored(view(lines, i).value()) || anchored(&lines[i]))
+        .any(|i| anchored(view(lines, i).value()) || anchored(&lines[i].text))
     {
         return Err(cant_edit(
             section,
@@ -377,12 +426,10 @@ fn add_section(
             // A line inside a flow value an earlier line opened.
             ends_in_flow = open > 0 && i == last;
             if open == 0 {
-                let value = line
-                    .text
-                    .trim_start()
-                    .trim_start_matches("- ")
-                    .split_once(": ")
-                    .map_or_else(|| line.value(), |(_, v)| strip_comment(v).trim());
+                // The value after `key: `, else the item after `- ` (`- |+` is a block scalar).
+                let item = line.text.trim_start().trim_start_matches("- ");
+                let value = item.split_once(": ").map_or(item, |(_, v)| v);
+                let value = strip_comment(value).trim();
                 if value.starts_with('|') || value.starts_with('>') {
                     scalar_indent = Some(line.indent());
                 }
@@ -401,6 +448,6 @@ fn add_section(
     for entry in adding {
         block.extend(entry_lines(entry, &indent));
     }
-    lines.splice(at..at, block);
+    insert(lines, at, block, default);
     Ok(())
 }
