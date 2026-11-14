@@ -42,6 +42,15 @@ fn doctor(p: &Project, tools: &Tools) -> (Option<i32>, String, String) {
     )
 }
 
+/// Gives `p`'s home the OpenClaw config `openclaw.json` holds.
+fn openclaw_config(p: &Project, json: &str) {
+    let oc = p.home.path().join(".openclaw");
+    std::fs::create_dir_all(&oc).unwrap();
+    std::fs::write(oc.join("openclaw.json"), json).unwrap();
+}
+
+const EXPLICIT: &str = "{\"agents\": {\"ownership\": \"explicit\"}}\n";
+
 /// The pid of a process that has ended.
 fn gone_pid() -> u32 {
     let mut child = std::process::Command::new("true").spawn().unwrap();
@@ -64,7 +73,7 @@ fn passes_every_check_on_a_healthy_project() {
         doctor(&p, &tools),
         (
             Some(0),
-            "\n  ✓ escadre.yaml is valid (1 agent)\n  ✓ .escadre/state.json is readable (1 agent) and not in use\n  ✓ claude-code 2.1.322 on this machine\n  ✓ 1 agent checked where they run, nothing to report\n\n  All checks passed.\n".to_string(),
+            "\n  ✓ escadre.yaml is valid (1 agent)\n  ✓ .escadre/state.json is readable (1 agent) and not in use\n  ✓ claude-code 2.1.322 on this machine\n  ✓ 1 agent checked where it runs, nothing to report\n\n  All checks passed.\n".to_string(),
             String::new()
         )
     );
@@ -177,13 +186,17 @@ fn fails_one_check_at_a_time() {
     let (code, stdout, _) = run(&p);
     assert_eq!(code, Some(1));
     assert!(stdout.contains("  ✕ can't read .escadre/state.json: line 1, column 3\n    → restore it from git or a backup\n"), "{stdout}");
-    std::fs::remove_file(p.path(".escadre/state.json")).unwrap();
+    // An unreadable state never hides a live lock.
     let me = std::process::id();
     std::fs::write(
         p.path(".escadre/state.lock"),
         format!("{{\"pid\": {me}, \"command\": \"apply\"}}\n"),
     )
     .unwrap();
+    let (code, stdout, _) = run(&p);
+    assert_eq!(code, Some(1));
+    assert!(stdout.contains(&format!("  ✕ can't read .escadre/state.json: line 1, column 3\n    → restore it from git or a backup\n  ✕ escadre apply (pid {me}) is using .escadre/state.json\n")), "{stdout}");
+    std::fs::remove_file(p.path(".escadre/state.json")).unwrap();
     let (code, stdout, _) = run(&p);
     assert_eq!(code, Some(1));
     assert!(
@@ -204,17 +217,28 @@ fn fails_one_check_at_a_time() {
     let p = project_with(
         "channels:\n  alerts:\n    type: telegram\n    token: ${ALERTS_BOT_TOKEN}\nagents:\n  support:\n    provider: openclaw\n    workspace: ./ws\n    role: ./reviewer.md\n    listens: [alerts]\n",
     );
+    openclaw_config(&p, EXPLICIT);
+    let with_openclaw = Tools::new(&["claude", "openclaw"]);
     let out = p
-        .escadre_with(&tools)
+        .escadre_with(&with_openclaw)
         .env("ALERTS_BOT_TOKEN", "x9z")
         .arg("doctor")
         .output()
         .unwrap();
     assert_eq!(out.status.code(), Some(1));
     let stdout = String::from_utf8(out.stdout).unwrap();
-    assert!(stdout.contains("ALERTS_BOT_TOKEN"), "{stdout}");
+    assert!(
+        stdout.contains("  ✕ support: ALERTS_BOT_TOKEN is shorter than 8 characters"),
+        "{stdout}"
+    );
+    assert!(
+        stdout.contains("  ✓ openclaw 2026.11.2 on this machine\n"),
+        "{stdout}"
+    );
     assert!(!stdout.contains("x9z"), "never the value");
-    assert!(!stdout.contains("checked where they run"), "{stdout}");
+    assert!(!stdout.contains("checked where"), "{stdout}");
+    assert!(stdout.ends_with("\n  1 check failed.\n"), "{stdout}");
+    with_openclaw.assert_only_version();
     // 5. A missing binary, on this machine.
     let p = project_with(
         "agents:\n  helper:\n    provider: codex\n    workspace: ./ws\n    role: ./reviewer.md\n  fixer:\n    provider: codex\n    workspace: ./fx\n    role: ./reviewer.md\n",
@@ -222,7 +246,7 @@ fn fails_one_check_at_a_time() {
     let (code, stdout, _) = run(&p);
     assert_eq!(code, Some(1));
     assert!(stdout.contains("  ✕ codex isn't installed on this machine (helper, fixer use it)\n    → install it, or change the provider of helper, fixer\n"), "{stdout}");
-    assert!(!stdout.contains("checked where they run"));
+    assert!(!stdout.contains("checked where"));
     assert!(
         stdout.ends_with("\n  1 check failed, 2 warnings.\n"),
         "{stdout}"
@@ -235,10 +259,48 @@ fn fails_one_check_at_a_time() {
     let (code, stdout, _) = run(&p);
     assert_eq!(code, Some(0), "{stdout}");
     assert!(
-        stdout.contains("  ✓ 1 agent checked where they run, nothing to report\n"),
+        stdout.contains("  ✓ 1 agent checked where it runs, nothing to report\n"),
         "{stdout}"
     );
+    // 6. An inspect error: OpenClaw doesn't let Escadre add agents yet.
+    let p = project_with(
+        "agents:\n  support:\n    provider: openclaw\n    workspace: ./ws\n    role: ./reviewer.md\n",
+    );
+    openclaw_config(&p, "{\"agents\": {}}\n");
+    let with_openclaw = Tools::new(&["openclaw"]);
+    let (code, stdout, _) = doctor(&p, &with_openclaw);
+    assert_eq!(code, Some(1), "{stdout}");
+    assert!(stdout.contains("  ✓ openclaw 2026.11.2 on this machine\n  ✕ support: OpenClaw needs agents.ownership set to \"explicit\" before Escadre adds agents to ~/.openclaw/openclaw.json\n"), "{stdout}");
+    assert!(!stdout.contains("checked where"), "{stdout}");
+    assert!(stdout.ends_with("\n  1 check failed.\n"), "{stdout}");
     tools.assert_only_version();
+}
+
+/// Two channels sharing one bot fail check 3, so their agents aren't inspected.
+#[test]
+fn inspects_no_agent_whose_channel_shares_a_bot() {
+    let p = project_with(
+        "channels:\n  a:\n    type: telegram\n    token: ${A_BOT_TOKEN}\n  b:\n    type: telegram\n    token: ${B_BOT_TOKEN}\nagents:\n  support:\n    provider: openclaw\n    workspace: ./ws\n    role: ./reviewer.md\n    listens: [a]\n  helper:\n    provider: openclaw\n    workspace: ./hs\n    role: ./reviewer.md\n    listens: [b]\n",
+    );
+    openclaw_config(&p, EXPLICIT);
+    let tools = Tools::new(&["openclaw"]);
+    let out = p
+        .escadre_with(&tools)
+        .env("A_BOT_TOKEN", "123456:test-shared-bot-token")
+        .env("B_BOT_TOKEN", "123456:test-shared-bot-token")
+        .arg("doctor")
+        .output()
+        .unwrap();
+    let stdout = String::from_utf8(out.stdout).unwrap();
+    assert_eq!(out.status.code(), Some(1), "{stdout}");
+    assert!(
+        stdout.contains("channels a and b use the same bot"),
+        "{stdout}"
+    );
+    assert!(!stdout.contains("checked where"), "{stdout}");
+    assert!(!stdout.contains("test-shared-bot-token"), "never the value");
+    assert!(!stdout.contains("plaintext"), "not inspected: {stdout}");
+    assert!(stdout.ends_with("\n  1 check failed.\n"), "{stdout}");
 }
 
 /// DECISIONS 76: a takeover file a killed command left blocks every stale takeover until someone
@@ -255,8 +317,13 @@ fn says_what_removes_a_lock_left_behind() {
     std::fs::write(p.path(".escadre/state.lock.takeover"), &takeover).unwrap();
     // A stale lock behind a dead takeover: the next apply can't remove it.
     let (code, stdout, _) = doctor(&p, &tools);
-    assert_eq!(code, Some(0), "{stdout}");
-    assert!(stdout.contains(&format!("  ✓ no state yet, nothing applied\n  ! .escadre/state.lock was left by escadre apply (pid {dead}), which isn't running, and .escadre/state.lock.takeover by escadre apply (pid {taker}), which isn't running either\n    → delete both: the next apply can't take over while .escadre/state.lock.takeover is there\n")), "{stdout}");
+    assert_eq!(code, Some(1), "{stdout}");
+    assert!(stdout.contains(&format!("  ✓ escadre.yaml is valid (1 agent)\n  ✕ .escadre/state.lock was left by escadre apply (pid {dead}), which isn't running, and .escadre/state.lock.takeover by escadre apply (pid {taker}), which isn't running either\n    → delete .escadre/state.lock.takeover and .escadre/state.lock: the next apply can't take over while .escadre/state.lock.takeover is there\n")), "{stdout}");
+    assert!(
+        !stdout.contains("not in use") && !stdout.contains("no state yet"),
+        "{stdout}"
+    );
+    assert!(stdout.ends_with("\n  1 check failed.\n"), "{stdout}");
     assert!(!stdout.contains("let the next apply remove it"), "{stdout}");
     assert_eq!(
         (
@@ -288,6 +355,15 @@ fn says_what_removes_a_lock_left_behind() {
     );
     let (_, stdout, _) = doctor(&p, &tools);
     assert!(!stdout.contains("state.lock"), "{stdout}");
+    // A takeover file that can't be read blocks every stale takeover, and nothing heals it.
+    std::fs::create_dir(p.path(".escadre/state.lock.takeover")).unwrap();
+    let (code, stdout, _) = doctor(&p, &tools);
+    assert_eq!(code, Some(0), "{stdout}");
+    assert!(stdout.contains("  ✓ .escadre/state.json is readable (1 agent) and not in use\n  ! can't read .escadre/state.lock.takeover, so no command can take over a lock left behind\n    → delete .escadre/state.lock.takeover\n"), "{stdout}");
+    assert!(
+        p.path(".escadre/state.lock.takeover").is_dir(),
+        "never removed"
+    );
 }
 
 #[test]
@@ -377,5 +453,23 @@ fn prints_every_check_in_json() {
     assert_eq!(
         (document["command"].clone(), document["ok"].clone()),
         (json!("doctor"), json!(false))
+    );
+}
+
+#[test]
+fn names_the_host_of_a_check_in_json() {
+    let fleet = Fleet::new(
+        "targets:\n  ci:\n    hosts: [ci-1.internal]\nagents:\n  triager:\n    provider: codex\n    on: ci\n    workspace: ~/agents/triager\n    role: ./reviewer.md\n    rights:\n      allow: [shell]\n",
+    );
+    let out = fleet.escadre().args(["doctor", "--json"]).output().unwrap();
+    assert_eq!(out.status.code(), Some(1));
+    let document: Value = serde_json::from_slice(&out.stdout).unwrap();
+    let checks = document["checks"].as_array().unwrap();
+    assert_eq!(
+        checks[checks.len() - 2..],
+        [
+            json!({ "check": "ssh", "status": "ok", "message": "ci-1.internal answers over SSH", "host": "ci-1.internal" }),
+            json!({ "check": "provider", "status": "failed", "message": "codex isn't installed on ci-1.internal (triager uses it)", "fix": "install it there, or move triager to another target", "host": "ci-1.internal", "provider": "codex" }),
+        ]
     );
 }

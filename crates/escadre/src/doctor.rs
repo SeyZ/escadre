@@ -53,6 +53,18 @@ impl Checks<'_> {
     }
 
     fn found(&mut self, check: &'static str, d: Diagnostic, provider: Option<&str>) {
+        self.found_on(check, d, provider, None);
+    }
+
+    /// `found` for a check of the host `host`: the `--json` check names it even when the
+    /// diagnostic doesn't, whose text then has no `<host>:` prefix (§9.1).
+    fn found_on(
+        &mut self,
+        check: &'static str,
+        d: Diagnostic,
+        provider: Option<&str>,
+        host: Option<&str>,
+    ) {
         let status = if d.is_error() {
             self.failed += 1;
             "failed"
@@ -66,7 +78,7 @@ impl Checks<'_> {
             message: d.message.clone(),
             fix: d.fix.clone(),
             agent: d.agent.clone(),
-            host: d.host.clone(),
+            host: d.host.clone().or(host.map(String::from)),
             provider: provider.map(String::from),
         });
         self.report.doctor_found(d);
@@ -199,12 +211,26 @@ pub fn run(cli: &Cli, env: BTreeMap<String, String>, report: &Report, masker: &M
             .get(name)
             .is_some_and(|value| texts.iter().any(|t| t.contains(value.as_str())))
     };
-    // A variable that's unset, unusable or found where Escadre prints: what needs it isn't
-    // checked further.
+    // Channel secrets holding the value another one holds: `channel/shared-token`.
+    let channel_vars: Vec<&str> = r
+        .agents
+        .iter()
+        .flat_map(|a| a.spec.channels.iter().flat_map(|c| c.secret_vars()))
+        .collect();
+    let shared = |name: &str| {
+        let value = values.values.get(name);
+        value.is_some()
+            && channel_vars.contains(&name)
+            && channel_vars
+                .iter()
+                .any(|other| *other != name && values.values.get(*other) == value)
+    };
+    // A variable that's unset, unusable, shared by two channels or found where Escadre prints:
+    // what needs it isn't checked further.
     let bad: HashSet<&str> = needed
         .iter()
         .map(String::as_str)
-        .filter(|n| !values.values.contains_key(*n) || collides(n))
+        .filter(|n| !values.values.contains_key(*n) || collides(n) || shared(n))
         .collect();
     let set: Vec<&str> = needed
         .iter()
@@ -262,7 +288,7 @@ pub fn run(cli: &Cli, env: BTreeMap<String, String>, report: &Report, masker: &M
                     let text = format!("{} answers over SSH", h.key);
                     checks.pass("ssh", text, None, Some(&h.key));
                 }
-                Err(error) => checks.found("ssh", error.into_diagnostic("ssh/unreachable"), None),
+                Err(error) => checks.found("ssh", unreachable(error), None),
             }
         }
     }
@@ -370,10 +396,10 @@ pub fn run(cli: &Cli, env: BTreeMap<String, String>, report: &Report, masker: &M
                             .map(|a| a.spec.name.as_str())
                             .collect();
                         let d = not_installed(name, on, key.is_some(), &users);
-                        checks.found("provider", d, Some(name));
+                        checks.found_on("provider", d, Some(name), key);
                     }
                     for d in detection.diagnostics {
-                        checks.found("provider", d, Some(name));
+                        checks.found_on("provider", d, Some(name), key);
                     }
                     detection.installed
                 }
@@ -406,7 +432,12 @@ pub fn run(cli: &Cli, env: BTreeMap<String, String>, report: &Report, masker: &M
     }
     if inspected > 0 && !reported {
         let agents = plural(inspected, "agent", "agents");
-        let text = format!("{agents} checked where they run, nothing to report");
+        let verb = if inspected == 1 {
+            "it runs"
+        } else {
+            "they run"
+        };
+        let text = format!("{agents} checked where {verb}, nothing to report");
         checks.pass("agents", text, None, None);
     }
     if let Some(control_path) = &control_path {
@@ -428,49 +459,36 @@ fn reading_accounts(
     Accounts::new(uses, env, connector, Arc::new(ThreadSleeper)).get_only()
 }
 
-/// Check 2: whether `state` could be read, and the lock next to it (M7 spec §9.1, §10). A lock
-/// left behind is never removed, and the fix says what really removes it (DECISIONS 76): the
-/// next command that takes the lock removes a stale lock, and a takeover file a killed takeover
-/// left once it holds the lock; but with both left, no command can take the lock.
+/// Check 4's failure for a host: `ssh/unreachable` (§9.1), whatever stopped it answering (a
+/// host that doesn't answer in time included).
+fn unreachable(error: escadre_provider::Error) -> Diagnostic {
+    let mut d = error.into_diagnostic("ssh/unreachable");
+    d.code = "ssh/unreachable".into();
+    d
+}
+
+/// Check 2: whether `state` could be read, and the lock next to it (M7 spec §9.1, §10). An
+/// unreadable state never hides the lock. A lock left behind is never removed, and the fix says
+/// what really removes it (DECISIONS 76): the next command that takes the lock removes a stale
+/// lock, and a takeover file a killed takeover left once it holds the lock; but with both left,
+/// or a takeover file no one can read, no command can take over.
 fn check_state(checks: &mut Checks, dir: &Path, state: &Result<State>) {
+    let lock = lock_problem(dir);
     let state = match state {
         Ok(state) => state,
         Err(error) => {
-            checks.found(
-                "state",
-                error.clone().into_diagnostic("state/invalid"),
-                None,
-            );
+            let d = error.clone().into_diagnostic("state/invalid");
+            checks.found("state", d, None);
+            if let Some(d) = lock {
+                checks.found("state", d, None);
+            }
             return;
         }
     };
-    let processes = system_processes();
-    let lock = lock_status(dir, &*processes);
-    let takeover = takeover_status(dir, &*processes);
-    let left = |what: String, fix: &str| {
-        Diagnostic::warning("state/stale-lock", what).with_fix(fix.to_string())
-    };
-    let stale = match (lock, takeover) {
-        (LockStatus::Live(who), _) | (LockStatus::Stale(_), LockStatus::Live(who)) => {
-            checks.found("state", locked(&who), None);
-            return;
-        }
-        (LockStatus::Stale(who), LockStatus::Free) => Some(left(
-            format!(".escadre/state.lock was left by {who}, which isn't running"),
-            "delete .escadre/state.lock, or let the next apply remove it",
-        )),
-        (LockStatus::Stale(who), LockStatus::Stale(taker)) => Some(left(
-            format!(
-                ".escadre/state.lock was left by {who}, which isn't running, and .escadre/state.lock.takeover by {taker}, which isn't running either"
-            ),
-            "delete both: the next apply can't take over while .escadre/state.lock.takeover is there",
-        )),
-        (LockStatus::Free, LockStatus::Stale(taker)) => Some(left(
-            format!(".escadre/state.lock.takeover was left by {taker}, which isn't running"),
-            "delete it, or let the next apply remove it",
-        )),
-        (LockStatus::Free, _) => None,
-    };
+    if let Some(d) = lock.clone().filter(Diagnostic::is_error) {
+        checks.found("state", d, None);
+        return;
+    }
     let text = if dir.join(".escadre/state.json").is_file() {
         let agents = plural(state.agents.len(), "agent", "agents");
         format!(".escadre/state.json is readable ({agents}) and not in use")
@@ -478,8 +496,50 @@ fn check_state(checks: &mut Checks, dir: &Path, state: &Result<State>) {
         "no state yet, nothing applied".to_string()
     };
     checks.pass("state", text, None, None);
-    if let Some(d) = stale {
+    if let Some(d) = lock {
         checks.found("state", d, None);
+    }
+}
+
+/// What the lock in `dir` and its takeover file tell `doctor`: an error when the next `apply`
+/// can't take the lock, a warning for what one left behind, nothing otherwise.
+fn lock_problem(dir: &Path) -> Option<Diagnostic> {
+    const TAKEOVER: &str = ".escadre/state.lock.takeover";
+    let processes = system_processes();
+    let left = |what: String, fix: &str| {
+        Diagnostic::warning("state/stale-lock", what).with_fix(fix.to_string())
+    };
+    match (lock_status(dir, &*processes), takeover_status(dir, &*processes)) {
+        (LockStatus::Live(who), _) | (LockStatus::Stale(_), LockStatus::Live(who)) => {
+            Some(locked(&who))
+        }
+        (LockStatus::Stale(who), LockStatus::Free) => Some(left(
+            format!(".escadre/state.lock was left by {who}, which isn't running"),
+            "delete .escadre/state.lock, or let the next apply remove it",
+        )),
+        (LockStatus::Stale(who), LockStatus::Stale(taker)) => Some(
+            Diagnostic::error(
+                "state/locked",
+                format!(
+                    ".escadre/state.lock was left by {who}, which isn't running, and {TAKEOVER} by {taker}, which isn't running either"
+                ),
+            )
+            .with_fix(format!(
+                "delete {TAKEOVER} and .escadre/state.lock: the next apply can't take over while {TAKEOVER} is there"
+            )),
+        ),
+        (LockStatus::Free, LockStatus::Stale(taker)) => Some(left(
+            format!("{TAKEOVER} was left by {taker}, which isn't running"),
+            "delete it, or let the next apply remove it",
+        )),
+        // No command can read it to heal it, so it blocks every later takeover.
+        (LockStatus::Free, LockStatus::Live(_)) if std::fs::read(dir.join(TAKEOVER)).is_err() => {
+            Some(left(
+                format!("can't read {TAKEOVER}, so no command can take over a lock left behind"),
+                &format!("delete {TAKEOVER}"),
+            ))
+        }
+        (LockStatus::Free, _) => None,
     }
 }
 
@@ -660,5 +720,26 @@ mod tests {
         assert!(sent.0.lock().unwrap().is_empty(), "nothing sent");
         assert!(http.send(&request(Method::Get)).is_ok());
         assert_eq!(*sent.0.lock().unwrap(), [Method::Get]);
+    }
+
+    /// §9.1: a host that fails check 4 is `ssh/unreachable`, even when `ssh` gave up waiting for
+    /// it (`ssh/failed` elsewhere), and its words are kept.
+    #[test]
+    fn calls_a_host_that_doesnt_answer_in_time_unreachable() {
+        let slow = Diagnostic::error(
+            "ssh/failed",
+            "command failed on slow.internal: no answer within 15 seconds",
+        )
+        .with_host("slow.internal");
+        let d = unreachable(Error::from(slow.clone()));
+        assert_eq!(
+            d,
+            Diagnostic {
+                code: "ssh/unreachable".into(),
+                ..slow
+            }
+        );
+        let plain = unreachable(Error::Message("can't reach down.internal".into()));
+        assert_eq!(plain.code, "ssh/unreachable");
     }
 }

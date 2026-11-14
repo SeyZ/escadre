@@ -5,7 +5,7 @@ use std::path::Path;
 
 use escadre_provider::{
     AgentSpec, ChangeAction, Diagnostic, Error, HostInfo, PathSegment, Provider, ProviderContext,
-    Resource, Rights, Secret, Upload, mask,
+    ReadOnlyFs, Resource, Rights, Secret, Upload, mask,
 };
 use serde::Serialize;
 
@@ -1521,8 +1521,9 @@ pub fn agent_placements(agent: &ResolvedAgent, providers: &dyn ProviderResolver)
 
 /// `inspect` of `agent` on `placement` exactly as `plan` runs it (M7 `doctor` check 6, `import`
 /// step 4): the resolved ones of `values` written in, the workspace expanded against a host's
-/// home, each diagnostic naming the agent and the host, and located like `plan` locates them. A
-/// failure to reach the placement or to inspect is one `provider/failed` error.
+/// home, each diagnostic naming the agent and the host, and located like `plan` locates them,
+/// through a file system that refuses every write. A failure to reach the placement or to
+/// inspect is one `provider/failed` error.
 pub fn inspect_on(
     agent: &ResolvedAgent,
     placement: &Placement,
@@ -1540,6 +1541,9 @@ pub fn inspect_on(
         Ok(ctx) => ctx,
         Err(error) => return vec![failed(error, name, key)],
     };
+    // Nothing the provider asks for can write or remove, a plugin's `fs/*` calls included.
+    let fs = ReadOnlyFs::new(ctx.fs, agent.provider.name(), "inspecting");
+    let ctx = ctx.with_fs(&fs);
     let with_values = (!agent.materialized.is_empty()).then(|| agent.spec_with(values));
     let spec = placed(with_values.as_ref().unwrap_or(&agent.spec), key, &ctx.home);
     inspect_placed(agent, &spec, &ctx, key, account.is_some(), config)
