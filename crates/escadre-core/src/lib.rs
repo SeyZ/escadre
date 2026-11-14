@@ -5,12 +5,14 @@ mod ansi;
 mod api;
 mod apply;
 mod channels;
+mod detect;
 mod diagnostics;
 mod drift;
 mod fs;
 mod grammar;
 mod handover;
 mod hosts;
+mod init;
 mod load;
 mod lock;
 mod paths;
@@ -31,12 +33,17 @@ pub use api::{
     Sleeper, ThreadSleeper, account_id, accounts_in_use, base_url, id_in_account, request_url,
 };
 pub use apply::{ChangeReport, apply_plan, apply_plan_with};
+pub use detect::{detect_account, detect_on};
 pub use diagnostics::{format_diagnostic, has_errors};
 pub use drift::{DriftItem, DriftKind, DriftOutput, detect_drift, detect_drift_with, render_drift};
 pub use fs::LocalFs;
 pub use grammar::is_name;
 pub use handover::Handover;
 pub use hosts::{HostPool, Hosts, display_label, known_hosts, located_id, provider_id};
+pub use init::{
+    Detected, Found, STARTER_ROLE, STARTER_ROLE_PATH, StarterAgent, create_files, detect_starters,
+    existing, nested, render_example, render_init, starter_config, starter_spec,
+};
 pub use load::{
     LoadOutcome, LoadedConfig, RawAgent, RawChannel, RawConfig, RawId, RawRights, RawTarget,
     RawTool, config_not_found, find_config, load_config,

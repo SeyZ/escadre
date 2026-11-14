@@ -7,9 +7,9 @@ use std::io::Write;
 use std::sync::{Arc, Mutex, PoisonError};
 
 use escadre_core::{
-    AgentAction, AgentChange, ChangeReport, Columns, DriftItem, Plan, Summary, format_diagnostic,
-    has_errors, render_apply_line, render_apply_summary, render_drift, render_hint, render_plan,
-    render_valid,
+    AgentAction, AgentChange, ChangeReport, Columns, DriftItem, Found, Plan, Summary,
+    format_diagnostic, has_errors, render_apply_line, render_apply_summary, render_drift,
+    render_hint, render_plan, render_valid,
 };
 use escadre_provider::Diagnostic;
 use escadre_provider::plugin::StderrSink;
@@ -43,6 +43,23 @@ struct Document {
     applied: Option<Vec<Applied>>,
     #[serde(skip_serializing_if = "Option::is_none")]
     drift: Option<Vec<DriftItem>>,
+    /// M7: `init` and `import --yes`, the files written relative to the config's directory.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    written: Option<Vec<String>>,
+    /// M7: `init`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    detected: Option<Vec<JsonDetection>>,
+}
+
+/// One provider as `init` found it (M7 spec §11).
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct JsonDetection {
+    provider: String,
+    installed: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    version: Option<String>,
+    ready: bool,
 }
 
 /// A change `apply` or `destroy` completed.
@@ -88,6 +105,8 @@ impl Report {
             summary: None,
             applied: None,
             drift: None,
+            written: None,
+            detected: None,
         };
         Report {
             color: false,
@@ -198,6 +217,25 @@ impl Report {
     /// Every change of `plan` ran.
     pub fn done(&self, plan: &Plan) {
         self.out(&render_apply_summary(plan));
+    }
+
+    /// `init` wrote `written`, and found `found` (none for `--example`).
+    pub fn init(&self, text: &str, written: Vec<String>, found: Option<&[Found]>) {
+        self.out(text);
+        self.document(|d| {
+            d.written = Some(written);
+            d.detected = found.map(|found| {
+                found
+                    .iter()
+                    .map(|f| JsonDetection {
+                        provider: f.provider.clone(),
+                        installed: f.installed,
+                        version: f.version.clone(),
+                        ready: f.ready,
+                    })
+                    .collect()
+            });
+        });
     }
 
     pub fn drift(&self, items: &[DriftItem]) {

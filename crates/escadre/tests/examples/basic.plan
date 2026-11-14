@@ -1,0 +1,8 @@
+
+  + reviewer  claude-code  create
+      + allow  files.read
+      + allow  github.get_pull_request
+      + ask    github.add_issue_comment
+      + deny   shell
+
+  1 to create

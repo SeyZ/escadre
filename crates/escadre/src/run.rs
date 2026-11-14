@@ -66,7 +66,12 @@ pub fn main(args: impl IntoIterator<Item = OsString>) -> u8 {
     };
     // Every plugin is stopped, and its stderr read to the end, when `run` returns: only then
     // does the `--json` document get printed.
-    let code = run(&cli, env, &report, &masker);
+    let code = match &cli.command {
+        Command::Init { example } => {
+            crate::init::run(&cli, example.as_deref(), &env, &report, &masker)
+        }
+        _ => run(&cli, env, &report, &masker),
+    };
     report.finish(code)
 }
 

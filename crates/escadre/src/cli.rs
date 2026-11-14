@@ -23,8 +23,14 @@ pub struct Cli {
     pub json: bool,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Subcommand)]
+#[derive(Clone, Debug, PartialEq, Eq, Subcommand)]
 pub enum Command {
+    /// Create a starter escadre.yaml for the tools on this machine
+    Init {
+        /// copy an example project instead
+        #[arg(long, value_name = "name")]
+        example: Option<String>,
+    },
     /// Check your configuration
     Validate,
     /// Preview changes
@@ -42,8 +48,9 @@ pub enum Command {
 }
 
 impl Command {
-    pub fn name(self) -> &'static str {
+    pub fn name(&self) -> &'static str {
         match self {
+            Command::Init { .. } => "init",
             Command::Validate => "validate",
             Command::Plan => "plan",
             Command::Apply { .. } => "apply",

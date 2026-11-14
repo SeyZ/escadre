@@ -339,3 +339,127 @@ impl Fleet {
         std::fs::write(self.project.path("escadre.yaml"), config).unwrap();
     }
 }
+
+/// A project dir with nothing in it, and a separate, empty home.
+pub fn empty_project() -> Project {
+    Project {
+        dir: TempDir::new().unwrap(),
+        home: TempDir::new().unwrap(),
+    }
+}
+
+/// Copies of the fake tool (M7 spec §13) in a temp `bin`, and the log every copy appends to.
+/// `PATH` for a command is that `bin`, then `system_path()`, so a real tool installed elsewhere is
+/// never found and `ssh` still refuses to run.
+pub struct Tools {
+    pub bin: TempDir,
+    log_dir: TempDir,
+}
+
+/// One run of a fake tool, as it logged it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ToolRun {
+    pub name: String,
+    pub args: String,
+    pub cwd: String,
+    pub vars: String,
+    pub pid: String,
+}
+
+/// `path`, once it's the fake tool's binary: a CLI test run on its own doesn't build it.
+pub fn fake_tool_at(path: &Path) -> std::path::PathBuf {
+    assert!(
+        path.is_file(),
+        "{} is missing: run cargo build -p escadre-fake-tool first",
+        path.display()
+    );
+    path.to_path_buf()
+}
+
+impl Tools {
+    /// The fake tool binary, built next to `escadre` by `cargo test --workspace`.
+    pub fn binary() -> std::path::PathBuf {
+        fake_tool_at(&Path::new(env!("CARGO_BIN_EXE_escadre")).with_file_name("escadre-fake-tool"))
+    }
+
+    pub fn new(names: &[&str]) -> Tools {
+        let tools = Tools {
+            bin: TempDir::new().unwrap(),
+            log_dir: TempDir::new().unwrap(),
+        };
+        let log = tools.log_dir.path().join("tools.log");
+        std::fs::write(
+            tools.bin.path().join("fake-tool.log-path"),
+            log.to_string_lossy().as_bytes(),
+        )
+        .unwrap();
+        for name in names {
+            tools.add(name);
+        }
+        tools
+    }
+
+    /// Copies (never symlinks) the fake tool in as `name`.
+    pub fn add(&self, name: &str) {
+        std::fs::copy(Tools::binary(), self.bin.path().join(name)).unwrap();
+    }
+
+    /// `sleep`, `silent`, `fail` or `stdin` for `name` (M7 spec §13's variants).
+    pub fn mode(&self, name: &str, mode: &str) {
+        std::fs::write(self.bin.path().join(format!("{name}.mode")), mode).unwrap();
+    }
+
+    /// `<before><bin>:<system_path()>`.
+    pub fn search_path(&self, before: &str) -> std::ffi::OsString {
+        format!("{before}{}:{}", self.bin.path().display(), system_path()).into()
+    }
+
+    pub fn runs(&self) -> Vec<ToolRun> {
+        std::fs::read_to_string(self.log_dir.path().join("tools.log"))
+            .unwrap_or_default()
+            .lines()
+            .map(|line| {
+                let f: Vec<&str> = line.split('\t').collect();
+                ToolRun {
+                    name: f[0].into(),
+                    args: f[1].into(),
+                    cwd: f[2].into(),
+                    vars: f[3].into(),
+                    pid: f[4].into(),
+                }
+            })
+            .collect()
+    }
+
+    /// Every run was `<tool> --version`, from a directory that's gone, seeing only `HOME` and
+    /// `PATH` (M7 spec §13).
+    pub fn assert_only_version(&self) {
+        for run in self.runs() {
+            assert_eq!(
+                run.args, "--version",
+                "{} ran with other arguments",
+                run.name
+            );
+            assert!(
+                !Path::new(&run.cwd).exists(),
+                "{} ran in {}, which still exists",
+                run.name,
+                run.cwd
+            );
+            assert_eq!(
+                run.vars, "HOME,PATH",
+                "{} saw more than HOME and PATH",
+                run.name
+            );
+        }
+    }
+}
+
+impl Project {
+    /// `escadre` in the project dir with `tools` first on `PATH`, then `system_path()`.
+    pub fn escadre_with(&self, tools: &Tools) -> Command {
+        let mut cmd = self.escadre();
+        cmd.env("PATH", tools.search_path(""));
+        cmd
+    }
+}
