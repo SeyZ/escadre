@@ -188,7 +188,7 @@ fn refuses_to_edit_where_it_cant_do_it_safely() {
         );
         assert_eq!(d.path, vec!["agents".into()]);
     };
-    let move_it = "add an empty line and a comment after that entry, or move it up";
+    let move_it = "move that entry up so it isn't the last one";
     let remove = "remove them from escadre.yaml";
     let base = "agents:\n  helper:\n    provider: codex\n    workspace: ./w\n";
     refused(

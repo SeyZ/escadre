@@ -238,7 +238,7 @@ fn cant_edit(section: Section, what: &str, fix: &str) -> Box<Diagnostic> {
     )
 }
 
-const MOVE_IT: &str = "add an empty line and a comment after that entry, or move it up";
+const MOVE_IT: &str = "move that entry up so it isn't the last one";
 const REMOVE_THEM: &str = "remove them from escadre.yaml";
 
 /// `text` (`None`: no config yet, which starts as `version: 1\n`) with `entries` added, line
