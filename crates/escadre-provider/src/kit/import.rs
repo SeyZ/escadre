@@ -447,7 +447,7 @@ fn has_token_prefix(text: &str) -> bool {
 
 /// `value` holds text a secret could hide in: it isn't blank, and isn't only `${NAME}`
 /// references after an optional `Bearer ` (`${T}`, `${A}${B}`, `Bearer ${T}`).
-fn is_literal(value: &str) -> bool {
+pub fn is_literal(value: &str) -> bool {
     let value = value.trim();
     !value.is_empty() && !only_references(value.strip_prefix("Bearer ").unwrap_or(value))
 }

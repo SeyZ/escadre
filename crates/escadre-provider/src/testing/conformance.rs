@@ -8,7 +8,8 @@ use std::sync::Mutex;
 use super::{MemoryFs, NoFiles};
 use crate::http::{HttpRequest, HttpResponse, HttpTransport, Method, is_forwardable};
 use crate::{
-    Account, AgentSpec, HostInfo, Provider, ProviderContext, Resource, Secret, mask, values_of,
+    Account, AgentSpec, HostInfo, ImportedAgent, ListContext, Provider, ProviderContext, Resource,
+    Secret, mask, values_of,
 };
 
 /// One agent to run the suite on, rendered for `host`. The suite gives it its own `vars`: a fake
@@ -131,7 +132,103 @@ fn check_case(provider: &dyn Provider, case: &Case) -> Result<(), String> {
     check_channels(agent, &resources)?;
     let placeholder = render(&placeholders)?;
     check_normal_forms(provider, &placeholder, &case.variants)?;
+    check_listing(provider, &placeholders, &placeholder, &host)?;
     check_values(agent, &resources, &placeholder)
+}
+
+/// A right string back into a right: a built-in's name, or `<tool>.<name>`.
+fn right_of(text: &str) -> Option<crate::Right> {
+    if let Some(builtin) = crate::BuiltinRight::from_name(text) {
+        return Some(crate::Right::Builtin(builtin));
+    }
+    let (tool, name) = text.split_once('.')?;
+    Some(crate::Right::Mcp {
+        tool: tool.into(),
+        name: name.into(),
+    })
+}
+
+/// Rule 13 (M7 spec §3.5, rule 12 there; DECISIONS 73 R1): with exactly the placeholder render
+/// written to a fresh file system, `list` (given the case's workspace as `--path`) returns one
+/// agent, besides carriers of warnings, with nothing it can't import, whose spec renders the
+/// same ids and bytes. Providers whose `list` is `import/unsupported` are skipped.
+fn check_listing(
+    provider: &dyn Provider,
+    agent: &AgentSpec,
+    rendered: &[Resource],
+    host: &HostInfo,
+) -> Result<(), String> {
+    let fs = MemoryFs::new();
+    let ctx = ProviderContext {
+        fs: &fs,
+        home: host.home.clone(),
+        env: host.env.clone(),
+        env_present: BTreeSet::new(),
+        http: None,
+        account: None,
+    };
+    for resource in rendered {
+        provider
+            .write(resource, &ctx)
+            .map_err(|e| format!("rule 13, writing {} failed: {e}", resource.id))?;
+    }
+    let read_only = crate::ReadOnlyFs::new(&fs, provider.name(), "listing");
+    let listed = provider.list(&ListContext {
+        host: ctx.with_fs(&read_only),
+        paths: agent.workspace.iter().cloned().collect(),
+    });
+    let agents = match listed {
+        Err(crate::Error::Diagnostic(d)) if d.code == "import/unsupported" => return Ok(()),
+        Err(e) => return Err(format!("rule 13, list failed: {e}")),
+        Ok(agents) => agents,
+    };
+    let agents: Vec<ImportedAgent> = agents.into_iter().filter(|a| !a.name.is_empty()).collect();
+    let [found] = agents.as_slice() else {
+        return Err(format!(
+            "rule 13, list found {} agents, not 1",
+            agents.len()
+        ));
+    };
+    if let Some(row) = found.unsupported.first() {
+        return Err(format!("rule 13, {} {}", row.label, row.message));
+    }
+    let parse = |list: &[String]| -> Result<Vec<crate::Right>, String> {
+        list.iter()
+            .map(|r| right_of(r).ok_or_else(|| format!("rule 13, list gave the right {r}")))
+            .collect()
+    };
+    let mut spec = AgentSpec {
+        name: found.name.clone(),
+        model: found.model.clone(),
+        workspace: found.workspace.clone(),
+        role: found.role.clone(),
+        skills: found.skills.clone(),
+        tools: found.tools.clone(),
+        rights: crate::Rights {
+            allow: parse(&found.rights.allow)?,
+            ask: parse(&found.rights.ask)?,
+            deny: parse(&found.rights.deny)?,
+        },
+        channels: found.channels.clone(),
+        ..agent.clone()
+    };
+    let names = provider.materializes(&spec);
+    spec = with_vars(&spec, &names, &|_, name| Secret::placeholder(name));
+    let again = provider
+        .render(&spec, host)
+        .map_err(|e| format!("rule 13, rendering the listed agent failed: {e}"))?;
+    for (expected, got) in rendered.iter().zip(&again) {
+        if expected.id != got.id || expected.content != got.content {
+            return Err(format!(
+                "rule 13, the listed agent renders {} differently",
+                expected.id
+            ));
+        }
+    }
+    if again.len() != rendered.len() {
+        return Err("rule 13, the listed agent renders other resources".into());
+    }
+    Ok(())
 }
 
 /// Runs rules 1 to 6 and 9 to 12 on every case, plus (M6 spec §4.3): (A1) no request carries a
@@ -549,6 +646,11 @@ mod tests {
         Reformats,
         FailsToNormalize,
         TrimsOneNewline,
+        Lists,
+        ListsWrong,
+        ListsTwo,
+        ListsBlocked,
+        ListsBadRight,
     }
 
     /// Renders `/w/A.md` (the role), `/w/B.md` (the host's home) and `/w/<channel>.txt` (its bot
@@ -686,6 +788,46 @@ mod tests {
                 _ => resource.content.clone(),
             };
             ctx.fs.write(&resource.id, &content)
+        }
+        /// `Lists` lists the role it finds in `/w/A.md`; `ListsWrong` loses its last line;
+        /// `ListsTwo` finds it twice; `ListsBlocked` says it can't be imported; `ListsBadRight`
+        /// gives a right that doesn't parse. Every listing starts with a carrier of warnings,
+        /// which isn't a candidate. Other flaws can't list.
+        fn list(&self, ctx: &ListContext) -> Result<Vec<ImportedAgent>> {
+            let role = ctx.host.fs.read("/w/A.md")?.unwrap_or_default();
+            let found = ImportedAgent {
+                name: "reviewer".into(),
+                identity: "/w".into(),
+                native: "/w".into(),
+                workspace: Some("/w".into()),
+                role: role.clone(),
+                ..Default::default()
+            };
+            let carrier = ImportedAgent {
+                warnings: vec![Diagnostic::warning("sample/listing", "careful")],
+                ..Default::default()
+            };
+            let found = match self.flaw {
+                Flaw::Lists => vec![found],
+                Flaw::ListsWrong => vec![ImportedAgent {
+                    role: role.lines().next().unwrap_or_default().to_string(),
+                    ..found
+                }],
+                Flaw::ListsTwo => vec![found.clone(), found],
+                Flaw::ListsBlocked => vec![ImportedAgent {
+                    unsupported: vec![crate::Unsupported::new("A.md", "is odd")],
+                    ..found
+                }],
+                Flaw::ListsBadRight => vec![ImportedAgent {
+                    rights: crate::ImportedRights {
+                        ask: vec!["everything".into()],
+                        ..Default::default()
+                    },
+                    ..found
+                }],
+                _ => return Err(crate::provider::no_listing(self.name())),
+            };
+            Ok(std::iter::once(carrier).chain(found).collect())
         }
         /// Trailing newlines of the role don't count; `Reformats` also uppercases it.
         fn normalize(&self, id: &str, text: &str) -> Result<String> {
@@ -879,6 +1021,38 @@ mod tests {
             assert_eq!(
                 check_all(&sample(flaw), &[case]),
                 Err(format!("sample conformance, bare agent: {what}")),
+                "{flaw:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn lists_what_it_rendered_back_into_the_same_render() {
+        let mut two_lines = agent();
+        two_lines.role = "Review.\nThen merge.\n".into();
+        assert_eq!(
+            check_all(
+                &sample(Flaw::Lists),
+                &[Case::new("bare agent", two_lines.clone())]
+            ),
+            Ok(())
+        );
+        let failures = [
+            (
+                Flaw::ListsWrong,
+                "rule 13, the listed agent renders /w/A.md differently",
+            ),
+            (Flaw::ListsTwo, "rule 13, list found 2 agents, not 1"),
+            (Flaw::ListsBlocked, "rule 13, A.md is odd"),
+            (
+                Flaw::ListsBadRight,
+                "rule 13, list gave the right everything",
+            ),
+        ];
+        for (flaw, what) in failures {
+            assert_eq!(
+                check_all(&sample(flaw), &[Case::new("two lines", two_lines.clone())]),
+                Err(format!("sample conformance, two lines: {what}")),
                 "{flaw:?}"
             );
         }

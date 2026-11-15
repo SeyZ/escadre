@@ -3,13 +3,14 @@
 
 mod detect;
 mod inspect;
+mod list;
 pub mod model;
 mod render;
 
 use escadre_provider::kit::import::instruction_normal_form;
 use escadre_provider::{
-    AgentSpec, DetectContext, Detection, Diagnostic, Error, HostInfo, Provider, ProviderContext,
-    Resource, Result, Starter,
+    AgentSpec, DetectContext, Detection, Diagnostic, Error, HostInfo, ImportedAgent, ListContext,
+    Provider, ProviderContext, Resource, Result, Starter,
 };
 
 pub use detect::version as claude_version;
@@ -28,6 +29,11 @@ impl Provider for ClaudeCode {
 
     fn detect(&self, ctx: &DetectContext) -> Detection {
         detect::detect(ctx)
+    }
+
+    /// The trusted workspaces of `~/.claude.json` and `--path` (M7 spec §7.3).
+    fn list(&self, ctx: &ListContext) -> Result<Vec<ImportedAgent>> {
+        list::list(ctx)
     }
 
     /// M7 §4: the instruction rule for `CLAUDE.md`, the model rule for the two JSON files, the
