@@ -438,6 +438,34 @@ fn keeps_escadre_yaml_when_the_state_cant_be_restored() {
     assert!(state["agents"]["reviewer"].is_object());
 }
 
+/// DECISIONS 84 amendment: an `escadre.yaml` that changed since step 3 isn't put back, so the
+/// files it names stay too.
+#[test]
+fn keeps_the_files_it_wrote_when_escadre_yaml_changed_meanwhile() {
+    let p = empty_project();
+    let tools = Tools::new(&["claude"]);
+    reviewer(&p, false);
+    let out = p
+        .escadre_with(&tools)
+        .env("ESCADRE_TEST_IMPORT_FAULT", "reformat,final")
+        .args(["import", "--yes"])
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(1));
+    assert_eq!(
+        String::from_utf8(out.stderr).unwrap(),
+        "  ✕ import couldn't restore escadre.yaml because it changed while import was running, so it kept the role and skill files it wrote\n    → please report this with escadre --version\n"
+    );
+    assert_eq!(
+        p.read("escadre.yaml"),
+        format!("{CONFIG}# saved by an editor\n")
+    );
+    assert_eq!(p.read("roles/reviewer.md"), "Review pull requests.\n");
+    assert_eq!(p.read("skills/code-review/SKILL.md"), SKILL);
+    // State is put back: no agent is in it.
+    assert!(!p.path(".escadre/state.json").exists());
+}
+
 #[test]
 fn adopts_an_identical_role_file_and_never_deletes_it() {
     let p = project_with("agents: {}\n");

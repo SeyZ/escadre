@@ -23,7 +23,8 @@ use crate::state::{State, write_state};
 /// Where a test makes `commit_import` fail (M7 spec §13, plan Decision 30): `dir`, `role`,
 /// `skill`, `config`, `state`, `final`, `restore-state`, `restore-config`, `remove` (every
 /// removal of a created file or directory fails); `plan` makes the final plan refuse the listed
-/// formatting updates; `edit` makes step 3 write one more key (`version: 1` in front); `touch`
+/// formatting updates; `edit` makes step 3 write one more key (`version: 1` in front), and
+/// `reformat` adds a comment to `escadre.yaml` right after step 3 wrote it; `touch`
 /// changes the first local native file before the final check, `adopted` edits the first role
 /// file of yours the preview read for a candidate, before step 1. Outside tests it answers `false`
 /// everywhere.
@@ -256,6 +257,10 @@ fn locked(
             "import couldn't restore {}, so it kept the role and skill files it wrote",
             config.file_name()
         ))),
+        Err(Restore::Changed) => Err(internal(format!(
+            "import couldn't restore {} because it changed while import was running, so it kept the role and skill files it wrote",
+            config.file_name()
+        ))),
     }
 }
 
@@ -328,6 +333,9 @@ fn steps(
             false => after.clone(),
         };
         let target = write_atomically(&config.path, &after).map_err(|e| failed(&name, e))?;
+        if fault("reformat") {
+            let _ = std::fs::write(&target, format!("{after}# saved by an editor\n"));
+        }
         done.config = Some((target, writes.config_before.clone(), after));
         written.push(name);
     }
@@ -534,13 +542,16 @@ fn judge_plan(
 enum Restore {
     State,
     Config,
+    /// `escadre.yaml` no longer holds what step 3 wrote, so it isn't put back.
+    Changed,
 }
 
-/// Undoes `done` in reverse: state, then `escadre.yaml` (unless its bytes are no longer what
-/// import wrote), then the files and the directories import created, each that stays an
-/// `import/left-behind` warning, named relative to `dir`. A state or an `escadre.yaml` that
-/// can't be restored stops it there: what came before stays, so no agent is in state without
-/// being in `escadre.yaml`, and no role or skill file `escadre.yaml` names is missing.
+/// Undoes `done` in reverse: state, then `escadre.yaml`, then the files and the directories
+/// import created, each that stays an `import/left-behind` warning, named relative to `dir`. A
+/// state or an `escadre.yaml` that can't be restored, or an `escadre.yaml` whose bytes are no
+/// longer what import wrote, stops it there (DECISIONS 84): what came before stays, so no agent
+/// is in state without being in `escadre.yaml`, and no role or skill file `escadre.yaml` names is
+/// missing.
 fn rollback(
     done: &Done,
     state_path: &Path,
@@ -562,9 +573,10 @@ fn rollback(
         // A write that failed between its temp file and the rename leaves the temp file.
         let _ = std::fs::remove_file(state_path.with_extension("json.tmp"));
     }
-    if let Some((target, before, after)) = &done.config
-        && read(target).as_ref() == Some(after)
-    {
+    if let Some((target, before, after)) = &done.config {
+        if read(target).as_ref() != Some(after) {
+            return Err(Restore::Changed);
+        }
         if fault("restore-config") {
             return Err(Restore::Config);
         }
@@ -699,7 +711,13 @@ mod tests {
                 ..Default::default()
             },
         );
-        for change in [create, outside, unlisted, created, rights] {
+        let mut listens = update("reviewer", "file:/r/CLAUDE.md");
+        listens.listens = vec![crate::plan::ListensChange {
+            sign: crate::plan::Sign::Plus,
+            channel: "support".into(),
+            handover: None,
+        }];
+        for change in [create, outside, unlisted, created, rights, listens] {
             let after = out(vec![change], Vec::new(), &[]);
             assert_eq!(judge(&before, &after), Err("reviewer".into()));
         }
@@ -769,6 +787,12 @@ mod tests {
         assert_eq!(judge(&before, &blocked), Err("reviewer".into()));
         let named = out(Vec::new(), vec![unmanaged], &[]);
         assert_eq!(judge(&before, &named), Err("reviewer".into()));
+        // A channel error naming it, without a block.
+        let mut channel = out(Vec::new(), Vec::new(), &[]);
+        channel
+            .channel_diagnostics
+            .push(Diagnostic::error("channel/handover", "x").with_agent("reviewer"));
+        assert_eq!(judge(&before, &channel), Err("reviewer".into()));
     }
 
     #[test]

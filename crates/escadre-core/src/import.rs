@@ -2316,6 +2316,26 @@ mod tests {
         assert!(preview.writes.records.is_empty());
     }
 
+    /// DECISIONS 84, §7.7 step 1: a skill folder of yours holds as the preview read it only while
+    /// every file in it reads the same, so an edit there is a change, never `import/internal`.
+    #[test]
+    fn holds_a_skill_folder_only_while_its_files_read_the_same() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let folder = dir.path().join("code-review");
+        std::fs::create_dir_all(folder.join("docs")).unwrap();
+        std::fs::write(folder.join("SKILL.md"), "---\nname: code-review\n---\n").unwrap();
+        std::fs::write(folder.join("docs/notes.md"), "Notes.\n").unwrap();
+        let read = Adopted::Folder(skill_folder(&folder).unwrap());
+        assert!(read.holds(&folder));
+        std::fs::write(folder.join("docs/notes.md"), "Edited.\n").unwrap();
+        assert!(!read.holds(&folder));
+        std::fs::write(folder.join("docs/notes.md"), "Notes.\n").unwrap();
+        std::fs::write(folder.join("extra.md"), "More.\n").unwrap();
+        assert!(!read.holds(&folder));
+        std::fs::remove_dir_all(&folder).unwrap();
+        assert!(!read.holds(&folder));
+    }
+
     /// DECISIONS 91 (b): the core blocks a model that looks like a secret, whatever provider
     /// lists it, and writes nothing of it; a model name still imports.
     #[test]
