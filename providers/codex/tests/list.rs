@@ -124,6 +124,28 @@ fn turns_a_trusted_workspace_into_its_agent() {
     );
 }
 
+/// `"never"` denies what it can't ask about (M3 §3), and needs no `approvals_reviewer`.
+#[test]
+fn denies_what_never_cant_ask_about() {
+    let agent = list(&trusted(
+        "approval_policy = \"never\"\nsandbox_mode = \"read-only\"\nweb_search = \"disabled\"\n",
+    ))
+    .remove(0);
+    assert_eq!(agent.unsupported, []);
+    assert_eq!(
+        agent.rights,
+        ImportedRights {
+            allow: vec!["shell".into()],
+            ask: vec![],
+            deny: vec![
+                "files.write".into(),
+                "web.fetch".into(),
+                "web.search".into()
+            ],
+        }
+    );
+}
+
 fn rows(config: &str) -> Vec<Unsupported> {
     list(&trusted(config)).remove(0).unsupported
 }
@@ -221,8 +243,8 @@ fn says_why_each_workspace_cant_be_imported_as_it_is() {
                 "{BASE}[mcp_servers.github]\ncommand = \"npx\"\nurl = \"https://x.example.com\"\n"
             ),
             vec![row(
-                "mcp_servers.github uses settings Escadre doesn't manage: command and url",
-                server_out,
+                "mcp_servers.github sets both command and url",
+                "keep the one the server uses, then rerun escadre import",
             )],
         ),
         (
@@ -285,6 +307,70 @@ fn says_why_each_workspace_cant_be_imported_as_it_is() {
                     "replace it with env_http_headers = { X-Api-Key = \"DOCS_X_API_KEY\" }, then export DOCS_X_API_KEY where you run codex",
                 ),
             ],
+        ),
+        (
+            format!("{BASE}model = 5\n"),
+            vec![row(
+                "sets model to a value, which Escadre can't write",
+                "write it as a string, then rerun escadre import",
+            )],
+        ),
+        (
+            format!("{BASE}[mcp_servers.x]\n{prompt}"),
+            vec![row(
+                "mcp_servers.x uses settings Escadre doesn't manage: the whole entry",
+                server_out,
+            )],
+        ),
+        (
+            format!("{BASE}[features]\nshell_tool = \"yes\"\n"),
+            vec![row(
+                "sets features.shell_tool to \"yes\", which Escadre can't write",
+                "leave this agent out of Escadre for now",
+            )],
+        ),
+        (
+            format!(
+                "{}[sandbox_workspace_write]\nnetwork_access = 1\n",
+                BASE.replace("\"read-only\"", "\"workspace-write\"")
+            ),
+            vec![row(
+                "sets sandbox_workspace_write.network_access to a value, which Escadre can't write",
+                "leave this agent out of Escadre for now",
+            )],
+        ),
+        (
+            format!("{BASE}[features]\nunified_exec = true\n"),
+            vec![row(
+                "holds settings Escadre doesn't manage: features",
+                keep_out,
+            )],
+        ),
+        (
+            format!("{BASE}[sandbox_workspace_write]\nwritable_roots = []\n"),
+            vec![row(
+                "holds settings Escadre doesn't manage: sandbox_workspace_write",
+                keep_out,
+            )],
+        ),
+        (
+            // DECISIONS 85: codex passes `${VAR}` on as text.
+            format!(
+                "{BASE}[mcp_servers.github]\ncommand = \"npx\"\nenv = {{ API_KEY = \"${{API_KEY}}\" }}\n{prompt}"
+            ),
+            vec![row(
+                "mcp_servers.github reads ${API_KEY} as text, since codex doesn't expand it",
+                "use env_vars = [\"API_KEY\"]",
+            )],
+        ),
+        (
+            format!(
+                "{BASE}[mcp_servers.docs]\nurl = \"https://mcp.example.com\"\nhttp_headers = {{ Authorization = \"Bearer ${{DOCS_TOKEN}}\" }}\n{prompt}"
+            ),
+            vec![row(
+                "mcp_servers.docs reads ${DOCS_TOKEN} as text, since codex doesn't expand it",
+                "use env_http_headers or bearer_token_env_var",
+            )],
         ),
     ];
     for (config, expected) in cases {
@@ -599,6 +685,7 @@ fn blocks_only_the_workspace_it_cant_read_and_keeps_listing() {
             "can't read ~/.codex/config.toml: line 1, column 10",
         ),
         ("", "can't read ~/.codex/config.toml"),
+        ("projects = \"x\"\n", "can't read ~/.codex/config.toml"),
     ] {
         let fs = MemoryFs::new();
         fs.set(C, text);

@@ -45,12 +45,13 @@ const HTTP_KEYS: &[&str] = &[
 ];
 
 /// The workspaces `doc` trusts, in file order, however their tables are written: `inspect`
-/// blocks the forms Escadre can't adopt.
-fn trusted_projects(doc: &DocumentMut) -> Vec<String> {
-    let Some(projects) = doc.get("projects").and_then(Item::as_table_like) else {
-        return Vec::new();
+/// blocks the forms Escadre can't adopt. `None` when `projects` is there but isn't a table.
+fn trusted_projects(doc: &DocumentMut) -> Option<Vec<String>> {
+    let Some(projects) = doc.get("projects") else {
+        return Some(Vec::new());
     };
-    projects
+    let projects = projects.as_table_like()?;
+    let trusted = projects
         .iter()
         .filter(|(_, entry)| {
             entry
@@ -60,7 +61,8 @@ fn trusted_projects(doc: &DocumentMut) -> Vec<String> {
                 == Some("trusted")
         })
         .map(|(path, _)| path.to_string())
-        .collect()
+        .collect();
+    Some(trusted)
 }
 
 /// Every candidate: the projects `C/config.toml` trusts, then `--path`, each folder once. A
@@ -93,7 +95,10 @@ pub fn list(ctx: &ListContext) -> Vec<ImportedAgent> {
                     )));
                 }
                 Ok(parsed) => {
-                    dirs.extend(trusted_projects(&parsed));
+                    match trusted_projects(&parsed) {
+                        Some(trusted) => dirs.extend(trusted),
+                        None => warnings.push(warn(format!("can't read {shown}"))),
+                    }
                     doc = Some(parsed);
                 }
             },
@@ -390,6 +395,32 @@ fn is_tool_name(name: &str) -> bool {
         && !matches!(name, "shell" | "files" | "web")
 }
 
+/// The name of the first `${NAME}` in `value`: Codex passes it on as text, never expanded.
+fn reference(value: &str) -> Option<&str> {
+    let mut rest = value;
+    while let Some(start) = rest.find("${") {
+        let inner = &rest[start + 2..];
+        let end = inner.find('}')?;
+        let name = &inner[..end];
+        if name.starts_with(|c: char| c.is_ascii_alphabetic() || c == '_')
+            && name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
+        {
+            return Some(name);
+        }
+        rest = &inner[end + 1..];
+    }
+    None
+}
+
+/// DECISIONS 85: `mcp_servers.<t> reads ${NAME} as text, since codex doesn't expand it`.
+fn as_text(at: &str, name: &str, fix: String) -> Unsupported {
+    Unsupported::new(
+        LABEL,
+        format!("{at} reads ${{{name}}} as text, since codex doesn't expand it"),
+    )
+    .with_fix(fix)
+}
+
 /// The variable name §7.4 proposes first for `slot`, which never involves the agent's name.
 fn variable(slot: SecretSlot) -> String {
     variable_candidates("", &slot)
@@ -432,7 +463,10 @@ fn server_rights(
         (Some(_), None) => STDIO_KEYS,
         (None, Some(_)) => HTTP_KEYS,
         (Some(_), Some(_)) => {
-            rows.push(beyond_row("command and url"));
+            rows.push(
+                Unsupported::new(LABEL, format!("{at} sets both command and url"))
+                    .with_fix("keep the one the server uses, then rerun escadre import"),
+            );
             return;
         }
         (None, None) => {
@@ -477,7 +511,13 @@ fn server_rights(
         }
         let mut env: Vec<(String, String)> = Vec::new();
         for (key, value) in map("env") {
-            if is_literal(&value) {
+            if let Some(name) = reference(&value) {
+                rows.push(as_text(
+                    &at,
+                    name,
+                    format!("use env_vars = [{}]", toml::string(name)),
+                ));
+            } else if is_literal(&value) {
                 if is_secret_name(&key) {
                     rows.push(
                         Unsupported::new(
@@ -541,6 +581,14 @@ fn server_rights(
         }
         // Codex sends these as written: every literal one is a secret (§7.4).
         for (header, value) in map("http_headers") {
+            if let Some(name) = reference(&value) {
+                rows.push(as_text(
+                    &at,
+                    name,
+                    "use env_http_headers or bearer_token_env_var".into(),
+                ));
+                continue;
+            }
             if !is_literal(&value) {
                 headers.push((header, value));
                 continue;
