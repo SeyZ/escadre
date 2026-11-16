@@ -621,6 +621,8 @@ fn keeps_the_readme_init_import_and_status_examples_true() {
         "Claude Code and Codex files must already read their tokens from variables",
         "so check both folders for tokens before you commit.",
         "2 when `drift` finds changes or `status` finds an agent drifted or missing.",
+        "Running `destroy`, or removing the agent from `escadre.yaml` and running `apply`, deletes them",
+        "and that change never gives the agent more access.",
     ] {
         assert!(readme.contains(claim), "{claim}");
     }
