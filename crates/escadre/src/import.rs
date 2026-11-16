@@ -7,20 +7,19 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use escadre_core::{
-    AccountUse, Accounts, Action, HostPool, ImportInputs, ImportRequest, KeyUse, LocalFs,
-    ProviderResolver, Resolution, Secrets, ThreadSleeper, ValueMode, Values, accounts_in_use,
-    commit_import, find_config, known_hosts, load_config, load_config_source, load_import_config,
-    preview_import, read_state_text, resolve_config, ssh_exit_args, system_processes,
+    AccountUse, Accounts, Action, ImportInputs, ImportRequest, KeyUse, ProviderResolver,
+    Resolution, ThreadSleeper, ValueMode, Values, accounts_in_use, commit_import, find_config,
+    known_hosts, load_config, load_config_source, load_import_config, preview_import,
+    read_state_text, resolve_config, system_processes,
 };
-use escadre_provider::{Diagnostic, HostInfo, ProviderContext};
+use escadre_provider::{Diagnostic, HostInfo};
 
 use crate::api::UreqConnector;
 use crate::cli::Cli;
 use crate::mask::Masker;
 use crate::paths::{absolutize, display_path};
-use crate::providers::{Providers, registry};
 use crate::report::Report;
-use crate::run::{control_path, default_keys, host_ssh, known, probe_timeout};
+use crate::setup::{Session, current_dir, home_dir, local_context, probing};
 
 /// The flags of `escadre import`.
 pub struct Args<'a> {
@@ -44,14 +43,9 @@ pub fn run(
             "--path needs --provider claude-code or --provider codex",
         ));
     }
-    let cwd = match std::env::current_dir() {
+    let cwd = match current_dir() {
         Ok(cwd) => cwd,
-        Err(e) => {
-            return report.fail(Diagnostic::error(
-                "runtime/cwd",
-                format!("can't read the current directory: {e}"),
-            ));
-        }
+        Err(error) => return report.fail(*error),
     };
     // M1's rule, else `./escadre.yaml`, which import would create (§2).
     let path: PathBuf = match &cli.config {
@@ -77,11 +71,9 @@ pub fn run(
     let Some(config) = loaded.config else {
         return 1;
     };
-    let Some(home) = std::env::home_dir() else {
-        return report.fail(
-            Diagnostic::error("runtime/home", "can't find your home directory")
-                .with_fix("set HOME, then rerun"),
-        );
+    let home = match home_dir() {
+        Ok(home) => home,
+        Err(error) => return report.fail(*error),
     };
     let host = HostInfo {
         home: home.to_string_lossy().into_owned(),
@@ -93,29 +85,14 @@ pub fn run(
     };
     // As `run` sets them up: plugins print masked with every value Escadre could know, and
     // `ssh` starts without, and masks with, every value Escadre could have written on a host.
-    let secrets = Arc::new(Secrets::new(env.clone(), &config));
-    let defaults = default_keys(&registry());
-    let providers = Providers::new(
-        std::env::var_os("PATH"),
-        report.plugin_stderr(),
-        masker.clone(),
-        Box::new(known(&config, Some(&state), &secrets, &defaults)),
-    );
-    let resolution = resolve_config(&config, &providers, &host);
-    let control_path = control_path(&env);
-    let ssh = host_ssh(
-        &config,
-        &resolution,
-        &state,
-        &providers,
-        &defaults,
-        masker,
-        &secrets,
-    );
+    let session = Session::new(&config, Some(&state), &env, report, masker);
+    let (secrets, providers) = (&session.secrets, &session.providers);
+    let resolution = resolve_config(&config, providers, &host);
+    let ssh = session.ssh(&config, &resolution, &state, masker, &env);
     // Listing an account sends `GET`s only (DECISIONS 73, R11), and needs its key, read as
     // `apply` reads keys, before anything is sent.
-    let listed = listed_accounts(args, &resolution, &providers);
-    let mut uses = accounts_in_use(&resolution.agents, &state, &providers);
+    let listed = listed_accounts(args, &resolution, providers);
+    let mut uses = accounts_in_use(&resolution.agents, &state, providers);
     for account in &listed {
         if !uses
             .iter()
@@ -133,7 +110,7 @@ pub fn run(
     .get_only();
     let mut keys = Values::default();
     let key_uses = key_uses(&listed);
-    keys.resolve_keys(&key_uses, &secrets, ValueMode::Apply, &config);
+    keys.resolve_keys(&key_uses, secrets, ValueMode::Apply, &config);
     masker.add(&keys.values);
     accounts.add_keys(&keys.values);
     if !keys.diagnostics.is_empty() {
@@ -142,25 +119,12 @@ pub fn run(
             return 1;
         }
     }
-    let local = ProviderContext {
-        fs: &LocalFs,
-        home: host.home.clone(),
-        env: env.clone(),
-        env_present: std::env::vars_os()
-            .filter_map(|(key, _)| key.into_string().ok())
-            .collect(),
-        http: None,
-        account: None,
-    };
-    let hosts = HostPool::new(
-        local,
-        known_hosts(&resolution.targets, &state),
-        ssh.clone(),
-        control_path.clone(),
-    )
-    .with_accounts(accounts)
-    .with_path(std::env::var_os("PATH"))
-    .with_probe_timeout(probe_timeout(&env));
+    let local = local_context(host.home.clone(), env.clone());
+    let hosts = probing(
+        ssh.pool(local, known_hosts(&resolution.targets, &state))
+            .with_accounts(accounts),
+        &env,
+    );
     // Local `--path`s are relative to the current directory; remote ones `/` or `~/` (§7.1).
     let paths = args
         .paths
@@ -187,7 +151,7 @@ pub fn run(
         text,
         state: &state,
         state_text,
-        providers: &providers,
+        providers,
         hosts: &hosts,
         env: &env,
         host: &host,
@@ -233,11 +197,7 @@ pub fn run(
             Err(error) => code = report.fail(*error),
         }
     }
-    if let Some(control_path) = &control_path {
-        for host in hosts.contacted() {
-            ssh.run(&ssh_exit_args(host, control_path), None);
-        }
-    }
+    ssh.close(&hosts);
     code
 }
 

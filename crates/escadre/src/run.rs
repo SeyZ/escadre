@@ -3,19 +3,16 @@ use std::ffi::OsString;
 use std::io::IsTerminal;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
 
 use clap::Parser;
 use escadre_core::{
-    Accounts, DriftKind, HostPool, Hosts, LoadedConfig, LocalFs, PlanInputs, ProviderResolver,
-    Registry, Resolution, Secrets, SpawnSsh, SshRunner, State, StateLock, ThreadSleeper,
-    VERSION_TIMEOUT, ValueMode, Values, accounts_in_use, agent_statuses, apply_plan_with,
-    compute_plan_with, config_keys, config_not_found, core_order, detect_drift_with, find_config,
-    has_errors, key_variables, known_hosts, known_values, load_config, plan_columns, plan_texts,
-    read_state, resolve_config, resolve_values, ssh_exit_args, state_keys, status_exit_code,
-    system_processes, values_of_names, written_names,
+    Accounts, DriftKind, Hosts, LoadedConfig, PlanInputs, ProviderResolver, Resolution, Secrets,
+    State, StateLock, ThreadSleeper, ValueMode, Values, accounts_in_use, agent_statuses,
+    apply_plan_with, compute_plan_with, config_keys, config_not_found, core_order,
+    detect_drift_with, find_config, has_errors, known_hosts, load_config, plan_columns, plan_texts,
+    read_state, resolve_config, resolve_values, state_keys, status_exit_code, system_processes,
 };
-use escadre_provider::{Diagnostic, HostInfo, ProviderContext};
+use escadre_provider::{Diagnostic, HostInfo};
 
 use crate::api::UreqConnector;
 use crate::cli::{Cli, Command};
@@ -23,78 +20,8 @@ use crate::color::color_enabled;
 use crate::mask::{Masker, install_panic_hook};
 use crate::paths::{absolutize, display_path};
 use crate::prompt::confirm;
-use crate::providers::{Providers, registry};
 use crate::report::Report;
-
-/// Variables Claude tools read an Anthropic key from, whatever the config uses (M6 spec §3.6).
-const ANTHROPIC_KEYS: [&str; 2] = ["ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN"];
-
-/// Every variable that may hold a key whatever the config and state name: the default key
-/// variable of each service in `registry`, then `ANTHROPIC_KEYS`, each once. What a plugin prints
-/// never shows their values (DECISIONS 60), and `ssh` starts without them (M6 spec §3.6).
-pub(crate) fn default_keys(registry: &Registry) -> Vec<String> {
-    let defaults = registry.services().iter().map(|s| s.key_env);
-    let mut names: Vec<String> = Vec::new();
-    for name in defaults.chain(ANTHROPIC_KEYS) {
-        if !names.iter().any(|n| n == name) {
-            names.push(name.to_string());
-        }
-    }
-    names
-}
-
-/// Every value Escadre could know before a plugin starts: the config's, state's and `.env`'s,
-/// then those of `defaults` (DECISIONS 46, 60). `Providers` reads it when the first plugin starts,
-/// so whatever one prints is masked whatever the command, API keys included.
-pub(crate) fn known<'a>(
-    config: &'a LoadedConfig,
-    state: Option<&'a State>,
-    secrets: &'a Secrets,
-    defaults: &'a [String],
-) -> impl Fn() -> Vec<(String, String)> + 'a {
-    move || {
-        let mut known = known_values(config, state, secrets);
-        for pair in values_of_names(defaults, secrets) {
-            if !known.contains(&pair) {
-                known.push(pair);
-            }
-        }
-        known
-    }
-}
-
-/// `ssh` for a command that may reach hosts (M2 spec §4, M4 spec §2.4, M6 spec §3.6): started
-/// without every variable whose value Escadre could have written on a host, so a `SendEnv` line
-/// in your ssh config can't forward one, and what a host prints is masked with their values,
-/// found the first time a host's line is shown. Nor any variable that may hold an API key
-/// (`defaults` included): keys are never written to a host, so host output isn't masked with them.
-pub(crate) fn host_ssh(
-    config: &LoadedConfig,
-    resolution: &Resolution,
-    state: &State,
-    providers: &dyn ProviderResolver,
-    defaults: &[String],
-    masker: &Masker,
-    secrets: &Arc<Secrets>,
-) -> Arc<dyn SshRunner> {
-    let names = written_names(config, resolution, state);
-    let mut hidden = names.clone();
-    let keys = key_variables(config, state, providers);
-    for name in keys.into_iter().chain(defaults.iter().cloned()) {
-        if !hidden.contains(&name) {
-            hidden.push(name);
-        }
-    }
-    let shown = masker.clone();
-    let ssh: Arc<dyn SshRunner> = Arc::new(
-        SpawnSsh::default()
-            .without_env(hidden)
-            .masking(Arc::new(move |line: &str| shown.apply_to_host_output(line))),
-    );
-    let found = secrets.clone();
-    masker.add_host_values_later(Box::new(move || values_of_names(&names, &found)));
-    ssh
-}
+use crate::setup::{Session, current_dir, home_dir, local_context};
 
 /// The accounts `command` reaches: `GET`s only for every command but `apply` and `destroy`, so a
 /// command that reads can't change an account whatever a provider asks (DECISIONS 91 (f)).
@@ -103,27 +30,6 @@ fn accounts_for(command: &Command, accounts: Accounts) -> Accounts {
         Command::Apply { .. } | Command::Destroy => accounts,
         _ => accounts.get_only(),
     }
-}
-
-/// One master connection per host for the whole run, closed before exiting (M2 spec §4).
-pub(crate) fn control_path(env: &BTreeMap<String, String>) -> Option<String> {
-    (env.get("ESCADRE_SSH_MULTIPLEX").map(String::as_str) != Some("0"))
-        .then(|| format!("/tmp/escadre-{}-%C", std::process::id()))
-}
-
-/// How long this machine's probe waits for `--version`: 5 seconds, or in a debug build the
-/// seconds `ESCADRE_TEST_PROBE_TIMEOUT` gives, a test hook so a fake tool answers on a loaded
-/// machine (DECISIONS 91 (i)). A release build never changes it.
-#[cfg(debug_assertions)]
-pub(crate) fn probe_timeout(env: &BTreeMap<String, String>) -> Duration {
-    env.get("ESCADRE_TEST_PROBE_TIMEOUT")
-        .and_then(|s| s.parse().ok())
-        .map_or(VERSION_TIMEOUT, Duration::from_secs)
-}
-
-#[cfg(not(debug_assertions))]
-pub(crate) fn probe_timeout(_env: &BTreeMap<String, String>) -> Duration {
-    VERSION_TIMEOUT
 }
 
 /// Runs one command and returns the exit code: 0 success, 1 error, 2 drift found.
@@ -178,14 +84,9 @@ pub fn main(args: impl IntoIterator<Item = OsString>) -> u8 {
 }
 
 fn run(cli: &Cli, env: BTreeMap<String, String>, report: &Report, masker: &Masker) -> u8 {
-    let cwd = match std::env::current_dir() {
+    let cwd = match current_dir() {
         Ok(cwd) => cwd,
-        Err(e) => {
-            return report.fail(Diagnostic::error(
-                "runtime/cwd",
-                format!("can't read the current directory: {e}"),
-            ));
-        }
+        Err(error) => return report.fail(*error),
     };
     let path: PathBuf = match &cli.config {
         Some(path) => absolutize(&cwd, path),
@@ -214,28 +115,19 @@ fn run(cli: &Cli, env: BTreeMap<String, String>, report: &Report, masker: &Maske
         }
         _ => None,
     };
-    let Some(home) = std::env::home_dir() else {
-        return report.fail(
-            Diagnostic::error("runtime/home", "can't find your home directory")
-                .with_fix("set HOME, then rerun"),
-        );
+    let home = match home_dir() {
+        Ok(home) => home,
+        Err(error) => return report.fail(*error),
     };
     // This machine, as local agents render for it (M3 spec §1).
     let host = HostInfo {
         home: home.to_string_lossy().into_owned(),
         env,
     };
-    // Secret values come from this process's environment, then `.env` (M4 spec §2.1).
-    let secrets = Arc::new(Secrets::new(host.env.clone(), &config));
     let state = read_state(&config.dir);
-    let defaults = default_keys(&registry());
-    let providers = Providers::new(
-        std::env::var_os("PATH"),
-        report.plugin_stderr(),
-        masker.clone(),
-        Box::new(known(&config, state.as_ref().ok(), &secrets, &defaults)),
-    );
-    let resolution = resolve_config(&config, &providers, &host);
+    let session = Session::new(&config, state.as_ref().ok(), &host.env, report, masker);
+    let providers = &session.providers;
+    let resolution = resolve_config(&config, providers, &host);
     let checks = resolution.all_diagnostics();
     // Without errors, `plan`, `apply` and `status` show these with the secret checks, in M4 spec
     // §3's order.
@@ -263,55 +155,31 @@ fn run(cli: &Cli, env: BTreeMap<String, String>, report: &Report, masker: &Maske
             return report.fail(error.clone().into_diagnostic("state/invalid"));
         }
     };
-    let control_path = control_path(&host.env);
-    let ssh = host_ssh(
-        &config,
-        &resolution,
-        state,
-        &providers,
-        &defaults,
-        masker,
-        &secrets,
-    );
-    // Every variable set here, by name: `env_present` reports names only, values ignored.
-    let present = std::env::vars_os()
-        .filter_map(|(key, _)| key.into_string().ok())
-        .collect();
+    let ssh = session.ssh(&config, &resolution, state, masker, &host.env);
     // Every account the command may reach, each with its own client (M6 spec §3.5). Base URL
     // overrides and proxies come from this process's environment, never from `.env`.
     let accounts = accounts_for(
         &cli.command,
         Accounts::new(
-            accounts_in_use(&resolution.agents, state, &providers),
+            accounts_in_use(&resolution.agents, state, providers),
             &host.env,
             Arc::new(UreqConnector::new(&host.env)),
             Arc::new(ThreadSleeper),
         ),
     );
-    let local = ProviderContext {
-        fs: &LocalFs,
-        home: host.home,
-        env: host.env,
-        env_present: present,
-        http: None,
-        account: None,
-    };
-    let hosts = HostPool::new(
-        local,
-        known_hosts(&resolution.targets, state),
-        ssh.clone(),
-        control_path.clone(),
-    )
-    .with_accounts(accounts);
+    let local = local_context(host.home, host.env);
+    let hosts = ssh
+        .pool(local, known_hosts(&resolution.targets, state))
+        .with_accounts(accounts);
     let run = Run {
         cli,
         config: &config,
         state,
-        providers: &providers,
+        providers,
         hosts: &hosts,
         accounts: hosts.accounts(),
         report,
-        secrets: &secrets,
+        secrets: &session.secrets,
         masker,
     };
     let code = match cli.command {
@@ -320,11 +188,7 @@ fn run(cli: &Cli, env: BTreeMap<String, String>, report: &Report, masker: &Maske
         Command::Destroy => run.change(None),
         _ => run.change(Some(&resolution)),
     };
-    if let Some(control_path) = &control_path {
-        for host in hosts.contacted() {
-            ssh.run(&ssh_exit_args(host, control_path), None);
-        }
-    }
+    ssh.close(&hosts);
     code
 }
 
@@ -559,15 +423,17 @@ mod tests {
     use std::sync::Mutex;
 
     use escadre_core::{
-        AgentState, ApiAuth, ApiClient, ApiService, Connector, ResourceState, SshOutput,
-        hash_content,
+        AgentState, ApiAuth, ApiClient, ApiService, Connector, HostPool, ResourceState, SshOutput,
+        SshRunner, hash_content,
     };
     use escadre_provider::http::{HttpResponse, Method};
     use escadre_provider::testing::MemoryFs;
-    use escadre_provider::{AgentSpec, Error, Provider, Resource, Result};
+    use escadre_provider::{AgentSpec, Error, Provider, ProviderContext, Resource, Result};
     use tempfile::TempDir;
 
     use super::*;
+    use crate::providers::{Providers, registry};
+    use crate::setup::default_keys;
 
     const CLOUD: ApiService = ApiService {
         provider: "cloud",

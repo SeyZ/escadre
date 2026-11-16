@@ -6,17 +6,17 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use escadre_core::{
-    HostPool, LocalFs, STARTER_ROLE, STARTER_ROLE_PATH, SpawnSsh, create_files, detect_starters,
-    existing, nested, render_example, render_init, starter_config,
+    HostPool, STARTER_ROLE, STARTER_ROLE_PATH, SpawnSsh, create_files, detect_starters, existing,
+    nested, render_example, render_init, starter_config,
 };
-use escadre_provider::{Diagnostic, ProviderContext};
+use escadre_provider::Diagnostic;
 
 use crate::cli::Cli;
 use crate::mask::Masker;
 use crate::paths::absolutize;
 use crate::providers::Providers;
 use crate::report::Report;
-use crate::run::probe_timeout;
+use crate::setup::{current_dir, home_dir, local_context, probing};
 
 mod examples {
     include!(concat!(env!("OUT_DIR"), "/examples.rs"));
@@ -31,14 +31,9 @@ pub fn run(
     report: &Report,
     masker: &Masker,
 ) -> u8 {
-    let cwd = match std::env::current_dir() {
+    let cwd = match current_dir() {
         Ok(cwd) => cwd,
-        Err(e) => {
-            return report.fail(Diagnostic::error(
-                "runtime/cwd",
-                format!("can't read the current directory: {e}"),
-            ));
-        }
+        Err(error) => return report.fail(*error),
     };
     let no_file = |path: &Path| {
         Diagnostic::error(
@@ -67,11 +62,9 @@ pub fn run(
         report.diagnostics(&taken);
         return 1;
     }
-    let Some(home) = std::env::home_dir() else {
-        return report.fail(
-            Diagnostic::error("runtime/home", "can't find your home directory")
-                .with_fix("set HOME, then rerun"),
-        );
+    let home = match home_dir() {
+        Ok(home) => home,
+        Err(error) => return report.fail(*error),
     };
     // Built-ins only, so no plugin starts and there's nothing to pre-fill the masker with.
     let providers = Providers::new(
@@ -80,22 +73,12 @@ pub fn run(
         masker.clone(),
         Box::new(Vec::new),
     );
-    // Every variable set here, by name, as `run` gives them.
-    let present = std::env::vars_os()
-        .filter_map(|(key, _)| key.into_string().ok())
-        .collect();
-    let local = ProviderContext {
-        fs: &LocalFs,
-        home: home.to_string_lossy().into_owned(),
-        env: env.clone(),
-        env_present: present,
-        http: None,
-        account: None,
-    };
+    let local = local_context(home.to_string_lossy().into_owned(), env.clone());
     // Nothing remote: detection runs on this machine only.
-    let hosts = HostPool::new(local, Vec::new(), Arc::new(SpawnSsh::default()), None)
-        .with_path(std::env::var_os("PATH"))
-        .with_probe_timeout(probe_timeout(env));
+    let hosts = probing(
+        HostPool::new(local, Vec::new(), Arc::new(SpawnSsh::default()), None),
+        env,
+    );
     let detected = detect_starters(&providers, &hosts, &dir, &config_name);
     let mut diagnostics: Vec<Diagnostic> = nested(&dir).into_iter().collect();
     diagnostics.extend(detected.diagnostics.iter().cloned());

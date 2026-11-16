@@ -13,6 +13,7 @@ mod prompt;
 mod providers;
 mod report;
 mod run;
+mod setup;
 
 use std::process::ExitCode;
 

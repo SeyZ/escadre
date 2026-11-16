@@ -8,21 +8,20 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use escadre_core::{
-    Accounts, Connector, HostPool, Hosts, LoadedConfig, LocalFs, LockStatus, Placement, Plan,
-    ProviderResolver, Resolution, Secrets, State, ThreadSleeper, ValueMode, accounts_in_use,
-    agent_placements, config_keys, config_not_found, detect_account, detect_on, find_config,
-    has_errors, inspect_on, known_hosts, load_config, lock_status, locked, plan_texts, read_state,
-    resolve_config, resolve_values, ssh_exit_args, system_processes, takeover_status, variables_in,
+    Accounts, Connector, Hosts, LoadedConfig, LockStatus, Placement, Plan, ProviderResolver,
+    Resolution, State, ThreadSleeper, ValueMode, accounts_in_use, agent_placements, config_keys,
+    config_not_found, detect_account, detect_on, find_config, has_errors, inspect_on, known_hosts,
+    load_config, lock_status, locked, plan_texts, read_state, resolve_config, resolve_values,
+    system_processes, takeover_status, variables_in,
 };
-use escadre_provider::{Diagnostic, HostInfo, PathSegment, ProviderContext, Result, ToolSpec};
+use escadre_provider::{Diagnostic, HostInfo, PathSegment, Result, ToolSpec};
 
 use crate::api::UreqConnector;
 use crate::cli::Cli;
 use crate::mask::Masker;
 use crate::paths::{absolutize, display_path};
-use crate::providers::{Providers, registry};
 use crate::report::{JsonCheck, Report};
-use crate::run::{control_path, default_keys, host_ssh, known, probe_timeout};
+use crate::setup::{Session, current_dir, home_dir, local_context, probing};
 
 /// The report as it goes: counts and the `--json` checks.
 struct Checks<'a> {
@@ -113,22 +112,19 @@ pub fn run(cli: &Cli, env: BTreeMap<String, String>, report: &Report, masker: &M
         json: Vec::new(),
     };
     report.doctor_start();
-    let cwd = match std::env::current_dir() {
+    let cwd = match current_dir() {
         Ok(cwd) => cwd,
-        Err(e) => {
-            let d = Diagnostic::error(
-                "runtime/cwd",
-                format!("can't read the current directory: {e}"),
-            );
-            checks.found("config", d, None);
+        Err(error) => {
+            checks.found("config", *error, None);
             return checks.finish();
         }
     };
-    let Some(home) = std::env::home_dir() else {
-        let d = Diagnostic::error("runtime/home", "can't find your home directory")
-            .with_fix("set HOME, then rerun");
-        checks.found("config", d, None);
-        return checks.finish();
+    let home = match home_dir() {
+        Ok(home) => home,
+        Err(error) => {
+            checks.found("config", *error, None);
+            return checks.finish();
+        }
     };
     // 1. The config, as `validate` checks it.
     let path: Option<PathBuf> = match &cli.config {
@@ -164,15 +160,9 @@ pub fn run(cli: &Cli, env: BTreeMap<String, String>, report: &Report, masker: &M
         env: env.clone(),
     };
     // As `run` sets them up: plugins print masked with every value Escadre could know.
-    let secrets = Arc::new(Secrets::new(env.clone(), &config));
-    let defaults = default_keys(&registry());
-    let providers = Providers::new(
-        std::env::var_os("PATH"),
-        report.plugin_stderr(),
-        masker.clone(),
-        Box::new(known(&config, state.as_ref().ok(), &secrets, &defaults)),
-    );
-    let r = resolve_config(&config, &providers, &host);
+    let session = Session::new(&config, state.as_ref().ok(), &env, report, masker);
+    let (secrets, providers) = (&session.secrets, &session.providers);
+    let r = resolve_config(&config, providers, &host);
     let all = r.all_diagnostics();
     let valid = !has_errors(&all);
     if valid {
@@ -192,9 +182,9 @@ pub fn run(cli: &Cli, env: BTreeMap<String, String>, report: &Report, masker: &M
     let empty = State::empty();
     let state = state.as_ref().unwrap_or(&empty);
     // 3. The variables `apply` will need, read as `apply` reads them.
-    let mut values = resolve_values(&r, &config, &secrets, ValueMode::Apply);
-    let keys = config_keys(&r, &providers);
-    values.resolve_keys(&keys, &secrets, ValueMode::Apply, &config);
+    let mut values = resolve_values(&r, &config, secrets, ValueMode::Apply);
+    let keys = config_keys(&r, providers);
+    values.resolve_keys(&keys, secrets, ValueMode::Apply, &config);
     masker.add(&values.values);
     let mut needed: Vec<String> = Vec::new();
     let named = r.agents.iter().flat_map(|a| a.materialized.iter());
@@ -249,29 +239,15 @@ pub fn run(cli: &Cli, env: BTreeMap<String, String>, report: &Report, masker: &M
         checks.found("variables", d, None);
     }
     // 4. Each host some agent uses, in config and `hosts` order.
-    let control_path = control_path(&env);
-    let ssh = host_ssh(&config, &r, state, &providers, &defaults, masker, &secrets);
-    let accounts = reading_accounts(&r, &providers, &env, Arc::new(UreqConnector::new(&env)));
+    let ssh = session.ssh(&config, &r, state, masker, &env);
+    let accounts = reading_accounts(&r, providers, &env, Arc::new(UreqConnector::new(&env)));
     accounts.add_keys(&values.values);
-    let local = ProviderContext {
-        fs: &LocalFs,
-        home: host.home,
-        env: host.env,
-        env_present: std::env::vars_os()
-            .filter_map(|(key, _)| key.into_string().ok())
-            .collect(),
-        http: None,
-        account: None,
-    };
-    let hosts = HostPool::new(
-        local,
-        known_hosts(&r.targets, &State::empty()),
-        ssh.clone(),
-        control_path.clone(),
-    )
-    .with_accounts(accounts)
-    .with_path(std::env::var_os("PATH"))
-    .with_probe_timeout(probe_timeout(&env));
+    let local = local_context(host.home, host.env);
+    let hosts = probing(
+        ssh.pool(local, known_hosts(&r.targets, &State::empty()))
+            .with_accounts(accounts),
+        &env,
+    );
     let mut answered: HashSet<&str> = HashSet::new();
     let mut tried: HashSet<&str> = HashSet::new();
     for target in &r.targets {
@@ -298,7 +274,7 @@ pub fn run(cli: &Cli, env: BTreeMap<String, String>, report: &Report, masker: &M
     let builtins = providers.builtins();
     let mut places: Vec<(Placement, Vec<&str>)> = Vec::new();
     for agent in &r.agents {
-        for place in agent_placements(agent, &providers) {
+        for place in agent_placements(agent, providers) {
             let reachable = match &place {
                 Placement::Local => true,
                 Placement::Host(key) => answered.contains(key.as_str()),
@@ -392,7 +368,7 @@ pub fn run(cli: &Cli, env: BTreeMap<String, String>, report: &Report, masker: &M
                             .iter()
                             .filter(|a| {
                                 a.spec.provider == name
-                                    && agent_placements(a, &providers).contains(&place)
+                                    && agent_placements(a, providers).contains(&place)
                             })
                             .map(|a| a.spec.name.as_str())
                             .collect();
@@ -414,7 +390,7 @@ pub fn run(cli: &Cli, env: BTreeMap<String, String>, report: &Report, masker: &M
     let mut inspected = 0;
     let mut reported = false;
     for agent in &r.agents {
-        let places = agent_placements(agent, &providers);
+        let places = agent_placements(agent, providers);
         let provider = agent.spec.provider.as_str();
         let ok = places
             .iter()
@@ -441,11 +417,7 @@ pub fn run(cli: &Cli, env: BTreeMap<String, String>, report: &Report, masker: &M
         let text = format!("{agents} checked where {verb}, nothing to report");
         checks.pass("agents", text, None, None);
     }
-    if let Some(control_path) = &control_path {
-        for host in hosts.contacted() {
-            ssh.run(&ssh_exit_args(host, control_path), None);
-        }
-    }
+    ssh.close(&hosts);
     checks.finish()
 }
 
@@ -642,6 +614,7 @@ mod tests {
     use tempfile::TempDir;
 
     use super::*;
+    use crate::providers::Providers;
 
     /// Counts what reaches the network, and answers every exchange with `200 {}`.
     #[derive(Clone, Default)]
