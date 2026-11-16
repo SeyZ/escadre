@@ -497,37 +497,33 @@ fn never_quotes_tool_text_that_looks_like_a_secret() {
         format!("{{\"permissions\": {{{permissions}}}, \"enabledMcpjsonServers\": [\"github\"]}}")
     };
     let mcp = |server: &str| format!("{{\"mcpServers\": {{\"github\": {server}}}}}");
+    // DECISIONS 82: a rule that looks like it holds a secret blocks, whatever list it's in.
+    let secret_rule = || {
+        row(
+            S,
+            "has a rule that looks like it holds a secret, so it isn't shown",
+            "remove it from the tool's settings, then add it to escadre.yaml as a variable",
+        )
+    };
     let cases: Vec<(String, String, Vec<Unsupported>)> = vec![
         (
             settings(
                 "\"defaultMode\": \"default\", \"allow\": [\"Bash(curl -H \\\"Authorization: Bearer ghp_testtoken1\\\" https://api.github.com)\"]",
             ),
             mcp("{\"command\": \"npx\"}"),
-            vec![row(
-                S,
-                &format!("has a rule Escadre can't express {hidden}"),
-                "remove it (Claude Code then asks before those calls), then rerun escadre import",
-            )],
+            vec![secret_rule()],
         ),
         (
             settings(
                 "\"defaultMode\": \"default\", \"deny\": [\"Bash(export TOKEN=test-abc123)\"]",
             ),
             mcp("{\"command\": \"npx\"}"),
-            vec![row(
-                S,
-                &format!("has a deny rule Escadre can't express {hidden}"),
-                "leave this agent out of Escadre for now: removing the rule would let it do more",
-            )],
+            vec![secret_rule()],
         ),
         (
             settings("\"defaultMode\": \"default\", \"ask\": [\"mcp__ghp_testtoken1\"]"),
             mcp("{\"command\": \"npx\"}"),
-            vec![row(
-                S,
-                &format!("has a rule for a server .mcp.json doesn't define {hidden}"),
-                "remove it, or add its server to .mcp.json",
-            )],
+            vec![secret_rule()],
         ),
         (
             settings("\"defaultMode\": \"sk-test-abc123\""),
@@ -552,20 +548,12 @@ fn never_quotes_tool_text_that_looks_like_a_secret() {
                 "\"defaultMode\": \"default\", \"allow\": [\"Bash(API_KEY=test-abcd1234 npm start)\"]",
             ),
             mcp("{\"command\": \"npx\"}"),
-            vec![row(
-                S,
-                &format!("has a rule Escadre can't express {hidden}"),
-                "remove it (Claude Code then asks before those calls), then rerun escadre import",
-            )],
+            vec![secret_rule()],
         ),
         (
             settings("\"defaultMode\": \"default\", \"deny\": [\"Bash(TOKEN=test-abc123 make)\"]"),
             mcp("{\"command\": \"npx\"}"),
-            vec![row(
-                S,
-                &format!("has a deny rule Escadre can't express {hidden}"),
-                "leave this agent out of Escadre for now: removing the rule would let it do more",
-            )],
+            vec![secret_rule()],
         ),
         // The server is plain, the rest of the rule isn't.
         (
@@ -573,22 +561,14 @@ fn never_quotes_tool_text_that_looks_like_a_secret() {
                 "\"defaultMode\": \"default\", \"ask\": [\"mcp__nope__x(Bearer ghp_testtoken1)\"]",
             ),
             mcp("{\"command\": \"npx\"}"),
-            vec![row(
-                S,
-                &format!("has a rule for a server .mcp.json doesn't define {hidden}"),
-                "remove it, or add its server to .mcp.json",
-            )],
+            vec![secret_rule()],
         ),
         (
             settings(
                 "\"defaultMode\": \"default\", \"allow\": [\"mcp__github__ghp_testtoken1\"], \"deny\": [\"mcp__github__ghp_testtoken1\"]",
             ),
             mcp("{\"command\": \"npx\"}"),
-            vec![row(
-                S,
-                &format!("lists a rule in both allow and deny {hidden}"),
-                "keep it in deny only, then rerun escadre import",
-            )],
+            vec![secret_rule()],
         ),
         // A clean pattern is still quoted.
         (
@@ -612,6 +592,28 @@ fn never_quotes_tool_text_that_looks_like_a_secret() {
             assert!(!text.contains(secret), "{secret} is never shown");
         }
     }
+
+    // Nothing of a secret rule is written: no right, in any list; a clean rule still is one.
+    let fs = workspace(&[
+        ROLE,
+        (
+            S,
+            &settings(
+                "\"defaultMode\": \"default\", \"allow\": [\"Read\", \"mcp__github__ghp_testtoken1\"]",
+            ),
+        ),
+        (".mcp.json", &mcp("{\"command\": \"npx\"}")),
+    ]);
+    let agent = list(&fs, &[], &[]).remove(0);
+    assert_eq!(agent.unsupported, [secret_rule()]);
+    assert_eq!(
+        agent.rights,
+        ImportedRights {
+            allow: vec!["files.read".into()],
+            ..ImportedRights::default()
+        }
+    );
+    assert!(!format!("{agent:?}").contains("ghp_testtoken1"));
 
     let fs = workspace(&[
         ROLE,

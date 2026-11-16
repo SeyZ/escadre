@@ -185,10 +185,11 @@ pub const NOT_SHOWN: &str = "(it looks like it holds a secret, so it isn't shown
 
 /// DECISIONS 80: whether quoting `text` from a tool file (a rule pattern, a mode, a command path)
 /// could show a secret. [`secret_flag`]'s check (DECISIONS 74: shapes and token prefixes) runs on
-/// the parts of the text between blanks and quotes, which a text without blanks is whole (a url
-/// keeps its `://`, a header its `Name: value`); and on those parts split at `(`, `)`, `,`, `/`, `:`
-/// and `__` too, so the first word in `Bash(API_KEY=… cmd)`, a path segment, the text after
-/// `domain:` and each part of `mcp__<server>__<tool>` stand alone. Best effort, like DECISIONS 74.
+/// the whole text, whose header and assignment shapes may span blanks (`-HCookie: session=…`);
+/// on its parts between blanks and quotes (a url keeps its `://`, a header its `Name: value`);
+/// and on those parts split at `(`, `)`, `,`, `/`, `:` and `__` too, so the first word in
+/// `Bash(API_KEY=… cmd)`, a path segment, the text after `domain:` and each part of
+/// `mcp__<server>__<tool>` stand alone (DECISIONS 80, 82). Best effort, like DECISIONS 74.
 pub fn looks_secret(text: &str) -> bool {
     let parts = |text: &str, separators: &[char]| -> Vec<String> {
         text.split(|c: char| c.is_whitespace() || separators.contains(&c))
@@ -198,7 +199,8 @@ pub fn looks_secret(text: &str) -> bool {
     };
     const WORDS: &[char] = &['"', '\'', '`'];
     const SEGMENTS: &[char] = &['"', '\'', '`', '(', ')', ',', '/', ':'];
-    secret_flag(&parts(text, WORDS)).is_some()
+    secret_flag(&[text.to_string()]).is_some()
+        || secret_flag(&parts(text, WORDS)).is_some()
         || secret_flag(&parts(&text.replace("__", " "), SEGMENTS)).is_some()
 }
 

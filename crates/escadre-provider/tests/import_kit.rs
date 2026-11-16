@@ -640,6 +640,8 @@ fn tells_tool_text_that_looks_like_a_secret_from_text_it_can_quote() {
         "mcp__nope__x(Bearer ghp_abcdef123)",
         "Bash(curl -H \"Authorization: Bearer ghp_abcdef123\" https://api.github.com)",
         "Bash(curl https://u:p@api.example.com)",
+        // Only the whole text keeps a header glued to `-H` with its value after a blank.
+        "-HCookie: session=abc123",
         // Glued to `(`: the whole text keeps the url.
         "WebFetch(https://u:p@api.example.com)",
         "Bash(export TOKEN=abc123)",

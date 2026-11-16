@@ -480,16 +480,6 @@ fn with_default(value: &str) -> Option<String> {
     None
 }
 
-/// `<label>: <text>`, or `<label> (it looks like … isn't shown)` when `text` looks like it holds a
-/// secret (DECISIONS 80).
-fn quoted(label: &str, text: &str) -> String {
-    if looks_secret(text) {
-        format!("{label} {NOT_SHOWN}")
-    } else {
-        format!("{label}: {text}")
-    }
-}
-
 /// `.claude/settings.json`: the model, the rights, and what Escadre can't write.
 /// `servers` is `None` when `.mcp.json` couldn't be modeled: the checks against it are skipped.
 fn settings(
@@ -558,33 +548,45 @@ fn settings(
         ("deny", &permissions.deny),
     ] {
         for rule in list {
+            // DECISIONS 82: never a right, never quoted, whatever list it's in.
+            if looks_secret(rule) {
+                let row = Unsupported::new(
+                    SETTINGS,
+                    "has a rule that looks like it holds a secret, so it isn't shown",
+                )
+                .with_fix(
+                    "remove it from the tool's settings, then add it to escadre.yaml as a variable",
+                );
+                if !rows.contains(&row) {
+                    rows.push(row);
+                }
+                continue;
+            }
             let undefined = server_of(rule)
                 .filter(|s| servers.is_some_and(|names| !names.iter().any(|n| n == s)));
             if let Some(server) = undefined {
-                let label = "has a rule for a server .mcp.json doesn't define";
-                // The fix quotes the server too, so both are checked.
-                let row = if looks_secret(rule) || looks_secret(server) {
-                    Unsupported::new(SETTINGS, format!("{label} {NOT_SHOWN}"))
-                        .with_fix("remove it, or add its server to .mcp.json")
-                } else {
-                    Unsupported::new(SETTINGS, format!("{label}: {rule}"))
-                        .with_fix(format!("remove it, or add {server} to .mcp.json"))
-                };
-                rows.push(row);
+                // The server is part of the rule, which passed the check above.
+                rows.push(
+                    Unsupported::new(
+                        SETTINGS,
+                        format!("has a rule for a server .mcp.json doesn't define: {rule}"),
+                    )
+                    .with_fix(format!("remove it, or add {server} to .mcp.json")),
+                );
                 continue;
             }
             let Some(right) = right_of(rule) else {
                 rows.push(match level {
                     "deny" => Unsupported::new(
                         SETTINGS,
-                        quoted("has a deny rule Escadre can't express", rule),
+                        format!("has a deny rule Escadre can't express: {rule}"),
                     )
                     .with_fix(
                         "leave this agent out of Escadre for now: removing the rule would let it do more",
                     ),
                     _ => Unsupported::new(
                         SETTINGS,
-                        quoted("has a rule Escadre can't express", rule),
+                        format!("has a rule Escadre can't express: {rule}"),
                     )
                     .with_fix(
                         "remove it (Claude Code then asks before those calls), then rerun escadre import",
@@ -598,11 +600,7 @@ fn settings(
                     rows.push(
                         Unsupported::new(
                             SETTINGS,
-                            if looks_secret(rule) {
-                                format!("lists a rule in both {earlier} and {level} {NOT_SHOWN}")
-                            } else {
-                                format!("lists {rule} in both {earlier} and {level}")
-                            },
+                            format!("lists {rule} in both {earlier} and {level}"),
                         )
                         .with_fix(format!(
                             "keep it in {level} only, then rerun escadre import"
