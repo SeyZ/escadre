@@ -185,6 +185,40 @@ fn block_env(body: &str) -> String {
     format!("# BEGIN escadre:channels.help\n{body}# END escadre:channels.help\n")
 }
 
+/// A server's literal values are said to stay as text only when it has no row: a server that
+/// can't be imported writes nothing, so nothing of it stays anywhere.
+#[test]
+fn says_a_literal_stays_as_text_only_for_a_server_it_imports() {
+    let literals = |block: &str| -> Vec<String> {
+        let agent = list(&profile(block, "")).remove(0);
+        agent
+            .warnings
+            .iter()
+            .filter(|d| d.code == "import/literal-value")
+            .map(|d| d.message.clone())
+            .collect()
+    };
+    let env = "mcp_servers:\n  jira:\n    command: npx\n    env:\n      LEVEL: \"1\"\n";
+    let header = "mcp_servers:\n  jira:\n    url: https://mcp.example.com\n    headers:\n      X-Level: \"1\"\n";
+    assert_eq!(
+        literals(env),
+        ["tools.jira.env.LEVEL stays as text in escadre.yaml"]
+    );
+    assert_eq!(
+        literals(header),
+        ["tools.jira.headers.X-Level stays as text in escadre.yaml"]
+    );
+    let blocked_env = format!("{env}      GITHUB_TOKEN: ${{X}}\n");
+    let blocked_header = format!("{header}      X-Key: ${{X}}\n");
+    for block in [blocked_env, blocked_header] {
+        assert!(
+            !list(&profile(&block, "")).remove(0).unsupported.is_empty(),
+            "{block}"
+        );
+        assert_eq!(literals(&block), Vec::<String>::new(), "{block}");
+    }
+}
+
 #[test]
 fn says_why_each_profile_cant_be_imported_as_it_is() {
     let cases: Vec<(String, String, Vec<Unsupported>)> = vec![
