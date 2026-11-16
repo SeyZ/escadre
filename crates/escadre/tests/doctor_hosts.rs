@@ -8,14 +8,15 @@ use std::path::Path;
 
 use common::Fleet;
 
-/// Every file under `root` with its bytes, to prove `doctor` wrote nothing.
+/// Every file and directory under `root`, files with their bytes, to prove `doctor` wrote
+/// nothing. A link is recorded, never followed.
 fn snapshot(root: &Path) -> BTreeMap<String, Vec<u8>> {
     let mut files = BTreeMap::new();
     let mut stack = vec![root.to_path_buf()];
     while let Some(dir) = stack.pop() {
         for entry in std::fs::read_dir(&dir).into_iter().flatten().flatten() {
             let path = entry.path();
-            if path.is_dir() {
+            if entry.file_type().unwrap().is_dir() {
                 files.insert(format!("{}/", path.display()), Vec::new());
                 stack.push(path);
             } else {
@@ -34,12 +35,12 @@ fn rewords_tools_missing_on_a_host_for_ssh_sessions() {
     let fleet = Fleet::new(
         "targets:\n  ci:\n    hosts: [ci-1.internal]\nagents:\n  triager:\n    provider: codex\n    on: ci\n    workspace: ~/agents/triager\n    role: ./reviewer.md\n    rights:\n      allow: [shell]\n",
     );
-    let host_home = fleet.home("ci-1.internal");
-    std::fs::create_dir_all(host_home.join(".codex")).unwrap();
+    let host_root = fleet.root.path().join("ci-1.internal");
+    std::fs::create_dir_all(fleet.home("ci-1.internal").join(".codex")).unwrap();
     let (project, home, host) = (
         snapshot(fleet.project.dir.path()),
         snapshot(fleet.project.home.path()),
-        snapshot(&host_home),
+        snapshot(&host_root),
     );
     let out = fleet.escadre().arg("doctor").output().unwrap();
     assert_eq!(out.status.code(), Some(1));
@@ -54,5 +55,36 @@ fn rewords_tools_missing_on_a_host_for_ssh_sessions() {
         "project unchanged"
     );
     assert_eq!(snapshot(fleet.project.home.path()), home, "home unchanged");
-    assert_eq!(snapshot(&host_home), host, "host home unchanged");
+    // The whole host, not only its home: the fake `ssh` logs its calls outside it.
+    assert_eq!(snapshot(&host_root), host, "host unchanged");
+    // `ssh … true`, then the probes, on that host only, then the master connection closed
+    // (§9.1): never a tool run, not even `--version` of a tool `which` didn't find.
+    let codex_dir = fleet.home("ci-1.internal").join(".codex");
+    let codex_dir = codex_dir.display();
+    let commands: Vec<String> = fleet
+        .calls()
+        .iter()
+        .map(|call| {
+            // The master connection's path holds escadre's pid.
+            let (before, rest) = call.split_once("ControlPath=").unwrap();
+            let after = &rest[rest.find(' ').unwrap()..];
+            format!("{before}ControlPath=<path>{after}")
+        })
+        .collect();
+    let ssh = "-o BatchMode=yes -o ConnectTimeout=10 -o ControlMaster=auto -o ControlPath=<path> -o ControlPersist=60 -- ci-1.internal";
+    assert_eq!(
+        commands,
+        [
+            format!("{ssh} true"),
+            format!(
+                "{ssh} {}",
+                r#"printf '%s\0' "$HOME"; if [ "${CODEX_HOME+x}" = x ]; then printf '%s\0' "CODEX_HOME=$CODEX_HOME"; fi"#
+            ),
+            format!("{ssh} command -v -- codex"),
+            format!(
+                "{ssh} if [ -e '{codex_dir}' ] || [ -L '{codex_dir}' ]; then exit 0; else exit 44; fi"
+            ),
+            "-o ControlPath=<path> -O exit -- ci-1.internal".to_string(),
+        ]
+    );
 }
