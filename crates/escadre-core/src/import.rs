@@ -135,6 +135,9 @@ pub struct Preview {
     pub diagnostics: Vec<Diagnostic>,
     /// `on this machine`, `on ci-1.internal`, `in the account of PROD_ANTHROPIC_API_KEY`.
     pub place: String,
+    /// It stopped before any candidate was judged (an unknown target, `--as` misused, a listing
+    /// that failed): there's no preview to show, only `diagnostics` (DECISIONS 83 (e)).
+    pub stopped: bool,
     pub writes: Writes,
 }
 
@@ -144,6 +147,10 @@ pub type FoundValues<'a> = dyn Fn(&[(String, String)]) + 'a;
 /// What `entries` plans for a new agent: its `+ <path>` lines, the files to create, the entries
 /// to add.
 type Planned = (Vec<String>, Vec<(String, String)>, Vec<NewEntry>);
+
+/// What `variables` names for a new agent: the variables to set, and the names it takes with
+/// their values.
+type Named = (Vec<ImportedSecret>, BTreeMap<String, String>);
 
 /// What the preview works from.
 pub struct ImportInputs<'a> {
@@ -497,6 +504,7 @@ pub fn preview_import(inputs: &ImportInputs, request: &ImportRequest) -> Preview
                     )
                     .with_fix("add it under targets:, or leave --on out"),
                 );
+                preview.stopped = true;
                 return preview;
             }
         }
@@ -605,7 +613,12 @@ pub fn preview_import(inputs: &ImportInputs, request: &ImportRequest) -> Preview
             }
         }
     }
-    // §7.1: `<name>...`; §7.5 rule 3: `--as`.
+    // Without every listing, nothing found or missing can be told (DECISIONS 83 (e)).
+    if preview.diagnostics.iter().any(Diagnostic::is_error) {
+        preview.stopped = true;
+        return preview;
+    }
+    // §7.1: `<name>...`, whose misses fail the run but keep what was found; §7.5 rule 3: `--as`.
     for name in &request.names {
         if !listed.iter().any(|(_, a)| &a.name == name) {
             preview.diagnostics.push(
@@ -629,6 +642,7 @@ pub fn preview_import(inputs: &ImportInputs, request: &ImportRequest) -> Preview
                 )
                 .with_fix("run escadre import reviewer --as reviewer-2"),
             );
+            preview.stopped = true;
             return preview;
         }
         for (_, agent) in &mut listed {
@@ -643,13 +657,11 @@ pub fn preview_import(inputs: &ImportInputs, request: &ImportRequest) -> Preview
                     )
                     .with_fix("rename the other agent in escadre.yaml first"),
                 );
+                preview.stopped = true;
                 return preview;
             }
             agent.name = new.clone();
         }
-    }
-    if preview.diagnostics.iter().any(Diagnostic::is_error) {
-        return preview;
     }
     let mut engine = Engine::new(inputs, request, &current, placement, all_hosts);
     for (provider, agent) in listed {
@@ -900,14 +912,16 @@ impl<'a> Engine<'a> {
         self.check(provider, agent, None)
     }
 
-    /// §7.4: the first free variable name for each secret the candidate moved to `vars`, and
-    /// the variables to set before `apply`. `Err` holds the blocked candidate.
+    /// §7.4: the first free variable name for each secret the candidate moved to `vars`: the
+    /// variables to set before `apply`, and the names it takes with their values, which count as
+    /// taken for later candidates only once it's accepted. `Err` holds the blocked candidate.
     fn variables(
         &mut self,
         name_of: &str,
         agent: &mut ImportedAgent,
-    ) -> Result<Vec<ImportedSecret>, Box<Candidate>> {
+    ) -> Result<Named, Box<Candidate>> {
         let mut to_set = Vec::new();
+        let mut taking: BTreeMap<String, String> = BTreeMap::new();
         for (var, slot) in slots(agent) {
             let value = agent
                 .vars
@@ -928,7 +942,11 @@ impl<'a> Engine<'a> {
                     }
                 };
                 let in_yaml = self.used.contains(n);
-                let this_run = self.taken.get(n).is_some_and(|v| *v != value);
+                let this_run = self
+                    .taken
+                    .get(n)
+                    .or(taking.get(n))
+                    .is_some_and(|v| *v != value);
                 let elsewhere = set.as_ref().is_some_and(|v| *v != value);
                 if !in_yaml && !this_run && !elsewhere {
                     free = Some((n.clone(), set.is_some()));
@@ -955,12 +973,12 @@ impl<'a> Engine<'a> {
                 return Err(Box::new(self.blocked(name_of, agent, vec![reason])));
             };
             rename_var(agent, &var, &free);
-            self.taken.insert(free.clone(), value);
+            taking.insert(free.clone(), value);
             if !already && let Some(secret) = agent.secrets.iter().find(|s| s.name == free) {
                 to_set.push(secret.clone());
             }
         }
-        Ok(to_set)
+        Ok((to_set, taking))
     }
 
     /// §7.4 to §7.6 for a candidate to import, or (`existing`) one to adopt.
@@ -976,10 +994,10 @@ impl<'a> Engine<'a> {
         let mut reasons: Vec<Unsupported> = agent.unsupported.clone();
         self.diagnostics.extend(agent.warnings.iter().cloned());
         // §7.4: variable names.
-        let to_set = match existing {
-            Some(_) => Vec::new(),
+        let (to_set, taking) = match existing {
+            Some(_) => Default::default(),
             None => match self.variables(&name_of, &mut agent) {
-                Ok(to_set) => to_set,
+                Ok(named) => named,
                 Err(blocked) => return *blocked,
             },
         };
@@ -1160,6 +1178,7 @@ impl<'a> Engine<'a> {
             .formatting
             .insert(name.clone(), round.formatting_ids);
         self.writes.values.extend(vars);
+        self.taken.extend(taking);
         for (path, content) in &files {
             self.overlay.insert(dir.join(path), content.clone());
         }
@@ -1387,6 +1406,8 @@ impl<'a> Engine<'a> {
             Placement::Host(_) => self.hosts.iter().cloned().map(Placement::Host).collect(),
             other => vec![other.clone()],
         };
+        // Resources compared: an agent with none would pass unseen.
+        let mut compared = 0;
         for (n, place) in agent_placements(resolved, inputs.providers)
             .iter()
             .filter(|p| places.contains(p))
@@ -1422,6 +1443,9 @@ impl<'a> Engine<'a> {
                     return;
                 }
             };
+            // Reading never writes, a plugin's `fs/*` calls included (DECISIONS 78).
+            let fs = ReadOnlyFs::new(ctx.fs, name_of, "importing");
+            let ctx = ctx.with_fs(&fs);
             // The placeholder render, as `plan` makes it (DECISIONS 47: never the value render).
             let rendered: Vec<Resource> = match key {
                 None => resolved.resources.clone(),
@@ -1439,6 +1463,7 @@ impl<'a> Engine<'a> {
             let reached = key.and_then(|k| inputs.hosts.host(k));
             for resource in &rendered {
                 let label = display_label(key, &resource.label);
+                compared += 1;
                 let actual = match provider.read(&resource.id, &ctx) {
                     Ok(actual) => actual,
                     Err(error) => {
@@ -1515,18 +1540,10 @@ impl<'a> Engine<'a> {
                 if let (Some(bot), Some(channel)) = (&bot, &resource.channel)
                     && let Some(holder) = self.bot_holder(bot)
                 {
-                    self.diagnostics.push(
-                        d(
-                            "import/channel-taken",
-                            format!(
-                                "the bot of channels.{channel} is recorded for {holder} in .escadre/state.json"
-                            ),
-                        )
-                        .with_fix(format!(
-                            "rename the account and its bindings in {}",
-                            agent.native
-                        )),
-                    );
+                    self.diagnostics.push(d(
+                        "import/channel-taken",
+                        format!("{bot} is recorded for {holder} in .escadre/state.json"),
+                    ));
                     reasons.push(Unsupported::new(format!("channels.{channel}"), "is taken"));
                     continue;
                 }
@@ -1559,6 +1576,12 @@ impl<'a> Engine<'a> {
                     );
                 }
             }
+        }
+        if compared == 0 && reasons.is_empty() {
+            reasons.push(Unsupported::new(
+                "",
+                "has nothing import can compare with what Escadre would write",
+            ));
         }
     }
 
@@ -1856,4 +1879,206 @@ pub fn render_applied(preview: &Preview, color: bool) -> String {
     };
     out.push_str(&format!("\n  Done. {}.{set}\n", parts.join(", ")));
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Mutex;
+
+    use escadre_provider::testing::MemoryFs;
+    use escadre_provider::{AgentSpec, ProviderContext, Result};
+
+    use super::*;
+
+    const CANARY: &str = "xoxb-test-canary-7c1e";
+
+    /// What `Fake` saw while the preview ran.
+    #[derive(Default)]
+    struct Seen {
+        /// The values `found` got so far.
+        found: Mutex<Vec<(String, String)>>,
+        /// Whether `found` held the canary when `inspect` ran, once per call.
+        inspected: Mutex<Vec<bool>>,
+        /// Whether each write `read` tried was refused.
+        refused: Mutex<Vec<bool>>,
+    }
+
+    /// A provider that lists `agents`, renders one file (`renders`), reads it back as rendered,
+    /// and tries to write while it reads.
+    struct Fake {
+        agents: Vec<ImportedAgent>,
+        renders: bool,
+        seen: Arc<Seen>,
+    }
+
+    impl Provider for Fake {
+        fn name(&self) -> &str {
+            "fake"
+        }
+        fn check(&self, _agent: &AgentSpec) -> Vec<Diagnostic> {
+            Vec::new()
+        }
+        fn render(
+            &self,
+            agent: &AgentSpec,
+            _host: &HostInfo,
+        ) -> escadre_provider::Result<Vec<Resource>> {
+            let file = Resource {
+                id: format!("file:/agents/{}/AGENT.md", agent.name),
+                label: "AGENT.md".into(),
+                content: "agent\n".into(),
+                channel: None,
+                uploads: Vec::new(),
+            };
+            Ok(if self.renders { vec![file] } else { Vec::new() })
+        }
+        fn inspect(&self, _agent: &AgentSpec, _ctx: &ProviderContext) -> Result<Vec<Diagnostic>> {
+            let found = self.seen.found.lock().unwrap();
+            let has = found.iter().any(|(_, v)| v == CANARY);
+            self.seen.inspected.lock().unwrap().push(has);
+            Ok(Vec::new())
+        }
+        fn read(&self, _id: &str, ctx: &ProviderContext) -> Result<Option<String>> {
+            let refused = ctx.fs.write("/agents/written", "x").is_err();
+            self.seen.refused.lock().unwrap().push(refused);
+            Ok(Some("agent\n".into()))
+        }
+        fn write(&self, _resource: &Resource, _ctx: &ProviderContext) -> Result<()> {
+            unreachable!("the preview never writes")
+        }
+        fn remove(&self, _id: &str, _ctx: &ProviderContext) -> Result<()> {
+            unreachable!("the preview never removes")
+        }
+        fn list(&self, _ctx: &ListContext) -> Result<Vec<ImportedAgent>> {
+            Ok(self.agents.clone())
+        }
+    }
+
+    struct Resolver(Arc<Fake>);
+
+    impl ProviderResolver for Resolver {
+        fn builtins(&self) -> Vec<String> {
+            vec!["fake".into()]
+        }
+        fn resolve(&self, name: &str) -> Result<Option<Arc<dyn Provider>>> {
+            let fake: Arc<dyn Provider> = self.0.clone();
+            Ok((name == "fake").then_some(fake))
+        }
+    }
+
+    /// An agent `fake` lists, whose tool `t` reads `K`, found set to `value`.
+    fn listed(name: &str, value: &str) -> ImportedAgent {
+        ImportedAgent {
+            name: name.into(),
+            identity: name.into(),
+            native: format!("fake {name}"),
+            role: "Help.".into(),
+            tools: vec![ToolSpec::Stdio {
+                name: "t".into(),
+                command: "npx".into(),
+                args: Vec::new(),
+                env: [("K".to_string(), "${K}".to_string())]
+                    .into_iter()
+                    .collect(),
+            }],
+            secrets: vec![ImportedSecret {
+                name: "K".into(),
+                from: format!("fake {name} (K)"),
+            }],
+            vars: [("K".to_string(), Secret::new(value.into()))]
+                .into_iter()
+                .collect(),
+            ..ImportedAgent::default()
+        }
+    }
+
+    /// The preview of `fake`'s `agents`, in an empty project, and what `Fake` saw.
+    fn preview(agents: Vec<ImportedAgent>, renders: bool) -> (Preview, Arc<Seen>) {
+        let dir = tempfile::TempDir::new().unwrap();
+        let path = dir.path().join("escadre.yaml");
+        let config = load_config_source("agents: {}\n", &path, "escadre.yaml")
+            .config
+            .unwrap();
+        let seen = Arc::new(Seen::default());
+        let fake = Arc::new(Fake {
+            agents,
+            renders,
+            seen: seen.clone(),
+        });
+        let providers = Resolver(fake);
+        let fs = MemoryFs::new();
+        let hosts = ProviderContext {
+            fs: &fs,
+            home: "/home/test".into(),
+            env: BTreeMap::new(),
+            env_present: Default::default(),
+            http: None,
+            account: None,
+        };
+        let found = |values: &[(String, String)]| {
+            seen.found.lock().unwrap().extend_from_slice(values);
+        };
+        let inputs = ImportInputs {
+            config: &config,
+            text: None,
+            state: &State::empty(),
+            providers: &providers,
+            hosts: &hosts,
+            env: &BTreeMap::new(),
+            host: &HostInfo::default(),
+            found: &found,
+        };
+        let request = ImportRequest {
+            provider: Some("fake".into()),
+            ..ImportRequest::default()
+        };
+        let preview = preview_import(&inputs, &request);
+        (preview, seen)
+    }
+
+    /// DECISIONS 46, 73: a value a listing finds masks everything printed from the moment
+    /// `list` returns, so before any `inspect` or `read` can print over `ssh` or a plugin pipe.
+    #[test]
+    fn gives_found_values_to_the_masker_before_anything_inspects() {
+        let (preview, seen) = preview(vec![listed("helper", CANARY)], true);
+        assert_eq!(preview.candidates[0].action, Action::Import);
+        assert_eq!(*seen.inspected.lock().unwrap(), [true]);
+    }
+
+    /// DECISIONS 78: what the preview reads goes through a file system that refuses writes.
+    #[test]
+    fn reads_through_a_file_system_that_refuses_writes() {
+        let (preview, seen) = preview(vec![listed("helper", CANARY)], true);
+        assert_eq!(preview.candidates[0].action, Action::Import);
+        assert_eq!(*seen.refused.lock().unwrap(), [true]);
+    }
+
+    /// An agent whose round trip compared nothing is never taken as identical.
+    #[test]
+    fn blocks_an_agent_it_could_compare_nothing_of() {
+        let (preview, _) = preview(vec![listed("helper", CANARY)], false);
+        let c = &preview.candidates[0];
+        assert_eq!(c.action, Action::Blocked);
+        assert_eq!(
+            c.reasons,
+            [Unsupported::new(
+                "",
+                "has nothing import can compare with what Escadre would write"
+            )]
+        );
+        assert!(preview.writes.records.is_empty());
+    }
+
+    /// §7.4: a variable name only a blocked candidate wanted stays free for the next one.
+    #[test]
+    fn keeps_a_blocked_candidates_variable_names_free() {
+        let mut alpha = listed("alpha", "test-value-alpha-0001");
+        alpha.unsupported = vec![Unsupported::new("AGENT.md", "holds something else")];
+        let beta = listed("beta", "test-value-beta-0002");
+        let (preview, _) = preview(vec![alpha, beta], true);
+        let actions: Vec<Action> = preview.candidates.iter().map(|c| c.action).collect();
+        assert_eq!(actions, [Action::Blocked, Action::Import]);
+        let names: Vec<&str> = preview.variables.iter().map(|v| v.name.as_str()).collect();
+        assert_eq!(names, ["K"]);
+    }
 }

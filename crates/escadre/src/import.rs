@@ -197,7 +197,9 @@ pub fn run(
     masker.add_found(&held);
     report.diagnostics(&preview.diagnostics);
     let failed = preview.diagnostics.iter().any(Diagnostic::is_error);
-    report.import_preview(&preview, !cli.yes && !failed);
+    if !preview.stopped {
+        report.import_preview(&preview, !cli.yes && !failed);
+    }
     if let Some(control_path) = &control_path {
         for host in hosts.contacted() {
             ssh.run(&ssh_exit_args(host, control_path), None);

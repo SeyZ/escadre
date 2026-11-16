@@ -52,6 +52,26 @@ fn import(p: &Project, tools: &Tools, args: &[&str]) -> (Option<i32>, String, St
     )
 }
 
+/// Every file under `dir` with its bytes, sorted by path: to show a run wrote nothing there.
+fn snapshot(dir: &std::path::Path) -> Vec<(std::path::PathBuf, Vec<u8>)> {
+    let mut found = Vec::new();
+    let mut todo = vec![dir.to_path_buf()];
+    while let Some(next) = todo.pop() {
+        for entry in std::fs::read_dir(&next).unwrap() {
+            let path = entry.unwrap().path();
+            if path.is_dir() {
+                todo.push(path.clone());
+                found.push((path, Vec::new()));
+            } else {
+                let bytes = std::fs::read(&path).unwrap();
+                found.push((path, bytes));
+            }
+        }
+    }
+    found.sort();
+    found
+}
+
 fn files_of(p: &Project) -> Vec<String> {
     let mut names: Vec<String> = std::fs::read_dir(p.dir.path())
         .unwrap()
@@ -66,6 +86,7 @@ fn previews_a_workspace_escadre_could_have_written() {
     let p = empty_project();
     let tools = Tools::new(&["claude"]);
     reviewer(&p);
+    let home = snapshot(p.home.path());
     assert_eq!(
         import(&p, &tools, &[]),
         (
@@ -75,6 +96,7 @@ fn previews_a_workspace_escadre_could_have_written() {
         )
     );
     assert!(files_of(&p).is_empty(), "the preview writes nothing");
+    assert_eq!(snapshot(p.home.path()), home, "nor in the home");
     tools.assert_only_version();
 }
 
@@ -220,12 +242,25 @@ fn refuses_names_files_and_tools_that_are_taken() {
     let (code, _, stderr) = import(&p, &tools, &["helper"]);
     assert_eq!(code, Some(1));
     assert!(stderr.starts_with("  ✕ tools.github in escadre.yaml differs from helper's github server\n    → make them match, or rename the server in ~/agents/helper/.mcp.json\n"), "{stderr}");
-    let (code, _, stderr) = import(&p, &tools, &["reviewer", "helper", "--as", "x"]);
+    let (code, stdout, stderr) = import(&p, &tools, &["reviewer", "helper", "--as", "x"]);
     assert_eq!(
         (code, stderr.as_str()),
         (
             Some(1),
             "  ✕ --as renames one agent, so name exactly one\n    → run escadre import reviewer --as reviewer-2\n"
+        )
+    );
+    assert_eq!(
+        stdout, "",
+        "a preview that stops says nothing was found only when it looked"
+    );
+    // DECISIONS 83 (e): a target escadre.yaml lacks stops before anything is listed.
+    assert_eq!(
+        import(&p, &tools, &["--on", "nope"]),
+        (
+            Some(1),
+            String::new(),
+            "  ✕ there's no target named \"nope\" in escadre.yaml\n    → add it under targets:, or leave --on out\n".into()
         )
     );
 }
@@ -269,6 +304,44 @@ fn looks_where_you_point_it_and_says_when_it_finds_nothing() {
         stdout.starts_with(&format!("\n  + ws  claude-code  {}\n", ws.display())),
         "{stdout}"
     );
+    // DECISIONS 83 (e): a name nothing listed fails the run, and what was found still shows.
+    reviewer(&p);
+    assert_eq!(
+        import(&p, &tools, &["reviewer", "nope"]),
+        (
+            Some(1),
+            "\n  + reviewer  claude-code  ~/agents/reviewer\n      + allow  files.read\n      + deny   shell\n      + roles/reviewer.md\n\n  1 to import\n".into(),
+            "  ✕ no agent named nope to import on this machine\n    → run escadre import to see what's there\n".into()
+        )
+    );
+    // A listing that fails stops the preview: nothing on stdout, nor `candidates` in `--json`.
+    let failed = |json: bool| {
+        let mut cmd = p.escadre_with(&tools);
+        cmd.env("ANTHROPIC_API_KEY", "sk-ant-test-0123456789abcdef")
+            .args(["import", "--provider", "claude-managed-agents"]);
+        if json {
+            cmd.arg("--json");
+        }
+        let out = cmd.output().unwrap();
+        (
+            out.status.code(),
+            String::from_utf8(out.stdout).unwrap(),
+            String::from_utf8(out.stderr).unwrap(),
+        )
+    };
+    assert_eq!(
+        failed(false),
+        (
+            Some(1),
+            String::new(),
+            "  ✕ escadre-provider-claude-managed-agents can't list its agents\n".into()
+        )
+    );
+    let (code, stdout, stderr) = failed(true);
+    assert_eq!((code, stderr.as_str()), (Some(1), ""));
+    let document: Value = serde_json::from_str(&stdout).unwrap();
+    assert_eq!(document["ok"], false);
+    assert_eq!(document.get("candidates"), None, "{document}");
 }
 
 #[test]
@@ -353,4 +426,103 @@ fn blocks_a_workspace_whose_files_another_state_record_holds() {
         "the preview writes nothing"
     );
     assert_eq!(files_of(&p), [".escadre"]);
+}
+
+/// What a workspace holds beyond what Escadre writes (DECISIONS 81), and what it lacks.
+#[test]
+fn says_what_a_workspace_holds_beyond_escadre_and_what_it_lacks() {
+    let p = empty_project();
+    let tools = Tools::new(&["claude"]);
+    workspace(
+        &p,
+        "reviewer",
+        &[
+            ("CLAUDE.md", &format!("{HEADER}Review pull requests.\n")),
+            (".claude/settings.json", SETTINGS),
+            (".claude/skills/.cache/SKILL.md", "---\nname: cache\n---\n"),
+        ],
+    );
+    let (code, stdout, stderr) = import(&p, &tools, &["reviewer"]);
+    assert_eq!(
+        (code, stderr.as_str()),
+        (Some(1), "  ✕ reviewer can't be imported\n")
+    );
+    assert_eq!(
+        stdout,
+        "\n  ✕ reviewer  claude-code  ~/agents/reviewer\n      ~/agents/reviewer/.claude/skills/.cache/SKILL.md isn't something Escadre writes for this agent, so it would stay as it is\n        → remove it, then rerun escadre import\n\n  1 can't be imported\n"
+    );
+    // The agent escadre.yaml describes has a skill the workspace lacks.
+    let p = project_with(
+        "agents:\n  docs-bot:\n    provider: claude-code\n    workspace: ~/agents/reviewer\n    role: ./reviewer.md\n    skills: [./skills/code-review]\n    rights:\n      allow: [files.read]\n      deny: [shell]\n",
+    );
+    std::fs::create_dir_all(p.path("skills/code-review")).unwrap();
+    std::fs::write(
+        p.path("skills/code-review/SKILL.md"),
+        "---\nname: code-review\n---\n",
+    )
+    .unwrap();
+    reviewer(&p);
+    assert_eq!(
+        import(&p, &tools, &[]).1,
+        "\n  ✕ docs-bot  claude-code  ~/agents/reviewer\n      .claude/skills/code-review/SKILL.md is missing, and Escadre would write it\n\n  1 can't be imported\n"
+    );
+}
+
+/// R16: a skill folder already in the project that differs only by hidden files is the same
+/// skill, used as it is; a name only state records is taken.
+#[test]
+fn uses_an_identical_skill_folder_and_refuses_a_name_state_records() {
+    let p = empty_project();
+    let tools = Tools::new(&["claude"]);
+    workspace(
+        &p,
+        "reviewer",
+        &[
+            ("CLAUDE.md", &format!("{HEADER}Review pull requests.\n")),
+            (".claude/settings.json", SETTINGS),
+            (
+                ".claude/skills/code-review/SKILL.md",
+                "---\nname: code-review\n---\n",
+            ),
+        ],
+    );
+    std::fs::create_dir_all(p.path("skills/code-review")).unwrap();
+    std::fs::write(
+        p.path("skills/code-review/SKILL.md"),
+        "---\nname: code-review\n---\n",
+    )
+    .unwrap();
+    std::fs::write(p.path("skills/code-review/.DS_Store"), "finder").unwrap();
+    let (code, stdout, _) = import(&p, &tools, &[]);
+    assert_eq!(code, Some(0));
+    assert!(
+        stdout.contains("      + roles/reviewer.md\n      + skills/code-review/\n"),
+        "{stdout}"
+    );
+    let state = json!({
+        "version": 1,
+        "agents": {
+            "reviewer": {
+                "provider": "claude-code",
+                "rights": { "allow": [], "ask": [], "deny": [] },
+                "resources": {}
+            }
+        }
+    });
+    std::fs::create_dir_all(p.path(".escadre")).unwrap();
+    std::fs::write(p.path(".escadre/state.json"), state.to_string()).unwrap();
+    let (code, stdout, stderr) = import(&p, &tools, &[]);
+    assert_eq!(
+        (code, stderr.as_str()),
+        (
+            Some(1),
+            "  ✕ reviewer is already in .escadre/state.json\n    → import it under another name: escadre import reviewer --as reviewer-2\n"
+        )
+    );
+    assert!(
+        stdout.contains(
+            "  ✕ reviewer  claude-code  ~/agents/reviewer\n      reviewer is already taken\n"
+        ),
+        "{stdout}"
+    );
 }
