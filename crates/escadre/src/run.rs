@@ -96,6 +96,15 @@ pub(crate) fn host_ssh(
     ssh
 }
 
+/// The accounts `command` reaches: `GET`s only for every command but `apply` and `destroy`, so a
+/// command that reads can't change an account whatever a provider asks (DECISIONS 91 (f)).
+fn accounts_for(command: &Command, accounts: Accounts) -> Accounts {
+    match command {
+        Command::Apply { .. } | Command::Destroy => accounts,
+        _ => accounts.get_only(),
+    }
+}
+
 /// One master connection per host for the whole run, closed before exiting (M2 spec §4).
 pub(crate) fn control_path(env: &BTreeMap<String, String>) -> Option<String> {
     (env.get("ESCADRE_SSH_MULTIPLEX").map(String::as_str) != Some("0"))
@@ -270,11 +279,14 @@ fn run(cli: &Cli, env: BTreeMap<String, String>, report: &Report, masker: &Maske
         .collect();
     // Every account the command may reach, each with its own client (M6 spec §3.5). Base URL
     // overrides and proxies come from this process's environment, never from `.env`.
-    let accounts = Accounts::new(
-        accounts_in_use(&resolution.agents, state, &providers),
-        &host.env,
-        Arc::new(UreqConnector::new(&host.env)),
-        Arc::new(ThreadSleeper),
+    let accounts = accounts_for(
+        &cli.command,
+        Accounts::new(
+            accounts_in_use(&resolution.agents, state, &providers),
+            &host.env,
+            Arc::new(UreqConnector::new(&host.env)),
+            Arc::new(ThreadSleeper),
+        ),
     );
     let local = ProviderContext {
         fs: &LocalFs,
@@ -780,5 +792,68 @@ mod tests {
                 .with_fix("check your network connection, and ESCADRE_ANTHROPIC_BASE_URL if you set it")
             ))
         );
+    }
+
+    /// DECISIONS 91 (f): `plan`, `drift` and `status` reach accounts through transports that
+    /// refuse anything but a `GET` before sending it, as `import` and `doctor` do.
+    #[test]
+    fn reads_accounts_with_gets_only_unless_it_applies_or_destroys() {
+        let dir = TempDir::new().unwrap();
+        std::fs::write(dir.path().join("researcher.md"), "Research.\n").unwrap();
+        let path = dir.path().join("escadre.yaml");
+        std::fs::write(
+            &path,
+            "agents:\n  researcher:\n    provider: claude-managed-agents\n    model: claude-opus-5-5\n    role: ./researcher.md\n",
+        )
+        .unwrap();
+        let config = load_config(&path, "escadre.yaml").config.unwrap();
+        let masker = Masker::default();
+        let report = Report::json("plan", masker.clone());
+        let providers = Providers::new(None, report.plugin_stderr(), masker, Box::new(Vec::new));
+        let resolution = resolve_config(&config, &providers, &HostInfo::default());
+        // A closed loopback port: nothing answers there.
+        let env = BTreeMap::from([
+            ("ESCADRE_TEST_LOOPBACK_ONLY".to_string(), "1".to_string()),
+            (
+                "ESCADRE_ANTHROPIC_BASE_URL".to_string(),
+                "http://127.0.0.1:9".to_string(),
+            ),
+        ]);
+        let post = escadre_provider::http::HttpRequest {
+            method: escadre_provider::http::Method::Post,
+            path: "/v1/agents".into(),
+            query: Vec::new(),
+            headers: Vec::new(),
+            body: Vec::new(),
+        };
+        for command in [Command::Plan, Command::Drift, Command::Status] {
+            let accounts = accounts_for(
+                &command,
+                Accounts::new(
+                    accounts_in_use(&resolution.agents, &State::empty(), &providers),
+                    &env,
+                    Arc::new(UreqConnector::new(&env)),
+                    Arc::new(ThreadSleeper),
+                ),
+            );
+            accounts.add_keys(&BTreeMap::from([(
+                "ANTHROPIC_API_KEY".to_string(),
+                "sk-ant-canary-5e1b7c".to_string(),
+            )]));
+            let ctx = accounts
+                .context("claude-managed-agents", "ANTHROPIC_API_KEY")
+                .unwrap();
+            let refused = ctx
+                .http
+                .unwrap()
+                .send(&post)
+                .err()
+                .map(|e: Error| e.to_string());
+            assert_eq!(
+                refused.as_deref(),
+                Some("claude-managed-agents sent a POST request, and this command only reads"),
+                "{command:?}"
+            );
+        }
     }
 }
