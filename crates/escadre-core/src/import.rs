@@ -541,7 +541,8 @@ pub fn preview_import(inputs: &ImportInputs, request: &ImportRequest) -> Preview
                         service.key_env
                     )),
                 ),
-                (None, Some(_)) => Some(
+                // A name that resolves to no provider gets its own error below.
+                (None, Some(_)) if matches!(providers.resolve(p), Ok(Some(_))) => Some(
                     d(
                         "target/needs-hosts",
                         format!("{p} runs on a machine, but target {on} is a provider account"),

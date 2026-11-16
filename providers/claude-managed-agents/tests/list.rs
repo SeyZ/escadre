@@ -85,18 +85,27 @@ fn turns_an_agent_escadre_created_back_into_its_agent() {
         }]
     );
     assert_eq!(agent.files, ["claude-managed-agents://agents/researcher"]);
-    // Its skills are Escadre's own, so `escadre.yaml`'s agent adopts it (§7.5 rule 1); an agent
-    // imported without them differs from what Escadre would write, which the core says.
+    // Its skills are Escadre's own, so `escadre.yaml`'s agent adopts it (§7.5 rule 1): a warning
+    // says what an import without them needs, and never blocks the adoption (DECISIONS 88 N1).
     assert_eq!(agent.unsupported, []);
     assert_eq!(
         agent.warnings,
-        [Diagnostic::warning(
-            "claude-managed-agents/tagged",
-            "researcher carries Escadre's tag, so another Escadre state may manage it"
-        )
-        .with_fix(
-            "import it only if no other Escadre state manages it; otherwise apply from that state, or share it"
-        )]
+        [
+            Diagnostic::warning(
+                "claude-managed-agents/tagged",
+                "researcher carries Escadre's tag, so another Escadre state may manage it"
+            )
+            .with_fix(
+                "import it only if no other Escadre state manages it; otherwise apply from that state, or share it"
+            ),
+            Diagnostic::warning(
+                "claude-managed-agents/own-skills",
+                "researcher uses skills Escadre uploaded, and import can't download them"
+            )
+            .with_fix(
+                "restore escadre.yaml and its skills folder, then rerun escadre import to adopt it"
+            ),
+        ]
     );
     assert!(agent.vars.is_empty() && agent.secrets.is_empty());
     assert!(
@@ -198,6 +207,98 @@ fn says_it_cant_download_skills_escadre_didnt_upload() {
         )]
     );
     assert_eq!(agent.skills, []);
+    // Another agent's upload is no skill of this one's.
+    let account = FakeAccount::new();
+    let (skill, version) = account.upload_skill(
+        "escadre:researcher/cite-sources@sha256-7171133cb720613d",
+        &[("SKILL.md", "Cite.\n")],
+    );
+    let id = account.create_agent(json!({
+        "name": "writer",
+        "model": "claude-opus-5-5",
+        "tools": [toolset(json!([]))],
+        "skills": [{ "type": "custom", "skill_id": skill, "version": version }],
+        "metadata": { "escadre_agent": "writer" }
+    }));
+    let agent = list(&ClaudeManagedAgents::default(), &account).remove(0);
+    assert_eq!(
+        agent.unsupported,
+        [Unsupported::new(
+            format!("{id} (writer)"),
+            "has skills, and Escadre can't download them"
+        )]
+    );
+    assert!(
+        !agent
+            .warnings
+            .iter()
+            .any(|w| w.code.ends_with("own-skills"))
+    );
+}
+
+#[test]
+fn names_toolsets_escadre_never_writes() {
+    let fix = "leave it out of Escadre for now";
+    // Every built-in asks, or is off, by default: Escadre's default allows (DECISIONS 88 N2).
+    for (default, said) in [
+        (
+            json!({ "enabled": true, "permission_policy": { "type": "always_ask" } }),
+            "always_ask",
+        ),
+        (json!({ "enabled": false }), "off"),
+        (
+            json!({ "enabled": true, "permission_policy": { "type": "auto" } }),
+            "auto",
+        ),
+    ] {
+        let (agent, id) = listed(json!({
+            "name": "writer",
+            "model": "claude-opus-5-5",
+            "tools": [{ "type": "agent_toolset_20260401", "default_config": default, "configs": [] }],
+            "metadata": { "escadre_agent": "writer" }
+        }));
+        assert_eq!(
+            agent.unsupported,
+            [Unsupported::new(
+                format!("{id} (writer)"),
+                format!("has tool settings Escadre can't express: {said} as the default")
+            )
+            .with_fix("leave it out of Escadre for now, or set them the same way in the account, then rerun escadre import")]
+        );
+    }
+    // An MCP server off by default, which Escadre leaves out of the agent instead (N3).
+    let (agent, id) = listed(json!({
+        "name": "writer",
+        "model": "claude-opus-5-5",
+        "mcp_servers": [{ "type": "url", "name": "jira", "url": "https://jira.example.com/mcp" }],
+        "tools": [
+            toolset(json!([])),
+            { "type": "mcp_toolset", "mcp_server_name": "jira", "default_config": { "enabled": false } }
+        ],
+        "metadata": { "escadre_agent": "writer" }
+    }));
+    assert_eq!(
+        agent.unsupported,
+        [Unsupported::new(
+            format!("{id} (writer)"),
+            "turns mcp server jira off, and Escadre leaves such a server out of the agent"
+        )
+        .with_fix("remove the server from the agent in the account, then rerun escadre import")]
+    );
+    // No agent toolset at all (N4): adding one would widen it.
+    let (agent, id) = listed(json!({
+        "name": "writer",
+        "model": "claude-opus-5-5",
+        "metadata": { "escadre_agent": "writer" }
+    }));
+    assert_eq!(
+        agent.unsupported,
+        [Unsupported::new(
+            format!("{id} (writer)"),
+            "has no agent toolset, and Escadre always writes one"
+        )
+        .with_fix(fix)]
+    );
 }
 
 #[test]
@@ -388,6 +489,11 @@ fn never_shows_text_that_looks_like_a_secret() {
                 "has an mcp server name Escadre can't use: \"Docs Server\"",
                 rename
             ),
+            // A server of another kind isn't a tool Escadre writes.
+            row(
+                "has an mcp server of a type Escadre doesn't write",
+                "leave it out of Escadre for now"
+            ),
             row(
                 &format!("has an mcp server name Escadre can't use {NOT_SHOWN}"),
                 rename
@@ -402,7 +508,7 @@ fn never_shows_text_that_looks_like_a_secret() {
                 "move it to a vault credential in the account, then rerun escadre import"
             ),
             row(
-                "sets a tool of mcp server docs that looks like it holds a secret, so it isn't shown",
+                "sets a tool of mcp server docs whose name looks like it holds a secret, so it isn't shown",
                 "leave it out of Escadre for now"
             ),
             row(
@@ -411,7 +517,6 @@ fn never_shows_text_that_looks_like_a_secret() {
             ),
         ]
     );
-    // A server of another kind isn't a tool Escadre writes, so the core finds it differs.
     assert_eq!(
         agent.rights,
         ImportedRights {
@@ -455,7 +560,7 @@ fn never_shows_text_that_looks_like_a_secret() {
         agent.unsupported,
         [
             Unsupported::new(&id, "has an escadre_agent tag that isn't an agent name")
-                .with_fix("set it to agent-test0001 in the account, then rerun escadre import")
+                .with_fix("set the metadata key escadre_agent to agent-test0001 on it, then rerun escadre import")
         ]
     );
     assert!(!format!("{agent:?}").contains("testtoken"));

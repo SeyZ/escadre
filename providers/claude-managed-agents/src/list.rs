@@ -169,23 +169,35 @@ fn agent(
         ),
         None => rows.push(
             row("has an escadre_agent tag that isn't an agent name").with_fix(format!(
-                "set it to {name} in the account, then rerun escadre import"
+                "set the metadata key escadre_agent to {name} on it, then rerun escadre import"
             )),
         ),
     }
     let document = projection::project(live, listing);
-    // The projection names a skill Escadre uploaded for this agent by its label; `escadre.yaml`'s
-    // agent has its files, so such an agent is adopted (§7.5 rule 1), and one imported without
-    // them differs from what Escadre would write.
+    // The projection names a skill Escadre uploaded for this agent by its label. `escadre.yaml`'s
+    // agent has its files, so such an agent is adopted (§7.5 rule 1): a warning, never a row,
+    // says what importing it needs instead (DECISIONS 88 N1).
     let ours = |skill: &Value| {
         tag.zip(skill["display_name"].as_str())
             .is_some_and(|(tag, label)| label.starts_with(&format!("escadre:{tag}/")))
     };
-    if document["skills"]
+    let skills = document["skills"]
         .as_array()
-        .is_some_and(|skills| skills.iter().any(|s| !ours(s)))
-    {
+        .map(Vec::as_slice)
+        .unwrap_or_default();
+    if skills.iter().any(|s| !ours(s)) {
         rows.push(row("has skills, and Escadre can't download them"));
+    }
+    if let Some(tag) = tag.filter(|_| skills.iter().any(ours)) {
+        warnings.push(
+            Diagnostic::warning(
+                format!("{P}/own-skills"),
+                format!("{tag} uses skills Escadre uploaded, and import can't download them"),
+            )
+            .with_fix(
+                "restore escadre.yaml and its skills folder, then rerun escadre import to adopt it",
+            ),
+        );
     }
     // Decision 33: settings outside M6, named, never with their values.
     let mut other: Vec<&str> = Vec::new();
@@ -245,8 +257,10 @@ fn agent(
             );
             continue;
         };
-        // The API holds url servers only; another kind differs from what Escadre writes.
+        // The API holds url servers only, the kind Escadre writes.
         let Some(url) = server["url"].as_str().filter(|_| server["type"] == "url") else {
+            server_rows
+                .push(row("has an mcp server of a type Escadre doesn't write").with_fix(KEEP_OUT));
             continue;
         };
         if url_has_credential(url) {
@@ -262,8 +276,21 @@ fn agent(
     let mut rights = ImportedRights::default();
     let mut odd: Vec<String> = Vec::new();
     let mut tool_rows = Vec::new();
-    // Escadre writes one agent toolset; any other differs from what it would write.
-    if let Some(set) = tools.iter().find(|t| t["type"] == "agent_toolset_20260401") {
+    // Escadre writes one agent toolset, allowing by default (M6 §5.6); any other differs from
+    // what it would write.
+    let agent_set = tools.iter().find(|t| t["type"] == "agent_toolset_20260401");
+    if agent_set.is_none() {
+        // Adding one would widen the agent.
+        rows.push(row("has no agent toolset, and Escadre always writes one").with_fix(KEEP_OUT));
+    }
+    let default = agent_set.map(|set| level(&set["default_config"]));
+    match &default {
+        None | Some(Ok("allow")) => {}
+        Some(Ok("ask")) => odd.push("always_ask as the default".into()),
+        Some(Ok(_)) => odd.push("off as the default".into()),
+        Some(Err(policy)) => odd.push(format!("{policy} as the default")),
+    }
+    if let (Some(set), Some(Ok("allow"))) = (agent_set, &default) {
         let configs = set["configs"]
             .as_array()
             .map(Vec::as_slice)
@@ -310,6 +337,17 @@ fn agent(
         };
         match level(&set["default_config"]) {
             Ok("ask") => {}
+            Ok("deny") => {
+                tool_rows.push(
+                    row(&format!(
+                        "turns mcp server {server} off, and Escadre leaves such a server out of the agent"
+                    ))
+                    .with_fix(
+                        "remove the server from the agent in the account, then rerun escadre import",
+                    ),
+                );
+                continue;
+            }
             Ok(level) => push(&mut rights, level, format!("{server}.*")),
             Err(policy) => odd.push(format!("{policy} on {server}")),
         }
@@ -318,7 +356,7 @@ fn agent(
             if looks_secret(tool) {
                 tool_rows.push(
                     row(&format!(
-                        "sets a tool of mcp server {server} that looks like it holds a secret, so it isn't shown"
+                        "sets a tool of mcp server {server} whose name looks like it holds a secret, so it isn't shown"
                     ))
                     .with_fix(KEEP_OUT),
                 );

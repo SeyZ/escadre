@@ -32,6 +32,13 @@ fn tagged(agent: &str) -> String {
     )
 }
 
+/// The warning an agent using its own Escadre skills gets (DECISIONS 88 N1).
+fn own_skills(agent: &str) -> String {
+    format!(
+        "  ! {agent} uses skills Escadre uploaded, and import can't download them\n    → restore escadre.yaml and its skills folder, then rerun escadre import to adopt it\n"
+    )
+}
+
 /// Every request since `before` was a `GET`.
 fn only_gets(server: &FakeServer, before: usize) -> bool {
     server.account().requests()[before..]
@@ -92,6 +99,18 @@ fn imports_an_agent_from_the_account_only_when_you_ask() {
             tagged("researcher")
         )
     );
+    let json = run(
+        &p,
+        &server,
+        &["import", "--provider", "claude-managed-agents", "--json"],
+    );
+    assert_eq!(json.0, Some(0));
+    assert!(
+        json.1
+            .contains("\"native\": \"agent_test0001 (researcher)\""),
+        "{}",
+        json.1
+    );
     assert!(!p.path("escadre.yaml").exists(), "a preview writes nothing");
     let (code, stdout, stderr) = run(
         &p,
@@ -121,6 +140,8 @@ fn imports_an_agent_from_the_account_only_when_you_ask() {
     for text in [
         preview.1,
         preview.2,
+        json.1,
+        json.2,
         stdout,
         stderr,
         p.read(".escadre/state.json"),
@@ -173,7 +194,14 @@ fn adopts_an_agent_escadre_yaml_has_when_its_state_is_lost() {
         stdout.starts_with("\n  ~ researcher  claude-managed-agents  agent_test0001 (researcher)  (in escadre.yaml, not in state yet)\n"),
         "{stdout}"
     );
-    assert!(stderr.ends_with(&tagged("researcher")), "{stderr}");
+    assert!(
+        stderr.ends_with(&format!(
+            "{}{}",
+            tagged("researcher"),
+            own_skills("researcher")
+        )),
+        "{stderr}"
+    );
     assert_eq!(p.read("escadre.yaml"), config, "adopting writes state only");
     let (code, stdout, _) = run(&p, &server, &["plan"]);
     assert_eq!(
@@ -184,6 +212,22 @@ fn adopts_an_agent_escadre_yaml_has_when_its_state_is_lost() {
     for text in [stdout, stderr, p.read(".escadre/state.json")] {
         assert!(!text.contains(KEY));
     }
+    // With the repository lost too, the warning says what an import of it needs.
+    for lost in ["escadre.yaml", ".escadre", "roles", "skills"] {
+        let path = p.path(lost);
+        match path.is_dir() {
+            true => std::fs::remove_dir_all(path).unwrap(),
+            false => std::fs::remove_file(path).unwrap(),
+        }
+    }
+    assert_eq!(
+        run(&p, &server, &["import", "--provider", "claude-managed-agents"]),
+        (
+            Some(0),
+            "\n  ✕ researcher  claude-managed-agents  agent_test0001 (researcher)\n      agents/researcher differs from what Escadre would write\n\n  1 can't be imported\n".into(),
+            format!("{}{}", tagged("researcher"), own_skills("researcher"))
+        )
+    );
 }
 
 #[test]
@@ -207,7 +251,7 @@ fn blocks_an_agent_it_cant_import_and_writes_nothing() {
         (
             Some(0),
             format!(
-                "\n  ✕ research-bot  claude-managed-agents  {id} (Research bot)\n      {id} (Research bot) isn't tagged for Escadre\n        → add the metadata key escadre_agent with the value research-bot to it, then rerun escadre import\n\n  1 can't be imported\n"
+                "\n  ✕ research-bot  claude-managed-agents  {id} (Research bot)\n      {id} (Research bot) isn't tagged for Escadre\n        → add the metadata key escadre_agent with the value research-bot to it, then rerun escadre import\n      and 1 more: run escadre import research-bot to see them\n\n  1 can't be imported\n"
             ),
             String::new()
         )
@@ -257,6 +301,15 @@ fn lists_the_account_of_the_target_you_name() {
             Some(1),
             String::new(),
             "  ✕ claude-code runs on a machine, but target prod is a provider account\n    → point --on at a target with hosts, or leave --on out\n".into()
+        )
+    );
+    // A provider name that resolves to none is that error, whatever the target.
+    assert_eq!(
+        with_prod(&["import", "--on", "prod", "--provider", "bogus"]),
+        (
+            Some(1),
+            String::new(),
+            "  ✕ unknown provider \"bogus\"\n    → available providers: claude-code, codex, openclaw, hermes, claude-managed-agents\n".into()
         )
     );
     assert_eq!(server.account().requests().len(), before, "nothing sent");
