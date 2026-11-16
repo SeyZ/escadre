@@ -6,7 +6,7 @@ use serde::Serialize;
 use crate::ansi::{dim, red, yellow};
 use crate::api::id_in_account;
 use crate::hosts::{Hosts, dedupe_unreachable, display_label, provider_context, provider_id};
-use crate::plan::{push_failure, seen, unavailable};
+use crate::plan::{push_failure, read_only, seen, unavailable};
 use crate::resolve::ProviderResolver;
 use crate::state::{State, hash_content, recorded_vars};
 
@@ -114,9 +114,9 @@ pub fn detect_drift_with(
             let read = match account {
                 Some(var) => hosts
                     .account(provider.name(), var)
-                    .and_then(|ctx| provider.read(id_in_account(var, id), &ctx)),
+                    .and_then(|ctx| read_only(provider.as_ref(), id_in_account(var, id), &ctx)),
                 None => provider_context(hosts, host, provider.as_ref(), &materialized)
-                    .and_then(|ctx| provider.read(provider_id(host, id), &ctx)),
+                    .and_then(|ctx| read_only(provider.as_ref(), provider_id(host, id), &ctx)),
             };
             let kind = match read {
                 Ok(None) => DriftKind::Deleted,

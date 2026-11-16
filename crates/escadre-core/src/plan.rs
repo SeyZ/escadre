@@ -550,9 +550,9 @@ pub fn compute_plan_with(
                 if old == new || !inputs.values.contains_key(old) {
                     continue;
                 }
-                let read = hosts
-                    .account(provider, old)
-                    .and_then(|ctx| agent.provider.read(id_in_account(old, id), &ctx));
+                let read = hosts.account(provider, old).and_then(|ctx| {
+                    read_only(agent.provider.as_ref(), id_in_account(old, id), &ctx)
+                });
                 if let Err(error) = read {
                     let d = failed(error, name, None);
                     push_failure(&mut agent_diags, &mut account_errors, Some(old), d);
@@ -793,7 +793,7 @@ pub fn compute_plan_with(
                     blocked = true;
                     continue;
                 }
-                let actual = match agent.provider.read(&resource.id, &ctx) {
+                let actual = match read_only(agent.provider.as_ref(), &resource.id, &ctx) {
                     Ok(actual) => actual,
                     Err(error) => {
                         let d = failed(error, name, key);
@@ -1461,6 +1461,17 @@ fn refuse_foreign(
         }
     }
     Ok(())
+}
+
+/// `read` of `id` in `ctx` through a file system that refuses writes and removes, a plugin's
+/// `fs/*` calls included: reading never writes, whatever the command (DECISIONS 78, 91).
+pub(crate) fn read_only(
+    provider: &dyn Provider,
+    id: &str,
+    ctx: &ProviderContext,
+) -> escadre_provider::Result<Option<String>> {
+    let fs = ReadOnlyFs::new(ctx.fs, provider.name(), "reading");
+    provider.read(id, &ctx.with_fs(&fs))
 }
 
 /// `inspect` of `agent` as `spec` (placed on `key`, values written in) in `ctx`, the way `plan`

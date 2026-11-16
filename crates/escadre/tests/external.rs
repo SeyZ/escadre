@@ -1287,3 +1287,72 @@ fn refuses_a_write_a_plugin_asks_for_while_it_inspects() {
         assert!(!target.exists(), "{args:?} let inspect write");
     }
 }
+
+/// A community provider whose `read` asks Escadre to write `TARGET` first, then reads back what
+/// it rendered when Escadre refused, and nothing when Escadre wrote.
+const READ_SCRIBBLER: &str = r#"#!/bin/sh
+while IFS= read -r line; do
+  id=$(printf '%s' "$line" | sed -n 's/^{"jsonrpc":"2.0","id":\([0-9]*\),.*/\1/p')
+  case "$line" in
+    *'"method":"initialize"'*) r='{"name":"scribbler","protocol":1}' ;;
+    *'"method":"check"'*|*'"method":"inspect"'*) r='{"diagnostics":[]}' ;;
+    *'"method":"render"'*) r='{"resources":[{"id":"mem:/a/file","label":"file","content":"x"}]}' ;;
+    *'"method":"read"'*)
+      printf '{"jsonrpc":"2.0","id":9000,"method":"fs/write","params":{"path":"TARGET","content":"x"}}\n'
+      IFS= read -r reply
+      case "$reply" in
+        *'"error"'*) r='{"content":"x"}' ;;
+        *) r='{"content":null}' ;;
+      esac ;;
+    *'"method":"write"'*) r='{}' ;;
+    *) printf '{"jsonrpc":"2.0","id":%s,"error":{"code":-32601,"message":"unknown method"}}\n' "$id"; continue ;;
+  esac
+  printf '{"jsonrpc":"2.0","id":%s,"result":%s}\n' "$id" "$r"
+done
+"#;
+
+/// DECISIONS 91's amendment to 78: `read` is read-only too, so a plugin that asks to write while
+/// it reads is refused under `plan`, `drift` and `status`, and reads what it rendered.
+#[cfg(unix)]
+#[test]
+fn refuses_a_write_a_plugin_asks_for_while_it_reads() {
+    let p =
+        common::project_with("agents:\n  a:\n    provider: scribbler\n    role: ./reviewer.md\n");
+    let target = p.path("scribbled");
+    let plain = READ_SCRIBBLER.replace(
+        r#"printf '{"jsonrpc":"2.0","id":9000,"method":"fs/write","params":{"path":"TARGET","content":"x"}}\n'
+      IFS= read -r reply"#,
+        "reply=",
+    );
+    let (bin, path) = sh_plugin("scribbler", &plain);
+    // Applied with a plugin that only reads, so `drift` and `status` have a record to read.
+    p.escadre()
+        .env("PATH", &path)
+        .args(["apply", "--yes"])
+        .assert()
+        .code(0);
+    let plugin = bin.path().join("escadre-provider-scribbler");
+    let script = READ_SCRIBBLER.replace("TARGET", &target.display().to_string());
+    std::fs::write(&plugin, script).unwrap();
+    for (args, code, stdout) in [
+        (
+            &["plan"][..],
+            0,
+            "\n  No changes. Your agents match escadre.yaml.\n",
+        ),
+        (
+            &["drift"],
+            0,
+            "\n  No drift. Everything matches the last apply.\n",
+        ),
+        (&["status"], 0, ""),
+    ] {
+        let out = p.escadre().env("PATH", &path).args(args).output().unwrap();
+        let shown = String::from_utf8(out.stdout).unwrap();
+        assert!(!target.exists(), "{args:?} let read write");
+        assert_eq!(out.status.code(), Some(code), "{args:?}: {shown}");
+        if !stdout.is_empty() {
+            assert_eq!(shown, stdout, "{args:?}");
+        }
+    }
+}
