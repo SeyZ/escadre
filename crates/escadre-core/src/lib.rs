@@ -38,7 +38,7 @@ pub use api::{
     Sleeper, ThreadSleeper, account_id, accounts_in_use, base_url, id_in_account, request_url,
 };
 pub use apply::{ChangeReport, apply_plan, apply_plan_with};
-pub use commit::{Commit, Fault, commit_import};
+pub use commit::{Commit, commit_import};
 pub use detect::{detect_account, detect_on};
 pub use diagnostics::{format_diagnostic, has_errors};
 pub use drift::{DriftItem, DriftKind, DriftOutput, detect_drift, detect_drift_with, render_drift};
@@ -48,12 +48,12 @@ pub use grammar::{is_name, variables_in};
 pub use handover::Handover;
 pub use hosts::{HostPool, Hosts, display_label, known_hosts, located_id, provider_id};
 pub use import::{
-    Action, Candidate, Formatting, FoundValues, ImportInputs, ImportRequest, Preview, Writes,
-    preview_import, render_applied, render_hint as render_import_hint, render_preview,
+    Action, Candidate, Formatting, ImportInputs, ImportRequest, Preview, Writes, preview_import,
+    render_applied, render_hint as render_import_hint, render_preview,
 };
 pub use init::{
-    Detected, Found, STARTER_ROLE, STARTER_ROLE_PATH, StarterAgent, create_files, detect_starters,
-    existing, nested, render_example, render_init, starter_config, starter_spec,
+    Found, STARTER_ROLE, STARTER_ROLE_PATH, create_files, detect_starters, existing, nested,
+    render_example, render_init, starter_config,
 };
 pub use load::{
     LoadOutcome, LoadedConfig, RawAgent, RawChannel, RawConfig, RawId, RawRights, RawTarget,
@@ -84,8 +84,8 @@ pub use secrets::{
     plan_texts, resolve_values, state_keys, values_of_names, written_names,
 };
 pub use ssh::{
-    SSH_VERSION_TIMEOUT, ShowLine, SpawnSsh, SshFs, SshOutput, SshProbe, SshRunner, shell_quote,
-    ssh_args, ssh_context, ssh_exit_args,
+    ShowLine, SpawnSsh, SshFs, SshOutput, SshProbe, SshRunner, shell_quote, ssh_args, ssh_context,
+    ssh_exit_args,
 };
 pub use state::{
     AgentState, Released, ResourceState, RetiringState, RightsState, State, hash_content,

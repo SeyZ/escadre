@@ -615,7 +615,7 @@ pub fn ssh_context<'a>(
 
 /// How long the SSH probe's `--version` may take, `ssh` included; `which` and `answers` get as
 /// long.
-pub const SSH_VERSION_TIMEOUT: Duration = Duration::from_secs(15);
+pub(crate) const SSH_VERSION_TIMEOUT: Duration = Duration::from_secs(15);
 
 /// One host's probe, for one `detect` (M7 spec §3.1): each call is one `ssh` invocation, and
 /// `version` runs only paths `which` returned.

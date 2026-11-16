@@ -62,7 +62,7 @@ fn names(agents: &mut [StarterAgent]) {
 }
 
 /// The spec `inspect` sees for a starter: the role, the workspace under `dir`, the rights.
-pub fn starter_spec(name: &str, provider: &str, starter: &Starter, dir: &Path) -> AgentSpec {
+pub(crate) fn starter_spec(name: &str, provider: &str, starter: &Starter, dir: &Path) -> AgentSpec {
     let parse = |list: &[String]| list.iter().filter_map(|r| parse_right(r)).collect();
     AgentSpec {
         name: name.into(),
