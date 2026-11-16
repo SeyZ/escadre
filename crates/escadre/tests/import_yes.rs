@@ -338,6 +338,30 @@ fn warns_about_a_stale_lock_and_what_it_couldnt_remove_even_when_it_fails() {
 }
 
 #[test]
+fn stops_when_a_file_escadre_yaml_names_changed_since_the_preview() {
+    let config = "# mine\nagents:\n  docs-bot:\n    provider: claude-code\n    workspace: ~/agents/reviewer\n    role: ./reviewer.md\n    skills: [./skills/code-review]\n    rights:\n      allow: [files.read]\n      deny: [shell]\n";
+    let p = project_with(config);
+    std::fs::create_dir_all(p.path("skills/code-review")).unwrap();
+    std::fs::write(p.path("skills/code-review/SKILL.md"), SKILL).unwrap();
+    let tools = Tools::new(&["claude"]);
+    reviewer(&p, false);
+    let out = p
+        .escadre_with(&tools)
+        .env("ESCADRE_TEST_IMPORT_FAULT", "adopted")
+        .args(["import", "--yes"])
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(1));
+    assert_eq!(
+        String::from_utf8(out.stderr).unwrap(),
+        "  ✕ reviewer.md changed while import was running\n    → rerun escadre import\n",
+        "your own edit is a change, never import/internal"
+    );
+    assert_eq!(p.read("escadre.yaml"), config);
+    assert!(!p.path(".escadre").exists());
+}
+
+#[test]
 fn stops_when_a_file_it_adopted_changed_since_the_preview() {
     let p = project_with("agents: {}\n");
     let tools = Tools::new(&["claude"]);

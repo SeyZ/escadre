@@ -24,8 +24,9 @@ use crate::state::{State, write_state};
 /// `skill`, `config`, `state`, `final`, `restore-state`, `restore-config`, `remove` (every
 /// removal of a created file or directory fails); `plan` makes the final plan refuse the listed
 /// formatting updates; `edit` makes step 3 write one more key (`version: 1` in front); `touch`
-/// changes the first local native file before the final check, `adopted` the first role file
-/// the preview adopted before step 1. Outside tests it answers `false` everywhere.
+/// changes the first local native file before the final check, `adopted` edits the first role
+/// file of yours the preview read for a candidate, before step 1. Outside tests it answers `false`
+/// everywhere.
 pub type Fault<'a> = &'a dyn Fn(&str) -> bool;
 
 const STATE: &str = ".escadre/state.json";
@@ -215,9 +216,9 @@ fn locked(
     let config = inputs.config;
     let writes = &preview.writes;
     if fault("adopted")
-        && let Some((relative, Adopted::File(text))) = writes.adopted.first()
+        && let Some((_, path, Adopted::File(text))) = writes.adopted.first()
     {
-        let _ = std::fs::write(config.dir.join(relative), format!("{text}\n"));
+        let _ = std::fs::write(path, format!("{text}Edited by hand.\n"));
     }
     // Step 1: nothing changed since the preview read it.
     if read(&config.path) != writes.config_before {
@@ -227,13 +228,10 @@ fn locked(
     if read(&state_path) != writes.state_before {
         return Err(changed(STATE));
     }
-    for (relative, adopted) in &writes.adopted {
-        if !adopted.holds(&config.dir.join(relative)) {
-            let shown = match adopted {
-                Adopted::File(_) => relative.clone(),
-                Adopted::Folder(_) => format!("{relative}/"),
-            };
-            return Err(changed(&shown));
+    // Your files the preview found identical, or read for an agent to adopt.
+    for (shown, path, adopted) in &writes.adopted {
+        if !adopted.holds(path) {
+            return Err(changed(shown));
         }
     }
     check_seen(&writes.seen, inputs)?;

@@ -123,9 +123,10 @@ pub struct Writes {
     pub(crate) seen: Vec<Seen>,
     /// Imported and adopted agents, and the located ids of their formatting updates.
     pub(crate) formatting: BTreeMap<String, Vec<String>>,
-    /// Files of yours in the project the accepted agents use as they are, relative to the
-    /// config's directory (a skill folder without its final `/`).
-    pub(crate) adopted: Vec<(String, Adopted)>,
+    /// Files of yours the accepted agents use as they are, as the preview read them: role files
+    /// and skill folders rule 4 found identical, and those `escadre.yaml` names for an agent to
+    /// adopt.
+    pub(crate) adopted: Vec<AdoptedFile>,
     /// Every value this run holds in memory, by variable name: to mask, never to print.
     pub values: BTreeMap<String, String>,
     /// The values the accepted agents hold, under their final names: what the final plan needs
@@ -159,8 +160,12 @@ type Planned = (
     Vec<String>,
     Vec<(String, String)>,
     Vec<NewEntry>,
-    Vec<(String, Adopted)>,
+    Vec<AdoptedFile>,
 );
+
+/// A file of yours `--yes` checks again before it writes: how messages name it, where it is, and
+/// what the preview read there.
+pub(crate) type AdoptedFile = (String, PathBuf, Adopted);
 
 /// A file of yours in the project that the preview found identical and uses as it is: checked
 /// again before anything is written (§7.7 step 1).
@@ -1020,7 +1025,10 @@ impl<'a> Engine<'a> {
         };
         // §7.5 rule 4: files, tools and channels; the entry.
         let (writes, files, entries, adopted) = match existing {
-            Some(_) => Planned::default(),
+            Some(existing) => {
+                let named = self.named_files(&existing.spec.name);
+                (Vec::new(), Vec::new(), Vec::new(), named)
+            }
             None => match self.entries(&name_of, &agent) {
                 Ok(planned) => planned,
                 Err(blocked) => return *blocked,
@@ -1241,7 +1249,7 @@ impl<'a> Engine<'a> {
         let mut writes = Vec::new();
         let mut files: Vec<(String, String)> = Vec::new();
         let mut entries: Vec<NewEntry> = Vec::new();
-        let mut adopted: Vec<(String, Adopted)> = Vec::new();
+        let mut adopted: Vec<AdoptedFile> = Vec::new();
         let taken = |engine: &mut Engine, path: String| {
             engine.diagnostics.push(
                 d(
@@ -1258,7 +1266,7 @@ impl<'a> Engine<'a> {
         match on_disk(&dir.join(&role_path)) {
             OnDisk::Missing => files.push((role_path.clone(), role_text.clone())),
             OnDisk::File(text) if text == role_text => {
-                adopted.push((role_path.clone(), Adopted::File(text)));
+                adopted.push((role_path.clone(), dir.join(&role_path), Adopted::File(text)));
             }
             _ => return Err(taken(self, role_path)),
         }
@@ -1286,7 +1294,7 @@ impl<'a> Engine<'a> {
                 }
             } else if let Some(found) = skill_folder(&dir.join(&base)) {
                 // On disk (not only planned by this run): yours, used as it is.
-                adopted.push((base.clone(), Adopted::Folder(found)));
+                adopted.push((format!("{base}/"), dir.join(&base), Adopted::Folder(found)));
             }
             writes.push(format!("{base}/"));
             skill_paths.push(format!("./{base}"));
@@ -1402,6 +1410,30 @@ impl<'a> Engine<'a> {
             fields,
         });
         Ok((writes, files, entries, adopted))
+    }
+
+    /// The role file and skill folders `escadre.yaml` names for the agent `name`, as they are now,
+    /// named as written there (without a leading `./`).
+    fn named_files(&self, name: &str) -> Vec<AdoptedFile> {
+        let config = self.inputs.config;
+        let home = &self.inputs.host.home;
+        let Some(raw) = config.raw.agents.get(name) else {
+            return Vec::new();
+        };
+        let shown = |written: &str| written.trim_start_matches("./").to_string();
+        let mut found = Vec::new();
+        let role = resolve_path(&raw.role, &config.dir, home);
+        if let OnDisk::File(text) = on_disk(&role) {
+            found.push((shown(&raw.role), role, Adopted::File(text)));
+        }
+        for skill in &raw.skills {
+            let path = resolve_path(skill, &config.dir, home);
+            if let Some(files) = skill_folder(&path) {
+                let name = format!("{}/", shown(skill).trim_end_matches('/'));
+                found.push((name, path, Adopted::Folder(files)));
+            }
+        }
+        found
     }
 
     /// Whether the skill folder `base` (relative to the config's directory) can hold `ours`:
