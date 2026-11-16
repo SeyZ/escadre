@@ -944,7 +944,12 @@ impl<'a> Engine<'a> {
     ) -> Result<Named, Box<Candidate>> {
         let mut to_set = Vec::new();
         let mut taking: BTreeMap<String, String> = BTreeMap::new();
+        let mut named: BTreeSet<String> = BTreeSet::new();
         for (var, slot) in slots(agent) {
+            // A variable several places read is named once, by the first of them.
+            if !named.insert(var.clone()) {
+                continue;
+            }
             let value = agent
                 .vars
                 .get(&var)
@@ -970,7 +975,9 @@ impl<'a> Engine<'a> {
                     .or(taking.get(n))
                     .is_some_and(|v| *v != value);
                 let elsewhere = set.as_ref().is_some_and(|v| *v != value);
-                if !in_yaml && !this_run && !elsewhere {
+                // Another of its own secrets, not named yet, still goes by `n`.
+                let its_own = *n != var && agent.vars.contains_key(n) && !taking.contains_key(n);
+                if !in_yaml && !this_run && !elsewhere && !its_own {
                     free = Some((n.clone(), set.is_some()));
                     break;
                 }
@@ -2191,6 +2198,71 @@ mod tests {
             )]
         );
         assert!(preview.writes.records.is_empty());
+    }
+
+    /// `agent` with its tool `tool` reading `${var}` under `key` too, `var` found set to `value`
+    /// unless the agent already holds it.
+    fn with_env(
+        mut agent: ImportedAgent,
+        tool: &str,
+        key: &str,
+        var: &str,
+        value: &str,
+    ) -> ImportedAgent {
+        let reference = format!("${{{var}}}");
+        match agent.tools.iter_mut().find(|t| t.name() == tool) {
+            Some(ToolSpec::Stdio { env, .. }) => {
+                env.insert(key.into(), reference);
+            }
+            _ => agent.tools.push(ToolSpec::Stdio {
+                name: tool.into(),
+                command: "npx".into(),
+                args: Vec::new(),
+                env: [(key.to_string(), reference)].into_iter().collect(),
+            }),
+        }
+        if !agent.vars.contains_key(var) {
+            agent.vars.insert(var.into(), Secret::new(value.into()));
+            agent.secrets.push(ImportedSecret {
+                name: var.into(),
+                from: format!("fake ({tool}.{key})"),
+            });
+        }
+        agent
+    }
+
+    /// §7.4: one value two tools read under one name is one variable to set, listed once.
+    #[test]
+    fn names_a_variable_two_tools_read_once() {
+        let helper = with_env(
+            listed("helper", "test-value-shared-0001"),
+            "u",
+            "K",
+            "K",
+            "",
+        );
+        let (preview, _) = preview(vec![helper], true);
+        assert_eq!(preview.candidates[0].action, Action::Import);
+        let names: Vec<&str> = preview.variables.iter().map(|v| v.name.as_str()).collect();
+        assert_eq!(names, ["K"]);
+    }
+
+    /// §7.4: a secret moving to its next name never takes the name another of the agent's
+    /// secrets holds, which would give one of the two values to both.
+    #[test]
+    fn never_renames_a_secret_onto_another_of_the_same_agent() {
+        // `alpha` takes `K`, so `beta`'s `K` moves on; `U_K` is its other secret's name.
+        let alpha = listed("alpha", "test-value-alpha-0001");
+        let mut beta = listed("beta", "test-value-beta-0002");
+        if let ToolSpec::Stdio { name, .. } = &mut beta.tools[0] {
+            *name = "u".into();
+        }
+        let beta = with_env(beta, "u", "U_K", "U_K", "test-value-beta-0003");
+        let (preview, _) = preview(vec![alpha, beta], true);
+        let actions: Vec<Action> = preview.candidates.iter().map(|c| c.action).collect();
+        assert_eq!(actions, [Action::Import, Action::Import]);
+        let names: Vec<&str> = preview.variables.iter().map(|v| v.name.as_str()).collect();
+        assert_eq!(names, ["K", "BETA_U_K", "U_K"]);
     }
 
     /// §7.4: a variable name only a blocked candidate wanted stays free for the next one.

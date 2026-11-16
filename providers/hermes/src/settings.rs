@@ -199,6 +199,17 @@ pub fn parse(text: &str) -> Result<Node, Invalid> {
     })
 }
 
+/// Why an `mcp_servers` entry isn't one M5 writes.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Beyond {
+    /// It holds these keys beyond M5's, or values of a shape M5 never writes there.
+    Keys(Vec<String>),
+    /// It sets both `command` and `url`.
+    Both,
+    /// It isn't a mapping, or sets neither `command` nor `url`.
+    Whole,
+}
+
 /// One `mcp_servers` entry as far as it fits what M5 writes.
 #[derive(Clone, Debug, PartialEq)]
 pub enum Server {
@@ -221,8 +232,8 @@ pub struct Settings {
     pub external_dirs: Option<Vec<String>>,
     /// `platform_toolsets` as written: platforms in file order, each with its toolsets.
     pub toolsets: Option<Vec<(String, Vec<String>)>>,
-    /// `mcp_servers` in file order: each server, or the keys it holds beyond M5's.
-    pub servers: Vec<(String, Result<Server, Vec<String>>)>,
+    /// `mcp_servers` in file order: each server, or why it isn't one M5 writes.
+    pub servers: Vec<(String, Result<Server, Beyond>)>,
     /// Keys outside M5's, nested ones as `model.provider`, in file order.
     pub other: Vec<String>,
 }
@@ -274,11 +285,14 @@ fn only(section: &str, node: &Node, key: &str, other: &mut Vec<String>) -> Optio
     found
 }
 
-fn server(node: &Node) -> Result<Server, Vec<String>> {
+fn server(node: &Node) -> Result<Server, Beyond> {
     let Node::Map(entries) = node else {
-        return Err(Vec::new());
+        return Err(Beyond::Whole);
     };
     let http = entries.iter().any(|(k, _)| k == "url");
+    if http && entries.iter().any(|(k, _)| k == "command") {
+        return Err(Beyond::Both);
+    }
     let mut extra = Vec::new();
     let (mut command, mut args, mut env, mut url, mut headers) = (None, None, None, None, None);
     for (key, value) in entries {
@@ -292,7 +306,7 @@ fn server(node: &Node) -> Result<Server, Vec<String>> {
         }
     }
     match (command, url) {
-        _ if !extra.is_empty() => Err(extra),
+        _ if !extra.is_empty() => Err(Beyond::Keys(extra)),
         (Some(command), None) => Ok(Server::Stdio {
             command,
             args: args.unwrap_or_default(),
@@ -302,7 +316,7 @@ fn server(node: &Node) -> Result<Server, Vec<String>> {
             url,
             headers: headers.unwrap_or_default(),
         }),
-        _ => Err(vec!["command".into()]),
+        _ => Err(Beyond::Whole),
     }
 }
 

@@ -6,6 +6,7 @@
 mod check;
 mod detect;
 mod inspect;
+mod list;
 mod paths;
 mod render;
 mod rights;
@@ -14,8 +15,9 @@ pub mod yaml;
 
 use escadre_provider::{
     AgentSpec, BlockSyntax, Capabilities, ChangeAction, ChannelKind, ChannelSupport,
-    ChannelTypeSupport, DetectContext, Detection, Diagnostic, Error, HostInfo, Provider,
-    ProviderContext, Resource, Result, Starter, Support, read_block, remove_block, write_block,
+    ChannelTypeSupport, DetectContext, Detection, Diagnostic, Error, HostInfo, ImportedAgent,
+    ListContext, Provider, ProviderContext, Resource, Result, Starter, Support, read_block,
+    remove_block, write_block,
 };
 
 use crate::paths::{HERMES_HOME, is_name, is_profile, tilde};
@@ -25,7 +27,7 @@ use crate::rights::tool_variables;
 pub struct Hermes;
 
 /// Markers of Escadre's blocks in `config.yaml` and `.env`: both comment with `#`.
-const BLOCK: BlockSyntax = BlockSyntax { comment: "#" };
+pub(crate) const BLOCK: BlockSyntax = BlockSyntax { comment: "#" };
 
 impl Provider for Hermes {
     fn name(&self) -> &str {
@@ -38,6 +40,11 @@ impl Provider for Hermes {
 
     fn detect(&self, ctx: &DetectContext) -> Detection {
         detect::detect(ctx)
+    }
+
+    /// The named profiles under `R/profiles/` (M7 spec §7.3).
+    fn list(&self, ctx: &ListContext) -> Result<Vec<ImportedAgent>> {
+        list::list(ctx)
     }
 
     /// M7 §4: the instruction rule for `SOUL.md`, the model rule for the settings block's
