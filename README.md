@@ -53,9 +53,11 @@ $ npx escadre import
   Run escadre import --yes to bring it under management.
 ```
 
-`import` never touches your agents' files. When a file says the same thing Escadre would write but formats it differently, `import` lists it, and your next `apply` rewrites it in Escadre's format. Tokens found in those files become variables, and `import` tells you which ones to set. When an agent uses something Escadre can't express, `import` leaves it alone and tells you what to change, never by giving it more access.
+`import` never touches your agents' files. When a file says the same thing Escadre would write but formats it differently, `import` lists it, and your next `apply` rewrites it in Escadre's format. Tokens that OpenClaw and Hermes keep in their files become variables, and `import` tells you which ones to set. Claude Code and Codex files must already read their tokens from variables: when one holds a token, `import` tells you how to move it. When an agent uses something Escadre can't express, `import` leaves it alone and tells you what to change, and that change never gives the agent more access.
 
-Once an agent is imported, Escadre manages its files: removing it from `escadre.yaml`, or running `destroy`, deletes them, including the ones that existed before you imported it.
+Once an agent is imported, Escadre manages its files. Running `destroy`, or removing the agent from `escadre.yaml` and running `apply`, deletes them, including the ones that existed before you imported it.
+
+`import` copies each agent's instructions and skills into `roles/` and `skills/`, so check both folders for tokens before you commit.
 
 ## Switching Providers
 
@@ -214,7 +216,7 @@ $ npx escadre status
   2 agents: 1 ok, 1 drifted
 ```
 
-`escadre doctor` checks your setup without changing anything: `escadre.yaml`, the state file, your variables, your SSH hosts, the tools on each machine and your provider accounts. Each problem comes with the fix.
+`escadre doctor` checks your setup without changing anything: `escadre.yaml`, the state file, your variables, your SSH hosts, the tools on each machine and your provider accounts. Each problem comes with a fix.
 
 ## Providers
 
@@ -277,13 +279,13 @@ Official providers ship inside the `escadre` binary. You can name one by its pac
 
 | Command | Description |
 |---|---|
-| `escadre init` | Create a starter escadre.yaml for the tools on this machine |
+| `escadre init` | Create a starter `escadre.yaml` for the tools on this machine |
 | `escadre validate` | Check your configuration |
 | `escadre plan` | Preview changes |
 | `escadre apply` | Apply changes |
 | `escadre drift` | Show changes made outside Escadre |
 | `escadre import` | Bring existing agents under management |
-| `escadre status` | Show every agent and whether it matches escadre.yaml |
+| `escadre status` | Show every agent and whether it matches `escadre.yaml` |
 | `escadre doctor` | Check your setup and point at fixes |
 | `escadre destroy` | Remove agents |
 
@@ -293,7 +295,7 @@ Add `--json` to any command to get one JSON document on stdout instead of text:
 npx escadre plan --json
 ```
 
-With `--json`, Escadre never prompts, so `apply` and `destroy` need `--yes`. Exit codes stay the same: 0 on success, 1 on an error, 2 when `drift` finds changes.
+With `--json`, Escadre never prompts, so `apply` and `destroy` need `--yes`. Exit codes stay the same: 0 on success, 1 on an error, 2 when `drift` finds changes or `status` finds an agent drifted or missing.
 
 ## How It Works
 

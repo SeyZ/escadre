@@ -544,10 +544,15 @@ fn keeps_the_readme_init_import_and_status_examples_true() {
     let p = empty_project();
     let ws = p.home.path().join("agents/reviewer");
     std::fs::create_dir_all(ws.join(".claude")).unwrap();
-    std::fs::write(ws.join("CLAUDE.md"), "Review pull requests.\n").unwrap();
+    // Byte for byte what Escadre writes, so the preview lists no formatting update.
+    std::fs::write(
+        ws.join("CLAUDE.md"),
+        "<!-- Managed by Escadre. Edit escadre.yaml instead. -->\n\nReview pull requests.\n",
+    )
+    .unwrap();
     std::fs::write(
         ws.join(".claude/settings.json"),
-        "{\"permissions\": {\"defaultMode\": \"default\", \"allow\": [\"Read\"], \"deny\": [\"Bash\"]}}",
+        "{\n  \"permissions\": {\n    \"defaultMode\": \"default\",\n    \"allow\": [\n      \"Read\"\n    ],\n    \"deny\": [\n      \"Bash\"\n    ]\n  }\n}\n",
     )
     .unwrap();
     std::fs::write(
@@ -558,13 +563,7 @@ fn keeps_the_readme_init_import_and_status_examples_true() {
     let out = p.escadre_with(&tools).arg("import").output().unwrap();
     assert_eq!(out.status.code(), Some(0));
     assert_eq!(String::from_utf8(out.stderr).unwrap(), "");
-    // The README leaves out the files whose formatting the next apply rewrites; this one has two.
-    let preview: String = String::from_utf8(out.stdout)
-        .unwrap()
-        .lines()
-        .filter(|l| !l.contains("rewrite its formatting"))
-        .map(|l| format!("{l}\n"))
-        .collect();
+    let preview = String::from_utf8(out.stdout).unwrap();
     assert_eq!(
         preview,
         readme_block(&readme, "## Bringing Existing Agents", "npx escadre import")
@@ -610,13 +609,21 @@ fn keeps_the_readme_init_import_and_status_examples_true() {
         readme_block(&readme, "## Checking Your Agents", "npx escadre status")
     );
     for row in [
-        "| `escadre init` | Create a starter escadre.yaml for the tools on this machine |",
+        "| `escadre init` | Create a starter `escadre.yaml` for the tools on this machine |",
         "| `escadre import` | Bring existing agents under management |",
-        "| `escadre status` | Show every agent and whether it matches escadre.yaml |\n| `escadre doctor` | Check your setup and point at fixes |",
+        "| `escadre status` | Show every agent and whether it matches `escadre.yaml` |\n| `escadre doctor` | Check your setup and point at fixes |",
     ] {
         assert!(readme.contains(row), "{row}");
     }
     assert!(readme.contains("including the ones that existed before you imported it."));
+    for claim in [
+        "Tokens that OpenClaw and Hermes keep in their files become variables",
+        "Claude Code and Codex files must already read their tokens from variables",
+        "so check both folders for tokens before you commit.",
+        "2 when `drift` finds changes or `status` finds an agent drifted or missing.",
+    ] {
+        assert!(readme.contains(claim), "{claim}");
+    }
     assert!(
         !readme.contains('\u{2014}'),
         "the README never uses em dashes"
