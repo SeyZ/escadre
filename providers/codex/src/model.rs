@@ -229,7 +229,7 @@ pub const SERVER_KEYS: [&str; 11] = [
 ];
 
 /// `value` is one M3 writes for `key` of a server table.
-fn server_value(key: &str, value: &Scalar) -> bool {
+pub fn server_value(key: &str, value: &Scalar) -> bool {
     match (key, value) {
         ("command" | "url" | "bearer_token_env_var", Scalar::Str(_)) => true,
         ("args" | "env_vars" | "disabled_tools", Scalar::List(_)) => true,

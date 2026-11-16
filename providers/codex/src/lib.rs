@@ -6,6 +6,7 @@
 mod config;
 mod detect;
 mod inspect;
+mod list;
 pub mod model;
 mod rights;
 mod toml;
@@ -15,8 +16,8 @@ use std::collections::BTreeMap;
 
 use escadre_provider::kit::import::instruction_normal_form;
 use escadre_provider::{
-    AgentSpec, DetectContext, Detection, Diagnostic, Error, HostInfo, Provider, ProviderContext,
-    Resource, Result, Starter,
+    AgentSpec, DetectContext, Detection, Diagnostic, Error, HostInfo, ImportedAgent, ListContext,
+    Provider, ProviderContext, Resource, Result, Starter,
 };
 use toml_edit::{Decor, DocumentMut, Item, RawString, Table};
 
@@ -37,6 +38,11 @@ impl Provider for Codex {
 
     fn detect(&self, ctx: &DetectContext) -> Detection {
         detect::detect(ctx)
+    }
+
+    /// The workspaces `~/.codex/config.toml` trusts, and `--path` (M7 spec §7.3).
+    fn list(&self, ctx: &ListContext) -> Result<Vec<ImportedAgent>> {
+        Ok(list::list(ctx))
     }
 
     /// M7 §4: the instruction rule for `AGENTS.md`, the model rule for `.codex/config.toml`, the

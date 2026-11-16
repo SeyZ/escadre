@@ -1,0 +1,632 @@
+//! What `import` finds for `codex` (M7 spec §7.3, DECISIONS 73 R2): each workspace
+//! `~/.codex/config.toml` trusts, and each `--path`, turned back into an agent from its
+//! `.codex/config.toml`, with every reason it can't be imported as it is. Read only; no message
+//! quotes a value, and text from a file only as §7.3 shows it, once it doesn't look like a secret
+//! (DECISIONS 80).
+
+use escadre_provider::kit::detect::tilde;
+use escadre_provider::kit::import::{
+    NOT_SHOWN, SecretSlot, agent_name, instruction_body, is_literal, is_secret_name, literal_url,
+    literal_value, looks_secret, secret_flag, url_has_credential, variable_candidates,
+};
+use escadre_provider::kit::walk::{self, skills, walk};
+use escadre_provider::{
+    Diagnostic, EntryKind, FileSystem, ImportedAgent, ImportedRights, ListContext, ToolSpec,
+    Unsupported,
+};
+use toml_edit::{DocumentMut, Item};
+
+use crate::model::{self, Config, Scalar, Server, TOP};
+use crate::{codex_home, line_and_column, percent_encode, relative_home, toml, trusted};
+
+const KEEP_OUT: &str = "leave this agent out of Escadre for now if they restrict it; otherwise remove them, then rerun escadre import";
+const SERVER_OUT: &str = "leave this agent out of Escadre for now if they restrict the server (enabled_tools does); otherwise remove them, then rerun escadre import";
+const LEAVE_OUT: &str = "leave this agent out of Escadre for now";
+const LABEL: &str = ".codex/config.toml";
+
+/// The keys M3 writes in a stdio and in an http server table.
+const STDIO_KEYS: &[&str] = &[
+    "command",
+    "args",
+    "env",
+    "env_vars",
+    "enabled",
+    "default_tools_approval_mode",
+    "disabled_tools",
+];
+const HTTP_KEYS: &[&str] = &[
+    "url",
+    "bearer_token_env_var",
+    "env_http_headers",
+    "http_headers",
+    "enabled",
+    "default_tools_approval_mode",
+    "disabled_tools",
+];
+
+/// The workspaces `doc` trusts, in file order, however their tables are written: `inspect`
+/// blocks the forms Escadre can't adopt.
+fn trusted_projects(doc: &DocumentMut) -> Vec<String> {
+    let Some(projects) = doc.get("projects").and_then(Item::as_table_like) else {
+        return Vec::new();
+    };
+    projects
+        .iter()
+        .filter(|(_, entry)| {
+            entry
+                .as_table_like()
+                .and_then(|e| e.get("trust_level"))
+                .and_then(Item::as_str)
+                == Some("trusted")
+        })
+        .map(|(path, _)| path.to_string())
+        .collect()
+}
+
+/// Every candidate: the projects `C/config.toml` trusts, then `--path`, each folder once. A
+/// folder whose `.codex` is Codex's own home (your home, by default) is never a workspace.
+/// Warnings about the listing as a whole ride on an agent with an empty name (M7 plan Decision
+/// 20). A workspace that can't be read is still a candidate, blocked by what it couldn't read.
+pub fn list(ctx: &ListContext) -> Vec<ImportedAgent> {
+    let fs = ctx.host.fs;
+    let home = ctx.host.home.trim_end_matches('/');
+    // A relative `CODEX_HOME` names no file to read; `detect` and `inspect` say so.
+    let codex = relative_home(&ctx.host.env)
+        .is_none()
+        .then(|| codex_home(home, &ctx.host.env));
+    let mut dirs: Vec<String> = Vec::new();
+    let mut warnings = Vec::new();
+    let mut doc = None;
+    if let Some(codex) = &codex {
+        let file = format!("{codex}/config.toml");
+        let shown = tilde(&file, home);
+        let warn = |message: String| Diagnostic::warning("codex/projects-unreadable", message);
+        match fs.read(&file) {
+            Ok(None) => {}
+            Err(_) => warnings.push(warn(format!("can't read {shown}"))),
+            Ok(Some(text)) => match text.parse::<DocumentMut>() {
+                Err(e) => {
+                    let (line, column) =
+                        line_and_column(&text, e.span().map_or(0, |span| span.start));
+                    warnings.push(warn(format!(
+                        "can't read {shown}: line {line}, column {column}"
+                    )));
+                }
+                Ok(parsed) => {
+                    dirs.extend(trusted_projects(&parsed));
+                    doc = Some(parsed);
+                }
+            },
+        }
+    }
+    dirs.extend(ctx.paths.iter().cloned());
+    let mut seen: Vec<String> = Vec::new();
+    let mut agents = Vec::new();
+    for dir in dirs {
+        let dir = dir.trim_end_matches('/').to_string();
+        let own_home = codex.as_deref() == Some(format!("{dir}/.codex").as_str());
+        if !dir.starts_with('/') || own_home || seen.contains(&dir) {
+            continue;
+        }
+        seen.push(dir.clone());
+        // An error means it may be there: the reads below say what they couldn't read.
+        let has = |file: &str| fs.exists(&format!("{dir}/{file}")).unwrap_or(true);
+        if !has("AGENTS.md") && !has(LABEL) {
+            continue;
+        }
+        // The trust resource `render` writes, when Codex trusts the folder already.
+        let trust = match (&codex, &doc) {
+            (Some(codex), Some(doc)) if trusted(doc, &dir) => Some(format!(
+                "file:{codex}/config.toml#projects:{}",
+                percent_encode(&dir)
+            )),
+            _ => None,
+        };
+        agents.push(agent(ctx, &dir, trust));
+    }
+    if !warnings.is_empty() {
+        agents.insert(
+            0,
+            ImportedAgent {
+                warnings,
+                ..ImportedAgent::default()
+            },
+        );
+    }
+    agents
+}
+
+/// The text of `label` in the workspace, its id added to `a.files` when it may exist; a read
+/// that fails is a row.
+fn read(
+    fs: &dyn FileSystem,
+    dir: &str,
+    label: &str,
+    a: &mut ImportedAgent,
+    rows: &mut Vec<Unsupported>,
+) -> Option<Option<String>> {
+    match fs.read(&format!("{dir}/{label}")) {
+        Ok(text) => {
+            if text.is_some() {
+                a.files.push(format!("file:{dir}/{label}"));
+            }
+            Some(text)
+        }
+        Err(_) => {
+            a.files.push(format!("file:{dir}/{label}"));
+            rows.push(walk::unreadable(label, EntryKind::File));
+            None
+        }
+    }
+}
+
+fn agent(ctx: &ListContext, dir: &str, trust: Option<String>) -> ImportedAgent {
+    let fs = ctx.host.fs;
+    let base = dir.rsplit('/').next().unwrap_or(dir);
+    let mut a = ImportedAgent {
+        name: agent_name(base),
+        identity: dir.to_string(),
+        native: tilde(dir, &ctx.host.home),
+        name_is_native: false,
+        workspace: Some(dir.to_string()),
+        ..ImportedAgent::default()
+    };
+    let mut rows: Vec<Unsupported> = Vec::new();
+    match read(fs, dir, "AGENTS.md", &mut a, &mut rows) {
+        Some(Some(text)) => a.role = instruction_body(&text).to_string(),
+        Some(None) => rows.push(
+            Unsupported::new("AGENTS.md", "is missing, and Escadre writes the role there")
+                .with_fix("create it with the agent's instructions"),
+        ),
+        None => {}
+    }
+    match read(fs, dir, LABEL, &mut a, &mut rows) {
+        Some(None) => rows.push(
+            Unsupported::new(
+                LABEL,
+                "is missing, and Escadre writes approval_policy, sandbox_mode and web_search there",
+            )
+            .with_fix("create it with approval_policy = \"on-request\", approvals_reviewer = \"user\", sandbox_mode = \"read-only\" and web_search = \"disabled\", one per line"),
+        ),
+        Some(Some(text)) => match model::parse(&text) {
+            Err(at) => rows.push(
+                Unsupported::new(
+                    LABEL,
+                    format!("isn't valid TOML (line {}, column {})", at.line, at.column),
+                )
+                .with_fix("fix it, then rerun escadre import"),
+            ),
+            Ok(config) => settings(&config, &mut a, &mut rows),
+        },
+        None => {}
+    }
+    // Every other file under `.codex/` (rules, hooks, links), so the adoption check names what
+    // Escadre wouldn't write. Hidden entries are ignored, as in every walk (R16).
+    let codex_dir = format!("{dir}/.codex");
+    let walked = walk(fs, &codex_dir);
+    let paths = walked.files.iter().map(|f| f.path.as_str());
+    for path in paths.chain(walked.links.iter().map(String::as_str)) {
+        let id = format!("file:{codex_dir}/{path}");
+        if !a.files.contains(&id) {
+            a.files.push(id);
+        }
+    }
+    for entry in &walked.unreadable {
+        let label = match entry.name.as_str() {
+            "" => ".codex".to_string(),
+            name => format!(".codex/{name}"),
+        };
+        let row = walk::unreadable(&label, entry.kind);
+        if !rows.contains(&row) {
+            rows.push(row);
+        }
+    }
+    let found = skills(fs, &format!("{dir}/.agents/skills"), ".agents/skills");
+    a.skills = found.skills;
+    a.files.extend(found.ids);
+    rows.extend(found.problems);
+    a.files.extend(trust);
+    a.unsupported = rows;
+    a
+}
+
+/// The value of `key` among a table's `entries`.
+fn flag<'a>(entries: &'a [(String, Scalar)], key: &str) -> Option<&'a Scalar> {
+    entries.iter().find(|(k, _)| k == key).map(|(_, v)| v)
+}
+
+fn text(value: Option<&Scalar>) -> Option<&str> {
+    match value {
+        Some(Scalar::Str(s)) => Some(s),
+        _ => None,
+    }
+}
+
+/// `sets <key> to <value>, which Escadre can't write`, quoting the value only when it doesn't
+/// look like a secret (DECISIONS 80).
+fn value_row(key: &str, value: &Scalar, fix: &str) -> Unsupported {
+    let message = match value {
+        Scalar::Str(v) if looks_secret(v) => format!("sets {key} {NOT_SHOWN}"),
+        Scalar::Str(v) => format!(
+            "sets {key} to {}, which Escadre can't write",
+            toml::string(v)
+        ),
+        Scalar::Bool(flag) => format!("sets {key} to {flag}, which Escadre can't write"),
+        _ => format!("sets {key} to a value, which Escadre can't write"),
+    };
+    Unsupported::new(LABEL, message).with_fix(fix)
+}
+
+/// `.codex/config.toml`: model, rights, tools, and what Escadre can't write.
+fn settings(config: &Config, a: &mut ImportedAgent, rows: &mut Vec<Unsupported>) {
+    let mut other: Vec<String> = config
+        .top
+        .iter()
+        .filter(|(k, _)| !TOP.iter().any(|(t, _)| t == k))
+        .map(|(k, _)| k.clone())
+        .collect();
+    other.extend(config.other_tables.iter().cloned());
+    if config
+        .sandbox_workspace_write
+        .iter()
+        .any(|(k, _)| k != "network_access")
+    {
+        other.push("sandbox_workspace_write".into());
+    }
+    if config.features.iter().any(|(k, _)| k != "shell_tool") {
+        other.push("features".into());
+    }
+    if !other.is_empty() {
+        rows.push(
+            Unsupported::new(
+                LABEL,
+                format!(
+                    "holds settings Escadre doesn't manage: {}",
+                    other.join(", ")
+                ),
+            )
+            .with_fix(KEEP_OUT),
+        );
+    }
+    let never = text(config.get("approval_policy")) == Some("never");
+    for (key, allowed) in TOP {
+        match config.get(key) {
+            Some(Scalar::Str(v)) if allowed.is_empty() || allowed.contains(&v.as_str()) => {}
+            Some(value) => {
+                let fix = match key {
+                    "web_search" => "use \"live\" or \"disabled\"",
+                    "model" => "write it as a string, then rerun escadre import",
+                    _ => LEAVE_OUT,
+                };
+                rows.push(value_row(key, value, fix));
+            }
+            None => {
+                let default = match key {
+                    "approval_policy" => Some("on-request"),
+                    "approvals_reviewer" if !never => Some("user"),
+                    "sandbox_mode" => Some("read-only"),
+                    "web_search" => Some("disabled"),
+                    _ => None,
+                };
+                if let Some(default) = default {
+                    rows.push(
+                        Unsupported::new(
+                            LABEL,
+                            format!("has no {key}, and Escadre always writes it"),
+                        )
+                        .with_fix(format!("add {key} = \"{default}\"")),
+                    );
+                }
+            }
+        }
+    }
+    let workspace_write = text(config.get("sandbox_mode")) == Some("workspace-write");
+    let network = flag(&config.sandbox_workspace_write, "network_access");
+    match network {
+        Some(Scalar::Bool(_)) => {}
+        // R19: never `true`, which would let the agent reach the network.
+        None if workspace_write => rows.push(
+            Unsupported::new(
+                LABEL,
+                "has no sandbox_workspace_write.network_access, and Escadre always writes it under workspace-write",
+            )
+            .with_fix("add network_access = false under [sandbox_workspace_write]"),
+        ),
+        None => {}
+        Some(value) => rows.push(value_row(
+            "sandbox_workspace_write.network_access",
+            value,
+            LEAVE_OUT,
+        )),
+    }
+    let shell = flag(&config.features, "shell_tool");
+    match shell {
+        None | Some(Scalar::Bool(false)) => {}
+        // Codex's default: without it, nothing changes.
+        Some(value @ Scalar::Bool(true)) => rows.push(value_row(
+            "features.shell_tool",
+            value,
+            "remove it, then rerun escadre import",
+        )),
+        Some(value) => rows.push(value_row("features.shell_tool", value, LEAVE_OUT)),
+    }
+    a.model = text(config.get("model")).map(String::from);
+    // The inverse of M3 §3, in the order shell, files.read (never), files.write, web.fetch,
+    // web.search, then each server's.
+    let mut rights = ImportedRights::default();
+    match shell {
+        Some(Scalar::Bool(false)) => rights.deny.push("shell".into()),
+        _ => rights.allow.push("shell".into()),
+    }
+    match (text(config.get("sandbox_mode")), never) {
+        (Some("workspace-write"), _) => rights.allow.push("files.write".into()),
+        (Some("read-only"), false) => rights.ask.push("files.write".into()),
+        (Some("read-only"), true) => rights.deny.push("files.write".into()),
+        _ => {}
+    }
+    match (network == Some(&Scalar::Bool(true)), never) {
+        (true, _) => rights.allow.push("web.fetch".into()),
+        (false, true) => rights.deny.push("web.fetch".into()),
+        (false, false) => rights.ask.push("web.fetch".into()),
+    }
+    match text(config.get("web_search")) {
+        Some("live") => rights.allow.push("web.search".into()),
+        Some("disabled") => rights.deny.push("web.search".into()),
+        _ => {}
+    }
+    for server in &config.servers {
+        server_rights(server, a, &mut rights, rows);
+    }
+    a.rights = rights;
+}
+
+/// A tool name M1 accepts (`[a-z][a-z0-9-]{0,62}`, not a built-in right's prefix).
+fn is_tool_name(name: &str) -> bool {
+    (1..=63).contains(&name.len())
+        && name.starts_with(|c: char| c.is_ascii_lowercase())
+        && name
+            .chars()
+            .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-')
+        && !matches!(name, "shell" | "files" | "web")
+}
+
+/// The variable name §7.4 proposes first for `slot`, which never involves the agent's name.
+fn variable(slot: SecretSlot) -> String {
+    variable_candidates("", &slot)
+        .into_iter()
+        .next()
+        .unwrap_or_default()
+}
+
+/// One `[mcp_servers.<t>]` as a tool and its rights, or the rows that say why it can't be.
+fn server_rights(
+    server: &Server,
+    a: &mut ImportedAgent,
+    rights: &mut ImportedRights,
+    rows: &mut Vec<Unsupported>,
+) {
+    let t = server.name.as_str();
+    if !is_tool_name(t) {
+        let shown = match looks_secret(t) {
+            true => format!(" {NOT_SHOWN}"),
+            false => format!(": {}", toml::string(t)),
+        };
+        rows.push(
+            Unsupported::new(LABEL, format!("has a server name Escadre can't use{shown}"))
+                .with_fix(
+                    "rename it with lowercase letters, digits and dashes (not shell, files or web)",
+                ),
+        );
+        return;
+    }
+    let at = format!("mcp_servers.{t}");
+    let beyond_row = |what: &str| {
+        Unsupported::new(
+            LABEL,
+            format!("{at} uses settings Escadre doesn't manage: {what}"),
+        )
+        .with_fix(SERVER_OUT)
+    };
+    let (command, url) = (text(server.get("command")), text(server.get("url")));
+    let keys = match (server.get("command"), server.get("url")) {
+        (Some(_), None) => STDIO_KEYS,
+        (None, Some(_)) => HTTP_KEYS,
+        (Some(_), Some(_)) => {
+            rows.push(beyond_row("command and url"));
+            return;
+        }
+        (None, None) => {
+            rows.push(beyond_row("the whole entry"));
+            return;
+        }
+    };
+    // Keys M3 never writes for this kind of server, and keys holding a value it never writes.
+    let beyond: Vec<&str> = server
+        .entries
+        .iter()
+        .filter(|(k, v)| !keys.contains(&k.as_str()) || !model::server_value(k, v))
+        .map(|(k, _)| k.as_str())
+        .collect();
+    if beyond.iter().any(|k| k.is_empty()) {
+        rows.push(beyond_row("the whole entry"));
+        return;
+    }
+    if !beyond.is_empty() {
+        rows.push(beyond_row(&beyond.join(", ")));
+        return;
+    }
+    let list = |key: &str| match server.get(key) {
+        Some(Scalar::List(items)) => items.clone(),
+        _ => Vec::new(),
+    };
+    let map = |key: &str| match server.get(key) {
+        Some(Scalar::Map(entries)) => entries.clone(),
+        _ => Vec::new(),
+    };
+    if let Some(command) = command {
+        let args = list("args");
+        let line: Vec<String> = std::iter::once(command.to_string())
+            .chain(args.iter().cloned())
+            .collect();
+        // R9: a secret in the args is refused, naming only what `secret_flag` names.
+        if let Some(flag) = secret_flag(&line) {
+            rows.push(
+                Unsupported::new(LABEL, format!("{at} keeps a secret in its args: {flag}"))
+                    .with_fix("pass it through an environment variable, then rerun escadre import"),
+            );
+        }
+        let mut env: Vec<(String, String)> = Vec::new();
+        for (key, value) in map("env") {
+            if is_literal(&value) {
+                if is_secret_name(&key) {
+                    rows.push(
+                        Unsupported::new(
+                            LABEL,
+                            format!("{at} keeps a secret in the file: env {key}"),
+                        )
+                        .with_fix(format!(
+                            "replace it with env_vars = [{}], then export that variable where you run codex",
+                            toml::string(&key)
+                        )),
+                    );
+                } else {
+                    a.warnings
+                        .push(literal_value(&format!("tools.{t}.env.{key}")));
+                }
+            }
+            env.push((key, value));
+        }
+        for key in list("env_vars") {
+            let reference = format!("${{{key}}}");
+            env.push((key, reference));
+        }
+        if args.iter().any(|arg| is_literal(arg)) {
+            a.warnings.push(literal_value(&format!("tools.{t}.args")));
+        }
+        if command.starts_with('/') {
+            let message = if looks_secret(command) {
+                format!("tools.{t}.command runs a command by absolute path {NOT_SHOWN}")
+            } else {
+                format!(
+                    "tools.{t}.command is an absolute path ({command}), so it only works where that file exists"
+                )
+            };
+            a.warnings.push(
+                Diagnostic::warning("import/absolute-command", message)
+                    .with_fix("use the command's name if it's on PATH"),
+            );
+        }
+        a.tools.push(ToolSpec::Stdio {
+            name: t.to_string(),
+            command: command.to_string(),
+            args,
+            env: env.into_iter().collect(),
+        });
+    } else if let Some(url) = url {
+        if url_has_credential(url) {
+            rows.push(
+                Unsupported::new(LABEL, format!("{at} has a credential in its url")).with_fix(
+                    "move it to a header read from a variable, then rerun escadre import",
+                ),
+            );
+        } else {
+            a.warnings.extend(literal_url(t, url));
+        }
+        let mut headers: Vec<(String, String)> = Vec::new();
+        if let Some(var) = text(server.get("bearer_token_env_var")) {
+            headers.push(("Authorization".into(), format!("Bearer ${{{var}}}")));
+        }
+        for (header, var) in map("env_http_headers") {
+            headers.push((header, format!("${{{var}}}")));
+        }
+        // Codex sends these as written: every literal one is a secret (§7.4).
+        for (header, value) in map("http_headers") {
+            if !is_literal(&value) {
+                headers.push((header, value));
+                continue;
+            }
+            let fix = if header.eq_ignore_ascii_case("authorization")
+                && value.starts_with("Bearer ")
+            {
+                let var = variable(SecretSlot::Bearer { tool: t.into() });
+                format!(
+                    "replace it with bearer_token_env_var = \"{var}\" (env_http_headers for other headers), then export {var} where you run codex"
+                )
+            } else {
+                let var = variable(SecretSlot::Header {
+                    tool: t.into(),
+                    header: header.clone(),
+                });
+                format!(
+                    "replace it with env_http_headers = {{ {} = \"{var}\" }}, then export {var} where you run codex",
+                    toml::key(&header)
+                )
+            };
+            rows.push(
+                Unsupported::new(
+                    LABEL,
+                    format!("{at} keeps a secret in the file: http_headers {header}"),
+                )
+                .with_fix(fix),
+            );
+        }
+        a.tools.push(ToolSpec::Http {
+            name: t.to_string(),
+            url: url.to_string(),
+            headers: headers.into_iter().collect(),
+        });
+    }
+    if server.get("enabled") == Some(&Scalar::Bool(false)) {
+        rights.deny.push(format!("{t}.*"));
+        return;
+    }
+    match text(server.get("default_tools_approval_mode")) {
+        Some("approve") => rights.allow.push(format!("{t}.*")),
+        Some("prompt") => rights.ask.push(format!("{t}.*")),
+        _ => rows.push(
+            Unsupported::new(
+                LABEL,
+                format!("{at} has no default_tools_approval_mode, and Escadre always writes it"),
+            )
+            .with_fix("add default_tools_approval_mode = \"prompt\""),
+        ),
+    }
+    // DECISIONS 82: a tool name that looks like it holds a secret never becomes a right.
+    let secret_rule = Unsupported::new(
+        LABEL,
+        format!("{at} lists a tool that looks like it holds a secret, so it isn't shown"),
+    )
+    .with_fix("remove it from the tool's settings, then add it to escadre.yaml as a variable");
+    let secret = |rows: &mut Vec<Unsupported>| {
+        if !rows.contains(&secret_rule) {
+            rows.push(secret_rule.clone());
+        }
+    };
+    for name in list("disabled_tools") {
+        match looks_secret(&name) {
+            true => secret(rows),
+            false => rights.deny.push(format!("{t}.{name}")),
+        }
+    }
+    for (name, keys) in &server.tools {
+        if looks_secret(name) {
+            secret(rows);
+            continue;
+        }
+        match keys.as_slice() {
+            [(k, Scalar::Str(mode))] if k == "approval_mode" && mode == "approve" => {
+                rights.allow.push(format!("{t}.{name}"))
+            }
+            [(k, Scalar::Str(mode))] if k == "approval_mode" && mode == "prompt" => {
+                rights.ask.push(format!("{t}.{name}"))
+            }
+            _ => rows.push(
+                Unsupported::new(
+                    LABEL,
+                    format!("{at}.tools.{name} uses settings Escadre doesn't manage"),
+                )
+                .with_fix(KEEP_OUT),
+            ),
+        }
+    }
+}
