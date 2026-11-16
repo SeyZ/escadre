@@ -5,8 +5,8 @@
 
 use escadre_provider::kit::detect::tilde;
 use escadre_provider::kit::import::{
-    SecretSlot, agent_name, instruction_body, is_literal, is_secret_name, literal_url,
-    literal_value, secret_flag, url_has_credential, variable_candidates,
+    NOT_SHOWN, SecretSlot, agent_name, instruction_body, is_literal, is_secret_name, literal_url,
+    literal_value, looks_secret, secret_flag, url_has_credential, variable_candidates,
 };
 use escadre_provider::kit::walk::{self, skills};
 use escadre_provider::{
@@ -46,13 +46,12 @@ fn projects(ctx: &ListContext, file: &str) -> (Vec<String>, Option<Diagnostic>) 
                 at.line, at.column
             )),
         ),
-        Ok(value) => (
-            value["projects"]
-                .as_object()
-                .map(|p| p.keys().cloned().collect())
-                .unwrap_or_default(),
-            None,
-        ),
+        // A file without `projects` has none yet; anything but an object is unreadable.
+        Ok(value) => match value.as_object().map(|o| o.get("projects")) {
+            Some(None) => (Vec::new(), None),
+            Some(Some(Value::Object(projects))) => (projects.keys().cloned().collect(), None),
+            _ => (Vec::new(), warn(format!("can't read {shown}"))),
+        },
     }
 }
 
@@ -202,14 +201,19 @@ fn agent(ctx: &ListContext, dir: &str) -> ImportedAgent {
         ),
         None => {}
     }
-    // `.mcp.json` first: the rules check the servers it defines.
-    let mut servers: Vec<String> = Vec::new();
-    if let Some(Some(text)) = read(ctx, dir, MCP, &mut a, &mut rows) {
-        match model::parse_json(&text) {
-            Err(at) => rows.push(invalid_json(MCP, at)),
-            Ok(value) => tools(&value, &mut a, &mut servers, &mut rows),
-        }
-    }
+    // `.mcp.json` first: the rules check the servers it defines. `None` when it exists but can't
+    // be modeled, so no row guesses them.
+    let servers: Option<Vec<String>> = match read(ctx, dir, MCP, &mut a, &mut rows) {
+        Some(None) => Some(Vec::new()),
+        Some(Some(text)) => match model::parse_json(&text) {
+            Err(at) => {
+                rows.push(invalid_json(MCP, at));
+                None
+            }
+            Ok(value) => tools(&value, &mut a, &mut rows),
+        },
+        None => None,
+    };
     match read(ctx, dir, SETTINGS, &mut a, &mut rows) {
         Some(None) => rows.push(
             Unsupported::new(
@@ -220,7 +224,7 @@ fn agent(ctx: &ListContext, dir: &str) -> ImportedAgent {
         ),
         Some(Some(text)) => match model::parse_json(&text) {
             Err(at) => rows.push(invalid_json(SETTINGS, at)),
-            Ok(value) => settings(&value, &servers, &mut a, &mut rows),
+            Ok(value) => settings(&value, servers.as_deref(), &mut a, &mut rows),
         },
         None => {}
     }
@@ -259,13 +263,9 @@ fn agent(ctx: &ListContext, dir: &str) -> ImportedAgent {
     a
 }
 
-/// `.mcp.json`'s servers as tools, in file order, `${VAR}` kept as written.
-fn tools(
-    value: &Value,
-    a: &mut ImportedAgent,
-    names: &mut Vec<String>,
-    rows: &mut Vec<Unsupported>,
-) {
+/// `.mcp.json`'s servers as tools, in file order, `${VAR}` kept as written. Returns the names
+/// of the servers it defines, or `None` when the file holds more than `mcpServers`.
+fn tools(value: &Value, a: &mut ImportedAgent, rows: &mut Vec<Unsupported>) -> Option<Vec<String>> {
     let Some(servers) = model::servers(value) else {
         let other: Vec<String> = match value.as_object() {
             Some(o) => o
@@ -285,8 +285,9 @@ fn tools(
             )
             .with_fix(KEEP_OUT),
         );
-        return;
+        return None;
     };
+    let mut names = Vec::new();
     for (name, server) in servers {
         names.push(name.clone());
         if !is_tool_name(&name) {
@@ -310,6 +311,7 @@ fn tools(
                 let what = match beyond {
                     Beyond::Keys(keys) if keys.is_empty() => "the whole entry".into(),
                     Beyond::Keys(keys) => keys.join(", "),
+                    Beyond::Type(kind) if looks_secret(&kind) => format!("type {NOT_SHOWN}"),
                     Beyond::Type(kind) => format!("type {}", Value::from(kind)),
                 };
                 rows.push(
@@ -322,6 +324,7 @@ fn tools(
             }
         }
     }
+    Some(names)
 }
 
 /// A secret in `.mcp.json` the fix moves to `${variable}`.
@@ -402,14 +405,16 @@ fn tool(name: &str, server: Server, a: &mut ImportedAgent, rows: &mut Vec<Unsupp
                     .push(literal_value(&format!("tools.{name}.args")));
             }
             if command.starts_with('/') {
-                a.warnings.push(
-                    Diagnostic::warning(
-                        "import/absolute-command",
-                        format!(
-                            "tools.{name}.command is an absolute path ({command}), so it only works where that file exists"
-                        ),
+                let message = if looks_secret(&command) {
+                    format!("tools.{name}.command runs a command by absolute path {NOT_SHOWN}")
+                } else {
+                    format!(
+                        "tools.{name}.command is an absolute path ({command}), so it only works where that file exists"
                     )
-                    .with_fix("use the command's name if it's on PATH"),
+                };
+                a.warnings.push(
+                    Diagnostic::warning("import/absolute-command", message)
+                        .with_fix("use the command's name if it's on PATH"),
                 );
             }
             a.tools.push(ToolSpec::Stdio {
@@ -475,8 +480,24 @@ fn with_default(value: &str) -> Option<String> {
     None
 }
 
+/// `<label>: <text>`, or `<label> (it looks like … isn't shown)` when `text` looks like it holds a
+/// secret (DECISIONS 80).
+fn quoted(label: &str, text: &str) -> String {
+    if looks_secret(text) {
+        format!("{label} {NOT_SHOWN}")
+    } else {
+        format!("{label}: {text}")
+    }
+}
+
 /// `.claude/settings.json`: the model, the rights, and what Escadre can't write.
-fn settings(value: &Value, servers: &[String], a: &mut ImportedAgent, rows: &mut Vec<Unsupported>) {
+/// `servers` is `None` when `.mcp.json` couldn't be modeled: the checks against it are skipped.
+fn settings(
+    value: &Value,
+    servers: Option<&[String]>,
+    a: &mut ImportedAgent,
+    rows: &mut Vec<Unsupported>,
+) {
     let Some(found) = model::settings(value) else {
         rows.push(
             Unsupported::new(
@@ -511,6 +532,13 @@ fn settings(value: &Value, servers: &[String], a: &mut ImportedAgent, rows: &mut
             )
             .with_fix(mode_fix),
         ),
+        Some(mode) if looks_secret(mode) => rows.push(
+            Unsupported::new(
+                SETTINGS,
+                format!("sets permissions.defaultMode {NOT_SHOWN}"),
+            )
+            .with_fix(mode_fix),
+        ),
         Some(mode) => rows.push(
             Unsupported::new(
                 SETTINGS,
@@ -530,28 +558,33 @@ fn settings(value: &Value, servers: &[String], a: &mut ImportedAgent, rows: &mut
         ("deny", &permissions.deny),
     ] {
         for rule in list {
-            if let Some(server) = server_of(rule).filter(|s| !servers.iter().any(|n| n == s)) {
-                rows.push(
-                    Unsupported::new(
-                        SETTINGS,
-                        format!("has a rule for a server .mcp.json doesn't define: {rule}"),
-                    )
-                    .with_fix(format!("remove it, or add {server} to .mcp.json")),
-                );
+            let undefined = server_of(rule)
+                .filter(|s| servers.is_some_and(|names| !names.iter().any(|n| n == s)));
+            if let Some(server) = undefined {
+                let label = "has a rule for a server .mcp.json doesn't define";
+                // The fix quotes the server too, so both are checked.
+                let row = if looks_secret(rule) || looks_secret(server) {
+                    Unsupported::new(SETTINGS, format!("{label} {NOT_SHOWN}"))
+                        .with_fix("remove it, or add its server to .mcp.json")
+                } else {
+                    Unsupported::new(SETTINGS, format!("{label}: {rule}"))
+                        .with_fix(format!("remove it, or add {server} to .mcp.json"))
+                };
+                rows.push(row);
                 continue;
             }
             let Some(right) = right_of(rule) else {
                 rows.push(match level {
                     "deny" => Unsupported::new(
                         SETTINGS,
-                        format!("has a deny rule Escadre can't express: {rule}"),
+                        quoted("has a deny rule Escadre can't express", rule),
                     )
                     .with_fix(
                         "leave this agent out of Escadre for now: removing the rule would let it do more",
                     ),
                     _ => Unsupported::new(
                         SETTINGS,
-                        format!("has a rule Escadre can't express: {rule}"),
+                        quoted("has a rule Escadre can't express", rule),
                     )
                     .with_fix(
                         "remove it (Claude Code then asks before those calls), then rerun escadre import",
@@ -583,6 +616,9 @@ fn settings(value: &Value, servers: &[String], a: &mut ImportedAgent, rows: &mut
         }
     }
     a.rights = rights;
+    let Some(servers) = servers else {
+        return;
+    };
     let enabled = found.enabled.clone().unwrap_or_default();
     if enabled != servers {
         let list: Vec<String> = servers

@@ -180,6 +180,25 @@ pub fn secret_flag(args: &[String]) -> Option<&str> {
     (0..args.len()).find_map(|i| secret_at(args, i))
 }
 
+/// What a row says instead of quoting tool text that [`looks_secret`] (DECISIONS 80).
+pub const NOT_SHOWN: &str = "(it looks like it holds a secret, so it isn't shown)";
+
+/// DECISIONS 80: whether quoting `text` from a tool file (a rule pattern, a mode, a command path)
+/// could show a secret. [`secret_flag`]'s check (DECISIONS 74: shapes and token prefixes) runs on
+/// the whole text, on its parts between blanks and quotes, and on those parts split at `/` too,
+/// so a token in a path segment is caught. Best effort, like DECISIONS 74.
+pub fn looks_secret(text: &str) -> bool {
+    let parts = |separators: &[char]| -> Vec<String> {
+        text.split(|c: char| c.is_whitespace() || separators.contains(&c))
+            .filter(|part| !part.is_empty())
+            .map(String::from)
+            .collect()
+    };
+    secret_flag(&[text.to_string()]).is_some()
+        || secret_flag(&parts(&['"', '\'', '`'])).is_some()
+        || secret_flag(&parts(&['"', '\'', '`', '/'])).is_some()
+}
+
 /// The label for a secret no name can be shown for.
 const AN_ARGUMENT: &str = "an argument";
 

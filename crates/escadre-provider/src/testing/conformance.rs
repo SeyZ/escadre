@@ -192,13 +192,26 @@ fn check_listing(
     if let Some(row) = found.unsupported.first() {
         return Err(format!("rule 13, {} {}", row.label, row.message));
     }
+    // Every file the listing names is one the render writes, or the adoption check blocks it.
+    if let Some(id) = found
+        .files
+        .iter()
+        .find(|id| !rendered.iter().any(|r| &&r.id == id))
+    {
+        return Err(format!(
+            "rule 13, list gave {id}, which the render doesn't write"
+        ));
+    }
     let parse = |list: &[String]| -> Result<Vec<crate::Right>, String> {
         list.iter()
             .map(|r| right_of(r).ok_or_else(|| format!("rule 13, list gave the right {r}")))
             .collect()
     };
+    // The spec import builds (M7 spec §7.6 step 1): the provider and what the listing gives,
+    // nothing taken from the case.
     let mut spec = AgentSpec {
         name: found.name.clone(),
+        provider: provider.name().to_string(),
         model: found.model.clone(),
         workspace: found.workspace.clone(),
         role: found.role.clone(),
@@ -210,7 +223,7 @@ fn check_listing(
             deny: parse(&found.rights.deny)?,
         },
         channels: found.channels.clone(),
-        ..agent.clone()
+        ..AgentSpec::default()
     };
     let names = provider.materializes(&spec);
     spec = with_vars(&spec, &names, &|_, name| Secret::placeholder(name));
@@ -231,7 +244,8 @@ fn check_listing(
     Ok(())
 }
 
-/// Runs rules 1 to 6 and 9 to 12 on every case, plus (M6 spec §4.3): (A1) no request carries a
+/// Runs rules 1 to 6 and 9 to 12 on every case (rule 13, the listing, is for file providers and
+/// runs in [`conformance`] only), plus (M6 spec §4.3): (A1) no request carries a
 /// header the core's transport refuses; (A2) every path is one it forwards; (A3) `read` and
 /// `inspect` send only `GET`s; (A4) a second identical `write` sends only `GET`s. Each case gets
 /// a fresh account from `new_account` (`CONFORMANCE_API_KEY` at
@@ -651,6 +665,10 @@ mod tests {
         ListsTwo,
         ListsBlocked,
         ListsBadRight,
+        ListsExtraFile,
+        ListsChannel,
+        ListFails,
+        RendersBudget,
     }
 
     /// Renders `/w/A.md` (the role), `/w/B.md` (the host's home) and `/w/<channel>.txt` (its bot
@@ -751,6 +769,9 @@ mod tests {
             if self.flaw == Flaw::Impure {
                 role.push_str(&n.to_string());
             }
+            if self.flaw == Flaw::RendersBudget && agent.budget.is_some() {
+                role.push_str("budget\n");
+            }
             let (second, label) = match self.flaw {
                 Flaw::SameId => ("/w/A.md", "B.md"),
                 Flaw::NoLabel => ("/w/B.md", ""),
@@ -791,7 +812,9 @@ mod tests {
         }
         /// `Lists` lists the role it finds in `/w/A.md`; `ListsWrong` loses its last line;
         /// `ListsTwo` finds it twice; `ListsBlocked` says it can't be imported; `ListsBadRight`
-        /// gives a right that doesn't parse. Every listing starts with a carrier of warnings,
+        /// gives a right that doesn't parse; `ListsExtraFile` names a file the render doesn't
+        /// write; `ListsChannel` finds a channel the render didn't have; `ListFails` fails;
+        /// `RendersBudget` renders a budget line the listing can't give back. Every listing starts with a carrier of warnings,
         /// which isn't a candidate. Other flaws can't list.
         fn list(&self, ctx: &ListContext) -> Result<Vec<ImportedAgent>> {
             let role = ctx.host.fs.read("/w/A.md")?.unwrap_or_default();
@@ -825,6 +848,20 @@ mod tests {
                     },
                     ..found
                 }],
+                Flaw::ListsExtraFile => vec![ImportedAgent {
+                    files: vec!["/w/A.md".into(), "/w/C.md".into()],
+                    ..found
+                }],
+                Flaw::ListsChannel => vec![ImportedAgent {
+                    channels: listening().channels,
+                    ..found
+                }],
+                // Reads the budget line as a setting, which the listing has no field for.
+                Flaw::RendersBudget => vec![ImportedAgent {
+                    role: role.replace("budget\n", ""),
+                    ..found
+                }],
+                Flaw::ListFails => return Err(Error::Message("can't read /w".into())),
                 _ => return Err(crate::provider::no_listing(self.name())),
             };
             Ok(std::iter::once(carrier).chain(found).collect())
@@ -1048,7 +1085,33 @@ mod tests {
                 Flaw::ListsBadRight,
                 "rule 13, list gave the right everything",
             ),
+            (
+                Flaw::ListsExtraFile,
+                "rule 13, list gave /w/C.md, which the render doesn't write",
+            ),
+            (
+                Flaw::ListsChannel,
+                "rule 13, the listed agent renders other resources",
+            ),
+            (Flaw::ListFails, "rule 13, list failed: can't read /w"),
         ];
+        // Only what a listing gives makes the spec: a budget import never reads isn't kept.
+        let mut budgeted = agent();
+        budgeted.budget = Some(crate::Budget {
+            amount: 5.0,
+            currency: "usd".into(),
+            period: "month".into(),
+        });
+        assert_eq!(
+            check_all(
+                &sample(Flaw::RendersBudget),
+                &[Case::new("budget", budgeted)]
+            ),
+            Err(
+                "sample conformance, budget: rule 13, the listed agent renders /w/A.md differently"
+                    .into()
+            )
+        );
         for (flaw, what) in failures {
             assert_eq!(
                 check_all(&sample(flaw), &[Case::new("two lines", two_lines.clone())]),

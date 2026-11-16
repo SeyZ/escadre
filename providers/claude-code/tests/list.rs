@@ -446,10 +446,148 @@ fn says_why_each_workspace_cant_be_imported_as_it_is() {
                 "pass it through an environment variable, then rerun escadre import",
             )],
         ),
+        // `.mcp.json` couldn't be modeled: no row guesses what servers it defines.
+        (
+            vec![
+                ROLE,
+                (
+                    S,
+                    "{\"permissions\": {\"defaultMode\": \"default\", \"allow\": [\"mcp__github__x\"]}, \"enabledMcpjsonServers\": [\"github\"]}",
+                ),
+                (
+                    ".mcp.json",
+                    "{\"mcpServers\": {\"github\": {\"command\": \"npx\"},}}",
+                ),
+            ],
+            vec![row(
+                ".mcp.json",
+                "isn't valid JSON (line 1, column 46)",
+                "fix it, then rerun escadre import",
+            )],
+        ),
+        (
+            vec![
+                ROLE,
+                (
+                    S,
+                    "{\"permissions\": {\"defaultMode\": \"default\", \"allow\": [\"mcp__github__x\"]}, \"enabledMcpjsonServers\": [\"github\"]}",
+                ),
+                (
+                    ".mcp.json",
+                    "{\"mcpServers\": {\"github\": {\"command\": \"npx\"}}, \"x\": 1}",
+                ),
+            ],
+            vec![row(
+                ".mcp.json",
+                "holds settings Escadre doesn't manage: x",
+                keep_out,
+            )],
+        ),
     ];
     for (files, expected) in cases {
         assert_eq!(rows(&files), expected, "{files:?}");
     }
+}
+
+/// DECISIONS 80: a row quotes tool file text only when DECISIONS 74's check finds no secret in it.
+#[test]
+fn never_quotes_tool_text_that_looks_like_a_secret() {
+    let hidden = "(it looks like it holds a secret, so it isn't shown)";
+    let settings = |permissions: &str| {
+        format!("{{\"permissions\": {{{permissions}}}, \"enabledMcpjsonServers\": [\"github\"]}}")
+    };
+    let mcp = |server: &str| format!("{{\"mcpServers\": {{\"github\": {server}}}}}");
+    let cases: Vec<(String, String, Vec<Unsupported>)> = vec![
+        (
+            settings(
+                "\"defaultMode\": \"default\", \"allow\": [\"Bash(curl -H \\\"Authorization: Bearer ghp_testtoken1\\\" https://api.github.com)\"]",
+            ),
+            mcp("{\"command\": \"npx\"}"),
+            vec![row(
+                S,
+                &format!("has a rule Escadre can't express {hidden}"),
+                "remove it (Claude Code then asks before those calls), then rerun escadre import",
+            )],
+        ),
+        (
+            settings(
+                "\"defaultMode\": \"default\", \"deny\": [\"Bash(export TOKEN=test-abc123)\"]",
+            ),
+            mcp("{\"command\": \"npx\"}"),
+            vec![row(
+                S,
+                &format!("has a deny rule Escadre can't express {hidden}"),
+                "leave this agent out of Escadre for now: removing the rule would let it do more",
+            )],
+        ),
+        (
+            settings("\"defaultMode\": \"default\", \"ask\": [\"mcp__ghp_testtoken1\"]"),
+            mcp("{\"command\": \"npx\"}"),
+            vec![row(
+                S,
+                &format!("has a rule for a server .mcp.json doesn't define {hidden}"),
+                "remove it, or add its server to .mcp.json",
+            )],
+        ),
+        (
+            settings("\"defaultMode\": \"sk-test-abc123\""),
+            mcp("{\"command\": \"npx\"}"),
+            vec![row(
+                S,
+                &format!("sets permissions.defaultMode {hidden}"),
+                "set permissions.defaultMode to \"default\"",
+            )],
+        ),
+        (
+            settings("\"defaultMode\": \"default\""),
+            mcp("{\"type\": \"xoxb-test-abc123\", \"url\": \"https://x\"}"),
+            vec![row(
+                ".mcp.json",
+                &format!("server github uses settings Escadre doesn't manage: type {hidden}"),
+                "remove them, then rerun escadre import",
+            )],
+        ),
+        // A clean pattern is still quoted.
+        (
+            settings(
+                "\"defaultMode\": \"default\", \"allow\": [\"Bash(curl https://api.github.com)\"]",
+            ),
+            mcp("{\"command\": \"npx\"}"),
+            vec![row(
+                S,
+                "has a rule Escadre can't express: Bash(curl https://api.github.com)",
+                "remove it (Claude Code then asks before those calls), then rerun escadre import",
+            )],
+        ),
+    ];
+    for (settings, mcp, expected) in cases {
+        let files = [ROLE, (S, settings.as_str()), (".mcp.json", mcp.as_str())];
+        let found = rows(&files);
+        assert_eq!(found, expected, "{settings} {mcp}");
+        let text = format!("{found:?}");
+        for secret in ["ghp_testtoken1", "test-abc123", "sk-test", "xoxb-test"] {
+            assert!(!text.contains(secret), "{secret} is never shown");
+        }
+    }
+
+    let fs = workspace(&[
+        ROLE,
+        (S, &settings("\"defaultMode\": \"default\"")),
+        (
+            ".mcp.json",
+            &mcp("{\"command\": \"/home/me/.local/sk-proj-test123/bin/server\"}"),
+        ),
+    ]);
+    let agent = list(&fs, &[], &[]).remove(0);
+    assert_eq!(agent.unsupported, []);
+    assert_eq!(
+        agent.warnings,
+        [Diagnostic::warning(
+            "import/absolute-command",
+            format!("tools.github.command runs a command by absolute path {hidden}")
+        )
+        .with_fix("use the command's name if it's on PATH")]
+    );
 }
 
 #[test]
@@ -494,7 +632,7 @@ fn blocks_symlinks_in_skills_and_never_follows_them() {
 }
 
 #[test]
-fn ignores_hidden_files_in_skill_folders_and_never_copies_them() {
+fn ignores_hidden_files_inside_skill_folders_and_never_copies_them() {
     let fs = workspace(&[
         ROLE,
         (S, OK),
@@ -506,6 +644,9 @@ fn ignores_hidden_files_in_skill_folders_and_never_copies_them() {
         (".claude/skills/.DS_Store", "junk"),
         (".claude/skills/.cache/SKILL.md", "junk"),
     ]);
+    fs.set(&format!("{W}/.claude/skills/sorted/SKILL.md"), "s");
+    fs.set(&format!("{W}/.claude/skills/sorted/a/x.md"), "x");
+    fs.set(&format!("{W}/.claude/skills/sorted/b.md"), "b");
     fs.set_symlink(&format!("{W}/.claude/skills/a/.link"), "/elsewhere");
     let agent = list(&fs, &[], &[]).remove(0);
     assert_eq!(agent.unsupported, []);
@@ -519,16 +660,28 @@ fn ignores_hidden_files_in_skill_folders_and_never_copies_them() {
         .collect();
     assert_eq!(
         skills,
-        [("a", vec!["SKILL.md", "b/c.md"]), ("a-b", vec!["SKILL.md"])]
+        [
+            ("a", vec!["SKILL.md", "b/c.md"]),
+            ("a-b", vec!["SKILL.md"]),
+            ("sorted", vec!["SKILL.md", "a/x.md", "b.md"]),
+        ],
+        "sorted by path as strings"
     );
     assert_eq!(
         agent.files,
         [
             format!("file:{W}/CLAUDE.md"),
             format!("file:{W}/.claude/settings.json"),
+            // Hidden entries at the root of the skills folder aren't skills, but they are files
+            // the adoption check names.
+            format!("file:{W}/.claude/skills/.DS_Store"),
+            format!("file:{W}/.claude/skills/.cache/SKILL.md"),
             format!("file:{W}/.claude/skills/a/SKILL.md"),
             format!("file:{W}/.claude/skills/a/b/c.md"),
             format!("file:{W}/.claude/skills/a-b/SKILL.md"),
+            format!("file:{W}/.claude/skills/sorted/SKILL.md"),
+            format!("file:{W}/.claude/skills/sorted/a/x.md"),
+            format!("file:{W}/.claude/skills/sorted/b.md"),
         ]
     );
 }
@@ -686,6 +839,36 @@ fn finds_candidates_where_claude_code_records_them_and_warns_about_the_rest() {
         [Diagnostic::warning("claude-code/subagents", "~/agents/reviewer/.claude/agents has subagents escadre.yaml doesn't describe: docs, triage")
             .with_fix("they keep working as they are")]
     );
+}
+
+#[test]
+fn reads_each_file_once_and_warns_about_projects_it_cant_read() {
+    for (text, warning) in [
+        ("{\"projects\": [\"/srv/ok\"]}", "can't read ~/.claude.json"),
+        ("[]", "can't read ~/.claude.json"),
+        (
+            "{\"projects\": nope}",
+            "can't read ~/.claude.json: line 1, column 15",
+        ),
+    ] {
+        let fs = MemoryFs::new();
+        fs.set(&format!("{HOME}/.claude.json"), text);
+        fs.set("/srv/ok/CLAUDE.md", "Ok.\n");
+        // `CLAUDE_CONFIG_DIR` naming the home reads `~/.claude.json` once.
+        let agents = list(&fs, &[("CLAUDE_CONFIG_DIR", HOME)], &["/srv/ok"]);
+        assert_eq!(
+            agents[0].warnings,
+            [Diagnostic::warning(
+                "claude-code/projects-unreadable",
+                warning
+            )],
+            "{text}"
+        );
+        assert_eq!(agents.len(), 2, "{text}");
+    }
+    let fs = MemoryFs::new();
+    fs.set(&format!("{HOME}/.claude.json"), "{\"numStartups\": 3}");
+    assert_eq!(list(&fs, &[], &[]), [], "no projects yet is no warning");
 }
 
 #[test]
