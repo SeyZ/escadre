@@ -390,7 +390,7 @@ impl File<'_> {
             if kind != "slack" && kind != "telegram" {
                 let message = match kind.as_str() {
                     "" if matched.get("channel").is_some_and(|c| !c.is_string()) => {
-                        "has a match.channel that isn't text, and Escadre manages slack and telegram channels only"
+                        "has a match.channel that isn't a string, and Escadre manages slack and telegram channels only"
                             .to_string()
                     }
                     "" => {

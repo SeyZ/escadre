@@ -684,7 +684,7 @@ fn says_why_each_entry_cant_be_imported_as_it_is() {
             ),
             vec![row(
                 "bindings[0]",
-                "has a match.channel that isn't text, and Escadre manages slack and telegram channels only",
+                "has a match.channel that isn't a string, and Escadre manages slack and telegram channels only",
                 None,
             )],
         ),
