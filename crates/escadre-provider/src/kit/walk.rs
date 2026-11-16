@@ -93,8 +93,8 @@ pub fn unreadable(label: &str, kind: EntryKind) -> Unsupported {
 pub struct Skills {
     /// One per folder that holds a `SKILL.md`, by name.
     pub skills: Vec<SkillSpec>,
-    /// The provider id (`file:<path>`) of every file found, loose files and hidden entries at the
-    /// root included, so the adoption check sees what Escadre wouldn't write.
+    /// The provider id (`file:<path>`) of every file found, loose files and hidden folders at
+    /// the root included, so the adoption check sees what Escadre wouldn't write.
     pub ids: Vec<String>,
     /// Why they can't be imported as they are.
     pub problems: Vec<Unsupported>,
@@ -131,8 +131,9 @@ pub fn skills(fs: &dyn FileSystem, root: &str, label: &str) -> Skills {
     };
     for entry in entries.unwrap_or_default() {
         let here = format!("{root}/{}", entry.name);
-        // A hidden entry here isn't a skill, but it may be one to the tool: its files are listed
-        // so the adoption check names them. Hidden files inside a skill stay ignored (R16).
+        // A hidden folder here isn't a skill, but it may be one to the tool: its files are listed
+        // so the adoption check names them. A hidden file here, like one inside a skill, is
+        // ignored (R16, DECISIONS 81); a hidden symlink may lead to a folder, so it's named.
         if is_hidden(&entry.name) {
             match entry.kind {
                 EntryKind::Dir => {
@@ -146,8 +147,8 @@ pub fn skills(fs: &dyn FileSystem, root: &str, label: &str) -> Skills {
                         .ids
                         .extend(paths.into_iter().map(|p| format!("file:{here}/{p}")));
                 }
-                EntryKind::Other => {}
-                _ => found.ids.push(format!("file:{here}")),
+                EntryKind::Symlink => found.ids.push(format!("file:{here}")),
+                EntryKind::File | EntryKind::Other => {}
             }
             continue;
         }

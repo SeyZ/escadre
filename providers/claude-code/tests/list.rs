@@ -648,6 +648,7 @@ fn ignores_hidden_files_inside_skill_folders_and_never_copies_them() {
     fs.set(&format!("{W}/.claude/skills/sorted/a/x.md"), "x");
     fs.set(&format!("{W}/.claude/skills/sorted/b.md"), "b");
     fs.set_symlink(&format!("{W}/.claude/skills/a/.link"), "/elsewhere");
+    fs.set_symlink(&format!("{W}/.claude/skills/.linked"), "/elsewhere");
     let agent = list(&fs, &[], &[]).remove(0);
     assert_eq!(agent.unsupported, []);
     let skills: Vec<(&str, Vec<&str>)> = agent
@@ -672,10 +673,11 @@ fn ignores_hidden_files_inside_skill_folders_and_never_copies_them() {
         [
             format!("file:{W}/CLAUDE.md"),
             format!("file:{W}/.claude/settings.json"),
-            // Hidden entries at the root of the skills folder aren't skills, but they are files
-            // the adoption check names.
-            format!("file:{W}/.claude/skills/.DS_Store"),
+            // A hidden folder at the root of the skills folder isn't a skill, but its files are
+            // ones the adoption check names; a hidden file there is ignored (DECISIONS 81).
             format!("file:{W}/.claude/skills/.cache/SKILL.md"),
+            // A hidden symlink may lead to a folder, so it's named too.
+            format!("file:{W}/.claude/skills/.linked"),
             format!("file:{W}/.claude/skills/a/SKILL.md"),
             format!("file:{W}/.claude/skills/a/b/c.md"),
             format!("file:{W}/.claude/skills/a-b/SKILL.md"),
