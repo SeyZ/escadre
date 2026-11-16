@@ -706,6 +706,11 @@ pub fn preview_import(inputs: &ImportInputs, request: &ImportRequest) -> Preview
     }
     if !request.names.is_empty() {
         listed.retain(|(_, a)| request.names.contains(&a.name));
+        // Every name missed: the errors say it, and there's nothing to show (DECISIONS 83 (g)).
+        if listed.is_empty() {
+            preview.stopped = true;
+            return preview;
+        }
     }
     if let Some(new) = &request.rename {
         if request.names.len() != 1 {
@@ -2240,6 +2245,19 @@ mod tests {
 
     /// The preview of `fake`'s `agents`, in an empty project, and what `Fake` saw.
     fn preview(agents: Vec<ImportedAgent>, renders: bool) -> (Preview, Arc<Seen>) {
+        let request = ImportRequest {
+            provider: Some("fake".into()),
+            ..ImportRequest::default()
+        };
+        preview_of(agents, renders, &request)
+    }
+
+    /// `preview` for `request`.
+    fn preview_of(
+        agents: Vec<ImportedAgent>,
+        renders: bool,
+        request: &ImportRequest,
+    ) -> (Preview, Arc<Seen>) {
         let dir = tempfile::TempDir::new().unwrap();
         let path = dir.path().join("escadre.yaml");
         let config = load_config_source("agents: {}\n", &path, "escadre.yaml")
@@ -2275,12 +2293,39 @@ mod tests {
             host: &HostInfo::default(),
             found: &found,
         };
+        let preview = preview_import(&inputs, request);
+        (preview, seen)
+    }
+
+    /// DECISIONS 83 (e), (g): `--as` on an agent whose name is native, and names that all miss,
+    /// stop the preview before any candidate is judged, so stdout says nothing.
+    #[test]
+    fn stops_when_as_cant_rename_or_every_name_misses() {
+        let mut native = listed("helper", CANARY);
+        native.name_is_native = true;
         let request = ImportRequest {
             provider: Some("fake".into()),
+            names: vec!["helper".into()],
+            rename: Some("helper-2".into()),
             ..ImportRequest::default()
         };
-        let preview = preview_import(&inputs, &request);
-        (preview, seen)
+        let (stopped, _) = preview_of(vec![native], true, &request);
+        assert!(stopped.stopped && stopped.candidates.is_empty());
+        let codes: Vec<&str> = stopped
+            .diagnostics
+            .iter()
+            .map(|d| d.code.as_str())
+            .collect();
+        assert_eq!(codes, ["import/as-native"]);
+        let request = ImportRequest {
+            provider: Some("fake".into()),
+            names: vec!["nope".into(), "other".into()],
+            ..ImportRequest::default()
+        };
+        let (missed, _) = preview_of(vec![listed("helper", CANARY)], true, &request);
+        assert!(missed.stopped && missed.candidates.is_empty());
+        let codes: Vec<&str> = missed.diagnostics.iter().map(|d| d.code.as_str()).collect();
+        assert_eq!(codes, ["import/not-found", "import/not-found"]);
     }
 
     /// DECISIONS 46, 73: a value a listing finds masks everything printed from the moment

@@ -308,13 +308,11 @@ fn looks_where_you_point_it_and_says_when_it_finds_nothing() {
             String::new()
         )
     );
+    // DECISIONS 83 (g): when every name misses, the errors say it and stdout says nothing.
+    let missed = "  ✕ no agent named nope to import on this machine\n    → run escadre import to see what's there\n";
     assert_eq!(
         import(&p, &tools, &["nope"]),
-        (
-            Some(1),
-            "\n  No agents to import on this machine.\n".into(),
-            "  ✕ no agent named nope to import on this machine\n    → run escadre import to see what's there\n".into()
-        )
+        (Some(1), String::new(), missed.into())
     );
     assert_eq!(
         import(&p, &tools, &["--path", "./ws"]).2,
@@ -345,6 +343,15 @@ fn looks_where_you_point_it_and_says_when_it_finds_nothing() {
             "  ✕ no agent named nope to import on this machine\n    → run escadre import to see what's there\n".into()
         )
     );
+    // Even when the listing found other agents, with nothing to say on stdout either.
+    assert_eq!(
+        import(&p, &tools, &["nope"]),
+        (Some(1), String::new(), missed.into())
+    );
+    let (code, stdout, stderr) = import(&p, &tools, &["nope", "--json"]);
+    assert_eq!((code, stderr.as_str()), (Some(1), ""));
+    let document: Value = serde_json::from_str(&stdout).unwrap();
+    assert_eq!(document.get("candidates"), None, "{document}");
     // A listing that fails stops the preview: nothing on stdout, nor `candidates` in `--json`.
     let account = FakeAccount::new();
     for _ in 0..2 {
