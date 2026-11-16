@@ -526,7 +526,37 @@ pub fn preview_import(inputs: &ImportInputs, request: &ImportRequest) -> Preview
     let mut all_hosts: Vec<String> = Vec::new();
     preview.place = "on this machine".into();
     if let Some(on) = &request.on {
-        match current.targets.iter().find(|t| &t.name == on) {
+        let target = current.targets.iter().find(|t| &t.name == on);
+        // A provider that can't run on the target is refused before anything is reached, in
+        // `target/needs-api`'s and `target/needs-hosts`' words.
+        if let (Some(target), Some(p)) = (target, request.provider.as_deref()) {
+            let refused = match (providers.api_service(p), &target.api_key) {
+                (Some(service), None) => Some(
+                    d(
+                        "target/needs-api",
+                        format!("{p} runs in a provider account, but target {on} lists hosts"),
+                    )
+                    .with_fix(format!(
+                        "point --on at a target with an api_key, or leave --on out to use {}",
+                        service.key_env
+                    )),
+                ),
+                (None, Some(_)) => Some(
+                    d(
+                        "target/needs-hosts",
+                        format!("{p} runs on a machine, but target {on} is a provider account"),
+                    )
+                    .with_fix("point --on at a target with hosts, or leave --on out"),
+                ),
+                _ => None,
+            };
+            if let Some(refused) = refused {
+                preview.diagnostics.push(refused);
+                preview.stopped = true;
+                return preview;
+            }
+        }
+        match target {
             Some(target) => match &target.api_key {
                 Some(var) => {
                     placement = Placement::Account(var.clone());

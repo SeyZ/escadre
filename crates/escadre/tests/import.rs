@@ -4,6 +4,8 @@
 mod common;
 
 use common::{Project, Tools, empty_project, project_with};
+use escadre_claude_managed_agents::testing::{FakeAccount, serve};
+use escadre_provider::http::Method;
 use serde_json::{Value, json};
 
 const HEADER: &str = "<!-- Managed by Escadre. Edit escadre.yaml instead. -->\n\n";
@@ -315,9 +317,15 @@ fn looks_where_you_point_it_and_says_when_it_finds_nothing() {
         )
     );
     // A listing that fails stops the preview: nothing on stdout, nor `candidates` in `--json`.
+    let account = FakeAccount::new();
+    for _ in 0..2 {
+        account.fail(Method::Get, "/v1/agents", 403, "this key can't list agents");
+    }
+    let server = serve(account);
     let failed = |json: bool| {
         let mut cmd = p.escadre_with(&tools);
         cmd.env("ANTHROPIC_API_KEY", "sk-ant-test-0123456789abcdef")
+            .env("ESCADRE_ANTHROPIC_BASE_URL", server.url())
             .args(["import", "--provider", "claude-managed-agents"]);
         if json {
             cmd.arg("--json");
@@ -334,7 +342,7 @@ fn looks_where_you_point_it_and_says_when_it_finds_nothing() {
         (
             Some(1),
             String::new(),
-            "  ✕ escadre-provider-claude-managed-agents can't list its agents\n".into()
+            "  ✕ the Claude API answered 403 permission_error: this key can't list agents (request req_test403)\n".into()
         )
     );
     let (code, stdout, stderr) = failed(true);

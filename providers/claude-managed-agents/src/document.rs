@@ -45,7 +45,7 @@ pub fn agent_of(id: &str) -> Result<&str> {
 }
 
 /// `^[a-z][a-z0-9-]{0,62}$`: agent names in `escadre.yaml`.
-fn is_name(s: &str) -> bool {
+pub(crate) fn is_name(s: &str) -> bool {
     let bytes = s.as_bytes();
     (1..=63).contains(&bytes.len())
         && bytes[0].is_ascii_lowercase()

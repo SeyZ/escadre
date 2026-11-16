@@ -479,11 +479,12 @@ fn refuses_two_variables_that_reach_one_workspace() {
 #[test]
 fn sends_you_to_the_state_that_manages_the_agent() {
     // Only a live agent with the tag reads as one Escadre doesn't manage, and archiving it
-    // would break the checkout that does.
+    // would break the checkout that does (DECISIONS 72); `import` adopts it when no other state
+    // does (M7 spec §12, DECISIONS 73 R26).
     assert_eq!(
         ClaudeManagedAgents::default().unmanaged_fix(&researcher(), &resource(&researcher())),
         Ok(Some(
-            "researcher is managed from another Escadre state; apply from there, or share that state".into()
+            "if no other Escadre state manages it, run escadre import researcher --provider claude-managed-agents to adopt it (add --on <target> if it runs on one); otherwise apply from that state, or share it".into()
         ))
     );
 }

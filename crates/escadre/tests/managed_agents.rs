@@ -873,7 +873,7 @@ fn sends_another_checkout_to_the_state_that_manages_the_agent() {
     let second = managed(CONFIG);
     let before = server.calls().len();
     let unmanaged = format!(
-        "{WARNINGS}  ✕ researcher: agents/researcher already exists and isn't managed by Escadre\n    → researcher is managed from another Escadre state; apply from there, or share that state\n"
+        "{WARNINGS}  ✕ researcher: agents/researcher already exists and isn't managed by Escadre\n    → if no other Escadre state manages it, run escadre import researcher --provider claude-managed-agents to adopt it (add --on <target> if it runs on one); otherwise apply from that state, or share it\n"
     );
     assert_eq!(
         SWEEP.check(&mut escadre(&second, &server), &["plan"]),
