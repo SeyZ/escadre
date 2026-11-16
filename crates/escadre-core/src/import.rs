@@ -821,6 +821,8 @@ struct Engine<'a> {
     raw: RawConfig,
     /// Variables this run gave a value to, with the value.
     taken: BTreeMap<String, String>,
+    /// The tools this run adds to `escadre.yaml`, with the agent that brings each.
+    brought: BTreeMap<String, String>,
     used: BTreeSet<String>,
     overlay: BTreeMap<PathBuf, String>,
     writes: Writes,
@@ -853,6 +855,7 @@ impl<'a> Engine<'a> {
             text: inputs.text.clone().unwrap_or_else(|| "version: 1\n".into()),
             raw: inputs.config.raw.clone(),
             taken: BTreeMap::new(),
+            brought: BTreeMap::new(),
             used: used_variables(&inputs.config.raw),
             overlay: BTreeMap::new(),
             writes: Writes::default(),
@@ -1307,6 +1310,9 @@ impl<'a> Engine<'a> {
         self.writes.files.extend(files.iter().cloned());
         self.writes.adopted.extend(adopted);
         self.writes.entries.extend(entries.iter().cloned());
+        for tool in entries.iter().filter(|e| e.section == Section::Tools) {
+            self.brought.insert(tool.name.clone(), name.clone());
+        }
         self.writes.seen.extend(round.seen);
         self.writes
             .formatting
@@ -1435,25 +1441,35 @@ impl<'a> Engine<'a> {
             match self.raw.tools.get(t) {
                 Some(raw) if tool_matches(raw, tool) => {}
                 Some(_) => {
-                    self.diagnostics.push(
-                        d(
-                            "import/tool-taken",
+                    let file = config.file_name();
+                    let native = tool_file(agent, &self.home());
+                    // Brought by an earlier candidate of this run, or in the file (DECISIONS 91 (c)).
+                    let (message, row, fix) = match self.brought.get(t) {
+                        Some(other) => (
                             format!(
-                                "tools.{t} in {} differs from {}'s {t} server",
-                                config.file_name(),
+                                "{}'s {t} server differs from the {t} tool {other} brings in this run",
                                 agent.name
                             ),
-                        )
-                        .with_fix(format!(
-                            "make them match, or rename the server in {}",
-                            tool_file(agent, &self.home())
-                        ))
-                        .with_path(vec!["tools".into(), t.into()]),
+                            format!("differs from the {t} tool {other} brings in this run"),
+                            format!(
+                                "make them match, rename the server in {native}, or name the agents you want to import"
+                            ),
+                        ),
+                        None => (
+                            format!(
+                                "tools.{t} in {file} differs from {}'s {t} server",
+                                agent.name
+                            ),
+                            format!("differs from the one in {file}"),
+                            format!("make them match, or rename the server in {native}"),
+                        ),
+                    };
+                    self.diagnostics.push(
+                        d("import/tool-taken", message)
+                            .with_fix(fix)
+                            .with_path(vec!["tools".into(), t.into()]),
                     );
-                    let reason = Unsupported::new(
-                        format!("tools.{t}"),
-                        "differs from the one in escadre.yaml",
-                    );
+                    let reason = Unsupported::new(format!("tools.{t}"), row);
                     return Err(Box::new(self.blocked(name_of, agent, vec![reason])));
                 }
                 None => {

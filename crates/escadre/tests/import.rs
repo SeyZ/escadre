@@ -296,6 +296,63 @@ fn refuses_names_files_and_tools_that_are_taken() {
     );
 }
 
+/// DECISIONS 91 (c): a tool that differs from one an earlier candidate of this run brings says
+/// so, and how to import the rest; one that differs from `escadre.yaml`'s names that file.
+#[test]
+fn says_which_agent_of_this_run_brings_a_tool_that_differs() {
+    let p = empty_project();
+    let tools = Tools::new(&["claude"]);
+    for (name, command) in [("alpha", "npx"), ("beta", "uvx")] {
+        workspace(
+            &p,
+            name,
+            &[
+                ("CLAUDE.md", &format!("{HEADER}Help.\n")),
+                (
+                    ".claude/settings.json",
+                    "{\n  \"permissions\": {\n    \"defaultMode\": \"default\"\n  },\n  \"enabledMcpjsonServers\": [\n    \"github\"\n  ]\n}\n",
+                ),
+                (
+                    ".mcp.json",
+                    &format!(
+                        "{{\n  \"mcpServers\": {{\n    \"github\": {{\n      \"command\": \"{command}\"\n    }}\n  }}\n}}\n"
+                    ),
+                ),
+            ],
+        );
+    }
+    let (code, stdout, stderr) = import(&p, &tools, &[]);
+    assert_eq!(code, Some(1));
+    assert_eq!(
+        stderr,
+        "  ✕ beta's github server differs from the github tool alpha brings in this run\n    → make them match, rename the server in ~/agents/beta/.mcp.json, or name the agents you want to import\n"
+    );
+    assert!(
+        stdout.starts_with("\n  + alpha  claude-code  ~/agents/alpha\n"),
+        "{stdout}"
+    );
+    assert!(
+        stdout.contains("  ✕ beta   claude-code  ~/agents/beta\n      tools.github differs from the github tool alpha brings in this run\n"),
+        "{stdout}"
+    );
+    // Against a config of another name, its name.
+    std::fs::write(
+        p.path("fleet.yaml"),
+        "tools:\n  github:\n    command: node\nagents: {}\n",
+    )
+    .unwrap();
+    let (code, stdout, stderr) = import(&p, &tools, &["--config", "fleet.yaml", "beta"]);
+    assert_eq!(code, Some(1));
+    assert!(
+        stderr.starts_with("  ✕ tools.github in fleet.yaml differs from beta's github server\n    → make them match, or rename the server in ~/agents/beta/.mcp.json\n"),
+        "{stderr}"
+    );
+    assert!(
+        stdout.contains("      tools.github differs from the one in fleet.yaml\n"),
+        "{stdout}"
+    );
+}
+
 #[test]
 fn looks_where_you_point_it_and_says_when_it_finds_nothing() {
     let p = empty_project();
