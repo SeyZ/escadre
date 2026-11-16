@@ -212,9 +212,10 @@ pub fn run(
     if cli.yes && !failed && ready {
         let faults = faults(&env);
         let fault = |point: &str| faults.iter().any(|f| f == point);
-        match commit_import(&preview, &inputs, &*system_processes(), &fault) {
-            Ok((written, warning)) => {
-                report.diagnostics(warning.as_slice());
+        let commit = commit_import(&preview, &inputs, &*system_processes(), &fault);
+        report.diagnostics(&commit.warnings);
+        match commit.written {
+            Ok(written) => {
                 report.import_applied(&preview, written);
                 // Said again after `Done.` (§7.8); `--json` has them once.
                 if !report.is_json() {

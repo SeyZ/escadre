@@ -53,17 +53,18 @@ fn run(p: &Project, tools: &Tools, args: &[&str]) -> (Option<i32>, String, Strin
     )
 }
 
-/// Every file under `root` with its content.
+/// Every file under `root` with its content, and every directory (ending in `/`, empty).
 fn tree(root: &Path) -> BTreeMap<String, String> {
     let mut files = BTreeMap::new();
     let mut stack = vec![root.to_path_buf()];
     while let Some(dir) = stack.pop() {
         for entry in std::fs::read_dir(&dir).into_iter().flatten().flatten() {
             let path = entry.path();
+            let rel = path.strip_prefix(root).unwrap().display().to_string();
             if path.is_dir() {
+                files.insert(format!("{rel}/"), String::new());
                 stack.push(path);
             } else {
-                let rel = path.strip_prefix(root).unwrap().display().to_string();
                 files.insert(rel, std::fs::read_to_string(&path).unwrap_or_default());
             }
         }
@@ -198,8 +199,44 @@ fn writes_through_a_symlinked_escadre_yaml_keeping_its_mode() {
 
 #[test]
 fn rolls_back_a_fault_at_every_write() {
-    for fault in [
-        "dir", "role", "skill", "config", "state", "final", "plan", "touch",
+    let internal = |what: &str| {
+        format!(
+            "  ✕ import put everything back: {what}\n    → please report this with escadre --version\n"
+        )
+    };
+    let formatting = internal("plan shows more than formatting updates for reviewer");
+    for (fault, stderr) in [
+        (
+            "dir",
+            "  ✕ can't write roles/reviewer.md: injected fault\n".to_string(),
+        ),
+        (
+            "role",
+            "  ✕ can't write roles/reviewer.md: injected fault\n".to_string(),
+        ),
+        (
+            "skill",
+            "  ✕ can't write skills/code-review/SKILL.md: injected fault\n".to_string(),
+        ),
+        (
+            "config",
+            "  ✕ can't write escadre.yaml: injected fault\n".to_string(),
+        ),
+        (
+            "state",
+            "  ✕ can't write .escadre/state.json: injected fault\n".to_string(),
+        ),
+        ("final", formatting.clone()),
+        ("plan", formatting.clone()),
+        (
+            "edit",
+            internal("escadre.yaml would change more than the agents it adds"),
+        ),
+        (
+            "touch",
+            "  ✕ CLAUDE.md changed while import was running\n    → rerun escadre import\n"
+                .to_string(),
+        ),
     ] {
         let p = project_with("# keep me\nagents: {}\n");
         let tools = Tools::new(&["claude"]);
@@ -213,26 +250,11 @@ fn rolls_back_a_fault_at_every_write() {
             .output()
             .unwrap();
         assert_eq!(out.status.code(), Some(1), "{fault}");
-        let stderr = String::from_utf8(out.stderr).unwrap();
-        let code = match fault {
-            "final" | "plan" => "import/internal",
-            "touch" => "import/changed",
-            _ => "import/failed",
-        };
-        let message = match code {
-            "import/internal" => "  ✕ import put everything back: plan shows more than formatting updates for reviewer\n    → please report this with escadre --version\n".to_string(),
-            "import/changed" => "  ✕ CLAUDE.md changed while import was running\n    → rerun escadre import\n".to_string(),
-            _ => String::new(),
-        };
-        if message.is_empty() {
-            assert!(stderr.contains("injected fault"), "{fault}: {stderr}");
-        } else {
-            assert_eq!(stderr, message, "{fault}");
-        }
+        assert_eq!(String::from_utf8(out.stderr).unwrap(), stderr, "{fault}");
         assert_eq!(
             tree(p.dir.path()),
             project,
-            "{fault}: the project is as it was"
+            "{fault}: the project is as it was, directories included"
         );
         if fault != "touch" {
             assert_eq!(
@@ -244,6 +266,97 @@ fn rolls_back_a_fault_at_every_write() {
         let plan = run(&p, &tools, &["plan"]).1;
         assert!(!plan.contains("destroy"), "{fault}: {plan}");
     }
+}
+
+#[test]
+fn keeps_the_files_escadre_yaml_names_when_it_cant_be_restored() {
+    let p = project_with("# keep me\nagents: {}\n");
+    let tools = Tools::new(&["claude"]);
+    reviewer(&p, false);
+    let out = p
+        .escadre_with(&tools)
+        .env("ESCADRE_TEST_IMPORT_FAULT", "final,restore-config")
+        .args(["import", "--yes"])
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(1));
+    assert_eq!(
+        String::from_utf8(out.stderr).unwrap(),
+        "  ✕ import couldn't restore escadre.yaml, so it kept the role and skill files it wrote\n    → please report this with escadre --version\n"
+    );
+    // State is back (there was none), escadre.yaml keeps the agent, and its files are there.
+    assert!(!p.path(".escadre/state.json").exists());
+    assert!(p.read("escadre.yaml").contains("  reviewer:\n"));
+    assert_eq!(p.read("roles/reviewer.md"), "Review pull requests.\n");
+    assert_eq!(p.read("skills/code-review/SKILL.md"), SKILL);
+}
+
+#[test]
+fn warns_about_a_stale_lock_and_what_it_couldnt_remove_even_when_it_fails() {
+    let p = project_with("# keep me\nagents: {}\n");
+    let tools = Tools::new(&["claude"]);
+    reviewer(&p, false);
+    // A process that ran and is gone (tried again while its pid is reused at once).
+    let check = escadre_core::system_processes();
+    let pid = (0..100)
+        .find_map(|_| {
+            let mut child = std::process::Command::new("/usr/bin/true").spawn().unwrap();
+            let pid = child.id();
+            child.wait().unwrap();
+            (check.is_running(pid) == Some(false)).then_some(pid)
+        })
+        .expect("a pid that isn't running");
+    std::fs::create_dir_all(p.path(".escadre")).unwrap();
+    std::fs::write(
+        p.path(".escadre/state.lock"),
+        format!("{{\"pid\": {pid}, \"command\": \"apply\"}}\n"),
+    )
+    .unwrap();
+    let out = p
+        .escadre_with(&tools)
+        .env("ESCADRE_TEST_IMPORT_FAULT", "state,remove")
+        .args(["import", "--yes"])
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(1));
+    let left = |name: &str| {
+        format!(
+            "  ! couldn't remove {name}: injected fault\n    → remove it yourself before you rerun escadre import\n"
+        )
+    };
+    assert_eq!(
+        String::from_utf8(out.stderr).unwrap(),
+        format!(
+            "  ! removed a lock left by escadre apply (pid {pid}), which isn't running\n{}{}{}{}{}  ✕ can't write .escadre/state.json: injected fault\n",
+            left("skills/code-review/SKILL.md"),
+            left("roles/reviewer.md"),
+            left("skills/code-review"),
+            left("skills"),
+            left("roles"),
+        )
+    );
+}
+
+#[test]
+fn stops_when_a_file_it_adopted_changed_since_the_preview() {
+    let p = project_with("agents: {}\n");
+    let tools = Tools::new(&["claude"]);
+    reviewer(&p, false);
+    std::fs::create_dir_all(p.path("roles")).unwrap();
+    std::fs::write(p.path("roles/reviewer.md"), "Review pull requests.\n").unwrap();
+    let out = p
+        .escadre_with(&tools)
+        .env("ESCADRE_TEST_IMPORT_FAULT", "adopted")
+        .args(["import", "--yes"])
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(1));
+    assert_eq!(
+        String::from_utf8(out.stderr).unwrap(),
+        "  ✕ roles/reviewer.md changed while import was running\n    → rerun escadre import\n"
+    );
+    assert_eq!(p.read("escadre.yaml"), "agents: {}\n");
+    assert!(!p.path("skills").exists() && !p.path(".escadre").exists());
 }
 
 #[test]

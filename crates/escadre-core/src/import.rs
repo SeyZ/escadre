@@ -123,6 +123,9 @@ pub struct Writes {
     pub(crate) seen: Vec<Seen>,
     /// Imported and adopted agents, and the located ids of their formatting updates.
     pub(crate) formatting: BTreeMap<String, Vec<String>>,
+    /// Files of yours in the project the accepted agents use as they are, relative to the
+    /// config's directory (a skill folder without its final `/`).
+    pub(crate) adopted: Vec<(String, Adopted)>,
     /// Every value this run holds in memory, by variable name: to mask, never to print.
     pub values: BTreeMap<String, String>,
     /// The values the accepted agents hold, under their final names: what the final plan needs
@@ -151,8 +154,33 @@ pub struct Preview {
 pub type FoundValues<'a> = dyn Fn(&[(String, String)]) + 'a;
 
 /// What `entries` plans for a new agent: its `+ <path>` lines, the files to create, the entries
-/// to add.
-type Planned = (Vec<String>, Vec<(String, String)>, Vec<NewEntry>);
+/// to add, and the files of yours it uses as they are.
+type Planned = (
+    Vec<String>,
+    Vec<(String, String)>,
+    Vec<NewEntry>,
+    Vec<(String, Adopted)>,
+);
+
+/// A file of yours in the project that the preview found identical and uses as it is: checked
+/// again before anything is written (§7.7 step 1).
+#[derive(Clone, PartialEq, Eq)]
+pub(crate) enum Adopted {
+    /// A role file, with its text.
+    File(String),
+    /// A skill folder, as `skill_folder` reads it.
+    Folder(Vec<(String, String)>),
+}
+
+impl Adopted {
+    /// Whether `path` still holds it.
+    pub(crate) fn holds(&self, path: &Path) -> bool {
+        match self {
+            Adopted::File(text) => matches!(on_disk(path), OnDisk::File(now) if now == *text),
+            Adopted::Folder(files) => skill_folder(path).as_ref() == Some(files),
+        }
+    }
+}
 
 /// What `variables` names for a new agent: the variables to set, and the names it takes with
 /// their values.
@@ -991,7 +1019,7 @@ impl<'a> Engine<'a> {
             },
         };
         // §7.5 rule 4: files, tools and channels; the entry.
-        let (writes, files, entries) = match existing {
+        let (writes, files, entries, adopted) = match existing {
             Some(_) => Planned::default(),
             None => match self.entries(&name_of, &agent) {
                 Ok(planned) => planned,
@@ -1161,6 +1189,7 @@ impl<'a> Engine<'a> {
         self.writes.records.push((name.clone(), record));
         self.writes.bots.extend(bots);
         self.writes.files.extend(files.iter().cloned());
+        self.writes.adopted.extend(adopted);
         self.writes.entries.extend(entries.iter().cloned());
         self.writes.seen.extend(round.seen);
         self.writes
@@ -1212,6 +1241,7 @@ impl<'a> Engine<'a> {
         let mut writes = Vec::new();
         let mut files: Vec<(String, String)> = Vec::new();
         let mut entries: Vec<NewEntry> = Vec::new();
+        let mut adopted: Vec<(String, Adopted)> = Vec::new();
         let taken = |engine: &mut Engine, path: String| {
             engine.diagnostics.push(
                 d(
@@ -1227,7 +1257,9 @@ impl<'a> Engine<'a> {
         let role_text = role_file(&agent.role);
         match on_disk(&dir.join(&role_path)) {
             OnDisk::Missing => files.push((role_path.clone(), role_text.clone())),
-            OnDisk::File(text) if text == role_text => {}
+            OnDisk::File(text) if text == role_text => {
+                adopted.push((role_path.clone(), Adopted::File(text)));
+            }
             _ => return Err(taken(self, role_path)),
         }
         writes.push(role_path.clone());
@@ -1252,6 +1284,9 @@ impl<'a> Engine<'a> {
                 for file in &skill.files {
                     files.push((format!("{base}/{}", file.path), file.content.clone()));
                 }
+            } else if let Some(found) = skill_folder(&dir.join(&base)) {
+                // On disk (not only planned by this run): yours, used as it is.
+                adopted.push((base.clone(), Adopted::Folder(found)));
             }
             writes.push(format!("{base}/"));
             skill_paths.push(format!("./{base}"));
@@ -1366,7 +1401,7 @@ impl<'a> Engine<'a> {
             name: agent.name.clone(),
             fields,
         });
-        Ok((writes, files, entries))
+        Ok((writes, files, entries, adopted))
     }
 
     /// Whether the skill folder `base` (relative to the config's directory) can hold `ours`:
