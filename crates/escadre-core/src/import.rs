@@ -1331,7 +1331,7 @@ impl<'a> Engine<'a> {
             let (code, message, fix) = match why {
                 Link::Outside => (
                     "import/outside",
-                    format!("leads outside this project, so import won't write {path} through it"),
+                    format!("leads outside this project, so import won't use {path} through it"),
                     "replace the link with a folder in this project, then rerun escadre import",
                 ),
                 Link::Dangling => (

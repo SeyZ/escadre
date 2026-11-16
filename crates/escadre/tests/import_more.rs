@@ -414,19 +414,33 @@ fn never_writes_through_a_link_that_leads_outside_the_project() {
     // `roles` leads to a folder holding another `notes.md`: the link is the reason, not the file.
     let taken = tempfile::TempDir::new().unwrap();
     std::fs::write(taken.path().join("notes.md"), "Other notes.\n").unwrap();
+    // `skills` leads to skill folders that differ, or to one identical to the skill: neither is
+    // judged by what it holds.
+    let skills_taken = tempfile::TempDir::new().unwrap();
+    for folder in ["tidy", "notes/tidy"] {
+        std::fs::create_dir_all(skills_taken.path().join(folder)).unwrap();
+        std::fs::write(
+            skills_taken.path().join(folder).join("SKILL.md"),
+            "Other.\n",
+        )
+        .unwrap();
+    }
+    let skills_same = tempfile::TempDir::new().unwrap();
+    std::fs::create_dir(skills_same.path().join("tidy")).unwrap();
+    std::fs::write(skills_same.path().join("tidy/SKILL.md"), "Tidy up.\n").unwrap();
     for (link, to, code, message, fix) in [
         (
             "roles",
             outside.path().to_path_buf(),
             "import/outside",
-            "leads outside this project, so import won't write roles/notes.md through it",
+            "leads outside this project, so import won't use roles/notes.md through it",
             OUTSIDE,
         ),
         (
             "skills",
             outside.path().to_path_buf(),
             "import/outside",
-            "leads outside this project, so import won't write skills/tidy/SKILL.md through it",
+            "leads outside this project, so import won't use skills/tidy/SKILL.md through it",
             OUTSIDE,
         ),
         (
@@ -440,7 +454,21 @@ fn never_writes_through_a_link_that_leads_outside_the_project() {
             "roles",
             taken.path().to_path_buf(),
             "import/outside",
-            "leads outside this project, so import won't write roles/notes.md through it",
+            "leads outside this project, so import won't use roles/notes.md through it",
+            OUTSIDE,
+        ),
+        (
+            "skills",
+            skills_taken.path().to_path_buf(),
+            "import/outside",
+            "leads outside this project, so import won't use skills/tidy/SKILL.md through it",
+            OUTSIDE,
+        ),
+        (
+            "skills",
+            skills_same.path().to_path_buf(),
+            "import/outside",
+            "leads outside this project, so import won't use skills/tidy/SKILL.md through it",
             OUTSIDE,
         ),
     ] {
@@ -487,6 +515,19 @@ fn never_writes_through_a_link_that_leads_outside_the_project() {
         std::fs::read_to_string(taken.path().join("notes.md")).unwrap(),
         "Other notes.\n"
     );
+    for (dir, folder, text) in [
+        (&skills_taken, "tidy", "Other.\n"),
+        (&skills_taken, "notes/tidy", "Other.\n"),
+        (&skills_same, "tidy", "Tidy up.\n"),
+    ] {
+        let folder = dir.path().join(folder);
+        assert_eq!(std::fs::read_dir(&folder).unwrap().count(), 1);
+        assert_eq!(
+            std::fs::read_to_string(folder.join("SKILL.md")).unwrap(),
+            text
+        );
+    }
+    assert_eq!(std::fs::read_dir(skills_same.path()).unwrap().count(), 1);
     // A link that stays in the project is written through.
     let (p, tools) = notes();
     std::fs::create_dir(p.path("mine")).unwrap();
