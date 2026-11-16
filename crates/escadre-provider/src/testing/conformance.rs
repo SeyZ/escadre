@@ -132,7 +132,7 @@ fn check_case(provider: &dyn Provider, case: &Case) -> Result<(), String> {
     check_channels(agent, &resources)?;
     let placeholder = render(&placeholders)?;
     check_normal_forms(provider, &placeholder, &case.variants)?;
-    check_listing(provider, &placeholders, &placeholder, &host)?;
+    check_listing(provider, agent, &resources, &host)?;
     check_values(agent, &resources, &placeholder)
 }
 
@@ -148,10 +148,13 @@ fn right_of(text: &str) -> Option<crate::Right> {
     })
 }
 
-/// Rule 13 (M7 spec §3.5, rule 12 there; DECISIONS 73 R1): with exactly the placeholder render
-/// written to a fresh file system, `list` (given the case's workspace as `--path`) returns one
-/// agent, besides carriers of warnings, with nothing it can't import, whose spec renders the
-/// same ids and bytes. Providers whose `list` is `import/unsupported` are skipped.
+/// Rule 13 (M7 spec §3.5, rule 12 there; DECISIONS 73 R1): with exactly the value render written
+/// to a fresh file system, `list` (given the case's workspace as `--path`) returns one agent,
+/// besides carriers of warnings, with nothing it can't import, whose spec renders the same ids
+/// and bytes. A provider that writes values finds them in its files, so the listed agent renders
+/// with the values it found, under the names it proposes, and a placeholder for any other name
+/// (plan Decision 31); for one that writes none, the value render is the placeholder render.
+/// Providers whose `list` is `import/unsupported` are skipped.
 fn check_listing(
     provider: &dyn Provider,
     agent: &AgentSpec,
@@ -226,7 +229,13 @@ fn check_listing(
         ..AgentSpec::default()
     };
     let names = provider.materializes(&spec);
-    spec = with_vars(&spec, &names, &|_, name| Secret::placeholder(name));
+    spec = with_vars(&spec, &names, &|_, name| {
+        found
+            .vars
+            .get(name)
+            .cloned()
+            .unwrap_or_else(|| Secret::placeholder(name))
+    });
     let again = provider
         .render(&spec, host)
         .map_err(|e| format!("rule 13, rendering the listed agent failed: {e}"))?;
@@ -669,6 +678,8 @@ mod tests {
         ListsChannel,
         ListFails,
         RendersBudget,
+        ListsValues,
+        ListsNoValues,
     }
 
     /// Renders `/w/A.md` (the role), `/w/B.md` (the host's home) and `/w/<channel>.txt` (its bot
@@ -861,6 +872,25 @@ mod tests {
                     role: role.replace("budget\n", ""),
                     ..found
                 }],
+                // The token it finds in `/w/alerts.txt`, under the name it proposes for it.
+                Flaw::ListsValues | Flaw::ListsNoValues => {
+                    let token = ctx.host.fs.read("/w/alerts.txt")?.unwrap_or_default();
+                    let mut vars = BTreeMap::new();
+                    if self.flaw == Flaw::ListsValues {
+                        vars.insert("ALERTS_TELEGRAM_BOT_TOKEN".to_string(), Secret::new(token));
+                    }
+                    vec![ImportedAgent {
+                        channels: vec![ChannelSpec::Telegram {
+                            name: "alerts".into(),
+                            token: "ALERTS_TELEGRAM_BOT_TOKEN".into(),
+                            chats: vec![],
+                            users: vec![],
+                            dm_only: false,
+                        }],
+                        vars,
+                        ..found
+                    }]
+                }
                 Flaw::ListFails => return Err(Error::Message("can't read /w".into())),
                 _ => return Err(crate::provider::no_listing(self.name())),
             };
@@ -1119,6 +1149,22 @@ mod tests {
                 "{flaw:?}"
             );
         }
+    }
+
+    /// Plan Decision 31: a provider that writes values finds them in its files, so rule 13 writes
+    /// the value render and renders the listed agent with the values it found, under the names it
+    /// proposes. A listing that leaves the value out renders the placeholder instead.
+    #[test]
+    fn lists_a_provider_that_writes_values_with_the_values_it_found() {
+        let case = || [Case::new("listening to a channel", listening())];
+        assert_eq!(check_all(&sample(Flaw::ListsValues), &case()), Ok(()));
+        assert_eq!(
+            check_all(&sample(Flaw::ListsNoValues), &case()),
+            Err(
+                "sample conformance, listening to a channel: rule 13, the listed agent renders /w/alerts.txt differently"
+                    .into()
+            )
+        );
     }
 
     #[test]

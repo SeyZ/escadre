@@ -8,6 +8,7 @@
 mod check;
 mod detect;
 mod inspect;
+mod list;
 mod paths;
 mod render;
 
@@ -16,8 +17,8 @@ use escadre_provider::kit::json_keys::{
 };
 use escadre_provider::{
     AgentSpec, Capabilities, ChangeAction, ChannelKind, ChannelSupport, ChannelTypeSupport,
-    DetectContext, Detection, Diagnostic, Error, HostInfo, Provider, ProviderContext, Resource,
-    Result, Starter, Support,
+    DetectContext, Detection, Diagnostic, Error, HostInfo, ImportedAgent, ListContext, Provider,
+    ProviderContext, Resource, Result, Starter, Support,
 };
 
 use crate::paths::{CONFIG_PATH, PROFILE, STATE_DIR, tilde};
@@ -35,6 +36,12 @@ impl Provider for OpenClaw {
 
     fn detect(&self, ctx: &DetectContext) -> Detection {
         detect::detect(ctx)
+    }
+
+    /// The entries of `agents.entries` and the channels Escadre's bindings route to them, their
+    /// tokens moved to variables (M7 spec §7.3). Read only.
+    fn list(&self, ctx: &ListContext) -> Result<Vec<ImportedAgent>> {
+        list::list(ctx)
     }
 
     /// M7 §4: the instruction rule for `AGENTS.md`, the text itself for everything else: its keys

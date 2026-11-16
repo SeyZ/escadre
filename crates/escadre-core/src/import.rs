@@ -1123,10 +1123,18 @@ impl<'a> Engine<'a> {
                 }
                 None if values.unusable.contains(var) => {}
                 None => {
-                    let file = agent
-                        .files
-                        .first()
-                        .map(|f| tilde(f.trim_start_matches("file:"), &self.home()))
+                    // §7.6: the resource whose placeholder render holds `${var}`, labelled as
+                    // `plan` shows it.
+                    let placeholder = Secret::placeholder(var);
+                    let host = match &self.placement {
+                        Placement::Host(key) => Some(key.as_str()),
+                        _ => None,
+                    };
+                    let file = resolved
+                        .resources
+                        .iter()
+                        .find(|r| r.content.contains(placeholder.expose()))
+                        .map(|r| display_label(host, &r.label))
                         .unwrap_or_default();
                     reasons.push(
                         Unsupported::new(
@@ -1159,8 +1167,7 @@ impl<'a> Engine<'a> {
             return self.blocked(&name_of, &agent, reasons);
         }
         // Steps 4 to 6 on each placement.
-        let mut round = RoundTrip::default();
-        self.round_trip(provider, &agent, resolved, &vars, &mut round, &mut reasons);
+        let round = self.round_trip(provider, &agent, resolved, &merged, &vars, &mut reasons);
         if !reasons.is_empty() {
             return self.blocked(&name_of, &agent, reasons);
         }
@@ -1504,10 +1511,11 @@ impl<'a> Engine<'a> {
         provider: &dyn Provider,
         agent: &ImportedAgent,
         resolved: &ResolvedAgent,
+        merged: &LoadedConfig,
         vars: &BTreeMap<String, String>,
-        round: &mut RoundTrip,
         reasons: &mut Vec<Unsupported>,
-    ) {
+    ) -> RoundTrip {
+        let mut round = RoundTrip::default();
         let inputs = self.inputs;
         let name_of = provider.name();
         let places: Vec<Placement> = match &self.placement {
@@ -1526,7 +1534,8 @@ impl<'a> Engine<'a> {
                 Placement::Host(key) => (Some(key.as_str()), None),
                 Placement::Account(var) => (None, Some(var.as_str())),
             };
-            for d in inspect_on(resolved, place, vars, inputs.hosts, Some(inputs.config)) {
+            // Located in the config that holds the new entry, as `plan` will locate them.
+            for d in inspect_on(resolved, place, vars, inputs.hosts, Some(merged)) {
                 if d.is_error() {
                     let row = Unsupported::new("", d.message.clone());
                     reasons.push(match &d.fix {
@@ -1538,7 +1547,7 @@ impl<'a> Engine<'a> {
                 }
             }
             if !reasons.is_empty() {
-                return;
+                return round;
             }
             let ctx = match account {
                 Some(var) => inputs.hosts.account(name_of, var),
@@ -1548,7 +1557,7 @@ impl<'a> Engine<'a> {
                 Ok(ctx) => ctx,
                 Err(error) => {
                     reasons.push(Unsupported::new("", error.to_string()));
-                    return;
+                    return round;
                 }
             };
             // Reading never writes, a plugin's `fs/*` calls included (DECISIONS 78).
@@ -1563,7 +1572,7 @@ impl<'a> Engine<'a> {
                         Ok(r) => r,
                         Err(error) => {
                             reasons.push(Unsupported::new("", error.to_string()));
-                            return;
+                            return round;
                         }
                     }
                 }
@@ -1646,14 +1655,18 @@ impl<'a> Engine<'a> {
                         .map(|s| s.bot().to_string())
                 });
                 // R14: a bot another state record holds would have two holders.
+                // Once per channel, though its account and bindings each carry it.
                 if let (Some(bot), Some(channel)) = (&bot, &resource.channel)
                     && let Some(holder) = self.bot_holder(bot)
                 {
-                    self.diagnostics.push(d(
-                        "import/channel-taken",
-                        format!("{bot} is recorded for {holder} in .escadre/state.json"),
-                    ));
-                    reasons.push(Unsupported::new(format!("channels.{channel}"), "is taken"));
+                    let taken = Unsupported::new(format!("channels.{channel}"), "is taken");
+                    if !reasons.contains(&taken) {
+                        self.diagnostics.push(d(
+                            "import/channel-taken",
+                            format!("{bot} is recorded for {holder} in .escadre/state.json"),
+                        ));
+                        reasons.push(taken);
+                    }
                     continue;
                 }
                 round.records.push((
@@ -1692,6 +1705,7 @@ impl<'a> Engine<'a> {
                 "has nothing import can compare with what Escadre would write",
             ));
         }
+        round
     }
 
     /// The agent another state record holding the located id `id` belongs to.
