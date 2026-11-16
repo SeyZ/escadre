@@ -1619,7 +1619,7 @@ fn context<'h>(
 }
 
 /// `spec` on `key`: as resolved on this machine, `on_host` on a remote host whose home is `home`.
-fn placed<'s>(spec: &'s AgentSpec, key: Option<&str>, home: &str) -> Cow<'s, AgentSpec> {
+pub(crate) fn placed<'s>(spec: &'s AgentSpec, key: Option<&str>, home: &str) -> Cow<'s, AgentSpec> {
     match key {
         None => Cow::Borrowed(spec),
         Some(_) => Cow::Owned(on_host(spec, home)),

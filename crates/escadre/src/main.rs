@@ -5,6 +5,7 @@ mod api;
 mod cli;
 mod color;
 mod doctor;
+mod import;
 mod init;
 mod mask;
 mod paths;

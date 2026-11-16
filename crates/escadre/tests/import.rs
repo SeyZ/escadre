@@ -1,0 +1,356 @@
+//! `escadre import`'s preview (M7 spec §7.1 to §7.6, §7.8, §11): what it finds, what it would
+//! write, and why it can't take an agent as it is. Nothing here passes `--yes`.
+
+mod common;
+
+use common::{Project, Tools, empty_project, project_with};
+use serde_json::{Value, json};
+
+const HEADER: &str = "<!-- Managed by Escadre. Edit escadre.yaml instead. -->\n\n";
+const SETTINGS: &str = "{\n  \"permissions\": {\n    \"defaultMode\": \"default\",\n    \"allow\": [\n      \"Read\"\n    ],\n    \"deny\": [\n      \"Bash\"\n    ]\n  }\n}\n";
+
+/// `~/agents/<name>` with `files`, trusted in `~/.claude.json`.
+fn workspace(p: &Project, name: &str, files: &[(&str, &str)]) {
+    let home = p.home.path();
+    let claude = home.join(".claude.json");
+    let mut projects: Value = std::fs::read_to_string(&claude)
+        .ok()
+        .and_then(|t| serde_json::from_str(&t).ok())
+        .unwrap_or_else(|| json!({ "projects": {} }));
+    let dir = home.join("agents").join(name);
+    projects["projects"][dir.to_string_lossy().as_ref()] = json!({});
+    std::fs::write(&claude, projects.to_string()).unwrap();
+    for (file, content) in files {
+        let path = dir.join(file);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, content).unwrap();
+    }
+}
+
+fn reviewer(p: &Project) {
+    workspace(
+        p,
+        "reviewer",
+        &[
+            ("CLAUDE.md", &format!("{HEADER}Review pull requests.\n")),
+            (".claude/settings.json", SETTINGS),
+        ],
+    );
+}
+
+fn import(p: &Project, tools: &Tools, args: &[&str]) -> (Option<i32>, String, String) {
+    let out = p
+        .escadre_with(tools)
+        .arg("import")
+        .args(args)
+        .output()
+        .unwrap();
+    (
+        out.status.code(),
+        String::from_utf8(out.stdout).unwrap(),
+        String::from_utf8(out.stderr).unwrap(),
+    )
+}
+
+fn files_of(p: &Project) -> Vec<String> {
+    let mut names: Vec<String> = std::fs::read_dir(p.dir.path())
+        .unwrap()
+        .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+        .collect();
+    names.sort();
+    names
+}
+
+#[test]
+fn previews_a_workspace_escadre_could_have_written() {
+    let p = empty_project();
+    let tools = Tools::new(&["claude"]);
+    reviewer(&p);
+    assert_eq!(
+        import(&p, &tools, &[]),
+        (
+            Some(0),
+            "\n  + reviewer  claude-code  ~/agents/reviewer\n      + allow  files.read\n      + deny   shell\n      + roles/reviewer.md\n\n  1 to import\n  Run escadre import --yes to bring it under management.\n".to_string(),
+            String::new()
+        )
+    );
+    assert!(files_of(&p).is_empty(), "the preview writes nothing");
+    tools.assert_only_version();
+}
+
+#[test]
+fn lists_the_files_whose_formatting_the_next_apply_rewrites() {
+    let p = empty_project();
+    let tools = Tools::new(&["claude"]);
+    workspace(
+        &p,
+        "reviewer",
+        &[
+            ("CLAUDE.md", "Review pull requests."),
+            (
+                ".claude/settings.json",
+                "{\"permissions\":{\"deny\":[\"Bash\"],\"allow\":[\"Read\"],\"defaultMode\":\"default\"}}",
+            ),
+            (
+                ".claude/skills/code-review/SKILL.md",
+                "---\nname: code-review\n---\n",
+            ),
+        ],
+    );
+    assert_eq!(
+        import(&p, &tools, &[]).1,
+        "\n  + reviewer  claude-code  ~/agents/reviewer\n      + allow  files.read\n      + deny   shell\n      + roles/reviewer.md\n      + skills/code-review/\n      ~ CLAUDE.md  (Escadre will rewrite its formatting on the next apply)\n      ~ .claude/settings.json  (Escadre will rewrite its formatting on the next apply)\n\n  1 to import\n  Run escadre import --yes to bring it under management.\n"
+    );
+}
+
+#[test]
+fn says_why_it_cant_import_an_agent_and_more_when_you_name_it() {
+    let p = empty_project();
+    let tools = Tools::new(&["claude"]);
+    reviewer(&p);
+    workspace(
+        &p,
+        "triager",
+        &[
+            ("CLAUDE.md", "Triage.\n"),
+            (
+                ".claude/settings.json",
+                "{\"hooks\": {}, \"permissions\": {\"defaultMode\": \"plan\", \"allow\": [\"Bash(npm test)\"]}}",
+            ),
+        ],
+    );
+    let keep_out = "leave this agent out of Escadre for now if they restrict it; otherwise remove them, then rerun escadre import";
+    let (code, stdout, stderr) = import(&p, &tools, &[]);
+    assert_eq!((code, stderr.as_str()), (Some(0), ""));
+    assert_eq!(
+        stdout,
+        format!(
+            "\n  + reviewer  claude-code  ~/agents/reviewer\n      + allow  files.read\n      + deny   shell\n      + roles/reviewer.md\n  ✕ triager   claude-code  ~/agents/triager\n      .claude/settings.json holds settings Escadre doesn't manage: hooks\n        → {keep_out}\n      and 2 more: run escadre import triager to see them\n\n  1 to import, 1 can't be imported\n  Run escadre import --yes to bring it under management.\n"
+        )
+    );
+    let (code, stdout, stderr) = import(&p, &tools, &["triager"]);
+    assert_eq!(code, Some(1));
+    assert_eq!(stderr, "  ✕ triager can't be imported\n");
+    assert_eq!(
+        stdout,
+        format!(
+            "\n  ✕ triager  claude-code  ~/agents/triager\n      .claude/settings.json holds settings Escadre doesn't manage: hooks\n        → {keep_out}\n      .claude/settings.json sets permissions.defaultMode to \"plan\", and Escadre always writes \"default\"\n        → set permissions.defaultMode to \"default\"\n      .claude/settings.json has a rule Escadre can't express: Bash(npm test)\n        → remove it (Claude Code then asks before those calls), then rerun escadre import\n\n  1 can't be imported\n"
+        )
+    );
+}
+
+#[test]
+fn matches_agents_by_their_workspace_and_names_the_ones_it_manages() {
+    let p = project_with(
+        "agents:\n  docs-bot:\n    provider: claude-code\n    workspace: ~/agents/reviewer\n    role: ./reviewer.md\n    rights:\n      allow: [files.read]\n      deny: [shell]\n",
+    );
+    let tools = Tools::new(&["claude"]);
+    std::fs::write(p.path("reviewer.md"), "Review pull requests.\n").unwrap();
+    reviewer(&p);
+    assert_eq!(
+        import(&p, &tools, &[]).1,
+        "\n  ~ docs-bot  claude-code  ~/agents/reviewer  (in escadre.yaml, not in state yet)\n\n  1 to adopt\n  Run escadre import --yes to bring it under management.\n"
+    );
+    let plan = p.escadre_with(&tools).arg("plan").output().unwrap();
+    assert!(
+        String::from_utf8(plan.stderr)
+            .unwrap()
+            .contains("already exists and isn't managed by Escadre")
+    );
+    std::fs::remove_dir_all(p.home.path().join("agents/reviewer")).unwrap();
+    p.escadre_with(&tools)
+        .args(["apply", "--yes"])
+        .assert()
+        .code(0);
+    assert_eq!(
+        import(&p, &tools, &[]).1,
+        "\n  = docs-bot  claude-code  ~/agents/reviewer  (already managed)\n\n  1 already managed\n"
+    );
+}
+
+#[test]
+fn refuses_names_files_and_tools_that_are_taken() {
+    let p = project_with(
+        "tools:\n  github:\n    command: npx\nagents:\n  reviewer:\n    provider: claude-code\n    workspace: ./agents/reviewer\n    role: ./reviewer.md\n",
+    );
+    let tools = Tools::new(&["claude"]);
+    reviewer(&p);
+    let (code, _, stderr) = import(&p, &tools, &[]);
+    assert_eq!(code, Some(1));
+    assert_eq!(
+        stderr,
+        "  ✕ reviewer is already in escadre.yaml (claude-code, ./agents/reviewer)  escadre.yaml:5:3\n    → import it under another name: escadre import reviewer --as reviewer-2\n"
+    );
+    let (code, stdout, stderr) = import(&p, &tools, &["reviewer", "--as", "reviewer-2"]);
+    assert_eq!((code, stderr.as_str()), (Some(0), ""));
+    assert!(
+        stdout.starts_with("\n  + reviewer-2  claude-code  ~/agents/reviewer\n"),
+        "{stdout}"
+    );
+    assert!(stdout.contains("      + roles/reviewer-2.md\n"));
+    std::fs::create_dir_all(p.path("roles")).unwrap();
+    std::fs::write(p.path("roles/reviewer-2.md"), "Something else.\n").unwrap();
+    let (code, _, stderr) = import(&p, &tools, &["reviewer", "--as", "reviewer-2"]);
+    assert_eq!(code, Some(1));
+    assert_eq!(
+        stderr,
+        "  ✕ roles/reviewer-2.md already exists with other content\n    → move it, or import under another name with --as\n  ✕ reviewer-2 can't be imported\n"
+    );
+    std::fs::write(p.path("roles/reviewer-2.md"), "Review pull requests.\n").unwrap();
+    let (_, stdout, _) = import(&p, &tools, &["reviewer", "--as", "reviewer-2"]);
+    assert!(
+        stdout.contains("      + roles/reviewer-2.md\n"),
+        "an identical file is adopted: {stdout}"
+    );
+    workspace(
+        &p,
+        "helper",
+        &[
+            ("CLAUDE.md", "Help.\n"),
+            (
+                ".claude/settings.json",
+                "{\"permissions\": {\"defaultMode\": \"default\"}, \"enabledMcpjsonServers\": [\"github\"]}",
+            ),
+            (
+                ".mcp.json",
+                "{\"mcpServers\": {\"github\": {\"command\": \"uvx\"}}}",
+            ),
+        ],
+    );
+    let (code, _, stderr) = import(&p, &tools, &["helper"]);
+    assert_eq!(code, Some(1));
+    assert!(stderr.starts_with("  ✕ tools.github in escadre.yaml differs from helper's github server\n    → make them match, or rename the server in ~/agents/helper/.mcp.json\n"), "{stderr}");
+    let (code, _, stderr) = import(&p, &tools, &["reviewer", "helper", "--as", "x"]);
+    assert_eq!(
+        (code, stderr.as_str()),
+        (
+            Some(1),
+            "  ✕ --as renames one agent, so name exactly one\n    → run escadre import reviewer --as reviewer-2\n"
+        )
+    );
+}
+
+#[test]
+fn looks_where_you_point_it_and_says_when_it_finds_nothing() {
+    let p = empty_project();
+    let tools = Tools::new(&["claude"]);
+    assert_eq!(
+        import(&p, &tools, &[]),
+        (
+            Some(0),
+            "\n  No agents to import on this machine.\n".into(),
+            String::new()
+        )
+    );
+    assert_eq!(
+        import(&p, &tools, &["nope"]),
+        (
+            Some(1),
+            "\n  No agents to import on this machine.\n".into(),
+            "  ✕ no agent named nope to import on this machine\n    → run escadre import to see what's there\n".into()
+        )
+    );
+    assert_eq!(
+        import(&p, &tools, &["--path", "./ws"]).2,
+        "  ✕ --path needs --provider claude-code or --provider codex\n"
+    );
+    std::fs::create_dir_all(p.path("ws")).unwrap();
+    std::fs::write(p.path("ws/CLAUDE.md"), format!("{HEADER}Work.\n")).unwrap();
+    std::fs::create_dir_all(p.path("ws/.claude")).unwrap();
+    std::fs::write(
+        p.path("ws/.claude/settings.json"),
+        "{\n  \"permissions\": {\n    \"defaultMode\": \"default\"\n  }\n}\n",
+    )
+    .unwrap();
+    let (code, stdout, _) = import(&p, &tools, &["--provider", "claude-code", "--path", "./ws"]);
+    assert_eq!(code, Some(0));
+    let ws = std::fs::canonicalize(p.dir.path()).unwrap().join("ws");
+    assert!(
+        stdout.starts_with(&format!("\n  + ws  claude-code  {}\n", ws.display())),
+        "{stdout}"
+    );
+}
+
+#[test]
+fn prints_the_preview_as_one_json_document() {
+    let p = empty_project();
+    let tools = Tools::new(&["claude"]);
+    reviewer(&p);
+    let out = p
+        .escadre_with(&tools)
+        .args(["import", "--json"])
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(0));
+    assert!(out.stderr.is_empty());
+    let document: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(
+        document,
+        json!({
+            "version": 1,
+            "command": "import",
+            "ok": true,
+            "diagnostics": [],
+            "candidates": [{
+                "agent": "reviewer",
+                "provider": "claude-code",
+                "native": "~/agents/reviewer",
+                "action": "import",
+                "applied": false,
+                "rights": [
+                    { "sign": "+", "level": "allow", "right": "files.read" },
+                    { "sign": "+", "level": "deny", "right": "shell" }
+                ],
+                "writes": ["roles/reviewer.md"]
+            }]
+        })
+    );
+    assert!(files_of(&p).is_empty());
+}
+
+/// DECISIONS 73, R14: a file another state record holds would be recorded twice, and the next
+/// `apply` would delete it while it destroys that record. The preview blocks it instead.
+#[test]
+fn blocks_a_workspace_whose_files_another_state_record_holds() {
+    let p = empty_project();
+    let tools = Tools::new(&["claude"]);
+    reviewer(&p);
+    let claude = p.home.path().join("agents/reviewer/CLAUDE.md");
+    let state = json!({
+        "version": 1,
+        "agents": {
+            "old-reviewer": {
+                "provider": "claude-code",
+                "rights": { "allow": [], "ask": [], "deny": [] },
+                "resources": {
+                    format!("file:{}", claude.display()): {
+                        "label": "CLAUDE.md",
+                        "hash": "0000"
+                    }
+                }
+            }
+        }
+    });
+    std::fs::create_dir_all(p.path(".escadre")).unwrap();
+    std::fs::write(p.path(".escadre/state.json"), state.to_string()).unwrap();
+    let before = p.read(".escadre/state.json");
+    assert_eq!(
+        import(&p, &tools, &[]),
+        (
+            Some(0),
+            "\n  ✕ reviewer  claude-code  ~/agents/reviewer\n      CLAUDE.md is recorded for old-reviewer in .escadre/state.json\n\n  1 can't be imported\n".to_string(),
+            String::new()
+        )
+    );
+    let (code, _, stderr) = import(&p, &tools, &["reviewer"]);
+    assert_eq!(
+        (code, stderr.as_str()),
+        (Some(1), "  ✕ reviewer can't be imported\n")
+    );
+    assert_eq!(
+        p.read(".escadre/state.json"),
+        before,
+        "the preview writes nothing"
+    );
+    assert_eq!(files_of(&p), [".escadre"]);
+}

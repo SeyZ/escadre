@@ -131,6 +131,22 @@ pub fn main(args: impl IntoIterator<Item = OsString>) -> u8 {
             crate::init::run(&cli, example.as_deref(), &env, &report, &masker)
         }
         Command::Doctor => crate::doctor::run(&cli, env, &report, &masker),
+        Command::Import {
+            names,
+            provider,
+            on,
+            path,
+            rename,
+        } => {
+            let args = crate::import::Args {
+                names,
+                provider: provider.as_deref(),
+                on: on.as_deref(),
+                paths: path,
+                rename: rename.as_deref(),
+            };
+            crate::import::run(&cli, &args, env, &report, &masker)
+        }
         _ => run(&cli, env, &report, &masker),
     };
     report.finish(code)

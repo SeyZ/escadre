@@ -43,6 +43,24 @@ pub enum Command {
     },
     /// Show changes made outside Escadre
     Drift,
+    /// Bring existing agents under management
+    Import {
+        /// only these agents
+        #[arg(value_name = "name")]
+        names: Vec<String>,
+        /// look for one provider's agents only
+        #[arg(long, value_name = "p")]
+        provider: Option<String>,
+        /// look on a target instead of this machine
+        #[arg(long, value_name = "target")]
+        on: Option<String>,
+        /// also look in this workspace (claude-code and codex)
+        #[arg(long, value_name = "dir")]
+        path: Vec<String>,
+        /// import the one agent named under another name
+        #[arg(long = "as", value_name = "name")]
+        rename: Option<String>,
+    },
     /// Show every agent and whether it matches escadre.yaml
     Status,
     /// Check your setup and point at fixes
@@ -59,6 +77,7 @@ impl Command {
             Command::Plan => "plan",
             Command::Apply { .. } => "apply",
             Command::Drift => "drift",
+            Command::Import { .. } => "import",
             Command::Status => "status",
             Command::Doctor => "doctor",
             Command::Destroy => "destroy",

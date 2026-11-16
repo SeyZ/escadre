@@ -11,8 +11,9 @@ use escadre_core::{
     Plan, StatusLine, Summary, format_diagnostic, has_errors, render_apply_line,
     render_apply_summary, render_drift, render_hint, render_plan, render_status, render_valid,
 };
-use escadre_provider::Diagnostic;
+use escadre_core::{Preview, RightsChange, render_import_hint, render_preview};
 use escadre_provider::plugin::StderrSink;
+use escadre_provider::{Diagnostic, ImportedSecret, Unsupported};
 use serde::Serialize;
 
 use crate::mask::Masker;
@@ -52,9 +53,48 @@ struct Document {
     /// M7: `status`.
     #[serde(skip_serializing_if = "Option::is_none")]
     status: Option<Vec<JsonStatus>>,
+    /// M7: `import`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    candidates: Option<Vec<JsonCandidate>>,
+    /// M7: `import`, the variables to set.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    variables: Option<Vec<ImportedSecret>>,
     /// M7: `doctor`, every check.
     #[serde(skip_serializing_if = "Option::is_none")]
     checks: Option<Vec<JsonCheck>>,
+}
+
+/// One candidate of `import` (M7 spec §11).
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct JsonCandidate {
+    agent: String,
+    provider: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    target: Option<String>,
+    native: String,
+    action: &'static str,
+    /// `import --yes` wrote it.
+    applied: bool,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    rights: Vec<RightsChange>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    listens: Vec<String>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    writes: Vec<String>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    formatting: Vec<JsonFormatting>,
+    /// Every reason, never cut short.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    reasons: Vec<Unsupported>,
+}
+
+/// A formatting update of a candidate.
+#[derive(Serialize)]
+struct JsonFormatting {
+    label: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    host: Option<String>,
 }
 
 /// One line of `doctor` (M7 spec §11).
@@ -159,6 +199,8 @@ impl Report {
             written: None,
             detected: None,
             status: None,
+            candidates: None,
+            variables: None,
             checks: None,
         };
         Report {
@@ -316,6 +358,43 @@ impl Report {
                     })
                     .collect(),
             )
+        });
+    }
+
+    /// `import`'s preview, and its hint when `hint` (nothing is written and nothing failed).
+    pub fn import_preview(&self, preview: &Preview, hint: bool) {
+        let mut text = render_preview(preview, self.color);
+        if hint {
+            text.push_str(&render_import_hint(preview));
+        }
+        self.out(&text);
+        let candidates = preview
+            .candidates
+            .iter()
+            .map(|c| JsonCandidate {
+                agent: c.name.clone(),
+                provider: c.provider.clone(),
+                target: c.target.clone(),
+                native: c.native.clone(),
+                action: c.action.as_str(),
+                applied: false,
+                rights: c.rights.clone(),
+                listens: c.listens.clone(),
+                writes: c.writes.clone(),
+                formatting: c
+                    .formatting
+                    .iter()
+                    .map(|f| JsonFormatting {
+                        label: f.label.clone(),
+                        host: f.host.clone(),
+                    })
+                    .collect(),
+                reasons: c.reasons.clone(),
+            })
+            .collect();
+        self.document(|d| {
+            d.candidates = Some(candidates);
+            d.variables = (!preview.variables.is_empty()).then(|| preview.variables.clone());
         });
     }
 

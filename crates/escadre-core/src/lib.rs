@@ -13,6 +13,7 @@ mod fs;
 mod grammar;
 mod handover;
 mod hosts;
+mod import;
 mod init;
 mod load;
 mod lock;
@@ -43,6 +44,10 @@ pub use fs::LocalFs;
 pub use grammar::{is_name, variables_in};
 pub use handover::Handover;
 pub use hosts::{HostPool, Hosts, display_label, known_hosts, located_id, provider_id};
+pub use import::{
+    Action, Candidate, Formatting, FoundValues, ImportInputs, ImportRequest, Preview, Writes,
+    preview_import, render_applied, render_hint as render_import_hint, render_preview,
+};
 pub use init::{
     Detected, Found, STARTER_ROLE, STARTER_ROLE_PATH, StarterAgent, create_files, detect_starters,
     existing, nested, render_example, render_init, starter_config, starter_spec,

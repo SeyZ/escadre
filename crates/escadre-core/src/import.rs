@@ -1,0 +1,1859 @@
+//! `import` (M7 spec §7): find agents a tool already has, decide for each whether it's new, the
+//! same as one in `escadre.yaml`, already managed, or blocked, and check that the next `plan`
+//! would change nothing but the formatting of the files it lists. Nothing here writes.
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+
+use escadre_provider::kit::detect::tilde;
+use escadre_provider::kit::import::{SecretSlot, role_file, variable_candidates};
+use escadre_provider::{
+    ChannelSpec, Diagnostic, HostInfo, ImportedAgent, ImportedSecret, ListContext, Provider,
+    ReadOnlyFs, Resource, Secret, ToolSpec, Unsupported, values_of,
+};
+
+use crate::ansi::{cyan, dim, green, red, yellow};
+use crate::api::account_id;
+use crate::detect::detect_on;
+use crate::edit::{Field, NewEntry, Section, add_entries};
+use crate::hosts::{Hosts, display_label, located_id, provider_context};
+use crate::load::{LoadedConfig, RawConfig, RawTool, load_config_source};
+use crate::paths::resolve_path;
+use crate::plan::{
+    AgentChange, Placement, PlanInputs, RightsChange, Sign, agent_placements, compute_plan_with,
+    diff_rights, inspect_on, placed, seen,
+};
+use crate::resolve::{ProviderResolver, Resolution, ResolvedAgent, resolve_config};
+use crate::secrets::{Secrets, ValueMode, plan_texts, resolve_values};
+use crate::state::{AgentState, ResourceState, RightsState, State, hash_content};
+
+/// What `escadre import` was asked (§2).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ImportRequest {
+    /// `<name>...`: keep only these candidates.
+    pub names: Vec<String>,
+    pub provider: Option<String>,
+    /// `--on <target>`.
+    pub on: Option<String>,
+    /// `--path`, absolute on the placement (`~/` for a remote home).
+    pub paths: Vec<String>,
+    /// `--as <name>`.
+    pub rename: Option<String>,
+}
+
+/// What `import` does with a candidate (§7.8).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Action {
+    Import,
+    Adopt,
+    Managed,
+    Blocked,
+}
+
+impl Action {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Action::Import => "import",
+            Action::Adopt => "adopt",
+            Action::Managed => "managed",
+            Action::Blocked => "blocked",
+        }
+    }
+}
+
+/// A file Escadre will rewrite in its format on the next `apply` (§7.6 step 5).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Formatting {
+    pub host: Option<String>,
+    pub label: String,
+}
+
+/// One candidate, as the preview shows it.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Candidate {
+    pub name: String,
+    pub provider: String,
+    pub target: Option<String>,
+    pub native: String,
+    pub action: Action,
+    /// Named on the command line.
+    pub named: bool,
+    pub rights: Vec<RightsChange>,
+    pub listens: Vec<String>,
+    /// The `+ <path>` lines: role file, skill folders, new `tools.<t>` and `channels.<c>`.
+    pub writes: Vec<String>,
+    pub formatting: Vec<Formatting>,
+    /// Every reason it can't be imported, in order.
+    pub reasons: Vec<Unsupported>,
+    /// Its variables to set before `apply` (not those already set to the same value).
+    pub secrets: Vec<ImportedSecret>,
+}
+
+/// A native resource the preview read, to check again before and after writing (§7.7). Its
+/// content may hold values, so it has no `Debug`.
+#[derive(Clone, PartialEq, Eq)]
+pub(crate) struct Seen {
+    pub provider: String,
+    pub placement: Placement,
+    pub id: String,
+    pub label: String,
+    pub content: Option<String>,
+}
+
+/// What `--yes` writes, worked out by the preview. `Debug` would show values: it isn't derived.
+#[derive(Clone, Default, PartialEq)]
+pub struct Writes {
+    /// `escadre.yaml`'s bytes as read, `None` when there was none.
+    pub config_before: Option<String>,
+    /// Its bytes with the new entries, `None` when it gains none.
+    pub config_after: Option<String>,
+    /// Role and skill files to create, relative to the config's directory.
+    pub files: Vec<(String, String)>,
+    /// The agents to record, in candidate order.
+    pub records: Vec<(String, AgentState)>,
+    /// Bots those records hold: their tombstones go.
+    pub bots: Vec<String>,
+    /// The entries `escadre.yaml` gains, for the final check.
+    pub entries: Vec<NewEntry>,
+    pub(crate) seen: Vec<Seen>,
+    /// Every other agent's plan before the import.
+    pub(crate) others: Vec<AgentChange>,
+    /// Imported and adopted agents, and the located ids of their formatting updates.
+    pub(crate) formatting: BTreeMap<String, Vec<String>>,
+    /// Every value this run holds in memory, by variable name: to mask, never to print.
+    pub values: BTreeMap<String, String>,
+}
+
+/// The preview (§7.8), and what `--yes` would write.
+#[derive(Clone, Default, PartialEq)]
+pub struct Preview {
+    pub candidates: Vec<Candidate>,
+    /// Variables to set before `apply`, in candidate order.
+    pub variables: Vec<ImportedSecret>,
+    /// Errors (collisions, unknown names) and warnings, in the order found.
+    pub diagnostics: Vec<Diagnostic>,
+    /// `on this machine`, `on ci-1.internal`, `in the account of PROD_ANTHROPIC_API_KEY`.
+    pub place: String,
+    pub writes: Writes,
+}
+
+/// Takes values a listing found, as name and value pairs.
+pub type FoundValues<'a> = dyn Fn(&[(String, String)]) + 'a;
+
+/// What `entries` plans for a new agent: its `+ <path>` lines, the files to create, the entries
+/// to add.
+type Planned = (Vec<String>, Vec<(String, String)>, Vec<NewEntry>);
+
+/// What the preview works from.
+pub struct ImportInputs<'a> {
+    /// The config as loaded, or one without agents at the path import would create.
+    pub config: &'a LoadedConfig,
+    /// `escadre.yaml`'s text, `None` when there's none yet.
+    pub text: Option<String>,
+    pub state: &'a State,
+    pub providers: &'a dyn ProviderResolver,
+    pub hosts: &'a dyn Hosts,
+    /// This process's environment.
+    pub env: &'a BTreeMap<String, String>,
+    /// This machine.
+    pub host: &'a HostInfo,
+    /// Gets every value the preview holds, as name and value pairs, as soon as it holds it:
+    /// those a listing found right when its `list` returns, before anything else runs, and
+    /// those it resolves. They mask everything printed from then on.
+    pub found: &'a FoundValues<'a>,
+}
+
+fn d(code: &str, message: impl Into<String>) -> Diagnostic {
+    Diagnostic::error(code, message)
+}
+
+/// Where the candidate's identity points, in `escadre.yaml` (§7.5 rule 1): its workspace,
+/// absolute, when the provider says the workspace is the identity, else its name.
+fn identity_of(agent: &ResolvedAgent, workspace_identity: bool, home: &str) -> String {
+    match (workspace_identity, &agent.spec.workspace) {
+        (true, Some(w)) => resolve_path(w, Path::new("/"), home)
+            .to_string_lossy()
+            .into_owned(),
+        _ => agent.spec.name.clone(),
+    }
+}
+
+/// `~/rel`, `./rel` or absolute, as §7.7.1 writes workspaces.
+fn shown_workspace(workspace: &str, dir: &Path, home: &str, remote: bool) -> String {
+    let under = |base: &str| {
+        workspace
+            .strip_prefix(base.trim_end_matches('/'))
+            .and_then(|rest| rest.strip_prefix('/'))
+            .filter(|rest| !rest.is_empty())
+            .map(String::from)
+    };
+    if !remote && let Some(rest) = under(&dir.to_string_lossy()) {
+        return format!("./{rest}");
+    }
+    match under(home) {
+        Some(rest) => format!("~/{rest}"),
+        None => workspace.to_string(),
+    }
+}
+
+fn tool_matches(raw: &RawTool, tool: &ToolSpec) -> bool {
+    match tool {
+        ToolSpec::Stdio {
+            command, args, env, ..
+        } => {
+            raw.url.is_none()
+                && raw.headers.is_none()
+                && raw.command.as_ref() == Some(command)
+                && raw.args.clone().unwrap_or_default() == *args
+                && raw.env.clone().unwrap_or_default() == *env
+        }
+        ToolSpec::Http { url, headers, .. } => {
+            raw.command.is_none()
+                && raw.args.is_none()
+                && raw.env.is_none()
+                && raw.url.as_ref() == Some(url)
+                && raw.headers.clone().unwrap_or_default() == *headers
+        }
+    }
+}
+
+fn tool_entry(tool: &ToolSpec) -> NewEntry {
+    let map = |m: &indexmap::IndexMap<String, String>| {
+        Field::Map(
+            m.iter()
+                .map(|(k, v)| (k.clone(), Field::Scalar(v.clone())))
+                .collect(),
+        )
+    };
+    let mut fields = Vec::new();
+    match tool {
+        ToolSpec::Stdio {
+            command, args, env, ..
+        } => {
+            fields.push(("command".to_string(), Field::Scalar(command.clone())));
+            if !args.is_empty() {
+                fields.push(("args".into(), Field::List(args.clone())));
+            }
+            if !env.is_empty() {
+                fields.push(("env".into(), map(env)));
+            }
+        }
+        ToolSpec::Http { url, headers, .. } => {
+            fields.push(("url".to_string(), Field::Scalar(url.clone())));
+            if !headers.is_empty() {
+                fields.push(("headers".into(), map(headers)));
+            }
+        }
+    }
+    NewEntry {
+        section: Section::Tools,
+        name: tool.name().to_string(),
+        fields,
+    }
+}
+
+fn channel_entry(channel: &ChannelSpec) -> NewEntry {
+    let var = |name: &str| format!("${{{name}}}");
+    let mut fields = vec![(
+        "type".to_string(),
+        Field::Scalar(channel.kind().as_str().into()),
+    )];
+    match channel {
+        ChannelSpec::Slack {
+            token,
+            app_token,
+            channel,
+            ..
+        } => {
+            fields.push(("token".into(), Field::Scalar(var(token))));
+            fields.push(("app_token".into(), Field::Scalar(var(app_token))));
+            if let Some(place) = channel {
+                fields.push(("channel".into(), Field::Scalar(place.clone())));
+            }
+        }
+        ChannelSpec::Telegram { token, chats, .. } => {
+            fields.push(("token".into(), Field::Scalar(var(token))));
+            if !chats.is_empty() {
+                fields.push(("chats".into(), Field::List(chats.clone())));
+            }
+        }
+    }
+    if !channel.users().is_empty() {
+        fields.push(("users".into(), Field::List(channel.users().to_vec())));
+    }
+    if channel.dm_only() {
+        fields.push(("dm_only".into(), Field::Scalar("true".into())));
+    }
+    NewEntry {
+        section: Section::Channels,
+        name: channel.name().to_string(),
+        fields,
+    }
+}
+
+/// Whether `channels.<name>` of `raw` reads as `channel` does.
+fn channel_matches(raw: &RawConfig, channel: &ChannelSpec) -> bool {
+    let Some(found) = raw.channels.get(channel.name()) else {
+        return false;
+    };
+    let var = |name: &str| format!("${{{name}}}");
+    let ids = |list: &Option<Vec<crate::load::RawId>>| -> Vec<String> {
+        list.iter().flatten().map(|id| id.text()).collect()
+    };
+    found.kind == channel.kind().as_str()
+        && found.token == var(channel.bot())
+        && found.app_token
+            == match channel {
+                ChannelSpec::Slack { app_token, .. } => Some(var(app_token)),
+                _ => None,
+            }
+        && found.channel
+            == match channel {
+                ChannelSpec::Slack { channel, .. } => channel.clone(),
+                _ => None,
+            }
+        && ids(&found.chats)
+            == match channel {
+                ChannelSpec::Telegram { chats, .. } => chats.clone(),
+                _ => Vec::new(),
+            }
+        && ids(&found.users) == channel.users()
+        && found.dm_only.unwrap_or(false) == channel.dm_only()
+}
+
+/// The secret slot of each variable `agent` moved to `vars`, by its current name.
+fn slots(agent: &ImportedAgent) -> Vec<(String, SecretSlot)> {
+    let mut found = Vec::new();
+    let whole = |v: &str| {
+        v.strip_prefix("${")
+            .and_then(|r| r.strip_suffix('}'))
+            .map(String::from)
+    };
+    for tool in &agent.tools {
+        match tool {
+            ToolSpec::Stdio { name, env, .. } => {
+                for (key, value) in env {
+                    if let Some(var) = whole(value).filter(|v| agent.vars.contains_key(v)) {
+                        let slot = SecretSlot::Env {
+                            tool: name.clone(),
+                            key: key.clone(),
+                        };
+                        found.push((var, slot));
+                    }
+                }
+            }
+            ToolSpec::Http { name, headers, .. } => {
+                for (header, value) in headers {
+                    let bearer = value.strip_prefix("Bearer ").and_then(whole);
+                    if let Some(var) = bearer.filter(|v| agent.vars.contains_key(v)) {
+                        found.push((var, SecretSlot::Bearer { tool: name.clone() }));
+                    } else if let Some(var) = whole(value).filter(|v| agent.vars.contains_key(v)) {
+                        let slot = SecretSlot::Header {
+                            tool: name.clone(),
+                            header: header.clone(),
+                        };
+                        found.push((var, slot));
+                    }
+                }
+            }
+        }
+    }
+    for channel in &agent.channels {
+        let kind = channel.kind().as_str().to_uppercase();
+        let names: Vec<(&str, String)> = match channel {
+            ChannelSpec::Slack {
+                token, app_token, ..
+            } => vec![
+                (token.as_str(), format!("{kind}_BOT_TOKEN")),
+                (app_token.as_str(), format!("{kind}_APP_TOKEN")),
+            ],
+            ChannelSpec::Telegram { token, .. } => {
+                vec![(token.as_str(), format!("{kind}_BOT_TOKEN"))]
+            }
+        };
+        for (var, suffix) in names {
+            if agent.vars.contains_key(var) {
+                let slot = SecretSlot::Channel {
+                    channel: channel.name().to_string(),
+                    suffix,
+                };
+                found.push((var.to_string(), slot));
+            }
+        }
+    }
+    found
+}
+
+/// Where a secret slot sits in `escadre.yaml`, as `import/variable-taken` names it.
+fn slot_path(slot: &SecretSlot) -> String {
+    match slot {
+        SecretSlot::Env { tool, key } => format!("tools.{tool}.env.{key}"),
+        SecretSlot::Header { tool, header } => format!("tools.{tool}.headers.{header}"),
+        SecretSlot::Bearer { tool } => format!("tools.{tool}.headers.Authorization"),
+        SecretSlot::Channel { channel, suffix } => format!("channels.{channel} ({suffix})"),
+    }
+}
+
+/// Replaces variable `from` with `to` everywhere in `agent`.
+fn rename_var(agent: &mut ImportedAgent, from: &str, to: &str) {
+    if from == to {
+        return;
+    }
+    let old = format!("${{{from}}}");
+    let new = format!("${{{to}}}");
+    let swap = |v: &mut String| *v = v.replace(&old, &new);
+    for tool in &mut agent.tools {
+        match tool {
+            ToolSpec::Stdio { env, .. } => env.values_mut().for_each(swap),
+            ToolSpec::Http { headers, .. } => headers.values_mut().for_each(swap),
+        }
+    }
+    for channel in &mut agent.channels {
+        let tokens = match channel {
+            ChannelSpec::Slack {
+                token, app_token, ..
+            } => vec![token, app_token],
+            ChannelSpec::Telegram { token, .. } => vec![token],
+        };
+        for t in tokens.into_iter().filter(|t| *t == from) {
+            *t = to.to_string();
+        }
+    }
+    if let Some(value) = agent.vars.remove(from) {
+        agent.vars.insert(to.to_string(), value);
+    }
+    for secret in &mut agent.secrets {
+        if secret.name == from {
+            secret.name = to.to_string();
+        }
+    }
+}
+
+/// Every `${NAME}` `raw` already uses.
+fn used_variables(raw: &RawConfig) -> BTreeSet<String> {
+    let mut names = BTreeSet::new();
+    let mut add = |value: &str| {
+        let mut rest = value;
+        while let Some(start) = rest.find("${") {
+            let after = &rest[start + 2..];
+            let Some(end) = after.find('}') else { break };
+            names.insert(after[..end].to_string());
+            rest = &after[end + 1..];
+        }
+    };
+    for tool in raw.tools.values() {
+        tool.command.iter().chain(&tool.url).for_each(|v| add(v));
+        tool.args.iter().flatten().for_each(|v| add(v));
+        tool.env
+            .iter()
+            .flat_map(|m| m.values())
+            .for_each(|v| add(v));
+        tool.headers
+            .iter()
+            .flat_map(|m| m.values())
+            .for_each(|v| add(v));
+    }
+    for channel in raw.channels.values() {
+        add(&channel.token);
+        channel.app_token.iter().for_each(|v| add(v));
+    }
+    for target in raw.targets.values() {
+        target.api_key.iter().for_each(|v| add(v));
+    }
+    names
+}
+
+/// The preview of `request` (§7.1 to §7.6, §7.8). Writes nothing, takes no lock, and makes no
+/// value render (DECISIONS 47, 73 R13).
+pub fn preview_import(inputs: &ImportInputs, request: &ImportRequest) -> Preview {
+    let mut preview = Preview::default();
+    let config = inputs.config;
+    let providers = inputs.providers;
+    let current = resolve_config(config, providers, inputs.host);
+    // §7.1: the placement.
+    let mut placement = Placement::Local;
+    let mut all_hosts: Vec<String> = Vec::new();
+    preview.place = "on this machine".into();
+    if let Some(on) = &request.on {
+        match current.targets.iter().find(|t| &t.name == on) {
+            Some(target) => match &target.api_key {
+                Some(var) => {
+                    placement = Placement::Account(var.clone());
+                    preview.place = format!("in the account of {var}");
+                }
+                None => {
+                    all_hosts = target.hosts.iter().map(|h| h.key.clone()).collect();
+                    let first = all_hosts.first().cloned().unwrap_or_default();
+                    preview.place = format!("on {first}");
+                    placement = Placement::Host(first);
+                }
+            },
+            None => {
+                preview.diagnostics.push(
+                    d(
+                        "import/unknown-target",
+                        format!("there's no target named \"{on}\" in {}", config.file_name()),
+                    )
+                    .with_fix("add it under targets:, or leave --on out"),
+                );
+                return preview;
+            }
+        }
+    } else if let Some(service) = request
+        .provider
+        .as_deref()
+        .and_then(|p| providers.api_service(p))
+    {
+        // An API provider you name without `--on` lists its default account (§7.1).
+        placement = Placement::Account(service.key_env.to_string());
+        preview.place = format!("in the account of {}", service.key_env);
+    }
+    let host_key = match &placement {
+        Placement::Host(key) => Some(key.as_str()),
+        _ => None,
+    };
+    // §7.1: the providers.
+    let names: Vec<String> = match &request.provider {
+        Some(p) => vec![p.clone()],
+        None => providers
+            .builtins()
+            .into_iter()
+            .filter(|name| {
+                let api = providers.api_service(name).is_some();
+                match placement {
+                    Placement::Account(_) => api,
+                    _ => {
+                        !api && providers.resolve(name).ok().flatten().is_some_and(|p| {
+                            detect_on(p.as_ref(), inputs.hosts, host_key).installed
+                        })
+                    }
+                }
+            })
+            .collect(),
+    };
+    let mut listed: Vec<(Arc<dyn Provider>, ImportedAgent)> = Vec::new();
+    for name in &names {
+        let provider = match providers.resolve(name) {
+            Ok(Some(p)) => p,
+            Ok(None) => {
+                preview.diagnostics.push(
+                    d("provider/unknown", format!("unknown provider \"{name}\"")).with_fix(
+                        format!("available providers: {}", providers.builtins().join(", ")),
+                    ),
+                );
+                continue;
+            }
+            Err(error) => {
+                preview
+                    .diagnostics
+                    .push(error.into_diagnostic("provider/failed"));
+                continue;
+            }
+        };
+        let ctx = match &placement {
+            Placement::Account(var) => inputs.hosts.account(name, var),
+            _ => inputs
+                .hosts
+                .context(host_key, &provider.env(), &provider.env_presence()),
+        };
+        let ctx = match ctx {
+            Ok(ctx) => ctx,
+            Err(error) => {
+                preview
+                    .diagnostics
+                    .push(on_host(error.into_diagnostic("provider/failed"), host_key));
+                continue;
+            }
+        };
+        let fs = ReadOnlyFs::new(ctx.fs, name, "listing");
+        // Remote `--path`s start with `/` or `~/`, the host's home.
+        let paths = request
+            .paths
+            .iter()
+            .map(|p| match p.strip_prefix("~/") {
+                Some(rest) => format!("{}/{rest}", ctx.home.trim_end_matches('/')),
+                None => p.clone(),
+            })
+            .collect();
+        let found = provider.list(&ListContext {
+            host: ctx.with_fs(&fs),
+            paths,
+        });
+        match found {
+            Ok(agents) => {
+                // Whatever happens next, these values mask everything Escadre prints.
+                let values: Vec<(String, String)> =
+                    agents.iter().flat_map(|a| values_of(&a.vars)).collect();
+                (inputs.found)(&values);
+                let mut agents: Vec<ImportedAgent> = agents
+                    .into_iter()
+                    .filter(|a| {
+                        // Decision 20: warnings about the listing as a whole.
+                        if a.name.is_empty() {
+                            preview.diagnostics.extend(a.warnings.iter().cloned());
+                        }
+                        !a.name.is_empty()
+                    })
+                    .collect();
+                agents.sort_by(|a, b| a.name.cmp(&b.name));
+                listed.extend(agents.into_iter().map(|a| (provider.clone(), a)));
+            }
+            Err(error) => {
+                let diagnostic = error.into_diagnostic("provider/failed");
+                preview.diagnostics.push(on_host(diagnostic, host_key));
+            }
+        }
+    }
+    // §7.1: `<name>...`; §7.5 rule 3: `--as`.
+    for name in &request.names {
+        if !listed.iter().any(|(_, a)| &a.name == name) {
+            preview.diagnostics.push(
+                d(
+                    "import/not-found",
+                    format!("no agent named {name} to import {}", preview.place),
+                )
+                .with_fix("run escadre import to see what's there"),
+            );
+        }
+    }
+    if !request.names.is_empty() {
+        listed.retain(|(_, a)| request.names.contains(&a.name));
+    }
+    if let Some(new) = &request.rename {
+        if request.names.len() != 1 {
+            preview.diagnostics.push(
+                d(
+                    "import/as-needs-one",
+                    "--as renames one agent, so name exactly one",
+                )
+                .with_fix("run escadre import reviewer --as reviewer-2"),
+            );
+            return preview;
+        }
+        for (_, agent) in &mut listed {
+            if agent.name_is_native {
+                preview.diagnostics.push(
+                    d(
+                        "import/as-native",
+                        format!(
+                            "{}'s name comes from {}, so --as can't change it",
+                            agent.name, agent.native
+                        ),
+                    )
+                    .with_fix("rename the other agent in escadre.yaml first"),
+                );
+                return preview;
+            }
+            agent.name = new.clone();
+        }
+    }
+    if preview.diagnostics.iter().any(Diagnostic::is_error) {
+        return preview;
+    }
+    let mut engine = Engine::new(inputs, request, &current, placement, all_hosts);
+    for (provider, agent) in listed {
+        let candidate = engine.candidate(provider.as_ref(), agent);
+        preview.candidates.push(candidate);
+    }
+    preview.diagnostics.extend(engine.diagnostics);
+    for candidate in &preview.candidates {
+        if candidate.named && candidate.action == Action::Blocked {
+            preview.diagnostics.push(d(
+                "import/blocked",
+                format!("{} can't be imported", candidate.name),
+            ));
+        }
+    }
+    for candidate in &preview.candidates {
+        if candidate.action == Action::Import {
+            preview.variables.extend(candidate.secrets.iter().cloned());
+        }
+    }
+    let mut writes = engine.writes;
+    writes.config_before = inputs.text.clone();
+    writes.config_after = (!writes.entries.is_empty()).then_some(engine.text);
+    // The values the config's agents use are held too: they mask what's printed.
+    let secrets = Secrets::new(inputs.env.clone(), config);
+    let values = resolve_values(&current, config, &secrets, ValueMode::Plan);
+    (inputs.found)(&pairs(&values.values));
+    for (name, value) in &values.values {
+        writes
+            .values
+            .entry(name.clone())
+            .or_insert_with(|| value.clone());
+    }
+    // Every other agent's plan before the import, for the final check (§7.7 step 5), when
+    // there's something to write. Read only, with no value render.
+    if !writes.records.is_empty() {
+        let plan_inputs = PlanInputs {
+            values: values.values,
+            refuse_handovers: false,
+            for_apply: false,
+            config: Some(config),
+        };
+        writes.others = compute_plan_with(
+            &current.agents,
+            inputs.state,
+            providers,
+            inputs.hosts,
+            &plan_inputs,
+        )
+        .plan
+        .changes;
+    }
+    preview.writes = writes;
+    preview
+}
+
+/// `values` as name and value pairs, for `found`.
+fn pairs(values: &BTreeMap<String, String>) -> Vec<(String, String)> {
+    values.iter().map(|(k, v)| (k.clone(), v.clone())).collect()
+}
+
+/// `d` naming the host `key` it came from, when it doesn't yet.
+fn on_host(mut d: Diagnostic, key: Option<&str>) -> Diagnostic {
+    if let (Some(key), None) = (key, &d.host) {
+        d.host = Some(key.to_string());
+    }
+    d
+}
+
+/// The checks of §7.5 and §7.6, one candidate at a time, each seeing what earlier ones add.
+struct Engine<'a> {
+    inputs: &'a ImportInputs<'a>,
+    request: &'a ImportRequest,
+    placement: Placement,
+    /// Every host of an SSH target, the listed one first.
+    hosts: Vec<String>,
+    /// The config as it is.
+    current: &'a Resolution,
+    /// The config's own errors: only what a merge adds blocks (Decision 28).
+    before: Vec<String>,
+    /// Values from this process's environment, then `.env`, compared in memory only.
+    secrets: Secrets,
+    /// Whether `.env`'s problems were reported already.
+    dotenv_reported: bool,
+    /// `escadre.yaml` as it would be with the candidates accepted so far.
+    text: String,
+    raw: RawConfig,
+    /// Variables this run gave a value to, with the value.
+    taken: BTreeMap<String, String>,
+    used: BTreeSet<String>,
+    overlay: BTreeMap<PathBuf, String>,
+    writes: Writes,
+    diagnostics: Vec<Diagnostic>,
+}
+
+impl<'a> Engine<'a> {
+    fn new(
+        inputs: &'a ImportInputs<'a>,
+        request: &'a ImportRequest,
+        current: &'a Resolution,
+        placement: Placement,
+        hosts: Vec<String>,
+    ) -> Engine<'a> {
+        let before = current
+            .all_diagnostics()
+            .into_iter()
+            .filter(Diagnostic::is_error)
+            .map(|d| d.message)
+            .collect();
+        Engine {
+            inputs,
+            request,
+            placement,
+            hosts,
+            current,
+            before,
+            secrets: Secrets::new(inputs.env.clone(), inputs.config),
+            dotenv_reported: false,
+            text: inputs.text.clone().unwrap_or_else(|| "version: 1\n".into()),
+            raw: inputs.config.raw.clone(),
+            taken: BTreeMap::new(),
+            used: used_variables(&inputs.config.raw),
+            overlay: BTreeMap::new(),
+            writes: Writes::default(),
+            diagnostics: Vec::new(),
+        }
+    }
+
+    fn blocked(
+        &self,
+        provider: &str,
+        agent: &ImportedAgent,
+        reasons: Vec<Unsupported>,
+    ) -> Candidate {
+        Candidate {
+            name: agent.name.clone(),
+            provider: provider.into(),
+            target: self.request.on.clone(),
+            native: agent.native.clone(),
+            action: Action::Blocked,
+            named: self.named(&agent.name),
+            rights: Vec::new(),
+            listens: Vec::new(),
+            writes: Vec::new(),
+            formatting: Vec::new(),
+            reasons,
+            secrets: Vec::new(),
+        }
+    }
+
+    /// Named on the command line, under its own name or the one `--as` gave it.
+    fn named(&self, name: &str) -> bool {
+        self.request.names.iter().any(|n| n == name) || self.request.rename.as_deref() == Some(name)
+    }
+
+    /// The home of the placement: this machine's, or the listed host's.
+    fn home(&self) -> String {
+        match &self.placement {
+            Placement::Host(key) => self
+                .inputs
+                .hosts
+                .context(Some(key), &[], &[])
+                .map(|c| c.home)
+                .unwrap_or_default(),
+            _ => self.inputs.host.home.clone(),
+        }
+    }
+
+    /// A variable's value as the environment or `.env` gives it. A `.env` that can't be read
+    /// is reported once (DECISIONS 43), and its names count as unknown: `Err`.
+    fn set_value(&mut self, name: &str) -> Result<Option<String>, ()> {
+        match self.secrets.get(name) {
+            Ok(value) => Ok(value),
+            Err(found) => {
+                if !self.dotenv_reported {
+                    self.diagnostics.extend(found);
+                    self.dotenv_reported = true;
+                }
+                Err(())
+            }
+        }
+    }
+
+    fn candidate(&mut self, provider: &dyn Provider, mut agent: ImportedAgent) -> Candidate {
+        let inputs = self.inputs;
+        for (name, value) in values_of(&agent.vars) {
+            self.writes.values.insert(name, value);
+        }
+        let name_of = provider.name().to_string();
+        let config = inputs.config;
+        let state = inputs.state;
+        let workspace_identity = agent.workspace.as_deref() == Some(agent.identity.as_str());
+        // §7.5 rule 1: the same agent.
+        let home = self.home();
+        let same = self.current.agents.iter().find(|a| {
+            a.spec.provider == name_of
+                && a.target.as_ref().map(|t| t.name.clone()) == self.request.on
+                && identity_of(a, workspace_identity, &home) == agent.identity
+        });
+        if let Some(existing) = same {
+            if state.agents.contains_key(&existing.spec.name) {
+                let mut c = self.blocked(&name_of, &agent, Vec::new());
+                c.name = existing.spec.name.clone();
+                c.action = Action::Managed;
+                return c;
+            }
+            agent.name = existing.spec.name.clone();
+            return self.check(provider, agent, Some(existing));
+        }
+        // §7.5 rule 2: a free name.
+        let in_file = config.raw.agents.get(&agent.name);
+        let in_config = in_file.or_else(|| self.raw.agents.get(&agent.name));
+        if in_config.is_some() || state.agents.contains_key(&agent.name) {
+            let fix = match agent.name_is_native {
+                true => format!(
+                    "its name comes from {}, so rename the other agent in escadre.yaml first",
+                    agent.native
+                ),
+                false => format!(
+                    "import it under another name: escadre import {} --as {}-2",
+                    agent.name, agent.name
+                ),
+            };
+            let message = match in_config {
+                Some(raw) => format!(
+                    "{} is already in {} ({}{})",
+                    agent.name,
+                    config.file_name(),
+                    raw.provider,
+                    raw.workspace
+                        .as_ref()
+                        .map(|w| format!(", {w}"))
+                        .unwrap_or_default()
+                ),
+                None => format!("{} is already in .escadre/state.json", agent.name),
+            };
+            let mut error = d("import/name-taken", message).with_fix(fix);
+            if in_config.is_some() {
+                error = error.with_path(vec!["agents".into(), agent.name.as_str().into()]);
+            }
+            if in_file.is_some() {
+                error.location = Some(config.locate(&error.path));
+            }
+            self.diagnostics.push(error);
+            let taken = Unsupported::new("", format!("{} is already taken", agent.name));
+            return self.blocked(&name_of, &agent, vec![taken]);
+        }
+        self.check(provider, agent, None)
+    }
+
+    /// §7.4: the first free variable name for each secret the candidate moved to `vars`, and
+    /// the variables to set before `apply`. `Err` holds the blocked candidate.
+    fn variables(
+        &mut self,
+        name_of: &str,
+        agent: &mut ImportedAgent,
+    ) -> Result<Vec<ImportedSecret>, Box<Candidate>> {
+        let mut to_set = Vec::new();
+        for (var, slot) in slots(agent) {
+            let value = agent
+                .vars
+                .get(&var)
+                .map(|s| s.expose().to_string())
+                .unwrap_or_default();
+            let candidates = variable_candidates(&agent.name, &slot);
+            let mut free = None;
+            for n in &candidates {
+                let set = match self.set_value(n) {
+                    Ok(set) => set,
+                    Err(()) => {
+                        let reason = Unsupported::new(
+                            "",
+                            "has a secret import can't name while .env can't be read",
+                        );
+                        return Err(Box::new(self.blocked(name_of, agent, vec![reason])));
+                    }
+                };
+                let in_yaml = self.used.contains(n);
+                let this_run = self.taken.get(n).is_some_and(|v| *v != value);
+                let elsewhere = set.as_ref().is_some_and(|v| *v != value);
+                if !in_yaml && !this_run && !elsewhere {
+                    free = Some((n.clone(), set.is_some()));
+                    break;
+                }
+            }
+            let Some((free, already)) = free else {
+                let first = candidates.first().cloned().unwrap_or_default();
+                self.diagnostics.push(
+                    d(
+                        "import/variable-taken",
+                        format!(
+                            "every name import tried for the secret of {} is taken: {}",
+                            slot_path(&slot),
+                            candidates.join(", ")
+                        ),
+                    )
+                    .with_fix(format!(
+                        "import {} under another name with --as, or unset {first} where you run escadre",
+                        agent.name
+                    )),
+                );
+                let reason = Unsupported::new("", "has a secret every variable name for is taken");
+                return Err(Box::new(self.blocked(name_of, agent, vec![reason])));
+            };
+            rename_var(agent, &var, &free);
+            self.taken.insert(free.clone(), value);
+            if !already && let Some(secret) = agent.secrets.iter().find(|s| s.name == free) {
+                to_set.push(secret.clone());
+            }
+        }
+        Ok(to_set)
+    }
+
+    /// §7.4 to §7.6 for a candidate to import, or (`existing`) one to adopt.
+    fn check(
+        &mut self,
+        provider: &dyn Provider,
+        mut agent: ImportedAgent,
+        existing: Option<&ResolvedAgent>,
+    ) -> Candidate {
+        let inputs = self.inputs;
+        let name_of = provider.name().to_string();
+        let config = inputs.config;
+        let mut reasons: Vec<Unsupported> = agent.unsupported.clone();
+        self.diagnostics.extend(agent.warnings.iter().cloned());
+        // §7.4: variable names.
+        let to_set = match existing {
+            Some(_) => Vec::new(),
+            None => match self.variables(&name_of, &mut agent) {
+                Ok(to_set) => to_set,
+                Err(blocked) => return *blocked,
+            },
+        };
+        // §7.5 rule 4: files, tools and channels; the entry.
+        let (writes, files, entries) = match existing {
+            Some(_) => Planned::default(),
+            None => match self.entries(&name_of, &agent) {
+                Ok(planned) => planned,
+                Err(blocked) => return *blocked,
+            },
+        };
+        let dir = config.dir.clone();
+        if !reasons.is_empty() {
+            return self.blocked(&name_of, &agent, reasons);
+        }
+        // §7.6 steps 1 and 2: the spec, merged into the config, through every check.
+        let text = match add_entries(Some(&self.text), &entries, &config.file_name()) {
+            Ok(text) => text,
+            Err(error) => {
+                self.diagnostics.push(*error);
+                let reason = Unsupported::new("", "can't be added to escadre.yaml");
+                return self.blocked(&name_of, &agent, vec![reason]);
+            }
+        };
+        let loaded = load_config_source(&text, &config.path, &config.display_path);
+        let Some(mut merged) = loaded.config else {
+            reasons.extend(
+                loaded
+                    .diagnostics
+                    .iter()
+                    .filter(|d| d.is_error())
+                    .map(|d| Unsupported::new("", d.message.clone())),
+            );
+            return self.blocked(&name_of, &agent, reasons);
+        };
+        merged.overlay = self.overlay.clone();
+        for (path, content) in &files {
+            merged.overlay.insert(dir.join(path), content.clone());
+        }
+        let resolution = resolve_config(&merged, inputs.providers, inputs.host);
+        let name = agent.name.clone();
+        let errors: Vec<Diagnostic> = resolution
+            .all_diagnostics()
+            .into_iter()
+            .filter(|d| d.is_error() && !self.before.contains(&d.message))
+            .collect();
+        if !errors.is_empty() {
+            reasons.extend(errors.iter().map(|d| {
+                let row = Unsupported::new("", d.message.clone());
+                match &d.fix {
+                    Some(fix) => row.with_fix(fix.clone()),
+                    None => row,
+                }
+            }));
+            return self.blocked(&name_of, &agent, reasons);
+        }
+        let Some(resolved) = resolution.agents.iter().find(|a| a.spec.name == name) else {
+            reasons.push(Unsupported::new("", "doesn't pass validate"));
+            return self.blocked(&name_of, &agent, reasons);
+        };
+        // §7.6 step 3: values. An imported agent's are the ones its listing found, under their
+        // final names (free, so never another value the environment holds); an adopted one's
+        // come from the environment and `.env` only.
+        let mut env = inputs.env.clone();
+        if existing.is_none() {
+            for (var, value) in values_of(&agent.vars) {
+                env.insert(var, value);
+            }
+        }
+        let secrets = Secrets::new(env, &merged);
+        let values = resolve_values(&resolution, &merged, &secrets, ValueMode::Plan);
+        (inputs.found)(&pairs(&values.values));
+        let mut vars: BTreeMap<String, String> = BTreeMap::new();
+        // Its own problems: those naming a variable it materializes, and a `.env` it needs a
+        // value from that can't be read.
+        let needs_dotenv = resolved
+            .materialized
+            .iter()
+            .any(|v| values.unusable.contains(v));
+        let own = |d: &Diagnostic| {
+            d.is_error()
+                && ((needs_dotenv && d.code.starts_with("dotenv/"))
+                    || resolved
+                        .materialized
+                        .iter()
+                        .any(|v| d.message.contains(v.as_str())))
+        };
+        let mut problems: Vec<Diagnostic> = values
+            .diagnostics
+            .iter()
+            .filter(|d| own(d))
+            .cloned()
+            .collect();
+        for var in &resolved.materialized {
+            match values.values.get(var) {
+                Some(value) => {
+                    vars.insert(var.clone(), value.clone());
+                }
+                None if values.unusable.contains(var) => {}
+                None => {
+                    let file = agent
+                        .files
+                        .first()
+                        .map(|f| tilde(f.trim_start_matches("file:"), &self.home()))
+                        .unwrap_or_default();
+                    reasons.push(
+                        Unsupported::new(
+                            "",
+                            format!("{var} isn't set, so import can't compare {file}"),
+                        )
+                        .with_fix("export it, or add it to .env next to escadre.yaml, then rerun escadre import"),
+                    );
+                }
+            }
+        }
+        let texts = plan_texts(
+            &merged,
+            &resolution.agents,
+            &Default::default(),
+            inputs.state,
+        );
+        problems.extend(
+            values
+                .collisions(texts.iter().map(String::as_str), &merged)
+                .into_iter()
+                .filter(|d| own(d)),
+        );
+        reasons.extend(
+            problems
+                .iter()
+                .map(|d| Unsupported::new("", d.message.clone())),
+        );
+        if !reasons.is_empty() {
+            return self.blocked(&name_of, &agent, reasons);
+        }
+        // Steps 4 to 6 on each placement.
+        let mut round = RoundTrip::default();
+        self.round_trip(provider, &agent, resolved, &vars, &mut round, &mut reasons);
+        if !reasons.is_empty() {
+            return self.blocked(&name_of, &agent, reasons);
+        }
+        // Accepted: what `--yes` writes.
+        let target = self.request.on.clone();
+        let rights_state = RightsState::from_rights(&resolved.spec.rights);
+        let mut resources = indexmap::IndexMap::new();
+        for (id, r) in round.records.iter().filter(|(_, r)| r.channel.is_none()) {
+            resources.insert(id.clone(), r.clone());
+        }
+        for (id, r) in round.records.iter().filter(|(_, r)| r.channel.is_some()) {
+            resources.insert(id.clone(), r.clone());
+        }
+        let mut bots: Vec<String> = Vec::new();
+        for bot in round.records.iter().filter_map(|(_, r)| r.bot.clone()) {
+            if !bots.contains(&bot) {
+                bots.push(bot);
+            }
+        }
+        let listens: Vec<String> = resolved
+            .spec
+            .channels
+            .iter()
+            .map(|c| c.name().to_string())
+            .collect();
+        let record = AgentState {
+            provider: name_of.clone(),
+            target: target.clone(),
+            rights: rights_state.clone(),
+            listens: listens.clone(),
+            resources,
+            retiring: None,
+        };
+        self.writes.records.push((name.clone(), record));
+        self.writes.bots.extend(bots);
+        self.writes.files.extend(files.iter().cloned());
+        self.writes.entries.extend(entries.iter().cloned());
+        self.writes.seen.extend(round.seen);
+        self.writes
+            .formatting
+            .insert(name.clone(), round.formatting_ids);
+        self.writes.values.extend(vars);
+        for (path, content) in &files {
+            self.overlay.insert(dir.join(path), content.clone());
+        }
+        if !entries.is_empty() {
+            self.text = text;
+            self.raw = merged.raw.clone();
+            self.used = used_variables(&self.raw);
+        }
+        let named = self.named(&name);
+        let (action, rights, listens, writes) = match existing {
+            Some(_) => (Action::Adopt, Vec::new(), Vec::new(), Vec::new()),
+            None => (
+                Action::Import,
+                diff_rights(&RightsState::default(), &rights_state),
+                listens,
+                writes,
+            ),
+        };
+        Candidate {
+            name,
+            provider: name_of,
+            target,
+            native: agent.native.clone(),
+            action,
+            named,
+            rights,
+            listens,
+            writes,
+            formatting: round.formatting,
+            reasons: Vec::new(),
+            secrets: to_set,
+        }
+    }
+
+    /// §7.5 rule 4: the role file, skill folders, tools and channels a new agent needs, and its
+    /// entry: the `+ <path>` lines, the files to create and the entries to add. `Err` holds the
+    /// blocked candidate.
+    fn entries(&mut self, name_of: &str, agent: &ImportedAgent) -> Result<Planned, Box<Candidate>> {
+        let config = self.inputs.config;
+        let dir = config.dir.clone();
+        let mut writes = Vec::new();
+        let mut files: Vec<(String, String)> = Vec::new();
+        let mut entries: Vec<NewEntry> = Vec::new();
+        let taken = |engine: &mut Engine, path: String| {
+            engine.diagnostics.push(
+                d(
+                    "import/file-taken",
+                    format!("{path} already exists with other content"),
+                )
+                .with_fix("move it, or import under another name with --as"),
+            );
+            let reason = Unsupported::new(path, "already exists with other content");
+            Box::new(engine.blocked(name_of, agent, vec![reason]))
+        };
+        let role_path = format!("roles/{}.md", agent.name);
+        let role_text = role_file(&agent.role);
+        match on_disk(&dir.join(&role_path)) {
+            OnDisk::Missing => files.push((role_path.clone(), role_text.clone())),
+            OnDisk::File(text) if text == role_text => {}
+            _ => return Err(taken(self, role_path)),
+        }
+        writes.push(role_path.clone());
+        let mut skill_paths = Vec::new();
+        for skill in &agent.skills {
+            let mut ours: Vec<(String, String)> = skill
+                .files
+                .iter()
+                .map(|f| (f.path.clone(), f.content.clone()))
+                .collect();
+            ours.sort();
+            // `Some(true)`: free, so written; `Some(false)`: identical, so adopted as it is.
+            let free_or_same = |base: &str| {
+                let root = dir.join(base);
+                if !root.exists() && root.symlink_metadata().is_err() {
+                    return Some(true);
+                }
+                (skill_folder(&root).as_ref() == Some(&ours)).then_some(false)
+            };
+            let first = format!("skills/{}", skill.name);
+            let second = format!("skills/{}/{}", agent.name, skill.name);
+            let chosen = [first, second]
+                .into_iter()
+                .find_map(|base| free_or_same(&base).map(|fresh| (base, fresh)));
+            let Some((base, fresh)) = chosen else {
+                return Err(taken(self, format!("skills/{}/", skill.name)));
+            };
+            if fresh {
+                for file in &skill.files {
+                    files.push((format!("{base}/{}", file.path), file.content.clone()));
+                }
+            }
+            writes.push(format!("{base}/"));
+            skill_paths.push(format!("./{base}"));
+        }
+        for tool in &agent.tools {
+            let t = tool.name();
+            match self.raw.tools.get(t) {
+                Some(raw) if tool_matches(raw, tool) => {}
+                Some(_) => {
+                    self.diagnostics.push(
+                        d(
+                            "import/tool-taken",
+                            format!(
+                                "tools.{t} in {} differs from {}'s {t} server",
+                                config.file_name(),
+                                agent.name
+                            ),
+                        )
+                        .with_fix(format!(
+                            "make them match, or rename the server in {}",
+                            tool_file(agent, &self.home())
+                        ))
+                        .with_path(vec!["tools".into(), t.into()]),
+                    );
+                    let reason = Unsupported::new(
+                        format!("tools.{t}"),
+                        "differs from the one in escadre.yaml",
+                    );
+                    return Err(Box::new(self.blocked(name_of, agent, vec![reason])));
+                }
+                None => {
+                    entries.push(tool_entry(tool));
+                    writes.push(format!("tools.{t}"));
+                }
+            }
+        }
+        for channel in &agent.channels {
+            let c = channel.name();
+            let listened = self
+                .raw
+                .agents
+                .values()
+                .any(|a| a.listens.iter().any(|l| l == c));
+            match self.raw.channels.get(c) {
+                Some(_) if channel_matches(&self.raw, channel) && !listened => {}
+                Some(_) => {
+                    self.diagnostics.push(
+                        d(
+                            "import/channel-taken",
+                            format!(
+                                "channels.{c} in {} differs from the one {} uses, or another agent listens to it",
+                                config.file_name(),
+                                agent.name
+                            ),
+                        )
+                        .with_fix(format!("rename the account and its bindings in {}", agent.native))
+                        .with_path(vec!["channels".into(), c.into()]),
+                    );
+                    let reason = Unsupported::new(format!("channels.{c}"), "is taken");
+                    return Err(Box::new(self.blocked(name_of, agent, vec![reason])));
+                }
+                None => {
+                    entries.push(channel_entry(channel));
+                    writes.push(format!("channels.{c}"));
+                }
+            }
+        }
+        let remote = matches!(self.placement, Placement::Host(_));
+        let mut fields: Vec<(String, Field)> =
+            vec![("provider".into(), Field::Scalar(name_of.to_string()))];
+        if let Some(on) = &self.request.on {
+            fields.push(("on".into(), Field::Scalar(on.clone())));
+        }
+        if let Some(w) = &agent.workspace {
+            let shown = shown_workspace(w, &dir, &self.home(), remote);
+            fields.push(("workspace".into(), Field::Scalar(shown)));
+        }
+        if let Some(model) = &agent.model {
+            fields.push(("model".into(), Field::Scalar(model.clone())));
+        }
+        fields.push(("role".into(), Field::Scalar(format!("./{role_path}"))));
+        if !skill_paths.is_empty() {
+            fields.push(("skills".into(), Field::List(skill_paths)));
+        }
+        if !agent.tools.is_empty() {
+            let names = agent.tools.iter().map(|t| t.name().to_string()).collect();
+            fields.push(("tools".into(), Field::List(names)));
+        }
+        let rights = &agent.rights;
+        let levels: Vec<(String, Field)> = [
+            ("allow", &rights.allow),
+            ("ask", &rights.ask),
+            ("deny", &rights.deny),
+        ]
+        .into_iter()
+        .filter(|(_, list)| !list.is_empty())
+        .map(|(level, list)| (level.to_string(), Field::List(list.clone())))
+        .collect();
+        if !levels.is_empty() {
+            fields.push(("rights".into(), Field::Map(levels)));
+        }
+        if !agent.channels.is_empty() {
+            let names = agent
+                .channels
+                .iter()
+                .map(|c| c.name().to_string())
+                .collect();
+            fields.push(("listens".into(), Field::List(names)));
+        }
+        entries.push(NewEntry {
+            section: Section::Agents,
+            name: agent.name.clone(),
+            fields,
+        });
+        Ok((writes, files, entries))
+    }
+
+    /// §7.6 steps 4 to 6 on every placement of `resolved`: `inspect`, then each rendered
+    /// resource read back and compared the way `plan` compares it (`seen`, against the
+    /// placeholder render), then the listed files nothing renders, on the listed placement only
+    /// (plan Decision 34). Every host is compared with the render, so a host that differs reads
+    /// `<host>:<label> differs from what Escadre would write` (DECISIONS 73, R25).
+    fn round_trip(
+        &mut self,
+        provider: &dyn Provider,
+        agent: &ImportedAgent,
+        resolved: &ResolvedAgent,
+        vars: &BTreeMap<String, String>,
+        round: &mut RoundTrip,
+        reasons: &mut Vec<Unsupported>,
+    ) {
+        let inputs = self.inputs;
+        let name_of = provider.name();
+        let places: Vec<Placement> = match &self.placement {
+            Placement::Host(_) => self.hosts.iter().cloned().map(Placement::Host).collect(),
+            other => vec![other.clone()],
+        };
+        for (n, place) in agent_placements(resolved, inputs.providers)
+            .iter()
+            .filter(|p| places.contains(p))
+            .enumerate()
+        {
+            let (key, account) = match place {
+                Placement::Local => (None, None),
+                Placement::Host(key) => (Some(key.as_str()), None),
+                Placement::Account(var) => (None, Some(var.as_str())),
+            };
+            for d in inspect_on(resolved, place, vars, inputs.hosts, Some(inputs.config)) {
+                if d.is_error() {
+                    let row = Unsupported::new("", d.message.clone());
+                    reasons.push(match &d.fix {
+                        Some(fix) => row.with_fix(fix.clone()),
+                        None => row,
+                    });
+                } else {
+                    self.diagnostics.push(d);
+                }
+            }
+            if !reasons.is_empty() {
+                return;
+            }
+            let ctx = match account {
+                Some(var) => inputs.hosts.account(name_of, var),
+                None => provider_context(inputs.hosts, key, provider, &resolved.materialized),
+            };
+            let ctx = match ctx {
+                Ok(ctx) => ctx,
+                Err(error) => {
+                    reasons.push(Unsupported::new("", error.to_string()));
+                    return;
+                }
+            };
+            // The placeholder render, as `plan` makes it (DECISIONS 47: never the value render).
+            let rendered: Vec<Resource> = match key {
+                None => resolved.resources.clone(),
+                Some(_) => {
+                    let spec = placed(&resolved.spec, key, &ctx.home);
+                    match provider.render(&spec, &ctx.host()) {
+                        Ok(r) => r,
+                        Err(error) => {
+                            reasons.push(Unsupported::new("", error.to_string()));
+                            return;
+                        }
+                    }
+                }
+            };
+            let reached = key.and_then(|k| inputs.hosts.host(k));
+            for resource in &rendered {
+                let label = display_label(key, &resource.label);
+                let actual = match provider.read(&resource.id, &ctx) {
+                    Ok(actual) => actual,
+                    Err(error) => {
+                        reasons.push(Unsupported::new(label, error.to_string()));
+                        continue;
+                    }
+                };
+                round.seen.push(Seen {
+                    provider: name_of.to_string(),
+                    placement: place.clone(),
+                    id: resource.id.clone(),
+                    label: label.clone(),
+                    content: actual.clone(),
+                });
+                let id = match account {
+                    Some(var) => account_id(var, &resource.id),
+                    None => located_id(key, &resource.id),
+                };
+                // R14: a file another state record holds would be recorded twice.
+                if let Some(holder) = self.holder(&id) {
+                    reasons.push(Unsupported::new(
+                        label.clone(),
+                        format!("is recorded for {holder} in .escadre/state.json"),
+                    ));
+                    continue;
+                }
+                // The materialized variables it holds, as `plan` finds them.
+                let held: Vec<String> = resolved
+                    .materialized
+                    .iter()
+                    .filter(|n| resource.content.contains(Secret::placeholder(n).expose()))
+                    .cloned()
+                    .collect();
+                let Some(actual) = actual else {
+                    reasons.push(Unsupported::new(
+                        label,
+                        "is missing, and Escadre would write it",
+                    ));
+                    continue;
+                };
+                let masked = seen(&actual, &held, vars).into_owned();
+                if masked != resource.content {
+                    let same = |text: &str| provider.normalize(&resource.id, text);
+                    match (same(&masked), same(&resource.content)) {
+                        (Ok(a), Ok(b)) if a == b => {
+                            round.formatting.push(Formatting {
+                                host: key.map(String::from),
+                                label: resource.label.clone(),
+                            });
+                            round.formatting_ids.push(id.clone());
+                        }
+                        (Err(error), _) | (_, Err(error)) => {
+                            reasons.push(Unsupported::new("", error.to_string()));
+                            continue;
+                        }
+                        _ => {
+                            reasons.push(Unsupported::new(
+                                label,
+                                "differs from what Escadre would write",
+                            ));
+                            continue;
+                        }
+                    }
+                }
+                let bot = resource.channel.as_ref().and_then(|c| {
+                    resolved
+                        .spec
+                        .channels
+                        .iter()
+                        .find(|s| s.name() == c)
+                        .map(|s| s.bot().to_string())
+                });
+                // R14: a bot another state record holds would have two holders.
+                if let (Some(bot), Some(channel)) = (&bot, &resource.channel)
+                    && let Some(holder) = self.bot_holder(bot)
+                {
+                    self.diagnostics.push(
+                        d(
+                            "import/channel-taken",
+                            format!(
+                                "the bot of channels.{channel} is recorded for {holder} in .escadre/state.json"
+                            ),
+                        )
+                        .with_fix(format!(
+                            "rename the account and its bindings in {}",
+                            agent.native
+                        )),
+                    );
+                    reasons.push(Unsupported::new(format!("channels.{channel}"), "is taken"));
+                    continue;
+                }
+                round.records.push((
+                    id,
+                    ResourceState {
+                        label: resource.label.clone(),
+                        host: key.map(String::from),
+                        user: reached.and_then(|h| h.user.clone()),
+                        port: reached.and_then(|h| h.port),
+                        account: account.map(String::from),
+                        channel: resource.channel.clone(),
+                        bot,
+                        vars: held,
+                        hash: hash_content(&masked),
+                    },
+                ));
+            }
+            // Step 6: nothing left over, judged where the listing looked.
+            if n == 0 {
+                let ids: Vec<&str> = rendered.iter().map(|r| r.id.as_str()).collect();
+                for file in agent.files.iter().filter(|f| !ids.contains(&f.as_str())) {
+                    let shown = tilde(file.trim_start_matches("file:"), &ctx.home);
+                    reasons.push(
+                        Unsupported::new(
+                            display_label(key, &shown),
+                            "isn't something Escadre writes for this agent, so it would stay as it is",
+                        )
+                        .with_fix("remove it, then rerun escadre import"),
+                    );
+                }
+            }
+        }
+    }
+
+    /// The agent another state record holding the located id `id` belongs to.
+    fn holder(&self, id: &str) -> Option<&str> {
+        self.inputs
+            .state
+            .agents
+            .iter()
+            .find(|(_, agent)| agent.records().any(|r| r.resources.contains_key(id)))
+            .map(|(name, _)| name.as_str())
+    }
+
+    /// The agent another state record holding the bot `bot` belongs to.
+    fn bot_holder(&self, bot: &str) -> Option<&str> {
+        self.inputs
+            .state
+            .agents
+            .iter()
+            .find(|(_, agent)| {
+                agent
+                    .records()
+                    .any(|r| r.resources.values().any(|s| s.bot.as_deref() == Some(bot)))
+            })
+            .map(|(name, _)| name.as_str())
+    }
+}
+
+/// What the round trip of one candidate found.
+#[derive(Default)]
+struct RoundTrip {
+    formatting: Vec<Formatting>,
+    formatting_ids: Vec<String>,
+    /// Each rendered resource's located id and record, in render order.
+    records: Vec<(String, ResourceState)>,
+    seen: Vec<Seen>,
+}
+
+/// The native file that defines `agent`'s tools, as messages name it: its `.mcp.json`,
+/// `config.toml` or `config.yaml`, else where the tool shows the agent.
+fn tool_file(agent: &ImportedAgent, home: &str) -> String {
+    agent
+        .files
+        .iter()
+        .map(|id| {
+            id.trim_start_matches("file:")
+                .split('#')
+                .next()
+                .unwrap_or_default()
+        })
+        .find(|path| {
+            path.ends_with("/.mcp.json")
+                || path.ends_with("/config.toml")
+                || path.ends_with("/config.yaml")
+        })
+        .map(|path| tilde(path, home))
+        .unwrap_or_else(|| agent.native.clone())
+}
+
+/// What a path in your project holds.
+enum OnDisk {
+    Missing,
+    File(String),
+    /// A directory, a link, or a file that can't be read.
+    Other,
+}
+
+fn on_disk(path: &Path) -> OnDisk {
+    match path.symlink_metadata() {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => OnDisk::Missing,
+        Ok(meta) if meta.is_file() => match std::fs::read_to_string(path) {
+            Ok(text) => OnDisk::File(text),
+            Err(_) => OnDisk::Other,
+        },
+        _ => OnDisk::Other,
+    }
+}
+
+/// The files of the skill folder `root` as `resolve` reads them (hidden entries and symbolic
+/// links skipped, R16), as sorted (posix path, content); `None` when it isn't a readable folder.
+fn skill_folder(root: &Path) -> Option<Vec<(String, String)>> {
+    fn walk(dir: &Path, prefix: &str, out: &mut Vec<(String, String)>) -> Option<()> {
+        for entry in std::fs::read_dir(dir).ok()? {
+            let entry = entry.ok()?;
+            let name = entry.file_name().to_str()?.to_string();
+            if name.starts_with('.') {
+                continue;
+            }
+            let relative = match prefix {
+                "" => name,
+                _ => format!("{prefix}/{name}"),
+            };
+            let kind = entry.file_type().ok()?;
+            if kind.is_dir() {
+                walk(&entry.path(), &relative, out)?;
+            } else if kind.is_file() {
+                out.push((relative, std::fs::read_to_string(entry.path()).ok()?));
+            }
+        }
+        Some(())
+    }
+    if !root.symlink_metadata().ok()?.is_dir() {
+        return None;
+    }
+    let mut out = Vec::new();
+    walk(root, "", &mut out)?;
+    out.sort();
+    Some(out)
+}
+
+// Output (§7.8).
+
+const REWRITE: &str = "(Escadre will rewrite its formatting on the next apply)";
+
+fn label_of(f: &Formatting) -> String {
+    display_label(f.host.as_deref(), &f.label)
+}
+
+/// The preview: one line per candidate and what follows it, the variables, the summary.
+pub fn render_preview(preview: &Preview, color: bool) -> String {
+    let candidates = &preview.candidates;
+    if candidates.is_empty() {
+        return format!("\n  No agents to import {}.\n", preview.place);
+    }
+    let width = |f: fn(&Candidate) -> &str| {
+        candidates
+            .iter()
+            .map(|c| f(c).chars().count())
+            .max()
+            .unwrap_or(0)
+    };
+    let (aw, pw) = (width(|c| &c.name), width(|c| &c.provider));
+    let mut out = String::from("\n");
+    for c in candidates {
+        let symbol = match c.action {
+            Action::Import => green(color, "+"),
+            Action::Adopt => yellow(color, "~"),
+            Action::Managed => dim(color, "="),
+            Action::Blocked => red(color, "✕"),
+        };
+        let on = c
+            .target
+            .as_ref()
+            .map(|t| format!("  on {t}"))
+            .unwrap_or_default();
+        let note = match c.action {
+            Action::Adopt => format!("  {}", dim(color, "(in escadre.yaml, not in state yet)")),
+            Action::Managed => format!("  {}", dim(color, "(already managed)")),
+            _ => String::new(),
+        };
+        out.push_str(&format!(
+            "  {symbol} {:<aw$}  {:<pw$}  {}{on}{note}\n",
+            c.name, c.provider, c.native
+        ));
+        for right in &c.rights {
+            let sign = match right.sign {
+                Sign::Plus => green(color, "+"),
+                _ => red(color, "-"),
+            };
+            out.push_str(&format!(
+                "      {sign} {:<5}  {}\n",
+                right.level.as_str(),
+                right.right
+            ));
+        }
+        for channel in &c.listens {
+            out.push_str(&format!("      {} listens  {channel}\n", green(color, "+")));
+        }
+        for write in &c.writes {
+            out.push_str(&format!("      {} {write}\n", green(color, "+")));
+        }
+        for f in &c.formatting {
+            out.push_str(&format!(
+                "      {} {}  {}\n",
+                yellow(color, "~"),
+                label_of(f),
+                dim(color, REWRITE)
+            ));
+        }
+        let shown = if c.named {
+            c.reasons.len()
+        } else {
+            c.reasons.len().min(1)
+        };
+        for reason in &c.reasons[..shown] {
+            let text = match reason.label.is_empty() {
+                true => reason.message.clone(),
+                false => format!("{} {}", reason.label, reason.message),
+            };
+            out.push_str(&format!("      {text}\n"));
+            if let Some(fix) = &reason.fix {
+                out.push_str(&format!("        {}\n", cyan(color, &format!("→ {fix}"))));
+            }
+        }
+        if c.reasons.len() > shown {
+            out.push_str(&format!(
+                "      and {} more: run escadre import {} to see them\n",
+                c.reasons.len() - shown,
+                c.name
+            ));
+        }
+    }
+    if !preview.variables.is_empty() {
+        let w = preview
+            .variables
+            .iter()
+            .map(|v| v.name.chars().count())
+            .max()
+            .unwrap_or(0);
+        out.push_str("\n  Variables to set before escadre apply:\n");
+        for v in &preview.variables {
+            out.push_str(&format!("    {:<w$}  {}\n", v.name, v.from));
+        }
+    }
+    let count = |a: Action| candidates.iter().filter(|c| c.action == a).count();
+    let parts: Vec<String> = [
+        (Action::Import, "to import"),
+        (Action::Adopt, "to adopt"),
+        (Action::Managed, "already managed"),
+        (Action::Blocked, "can't be imported"),
+    ]
+    .into_iter()
+    .filter(|(a, _)| count(*a) > 0)
+    .map(|(a, words)| format!("{} {words}", count(a)))
+    .collect();
+    out.push_str(&format!("\n  {}\n", parts.join(", ")));
+    out
+}
+
+/// The hint after a preview without `--yes`, when something can be imported or adopted.
+pub fn render_hint(preview: &Preview) -> String {
+    let n = preview
+        .candidates
+        .iter()
+        .filter(|c| matches!(c.action, Action::Import | Action::Adopt))
+        .count();
+    match n {
+        0 => String::new(),
+        1 => "  Run escadre import --yes to bring it under management.\n".to_string(),
+        _ => "  Run escadre import --yes to bring them under management.\n".to_string(),
+    }
+}
+
+/// What `--yes` prints after the preview (§7.8).
+pub fn render_applied(preview: &Preview, color: bool) -> String {
+    let done: Vec<&Candidate> = preview
+        .candidates
+        .iter()
+        .filter(|c| matches!(c.action, Action::Import | Action::Adopt))
+        .collect();
+    let width =
+        |f: fn(&Candidate) -> &str| done.iter().map(|c| f(c).chars().count()).max().unwrap_or(0);
+    let (aw, pw) = (width(|c| &c.name), width(|c| &c.provider));
+    let mut out = String::from("\n");
+    for c in &done {
+        let word = match c.action {
+            Action::Import => "imported",
+            _ => "adopted",
+        };
+        out.push_str(&format!(
+            "  {} {:<aw$}  {:<pw$}  {word}\n",
+            green(color, "✓"),
+            c.name,
+            c.provider
+        ));
+    }
+    let updates: Vec<(&str, String)> = done
+        .iter()
+        .flat_map(|c| c.formatting.iter().map(|f| (c.name.as_str(), label_of(f))))
+        .collect();
+    if !updates.is_empty() {
+        let nw = updates
+            .iter()
+            .map(|(n, _)| n.chars().count())
+            .max()
+            .unwrap_or(0);
+        out.push('\n');
+        for (name, label) in &updates {
+            out.push_str(&format!(
+                "  {} {name:<nw$}  {label}  {}\n",
+                yellow(color, "~"),
+                dim(color, REWRITE)
+            ));
+        }
+    }
+    let count = |a: Action| done.iter().filter(|c| c.action == a).count();
+    let parts: Vec<String> = [(Action::Import, "imported"), (Action::Adopt, "adopted")]
+        .into_iter()
+        .filter(|(a, _)| count(*a) > 0)
+        .map(|(a, word)| format!("{} {word}", count(a)))
+        .collect();
+    let set = match preview.variables.is_empty() {
+        true => "",
+        false => " Set the variables above before you run escadre apply.",
+    };
+    out.push_str(&format!("\n  Done. {}.{set}\n", parts.join(", ")));
+    out
+}
