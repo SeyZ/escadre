@@ -443,9 +443,13 @@ fn add_section(
             // A line inside a flow value an earlier line opened.
             ends_in_flow = open > 0 && i == last;
             if open == 0 {
-                // The value after `key: `, else the item after `- ` (`- |+` is a block scalar).
+                // The value after `key: ` or `key:<tab>`, else the item after `- ` (`- |+` is a
+                // block scalar).
                 let item = line.text.trim_start().trim_start_matches("- ");
-                let value = item.split_once(": ").map_or(item, |(_, v)| v);
+                let value = item
+                    .match_indices(':')
+                    .find(|(i, _)| matches!(item.as_bytes().get(i + 1), Some(b' ' | b'\t')))
+                    .map_or(item, |(i, _)| &item[i + 2..]);
                 let value = strip_comment(value).trim();
                 if value.starts_with('|') || value.starts_with('>') {
                     scalar_indent = Some(line.indent());

@@ -197,6 +197,13 @@ fn refuses_to_edit_where_it_cant_do_it_safely() {
         "can't add to agents after a block scalar",
         move_it,
     );
+    // A tab separates the value too.
+    refused(
+        &format!("{base}    role:\t|+\n      ./r.md\n"),
+        "import/cant-edit",
+        "can't add to agents after a block scalar",
+        move_it,
+    );
     refused(
         &format!("{base}    role: ./r.md\n    skills: [\n      ./skills/a,\n      ./skills/b]\n"),
         "import/cant-edit",
