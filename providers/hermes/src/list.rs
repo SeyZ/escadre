@@ -7,8 +7,9 @@
 
 use escadre_provider::kit::dotenv::{self, EnvLine};
 use escadre_provider::kit::import::{
-    NOT_SHOWN, SecretSlot, agent_name, instruction_body, is_literal, is_variable, literal_url,
-    literal_value, looks_secret, secret_flag, url_has_credential, variable_candidates,
+    NOT_SHOWN, SecretSlot, agent_name, follows_value_rules, instruction_body, is_literal,
+    is_secret_name, is_variable, literal_url, literal_value, looks_secret, secret_flag,
+    url_has_credential, variable_candidates,
 };
 use escadre_provider::kit::walk::{skills, unreadable};
 use escadre_provider::{
@@ -41,6 +42,23 @@ pub fn list(ctx: &ListContext) -> Result<Vec<ImportedAgent>> {
     let profiles = format!("{}/profiles", root.trim_end_matches('/'));
     let mut agents = Vec::new();
     for entry in fs.entries(&profiles)?.unwrap_or_default() {
+        if entry.kind == EntryKind::Symlink {
+            // Never followed: Escadre writes a profile it can see whole (§7.2).
+            let label = Profile::label_of(&entry.name);
+            agents.push(ImportedAgent {
+                warnings: vec![
+                    Diagnostic::warning(
+                        "hermes/profile-link",
+                        format!("{label} is a symbolic link, so import doesn't list it"),
+                    )
+                    .with_fix(
+                        "replace the link with the folder it points to, then rerun escadre import",
+                    ),
+                ],
+                ..ImportedAgent::default()
+            });
+            continue;
+        }
         if entry.kind != EntryKind::Dir {
             continue;
         }
@@ -77,19 +95,24 @@ struct Profile<'a> {
 impl<'a> Profile<'a> {
     fn new(ctx: &'a ListContext<'a>, n: usize, name: &'a str, dir: String) -> Profile<'a> {
         let named = is_name(name);
-        let hidden = !named && looks_secret(name);
+        let hidden = hides(name);
         Profile {
             ctx,
             name,
             shown: tilde(&dir, &ctx.host.home),
             dir,
-            label: match hidden {
-                true => "profile".into(),
-                false => format!("profile {name}"),
-            },
+            label: Profile::label_of(name),
             who: if named { name } else { "this agent" },
             hidden,
             n,
+        }
+    }
+
+    /// `profile <name>`, or `profile` when the name can't be shown.
+    fn label_of(name: &str) -> String {
+        match hides(name) {
+            true => "profile".into(),
+            false => format!("profile {name}"),
         }
     }
 
@@ -152,8 +175,10 @@ impl<'a> Profile<'a> {
             Err(_) => rows.push(unreadable(".env", EntryKind::File)),
         }
         if self.hidden {
-            // Their `from` would show the profile's name; the values still mask what's printed.
+            // Their `from` and ids would show the profile's name, and the core builds fixes from
+            // ids (DECISIONS 87); the values still mask what's printed.
             a.secrets.clear();
+            a.files.clear();
         }
         a.unsupported = rows;
         a
@@ -291,7 +316,9 @@ impl<'a> Profile<'a> {
                     IN_SETTINGS,
                     format!("has a server name Escadre can't use{shown}"),
                 )
-                .with_fix("rename it with lowercase letters, digits and dashes"),
+                .with_fix(
+                    "rename it with lowercase letters, digits and dashes (not shell, files or web)",
+                ),
             );
             return;
         }
@@ -368,6 +395,7 @@ impl<'a> Profile<'a> {
                     );
                 }
                 let mut kept = indexmap::IndexMap::new();
+                let mut literals = Vec::new();
                 for (key, value) in env {
                     if looks_secret(key) {
                         push_once(rows, hidden_key("an env key"));
@@ -375,6 +403,10 @@ impl<'a> Profile<'a> {
                         rows.push(reads("env", key, value));
                     } else if value.is_empty() {
                         kept.insert(key.clone(), String::new());
+                    } else if !is_secret_name(key) && !follows_value_rules(value) {
+                        // DECISIONS 87: text no rule makes a secret stays text.
+                        literals.push(literal_value(&format!("tools.{server}.env.{key}")));
+                        kept.insert(key.clone(), value.clone());
                     } else {
                         let slot = SecretSlot::Env {
                             tool: server.to_string(),
@@ -387,6 +419,7 @@ impl<'a> Profile<'a> {
                 if rows.len() > before {
                     return;
                 }
+                a.warnings.extend(literals);
                 if args.iter().any(|arg| is_literal(arg)) {
                     a.warnings
                         .push(literal_value(&format!("tools.{server}.args")));
@@ -420,6 +453,7 @@ impl<'a> Profile<'a> {
                     );
                 }
                 let mut kept = indexmap::IndexMap::new();
+                let mut literals = Vec::new();
                 for (header, value) in headers {
                     if looks_secret(header) {
                         push_once(rows, hidden_key("a header name"));
@@ -431,6 +465,11 @@ impl<'a> Profile<'a> {
                     }
                     if value.is_empty() {
                         kept.insert(header.clone(), String::new());
+                        continue;
+                    }
+                    if !is_secret_name(header) && !follows_value_rules(value) {
+                        literals.push(literal_value(&format!("tools.{server}.headers.{header}")));
+                        kept.insert(header.clone(), value.clone());
                         continue;
                     }
                     let token = value
@@ -458,6 +497,7 @@ impl<'a> Profile<'a> {
                 if rows.len() > before {
                     return;
                 }
+                a.warnings.extend(literals);
                 a.warnings.extend(literal_url(server, url));
                 a.tools.push(ToolSpec::Http {
                     name: server.to_string(),
@@ -553,17 +593,32 @@ impl<'a> Profile<'a> {
             .filter(|l| l.block.as_deref() == Some(&block))
             .map(|l| l.name.clone())
             .collect();
+        const SLACK: [&str; 3] = ["SLACK_BOT_TOKEN", "SLACK_APP_TOKEN", "SLACK_ALLOWED_USERS"];
+        const TELEGRAM: [&str; 2] = ["TELEGRAM_BOT_TOKEN", "TELEGRAM_ALLOWED_USERS"];
+        if !names
+            .iter()
+            .any(|n| SLACK.contains(&n.as_str()) || TELEGRAM.contains(&n.as_str()))
+        {
+            rows.push(
+                Unsupported::new(&label, "holds none of the keys Escadre writes there").with_fix(
+                    "add SLACK_BOT_TOKEN, SLACK_APP_TOKEN and SLACK_ALLOWED_USERS (or TELEGRAM_BOT_TOKEN and TELEGRAM_ALLOWED_USERS) to it, or remove the block",
+                ),
+            );
+            return;
+        }
         let slack = names.iter().any(|n| n.starts_with("SLACK_"));
-        let (prefix, allowed, order): (&str, &[&str], &str) = match slack {
+        let (prefix, allowed, order, ids): (&str, &[&str], &str, &str) = match slack {
             true => (
                 "SLACK",
-                &["SLACK_BOT_TOKEN", "SLACK_APP_TOKEN", "SLACK_ALLOWED_USERS"],
+                &SLACK,
                 "SLACK_BOT_TOKEN, SLACK_APP_TOKEN, SLACK_ALLOWED_USERS",
+                "member IDs",
             ),
             false => (
                 "TELEGRAM",
-                &["TELEGRAM_BOT_TOKEN", "TELEGRAM_ALLOWED_USERS"],
+                &TELEGRAM,
                 "TELEGRAM_BOT_TOKEN, TELEGRAM_ALLOWED_USERS",
+                "user IDs",
             ),
         };
         let extra: Vec<String> = names
@@ -591,7 +646,7 @@ impl<'a> Profile<'a> {
                     ),
                 )
                 .with_fix(format!(
-                    "add {prefix}_ALLOWED_USERS=<member IDs, comma-separated> to the block"
+                    "add {prefix}_ALLOWED_USERS=<{ids}, comma-separated> to the block"
                 )),
             );
             return;
@@ -659,9 +714,9 @@ impl<'a> Profile<'a> {
             return;
         }
         // Users outside M4's grammar would be quoted by `validate`: name the key only.
-        let (id, kind, ids): (fn(&str) -> bool, _, _) = match slack {
-            true => (is_slack_user, "a Slack member ID", "member IDs"),
-            false => (is_telegram_user, "a Telegram user ID", "user IDs"),
+        let (id, kind): (fn(&str) -> bool, _) = match slack {
+            true => (is_slack_user, "a Slack member ID"),
+            false => (is_telegram_user, "a Telegram user ID"),
         };
         if !spec.users().iter().all(|u| id(u)) {
             rows.push(
@@ -679,6 +734,11 @@ impl<'a> Profile<'a> {
         a.files
             .push(format!("file:{}/.env#escadre:{block}", self.dir));
     }
+}
+
+/// A profile name that isn't an agent name and looks like a secret is never shown (DECISIONS 80).
+fn hides(name: &str) -> bool {
+    !is_name(name) && looks_secret(name)
 }
 
 /// A Slack member ID as M4 checks it: `U` or `W`, then at least six uppercase letters or digits.

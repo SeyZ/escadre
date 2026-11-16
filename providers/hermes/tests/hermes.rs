@@ -828,6 +828,21 @@ fn passes_the_conformance_suite() {
             Case::new("the spec example", example(&[])),
             Case::new("listening to slack and telegram", everything.clone()),
             Case::new("on another host", everything).on(elsewhere),
+            // DECISIONS 87: text no rule makes a secret is listed back as text.
+            Case::new(
+                "a tool with a short literal env value",
+                AgentSpec {
+                    tools: vec![ToolSpec::Stdio {
+                        name: "logs".into(),
+                        command: "npx".into(),
+                        args: vec![],
+                        env: [("LOG_LEVEL".to_string(), "info".to_string())]
+                            .into_iter()
+                            .collect(),
+                    }],
+                    ..base()
+                },
+            ),
         ],
     );
 }

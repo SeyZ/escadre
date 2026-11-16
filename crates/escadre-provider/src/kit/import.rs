@@ -469,6 +469,18 @@ fn has_token_prefix(text: &str) -> bool {
         .any(|prefix| text.len() > prefix.len() && text.starts_with(prefix))
 }
 
+/// A character M4's value rules allow in a secret (M4 spec §2.1): letters, digits and
+/// `_ . : , @ / + = -`.
+pub fn is_value_char(c: char) -> bool {
+    c.is_ascii_alphanumeric() || "_.:,@/+=-".contains(c)
+}
+
+/// `value` passes M4's value rules (M4 spec §2.1): 8 characters or more, each one
+/// [`is_value_char`]. A value that doesn't can never be applied as a secret.
+pub fn follows_value_rules(value: &str) -> bool {
+    value.chars().count() >= 8 && value.chars().all(is_value_char)
+}
+
 /// `value` holds text a secret could hide in: it isn't blank, and isn't only `${NAME}`
 /// references after an optional `Bearer ` (`${T}`, `${A}${B}`, `Bearer ${T}`).
 pub fn is_literal(value: &str) -> bool {

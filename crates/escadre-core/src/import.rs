@@ -7,7 +7,9 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use escadre_provider::kit::detect::tilde;
-use escadre_provider::kit::import::{SecretSlot, role_file, variable_candidates};
+use escadre_provider::kit::import::{
+    SecretSlot, follows_value_rules, role_file, variable_candidates,
+};
 use escadre_provider::{
     ChannelSpec, Diagnostic, HostInfo, ImportedAgent, ImportedSecret, ListContext, Provider,
     ReadOnlyFs, Resource, Secret, ToolSpec, Unsupported, values_of,
@@ -632,8 +634,7 @@ pub fn preview_import(inputs: &ImportInputs, request: &ImportRequest) -> Preview
         match found {
             Ok(agents) => {
                 // Whatever happens next, these values mask everything Escadre prints.
-                let values: Vec<(String, String)> =
-                    agents.iter().flat_map(|a| values_of(&a.vars)).collect();
+                let values: Vec<(String, String)> = agents.iter().flat_map(maskable).collect();
                 (inputs.found)(&values);
                 let mut agents: Vec<ImportedAgent> = agents
                     .into_iter()
@@ -738,6 +739,16 @@ pub fn preview_import(inputs: &ImportInputs, request: &ImportRequest) -> Preview
     // never reaches a host or an account for an agent it doesn't import.
     preview.writes = writes;
     preview
+}
+
+/// The values `agent`'s listing found that can mask what's printed: those M4's value rules
+/// accept (DECISIONS 87). Any other can never be applied, nothing prints it, and its candidate is
+/// blocked by the rule, which names the variable only.
+fn maskable(agent: &ImportedAgent) -> Vec<(String, String)> {
+    values_of(&agent.vars)
+        .into_iter()
+        .filter(|(_, value)| follows_value_rules(value))
+        .collect()
 }
 
 /// `values` as name and value pairs, for `found`.
@@ -869,7 +880,7 @@ impl<'a> Engine<'a> {
 
     fn candidate(&mut self, provider: &dyn Provider, mut agent: ImportedAgent) -> Candidate {
         let inputs = self.inputs;
-        for (name, value) in values_of(&agent.vars) {
+        for (name, value) in maskable(&agent) {
             self.writes.values.insert(name, value);
         }
         let name_of = provider.name().to_string();
@@ -1003,7 +1014,11 @@ impl<'a> Engine<'a> {
             };
             rename_var(agent, &var, &free);
             taking.insert(free.clone(), value);
-            if !already && let Some(secret) = agent.secrets.iter().find(|s| s.name == free) {
+            let listed = to_set.iter().any(|s: &ImportedSecret| s.name == free);
+            if !already
+                && !listed
+                && let Some(secret) = agent.secrets.iter().find(|s| s.name == free)
+            {
                 to_set.push(secret.clone());
             }
         }
@@ -1022,6 +1037,11 @@ impl<'a> Engine<'a> {
         let config = inputs.config;
         let mut reasons: Vec<Unsupported> = agent.unsupported.clone();
         self.diagnostics.extend(agent.warnings.iter().cloned());
+        // What the provider can't import blocks it first, before any rule builds a fix from its
+        // files (DECISIONS 87).
+        if !reasons.is_empty() {
+            return self.blocked(&name_of, &agent, reasons);
+        }
         // §7.4: variable names.
         let (to_set, taking) = match existing {
             Some(_) => Default::default(),
@@ -1042,9 +1062,6 @@ impl<'a> Engine<'a> {
             },
         };
         let dir = config.dir.clone();
-        if !reasons.is_empty() {
-            return self.blocked(&name_of, &agent, reasons);
-        }
         // §7.6 steps 1 and 2: the spec, merged into the config, through every check.
         let text = match add_entries(Some(&self.text), &entries, &config.file_name()) {
             Ok(text) => text,
@@ -1364,7 +1381,7 @@ impl<'a> Engine<'a> {
                                 agent.name
                             ),
                         )
-                        .with_fix(format!("rename the account and its bindings in {}", agent.native))
+                        .with_fix(channel_fix(agent, c, &self.home()))
                         .with_path(vec!["channels".into(), c.into()]),
                     );
                     let reason = Unsupported::new(format!("channels.{c}"), "is taken");
@@ -1769,6 +1786,24 @@ fn tool_file(agent: &ImportedAgent, home: &str) -> String {
         })
         .map(|path| tilde(path, home))
         .unwrap_or_else(|| agent.native.clone())
+}
+
+/// `import/channel-taken`'s fix for `agent`'s channel `c` (§7.5 rule 4): a Hermes profile renames
+/// its block in the `.env` its listing names; an OpenClaw entry its account and bindings.
+fn channel_fix(agent: &ImportedAgent, c: &str, home: &str) -> String {
+    let block = format!("#escadre:channels.{c}");
+    let env = agent.files.iter().find_map(|id| {
+        id.strip_prefix("file:")?
+            .strip_suffix(&block)
+            .filter(|path| path.ends_with("/.env"))
+    });
+    match env {
+        Some(path) => format!(
+            "rename the block to channels.<other name> in {}",
+            tilde(path, home)
+        ),
+        None => format!("rename the account and its bindings in {}", agent.native),
+    }
 }
 
 /// What a path in your project holds.
@@ -2263,6 +2298,17 @@ mod tests {
         assert_eq!(actions, [Action::Import, Action::Import]);
         let names: Vec<&str> = preview.variables.iter().map(|v| v.name.as_str()).collect();
         assert_eq!(names, ["K", "BETA_U_K", "U_K"]);
+    }
+
+    /// §7.4: two of an agent's secrets holding one value end under one name, set once.
+    #[test]
+    fn names_two_secrets_holding_one_value_once() {
+        let value = "test-value-shared-0004";
+        let helper = with_env(listed("helper", value), "u", "K", "K2", value);
+        let (preview, _) = preview(vec![helper], true);
+        assert_eq!(preview.candidates[0].action, Action::Import);
+        let names: Vec<&str> = preview.variables.iter().map(|v| v.name.as_str()).collect();
+        assert_eq!(names, ["K"]);
     }
 
     /// §7.4: a variable name only a blocked candidate wanted stays free for the next one.

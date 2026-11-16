@@ -126,6 +126,8 @@ fn imports_a_hermes_profile_with_its_values_as_variables() {
     assert_eq!(stdout, "\n  No drift. Everything matches the last apply.\n");
     let (code, stdout, _) = run(&p, &tools, false, &["import", "--json"]);
     assert_eq!(code, Some(0), "nothing left to import: {stdout}");
+    let document: serde_json::Value = serde_json::from_str(&stdout).unwrap();
+    assert_eq!(document["candidates"][0]["action"], "managed", "{stdout}");
     tools.assert_only_version();
 }
 
@@ -168,5 +170,112 @@ fn adopts_a_profile_escadre_yaml_names_and_needs_its_values_to_compare() {
     );
     assert_eq!(p.read("escadre.yaml"), CONFIG);
     assert_no_canary(CANARIES, "state.json", &p.read(".escadre/state.json"));
+    tools.assert_only_version();
+}
+
+/// A project whose `escadre.yaml` already has `tools.github` and `channels.help`, which agent
+/// `other` uses, and whose home holds Hermes and the profile `profile` with `files` in it.
+fn taken(tools: &Tools, profile: &str, files: &[(&str, &str)]) -> Project {
+    let p = project_with(
+        "tools:\n  github:\n    command: uvx\nchannels:\n  help:\n    type: slack\n    token: ${OTHER_BOT_TOKEN}\n    app_token: ${OTHER_APP_TOKEN}\n    users: [U024BE7LH]\nagents:\n  other:\n    provider: hermes\n    role: ./reviewer.md\n    tools: [github]\n    listens: [help]\n",
+    );
+    let hermes = p.home.path().join(".hermes");
+    let dir = hermes.join("profiles").join(profile);
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(hermes.join("config.yaml"), "model:\n  default: x\n").unwrap();
+    std::fs::write(
+        dir.join("SOUL.md"),
+        "<!-- Managed by Escadre. Edit escadre.yaml instead. -->\n\nAnswer.\n",
+    )
+    .unwrap();
+    for (file, text) in files {
+        std::fs::write(dir.join(file), text).unwrap();
+    }
+    let _ = tools;
+    p
+}
+
+const SLACK_BLOCK: &str = "# BEGIN escadre:channels.help\nSLACK_BOT_TOKEN=xoxb-canary-4f1d9c-1111\nSLACK_APP_TOKEN=xapp-canary-77ab01-1111\nSLACK_ALLOWED_USERS=U024BE7LH\n# END escadre:channels.help\n";
+
+/// DECISIONS 87: a profile whose name looks like a secret is judged on its own rows, so no core
+/// rule builds a fix from its files, and nothing printed holds any part of its name.
+#[test]
+fn never_shows_a_profile_name_that_looks_like_a_secret() {
+    let tools = Tools::new(&["hermes"]);
+    let name = "ghp_testtoken0123456789abcdefABCD";
+    let p = taken(
+        &tools,
+        name,
+        &[
+            (
+                "config.yaml",
+                "# BEGIN escadre:settings\nmcp_servers:\n  github:\n    command: \"npx\"\n# END escadre:settings\n",
+            ),
+            (".env", SLACK_BLOCK),
+        ],
+    );
+    let (code, stdout, stderr) = run(&p, &tools, false, &["import"]);
+    assert_eq!(code, Some(0), "{stderr}");
+    assert_eq!(
+        stdout,
+        "\n  ✕ agent-1  hermes  profile\n      profile has a name Escadre can't use as an agent name (it looks like it holds a secret, so it isn't shown)\n\n  1 can't be imported\n"
+    );
+    let (_, json, _) = run(&p, &tools, false, &["import", "--json"]);
+    for text in [&stdout, &stderr, &json] {
+        for part in ["testtoken", "ghp_", "abcdefABCD"] {
+            assert!(!text.contains(part), "{part} showed: {text}");
+        }
+    }
+    tools.assert_only_version();
+}
+
+/// §7.5 rule 4, DECISIONS 87: a Hermes channel that's taken is renamed in its profile's `.env`.
+#[test]
+fn says_to_rename_the_block_when_a_channel_is_taken() {
+    let tools = Tools::new(&["hermes"]);
+    let p = taken(
+        &tools,
+        "support",
+        &[
+            (
+                "config.yaml",
+                "# BEGIN escadre:settings\n# END escadre:settings\n",
+            ),
+            (".env", SLACK_BLOCK),
+        ],
+    );
+    let (code, stdout, stderr) = run(&p, &tools, false, &["import"]);
+    assert_eq!(code, Some(1), "{stdout}");
+    assert!(
+        stderr.contains("  ✕ channels.help in escadre.yaml differs from the one support uses, or another agent listens to it\n    → rename the block to channels.<other name> in ~/.hermes/profiles/support/.env\n"),
+        "{stderr}"
+    );
+    tools.assert_only_version();
+}
+
+/// DECISIONS 87: a found value M4's rules refuse never masks what's printed: it can't be applied,
+/// and its rows name the variable only.
+#[test]
+fn masks_nothing_with_a_value_that_cant_be_a_secret() {
+    let tools = Tools::new(&["hermes"]);
+    let p = taken(
+        &tools,
+        "support",
+        &[(
+            "config.yaml",
+            "# BEGIN escadre:settings\nmcp_servers:\n  jira:\n    command: \"npx\"\n    env:\n      TEAM: \"support\"\n      LEVEL: \"1\"\n      SUPPORT_TOKEN: \"support\"\n      API_TOKEN: \"1\"\n# END escadre:settings\n",
+        )],
+    );
+    let (code, stdout, stderr) = run(&p, &tools, false, &["import", "support"]);
+    assert_eq!(code, Some(1), "{stderr}");
+    assert_eq!(
+        stdout,
+        "\n  ✕ support  hermes  profile support\n      SUPPORT_TOKEN is shorter than 8 characters\n      API_TOKEN is shorter than 8 characters\n\n  1 can't be imported\n"
+    );
+    let (_, json, _) = run(&p, &tools, false, &["import", "--json"]);
+    let document: serde_json::Value = serde_json::from_str(&json).unwrap();
+    assert_eq!(document["candidates"][0]["agent"], "support", "{json}");
+    assert_eq!(document["candidates"][0]["native"], "profile support");
+    assert!(!json.contains("${"), "{json}");
     tools.assert_only_version();
 }

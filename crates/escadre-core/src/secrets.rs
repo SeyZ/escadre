@@ -621,7 +621,7 @@ impl std::fmt::Debug for Values {
 
 /// Characters a value may hold (M4 spec §2.1).
 pub(crate) fn value_char(c: char) -> bool {
-    c.is_ascii_alphanumeric() || "_.:,@/+=-".contains(c)
+    escadre_provider::kit::import::is_value_char(c)
 }
 
 impl Values {

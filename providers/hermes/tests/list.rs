@@ -201,8 +201,8 @@ fn says_why_each_profile_cant_be_imported_as_it_is() {
         ("mcp_servers:\n  github:\n    args: [x]\n".into(), String::new(), vec![row(S, "mcp_servers.github uses settings Escadre doesn't manage: the whole entry", Some(SERVER_OUT))]),
         ("mcp_servers:\n  github: npx\n".into(), String::new(), vec![row(S, "mcp_servers.github uses settings Escadre doesn't manage: the whole entry", Some(SERVER_OUT))]),
         ("mcp_servers:\n  github:\n    command: npx\n    url: https://mcp.example.com\n".into(), String::new(), vec![row(S, "mcp_servers.github sets both command and url", Some("keep the one the server uses, then rerun escadre import"))]),
-        ("mcp_servers:\n  My Server:\n    command: npx\n".into(), String::new(), vec![row(S, "has a server name Escadre can't use: \"My Server\"", Some("rename it with lowercase letters, digits and dashes"))]),
-        ("mcp_servers:\n  web:\n    command: npx\n".into(), String::new(), vec![row(S, "has a server name Escadre can't use: \"web\"", Some("rename it with lowercase letters, digits and dashes"))]),
+        ("mcp_servers:\n  My Server:\n    command: npx\n".into(), String::new(), vec![row(S, "has a server name Escadre can't use: \"My Server\"", Some("rename it with lowercase letters, digits and dashes (not shell, files or web)"))]),
+        ("mcp_servers:\n  web:\n    command: npx\n".into(), String::new(), vec![row(S, "has a server name Escadre can't use: \"web\"", Some("rename it with lowercase letters, digits and dashes (not shell, files or web)"))]),
         ("mcp_servers:\n  github:\n    command: npx\n    env:\n      GITHUB_TOKEN: ${GITHUB_TOKEN}\n".into(), String::new(), vec![row(S, "mcp_servers.github reads env GITHUB_TOKEN from ${GITHUB_TOKEN}, and Escadre writes values there", Some(PUT_VALUE))]),
         ("mcp_servers:\n  docs:\n    url: https://mcp.example.com\n    headers:\n      X-Key: ${DOCS_KEY}\n".into(), String::new(), vec![row(S, "mcp_servers.docs reads header X-Key from ${DOCS_KEY}, and Escadre writes values there", Some(PUT_VALUE))]),
         ("mcp_servers:\n  docs:\n    url: https://mcp.example.com\n    headers:\n      Authorization: Bearer ${DOCS_TOKEN}\n".into(), String::new(), vec![row(S, "mcp_servers.docs reads header Authorization from a variable, and Escadre writes values there", Some(PUT_VALUE))]),
@@ -216,8 +216,15 @@ fn says_why_each_profile_cant_be_imported_as_it_is() {
             row(".env", "sets SLACK_ALLOWED_USERS outside an Escadre block", Some("put the lines # BEGIN escadre:channels.support-slack and # END escadre:channels.support-slack around SLACK_BOT_TOKEN, SLACK_APP_TOKEN and SLACK_ALLOWED_USERS, in that order")),
             row(".env", "sets TELEGRAM_ALLOWED_USERS outside an Escadre block", Some("put the lines # BEGIN escadre:channels.support-telegram and # END escadre:channels.support-telegram around TELEGRAM_BOT_TOKEN and TELEGRAM_ALLOWED_USERS")),
         ]),
+        (String::new(), block_env(""), vec![row(".env (channels.help)", "holds none of the keys Escadre writes there", Some("add SLACK_BOT_TOKEN, SLACK_APP_TOKEN and SLACK_ALLOWED_USERS (or TELEGRAM_BOT_TOKEN and TELEGRAM_ALLOWED_USERS) to it, or remove the block"))]),
+        (String::new(), block_env("LOG_LEVEL=info\n"), vec![row(".env (channels.help)", "holds none of the keys Escadre writes there", Some("add SLACK_BOT_TOKEN, SLACK_APP_TOKEN and SLACK_ALLOWED_USERS (or TELEGRAM_BOT_TOKEN and TELEGRAM_ALLOWED_USERS) to it, or remove the block"))]),
+        // Your own Slack keys outside a block are yours: only the keys that open a channel count.
+        (String::new(), "SLACK_SIGNING_SECRET=x\nTELEGRAM_WEBHOOK_URL=y\n".into(), vec![]),
+        // M4's member IDs: `U` or `W`, then six or more.
+        (String::new(), block_env("SLACK_BOT_TOKEN=x\nSLACK_APP_TOKEN=y\nSLACK_ALLOWED_USERS=U123456,W123456\n"), vec![]),
+        (String::new(), block_env("SLACK_BOT_TOKEN=x\nSLACK_APP_TOKEN=y\nSLACK_ALLOWED_USERS=U12345\n"), vec![row(".env (channels.help)", "lists a user in SLACK_ALLOWED_USERS that isn't a Slack member ID, and Escadre writes member IDs only", Some("leave support out of Escadre for now"))]),
         (String::new(), block_env("SLACK_BOT_TOKEN=x\nSLACK_APP_TOKEN=y\n"), vec![row(".env (channels.help)", "has no SLACK_ALLOWED_USERS, and Escadre's hermes channels need users", Some("add SLACK_ALLOWED_USERS=<member IDs, comma-separated> to the block"))]),
-        (String::new(), block_env("TELEGRAM_BOT_TOKEN=x\n"), vec![row(".env (channels.help)", "has no TELEGRAM_ALLOWED_USERS, and Escadre's hermes channels need users", Some("add TELEGRAM_ALLOWED_USERS=<member IDs, comma-separated> to the block"))]),
+        (String::new(), block_env("TELEGRAM_BOT_TOKEN=x\n"), vec![row(".env (channels.help)", "has no TELEGRAM_ALLOWED_USERS, and Escadre's hermes channels need users", Some("add TELEGRAM_ALLOWED_USERS=<user IDs, comma-separated> to the block"))]),
         (String::new(), block_env("SLACK_BOT_TOKEN=x\nSLACK_ALLOWED_USERS=U024BE7LH\n"), vec![row(".env (channels.help)", "has no SLACK_APP_TOKEN, and Escadre's Slack channels use Socket Mode", Some("add it to the block"))]),
         (String::new(), block_env("SLACK_APP_TOKEN=y\nSLACK_ALLOWED_USERS=U024BE7LH\n"), vec![row(".env (channels.help)", "has no SLACK_BOT_TOKEN, and Escadre always writes it", Some("add it to the block"))]),
         (String::new(), block_env("TELEGRAM_BOT_TOKEN=\nTELEGRAM_ALLOWED_USERS=123456789\n"), vec![row(".env (channels.help)", "has no TELEGRAM_BOT_TOKEN, and Escadre always writes it", Some("add it to the block"))]),
@@ -318,7 +325,7 @@ fn never_quotes_profile_text_that_looks_like_a_secret() {
     let cases: Vec<(String, String, Vec<Unsupported>)> = vec![
         ("model:\n  default: x\n  ghp_testtoken0123456789:\n    y: z\n".into(), String::new(), vec![row(S, &format!("holds settings Escadre doesn't manage {NOT_SHOWN}"), Some("move them out of the block, then rerun escadre import"))]),
         ("sk-testtoken0123456789: x\nagent: y\n".into(), String::new(), vec![row(S, &format!("holds settings Escadre doesn't manage: agent {NOT_SHOWN}"), Some("move them out of the block, then rerun escadre import"))]),
-        ("mcp_servers:\n  ghp_testtoken0123456789:\n    command: npx\n".into(), String::new(), vec![row(S, &format!("has a server name Escadre can't use {NOT_SHOWN}"), Some("rename it with lowercase letters, digits and dashes"))]),
+        ("mcp_servers:\n  ghp_testtoken0123456789:\n    command: npx\n".into(), String::new(), vec![row(S, &format!("has a server name Escadre can't use {NOT_SHOWN}"), Some("rename it with lowercase letters, digits and dashes (not shell, files or web)"))]),
         ("mcp_servers:\n  github:\n    command: npx\n    ghp_testtoken0123456789: x\n".into(), String::new(), vec![row(S, &format!("mcp_servers.github uses settings Escadre doesn't manage {NOT_SHOWN}"), Some(SERVER_OUT))]),
         ("mcp_servers:\n  github:\n    command: npx\n    env:\n      ghp_testtoken0123456789: a\n      AKIATESTTOKEN0123456: b\n".into(), String::new(), vec![hidden_env]),
         ("mcp_servers:\n  docs:\n    url: https://mcp.example.com\n    headers:\n      xoxb-testtoken-0123: x\n".into(), String::new(), vec![row(S, "mcp_servers.docs has a header name that looks like it holds a secret, so it isn't shown", Some("rename it, then rerun escadre import"))]),
@@ -374,7 +381,10 @@ fn never_quotes_profile_text_that_looks_like_a_secret() {
         "# BEGIN escadre:settings\nplatform_toolsets:\n  cli: [file]\n# END escadre:settings\n",
     );
     fs.set(&format!("{dir}/skills/mine/SKILL.md"), "x");
-    fs.set(&format!("{dir}/.env"), ENV);
+    fs.set(
+        &format!("{dir}/.env"),
+        &format!("SLACK_BOT_TOKEN=x\nTELEGRAM_BOT_TOKEN=y\n{ENV}"),
+    );
     let agent = list(&fs).remove(0);
     assert_eq!(
         (agent.name.as_str(), agent.native.as_str()),
@@ -395,7 +405,26 @@ fn never_quotes_profile_text_that_looks_like_a_secret() {
                     "move platform_toolsets out of the block, where it keeps working, then rerun escadre import; this agent is then imported without rights"
                 )
             ),
+            row(
+                ".env",
+                "sets SLACK_BOT_TOKEN outside an Escadre block",
+                Some(
+                    "put the lines # BEGIN escadre:channels.agent-1-slack and # END escadre:channels.agent-1-slack around SLACK_BOT_TOKEN, SLACK_APP_TOKEN and SLACK_ALLOWED_USERS, in that order"
+                )
+            ),
+            row(
+                ".env",
+                "sets TELEGRAM_BOT_TOKEN outside an Escadre block",
+                Some(
+                    "put the lines # BEGIN escadre:channels.agent-1-telegram and # END escadre:channels.agent-1-telegram around TELEGRAM_BOT_TOKEN and TELEGRAM_ALLOWED_USERS"
+                )
+            ),
         ]
+    );
+    assert_eq!(
+        agent.files,
+        Vec::<String>::new(),
+        "files hold the profile's path"
     );
     assert_eq!(
         agent.warnings,
@@ -407,8 +436,8 @@ fn never_quotes_profile_text_that_looks_like_a_secret() {
     assert_eq!(agent.secrets, []);
     assert_eq!(agent.vars.len(), 2, "its values still mask what's printed");
     let shown = format!(
-        "{:?}{:?}{:?}{}{}",
-        agent.unsupported, agent.warnings, agent.secrets, agent.name, agent.native
+        "{:?}{:?}{:?}{:?}{}{}",
+        agent.unsupported, agent.warnings, agent.secrets, agent.files, agent.name, agent.native
     );
     assert!(!shown.contains("testtoken"), "{shown}");
 }
@@ -488,9 +517,10 @@ fn turns_toolsets_back_into_deny_rights() {
     }
 }
 
-/// §7.4: every literal header value is a variable, a bearer token under `<T>_TOKEN`; a key that
-/// holds another value under a name already taken gets the next number, one value under one
-/// name stays one variable.
+/// §7.4 as DECISIONS 87 amends it: a literal value becomes a variable when its key names a
+/// secret or the value passes M4's rules, a bearer token under `<T>_TOKEN`; the rest stays text,
+/// with `import/literal-value`. A key that holds another value under a name already taken gets
+/// the next number; one value under one name stays one variable.
 #[test]
 fn moves_every_header_and_env_value_to_a_variable_of_its_own() {
     let docs = ToolSpec::Http {
@@ -498,7 +528,8 @@ fn moves_every_header_and_env_value_to_a_variable_of_its_own() {
         url: "https://docs.example.com/mcp".into(),
         headers: IndexMap::from([
             ("Authorization".to_string(), "Bearer ${T}".to_string()),
-            ("X-Team".to_string(), "${TEAM}".to_string()),
+            ("X-Org".to_string(), "${ORG}".to_string()),
+            ("X-Team".to_string(), "support".to_string()),
             ("X-Empty".to_string(), String::new()),
         ]),
     };
@@ -508,14 +539,31 @@ fn moves_every_header_and_env_value_to_a_variable_of_its_own() {
         args: vec![],
         env: IndexMap::from([("TOKEN".to_string(), format!("${{{var}}}"))]),
     };
+    let quiet = ToolSpec::Stdio {
+        name: "quiet".into(),
+        command: "npx".into(),
+        args: vec![],
+        env: IndexMap::from([
+            ("LEVEL".to_string(), "1".to_string()),
+            ("EMPTY".to_string(), String::new()),
+            ("API_KEY".to_string(), "${K}".to_string()),
+        ]),
+    };
     let agent = support(
-        vec![docs, stdio("a", "A"), stdio("b", "B"), stdio("c", "A")],
+        vec![
+            docs,
+            stdio("a", "A"),
+            stdio("b", "B"),
+            stdio("c", "A"),
+            quiet,
+        ],
         &[],
         &[
             ("T", "test-bearer-0001"),
-            ("TEAM", "support"),
+            ("ORG", "acme-corp-0001"),
             ("A", "test-value-a-0002"),
             ("B", "test-value-b-0003"),
+            ("K", "abc"),
         ],
     );
     let listed = round_trip(agent);
@@ -534,12 +582,18 @@ fn moves_every_header_and_env_value_to_a_variable_of_its_own() {
         [
             vec![
                 pair("Authorization", "Bearer ${DOCS_TOKEN}"),
-                pair("X-Team", "${DOCS_X_TEAM}"),
+                pair("X-Org", "${DOCS_X_ORG}"),
+                pair("X-Team", "support"),
                 pair("X-Empty", ""),
             ],
             vec![pair("TOKEN", "${TOKEN}")],
             vec![pair("TOKEN", "${TOKEN_2}")],
             vec![pair("TOKEN", "${TOKEN}")],
+            vec![
+                pair("LEVEL", "1"),
+                pair("EMPTY", ""),
+                pair("API_KEY", "${API_KEY}"),
+            ],
         ]
     );
     let secrets: Vec<(&str, &str)> = listed
@@ -556,11 +610,12 @@ fn moves_every_header_and_env_value_to_a_variable_of_its_own() {
                 &*format!("{at} (mcp_servers.docs.headers.Authorization)")
             ),
             (
-                "DOCS_X_TEAM",
-                &*format!("{at} (mcp_servers.docs.headers.X-Team)")
+                "DOCS_X_ORG",
+                &*format!("{at} (mcp_servers.docs.headers.X-Org)")
             ),
             ("TOKEN", &*format!("{at} (mcp_servers.a.env.TOKEN)")),
             ("TOKEN_2", &*format!("{at} (mcp_servers.b.env.TOKEN)")),
+            ("API_KEY", &*format!("{at} (mcp_servers.quiet.env.API_KEY)")),
         ]
     );
     let values: Vec<(&str, &str)> = listed
@@ -571,16 +626,27 @@ fn moves_every_header_and_env_value_to_a_variable_of_its_own() {
     assert_eq!(
         values,
         [
+            ("API_KEY", "abc"),
             ("DOCS_TOKEN", "test-bearer-0001"),
-            ("DOCS_X_TEAM", "support"),
+            ("DOCS_X_ORG", "acme-corp-0001"),
             ("TOKEN", "test-value-a-0002"),
             ("TOKEN_2", "test-value-b-0003"),
-        ]
+        ],
+        "a secret's name keeps even a short value a secret, which M4's rules then refuse"
     );
+    let literal = |path: &str| {
+        Diagnostic::warning(
+            "import/literal-value",
+            format!("{path} stays as text in escadre.yaml"),
+        )
+        .with_fix("make it a variable if it's a secret")
+    };
     assert_eq!(
         listed.warnings,
-        [],
-        "a value of hermes's own isn't one kept as text"
+        [
+            literal("tools.docs.headers.X-Team"),
+            literal("tools.quiet.env.LEVEL")
+        ]
     );
 }
 
@@ -675,4 +741,117 @@ fn lists_the_profiles_of_the_root_hermes_home_names() {
         .unwrap_err()
         .into_diagnostic("x");
     assert_eq!(err.code, "hermes/relative-home");
+}
+
+/// A file system whose `exists` always fails.
+struct NoExists<'a>(&'a MemoryFs);
+
+impl escadre_provider::FileSystem for NoExists<'_> {
+    fn read(&self, path: &str) -> escadre_provider::Result<Option<String>> {
+        self.0.read(path)
+    }
+    fn write(&self, path: &str, content: &str) -> escadre_provider::Result<()> {
+        self.0.write(path, content)
+    }
+    fn remove(&self, path: &str, prune_up_to: Option<&str>) -> escadre_provider::Result<()> {
+        self.0.remove(path, prune_up_to)
+    }
+    fn exists(&self, path: &str) -> escadre_provider::Result<bool> {
+        Err(escadre_provider::Error::Message(format!(
+            "can't check {path}"
+        )))
+    }
+    fn list_dir(&self, path: &str) -> escadre_provider::Result<Option<Vec<String>>> {
+        self.0.list_dir(path)
+    }
+    fn entries(
+        &self,
+        path: &str,
+    ) -> escadre_provider::Result<Option<Vec<escadre_provider::DirEntry>>> {
+        self.0.entries(path)
+    }
+}
+
+/// A profile whose files can't be checked is listed, and says what it can't read; one that is a
+/// symlink is never followed, and a warning says it's left out.
+#[test]
+fn lists_what_it_cant_check_and_says_what_it_leaves_out() {
+    let fs = MemoryFs::new();
+    fs.set("/home/me/.hermes/profiles/ops/notes.txt", "x");
+    let no_exists = NoExists(&fs);
+    let read_only = ReadOnlyFs::new(&no_exists, "hermes", "listing");
+    let agents = Hermes
+        .list(&ListContext {
+            host: ProviderContext {
+                fs: &read_only,
+                home: HOME.into(),
+                env: BTreeMap::new(),
+                env_present: BTreeSet::new(),
+                http: None,
+                account: None,
+            },
+            paths: Vec::new(),
+        })
+        .unwrap();
+    let names: Vec<&str> = agents.iter().map(|a| a.name.as_str()).collect();
+    assert_eq!(names, ["ops"], "can't tell it holds nothing: listed");
+    let fs = profile("", "");
+    fs.set_symlink("/home/me/.hermes/profiles/linked", "/srv/hermes/linked");
+    fs.set("/srv/hermes/linked/SOUL.md", "x");
+    fs.set_symlink(
+        "/home/me/.hermes/profiles/ghp_testtoken0123456789",
+        "/srv/hermes/x",
+    );
+    let agents = list(&fs);
+    let link = |label: &str| ImportedAgent {
+        warnings: vec![
+            Diagnostic::warning(
+                "hermes/profile-link",
+                format!("{label} is a symbolic link, so import doesn't list it"),
+            )
+            .with_fix("replace the link with the folder it points to, then rerun escadre import"),
+        ],
+        ..ImportedAgent::default()
+    };
+    assert_eq!(agents.len(), 3);
+    assert_eq!(agents[0], link("profile"));
+    assert_eq!(agents[1], link("profile linked"));
+    assert_eq!(agents[2].name, "support");
+}
+
+/// R16, DECISIONS 81 through the shared walk: hidden files under `escadre-skills/` are ignored, a
+/// hidden folder there is named in `files`.
+#[test]
+fn ignores_hidden_files_in_escadre_skills() {
+    let fs = profile(
+        "skills:\n  external_dirs: [\"/home/me/.hermes/profiles/support/escadre-skills\"]\n",
+        "",
+    );
+    let skills = format!("{P}/escadre-skills");
+    fs.set(&format!("{skills}/.DS_Store"), "x");
+    fs.set(&format!("{skills}/triage/SKILL.md"), "# Triage\n");
+    fs.set(&format!("{skills}/triage/.notes"), "x");
+    fs.set(&format!("{skills}/.cache/SKILL.md"), "x");
+    let agent = list(&fs).remove(0);
+    assert_eq!(agent.unsupported, []);
+    let skill: Vec<(&str, Vec<&str>)> = agent
+        .skills
+        .iter()
+        .map(|s| {
+            (
+                s.name.as_str(),
+                s.files.iter().map(|f| f.path.as_str()).collect(),
+            )
+        })
+        .collect();
+    assert_eq!(skill, [("triage", vec!["SKILL.md"])]);
+    assert_eq!(
+        agent.files,
+        [
+            format!("file:{P}/SOUL.md"),
+            format!("file:{P}/config.yaml#escadre:settings"),
+            format!("file:{skills}/.cache/SKILL.md"),
+            format!("file:{skills}/triage/SKILL.md"),
+        ]
+    );
 }
