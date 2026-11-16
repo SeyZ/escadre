@@ -126,9 +126,12 @@ fn blocks_a_model_that_looks_like_it_holds_a_secret() {
         "\n  ✕ reviewer  claude-code  ~/agents/reviewer\n      has a model that looks like it holds a secret, so it isn't shown\n        → set the model in the tool's settings to a model name, then rerun escadre import\n\n  1 can't be imported\n"
     );
     assert!(files_of(&p).is_empty(), "nothing is written");
-    let (code, _, stderr) = import(&p, &tools, &["reviewer", "--json"]);
-    assert_eq!(code, Some(1));
-    assert!(!stderr.contains(canary));
+    let (code, stdout, stderr) = import(&p, &tools, &["reviewer", "--json"]);
+    assert_eq!((code, stderr.as_str()), (Some(1), ""));
+    assert!(
+        stdout.contains("\"has a model that looks like it holds a secret, so it isn't shown\"")
+    );
+    assert!(!stdout.contains(canary) && !stderr.contains(canary));
 }
 
 #[test]
