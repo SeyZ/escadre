@@ -285,10 +285,7 @@ fn settings(config: &Config, a: &mut ImportedAgent, rows: &mut Vec<Unsupported>)
         rows.push(
             Unsupported::new(
                 LABEL,
-                format!(
-                    "holds settings Escadre doesn't manage: {}",
-                    other.join(", ")
-                ),
+                format!("holds settings Escadre doesn't manage{}", listed(&other)),
             )
             .with_fix(KEEP_OUT),
         );
@@ -418,23 +415,63 @@ fn reference(value: &str) -> Option<&str> {
     None
 }
 
-/// `value` without its plain `${NAME}` references: the text around them.
-fn around_references(value: &str) -> String {
-    let mut out = String::new();
+/// Whether `value` holds a literal secret beside its references (DECISIONS 80, 85): the text
+/// around every `${…}`, each reference's name, and each `:-` default are checked apart, since
+/// [`looks_secret`] splits at `:` and would see `-ghp_…` in a `${X:-ghp_…}`.
+fn secret_beside_references(value: &str) -> bool {
+    let mut around = String::new();
     let mut rest = value;
     while let Some(start) = rest.find("${") {
         let inner = &rest[start + 2..];
         let Some(end) = inner.find('}') else {
             break;
         };
-        out.push_str(&rest[..start]);
-        if !is_plain(&inner[..end]) {
-            out.push_str(&rest[start..start + 2 + end + 1]);
+        around.push_str(&rest[..start]);
+        around.push(' ');
+        let (name, default) = inner[..end].split_once(":-").unwrap_or((&inner[..end], ""));
+        if looks_secret(name) || looks_secret(default) {
+            return true;
         }
         rest = &inner[end + 1..];
     }
-    out.push_str(rest);
+    around.push_str(rest);
+    looks_secret(&around)
+}
+
+/// DECISIONS 80 for names: an env key or header name (or the variable it reads) that looks like
+/// a secret is never quoted, and never becomes part of `escadre.yaml`.
+fn secret_name(at: &str, place: &str, replacement: &str) -> Unsupported {
+    Unsupported::new(
+        LABEL,
+        format!("{at} keeps a secret in the file: {place} {NOT_SHOWN}"),
+    )
+    .with_fix(format!(
+        "replace it with {replacement}, then export that variable where you run codex"
+    ))
+}
+
+/// `: a, b`, the keys a row lists from the file, leaving out any that looks like a secret
+/// (DECISIONS 80), with [`NOT_SHOWN`] after them when one was left out.
+fn listed<S: AsRef<str>>(keys: &[S]) -> String {
+    let shown: Vec<&str> = keys
+        .iter()
+        .map(AsRef::as_ref)
+        .filter(|k| !looks_secret(k))
+        .collect();
+    let mut out = match shown.is_empty() {
+        true => String::new(),
+        false => format!(": {}", shown.join(", ")),
+    };
+    if shown.len() < keys.len() {
+        out.push_str(&format!(" {NOT_SHOWN}"));
+    }
     out
+}
+
+fn push_once(rows: &mut Vec<Unsupported>, row: Unsupported) {
+    if !rows.contains(&row) {
+        rows.push(row);
+    }
 }
 
 /// DECISIONS 85: `mcp_servers.<t> reads ${NAME} as text, since codex doesn't expand it`.
@@ -476,10 +513,10 @@ fn server_rights(
         return;
     }
     let at = format!("mcp_servers.{t}");
-    let beyond_row = |what: &str| {
+    let beyond_row = |what: String| {
         Unsupported::new(
             LABEL,
-            format!("{at} uses settings Escadre doesn't manage: {what}"),
+            format!("{at} uses settings Escadre doesn't manage{what}"),
         )
         .with_fix(SERVER_OUT)
     };
@@ -495,7 +532,7 @@ fn server_rights(
             return;
         }
         (None, None) => {
-            rows.push(beyond_row("the whole entry"));
+            rows.push(beyond_row(": the whole entry".into()));
             return;
         }
     };
@@ -507,11 +544,11 @@ fn server_rights(
         .map(|(k, _)| k.as_str())
         .collect();
     if beyond.iter().any(|k| k.is_empty()) {
-        rows.push(beyond_row("the whole entry"));
+        rows.push(beyond_row(": the whole entry".into()));
         return;
     }
     if !beyond.is_empty() {
-        rows.push(beyond_row(&beyond.join(", ")));
+        rows.push(beyond_row(listed(&beyond)));
         return;
     }
     let list = |key: &str| match server.get(key) {
@@ -535,12 +572,16 @@ fn server_rights(
             );
         }
         let mut env: Vec<(String, String)> = Vec::new();
+        let env_name = secret_name(&at, "env", "env_vars");
         for (key, value) in map("env") {
+            if looks_secret(&key) {
+                push_once(rows, env_name.clone());
+                continue;
+            }
             let named = reference(&value);
             // DECISIONS 85: a literal secret next to a reference is still a secret.
             let secret = is_literal(&value)
-                && (is_secret_name(&key)
-                    || (named.is_some() && looks_secret(&around_references(&value))));
+                && (is_secret_name(&key) || (named.is_some() && secret_beside_references(&value)));
             if let Some(name) = named.filter(|_| !secret) {
                 let fix = if name == key {
                     format!("use env_vars = [{}]", toml::string(name))
@@ -571,6 +612,10 @@ fn server_rights(
             env.push((key, value));
         }
         for key in list("env_vars") {
+            if looks_secret(&key) {
+                push_once(rows, env_name.clone());
+                continue;
+            }
             let reference = format!("${{{key}}}");
             env.push((key, reference));
         }
@@ -606,18 +651,29 @@ fn server_rights(
         } else {
             a.warnings.extend(literal_url(t, url));
         }
+        let header_name = secret_name(&at, "http_headers", "env_http_headers");
         let mut headers: Vec<(String, String)> = Vec::new();
         if let Some(var) = text(server.get("bearer_token_env_var")) {
-            headers.push(("Authorization".into(), format!("Bearer ${{{var}}}")));
+            match looks_secret(var) {
+                true => push_once(rows, header_name.clone()),
+                false => headers.push(("Authorization".into(), format!("Bearer ${{{var}}}"))),
+            }
         }
         for (header, var) in map("env_http_headers") {
-            headers.push((header, format!("${{{var}}}")));
+            match looks_secret(&header) || looks_secret(&var) {
+                true => push_once(rows, header_name.clone()),
+                false => headers.push((header, format!("${{{var}}}"))),
+            }
         }
         // Codex sends these as written: every literal one is a secret (§7.4).
         for (header, value) in map("http_headers") {
+            if looks_secret(&header) {
+                push_once(rows, header_name.clone());
+                continue;
+            }
             // DECISIONS 85: a literal secret around a reference gives the `keeps a secret` row.
             if let Some(name) = reference(&value)
-                && !looks_secret(&around_references(&value))
+                && !secret_beside_references(&value)
             {
                 let whole =
                     value == format!("${{{name}}}") || value == format!("Bearer ${{{name}}}");

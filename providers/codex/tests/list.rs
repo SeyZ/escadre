@@ -432,6 +432,89 @@ fn says_why_each_workspace_cant_be_imported_as_it_is() {
                 server_out,
             )],
         ),
+        (
+            // A secret-shaped name is never a reference (DECISIONS 80): the value stays literal.
+            format!(
+                "{BASE}[mcp_servers.github]\ncommand = \"npx\"\nenv = {{ LOG = \"${{ghp_testtoken0123456789abcdefghijklmn}}\" }}\n{prompt}"
+            ),
+            vec![],
+        ),
+        (
+            format!(
+                "{BASE}[mcp_servers.docs]\nurl = \"https://mcp.example.com\"\nhttp_headers = {{ X-Id = \"${{ghp_testtoken0123456789abcdefghijklmn}}\" }}\n{prompt}"
+            ),
+            vec![row(
+                "mcp_servers.docs keeps a secret in the file: http_headers X-Id",
+                "replace it with env_http_headers = { X-Id = \"DOCS_X_ID\" }, then export DOCS_X_ID where you run codex",
+            )],
+        ),
+        (
+            // A secret next to an accepted reference, as a secret-shaped name or a default, wins.
+            format!(
+                "{BASE}[mcp_servers.github]\ncommand = \"npx\"\nenv = {{ LOG = \"${{ghp_testtoken0123456789abcdefghijklmn}}${{API_KEY}}\", LOG2 = \"${{X:-ghp_testtoken0123456789abcdefghijklmn}}${{API_KEY}}\" }}\n{prompt}"
+            ),
+            vec![
+                row(
+                    "mcp_servers.github keeps a secret in the file: env LOG",
+                    "replace it with env_vars = [\"LOG\"], then export that variable where you run codex",
+                ),
+                row(
+                    "mcp_servers.github keeps a secret in the file: env LOG2",
+                    "replace it with env_vars = [\"LOG2\"], then export that variable where you run codex",
+                ),
+            ],
+        ),
+        (
+            format!(
+                "{BASE}[mcp_servers.docs]\nurl = \"https://mcp.example.com\"\nhttp_headers = {{ X-Key = \"${{K}}${{ghp_testtoken0123456789abcdefghijklmn}}\", X-Def = \"${{X:-sk-testtoken0123456789}} ${{K}}\" }}\n{prompt}"
+            ),
+            vec![
+                row(
+                    "mcp_servers.docs keeps a secret in the file: http_headers X-Key",
+                    "replace it with env_http_headers = { X-Key = \"DOCS_X_KEY\" }, then export DOCS_X_KEY where you run codex",
+                ),
+                row(
+                    "mcp_servers.docs keeps a secret in the file: http_headers X-Def",
+                    "replace it with env_http_headers = { X-Def = \"DOCS_X_DEF\" }, then export DOCS_X_DEF where you run codex",
+                ),
+            ],
+        ),
+        (
+            // DECISIONS 80 for names: an env key or header name that looks like a secret is never
+            // quoted, and never written to escadre.yaml.
+            format!(
+                "{BASE}[mcp_servers.github]\ncommand = \"npx\"\nenv = {{ \"ghp_testtoken0123456789abcdefghijklmn\" = \"debug\", \"GITHUB_TOKEN=ghp_testtoken0123456789abcdefghijklmn\" = \"${{X}}\" }}\nenv_vars = [\"sk-testtoken0123456789\"]\n{prompt}"
+            ),
+            vec![row(
+                "mcp_servers.github keeps a secret in the file: env (it looks like it holds a secret, so it isn't shown)",
+                "replace it with env_vars, then export that variable where you run codex",
+            )],
+        ),
+        (
+            format!(
+                "{BASE}[mcp_servers.docs]\nurl = \"https://mcp.example.com\"\nbearer_token_env_var = \"ghp_testtoken0123456789abcdefghijklmn\"\nenv_http_headers = {{ X-Var = \"sk-testtoken0123456789\" }}\nhttp_headers = {{ \"sk-testtoken0123456789\" = \"lit\" }}\n{prompt}"
+            ),
+            vec![row(
+                "mcp_servers.docs keeps a secret in the file: http_headers (it looks like it holds a secret, so it isn't shown)",
+                "replace it with env_http_headers, then export that variable where you run codex",
+            )],
+        ),
+        (
+            // DECISIONS 80 for keys the rows list: one that looks like a secret isn't shown.
+            format!(
+                "{BASE}\"ghp_testtoken0123456789abcdefghijklmn\" = 1\n[mcp_servers.github]\ncommand = \"npx\"\nstartup_timeout_sec = 10\n\"sk-testtoken0123456789\" = 1\n"
+            ),
+            vec![
+                row(
+                    "holds settings Escadre doesn't manage (it looks like it holds a secret, so it isn't shown)",
+                    keep_out,
+                ),
+                row(
+                    "mcp_servers.github uses settings Escadre doesn't manage: startup_timeout_sec (it looks like it holds a secret, so it isn't shown)",
+                    server_out,
+                ),
+            ],
+        ),
     ];
     for (config, expected) in cases {
         let found = rows(&config);
@@ -441,6 +524,36 @@ fn says_why_each_workspace_cant_be_imported_as_it_is() {
             format!("{found:?}").replace("testtoken", "<here>")
         );
         assert_eq!(found, expected, "{config}");
+    }
+    // A name that looks like a secret never reaches the listed agent, so never `escadre.yaml`.
+    for config in [
+        format!(
+            "{BASE}[mcp_servers.github]\ncommand = \"npx\"\nenv = {{ \"ghp_testtoken0123456789abcdefghijklmn\" = \"debug\" }}\n{prompt}"
+        ),
+        format!(
+            "{BASE}[mcp_servers.github]\ncommand = \"npx\"\nenv_vars = [\"sk-testtoken0123456789\"]\n{prompt}"
+        ),
+        format!(
+            "{BASE}[mcp_servers.docs]\nurl = \"https://mcp.example.com\"\nbearer_token_env_var = \"ghp_testtoken0123456789abcdefghijklmn\"\n{prompt}"
+        ),
+        format!(
+            "{BASE}[mcp_servers.docs]\nurl = \"https://mcp.example.com\"\nenv_http_headers = {{ X-Var = \"sk-testtoken0123456789\" }}\n{prompt}"
+        ),
+        format!(
+            "{BASE}[mcp_servers.docs]\nurl = \"https://mcp.example.com\"\nenv_http_headers = {{ \"sk-testtoken0123456789\" = \"V\" }}\n{prompt}"
+        ),
+        format!(
+            "{BASE}[mcp_servers.docs]\nurl = \"https://mcp.example.com\"\nhttp_headers = {{ \"sk-testtoken0123456789\" = \"${{V}}\" }}\n{prompt}"
+        ),
+    ] {
+        let agent = list(&trusted(&config)).remove(0);
+        assert_eq!(agent.unsupported.len(), 1, "{config}");
+        let shown = format!("{agent:?}");
+        assert!(
+            !shown.contains("testtoken"),
+            "{config}: {}",
+            shown.replace("testtoken", "<here>")
+        );
     }
     let fs = trusted(BASE);
     fs.delete(&format!("{W}/AGENTS.md"));
