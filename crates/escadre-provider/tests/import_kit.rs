@@ -6,8 +6,8 @@
 use escadre_provider::kit::dotenv;
 use escadre_provider::kit::import::{
     HEADER, SecretSlot, agent_name, instruction_body, instruction_normal_form, is_secret_name,
-    is_variable, literal_url, literal_value, role_file, secret_flag, url_has_credential, var_part,
-    variable_candidates,
+    is_variable, literal_url, literal_value, looks_secret, role_file, secret_flag,
+    url_has_credential, var_part, variable_candidates,
 };
 
 /// The numbers of the cases `wrong` returns true for.
@@ -623,6 +623,56 @@ fn finds_a_secret_passed_as_a_flag() {
         "wrong answers (case, expected): {wrong_answers:?}; answers sharing text with a value \
          (case): {leaking:?}; refused cases: {wrongly_refused:?}; prefixes missed (prefix, \
          shape): {missed_prefixes:?}"
+    );
+}
+
+/// DECISIONS 80: what a row may quote. Text glued to `Tool(`, `__` or `:` is judged on its own.
+#[test]
+fn tells_tool_text_that_looks_like_a_secret_from_text_it_can_quote() {
+    let hidden = [
+        "Bash(API_KEY=abcd1234 npm start)",
+        "Bash(AWS_SECRET_ACCESS_KEY=wJalrXUtnFEMIK7MDENG python x)",
+        "Bash(TOKEN=abc123 make)",
+        "Bash(ghp_abcdef123)",
+        "Bash(sk-abcdef123)",
+        "WebFetch(domain:ghp_abcdef123.io)",
+        "mcp__github__ghp_abcdef123",
+        "mcp__nope__x(Bearer ghp_abcdef123)",
+        "Bash(curl -H \"Authorization: Bearer ghp_abcdef123\" https://api.github.com)",
+        "Bash(curl https://u:p@api.example.com)",
+        // Glued to `(`: the whole text keeps the url.
+        "WebFetch(https://u:p@api.example.com)",
+        "Bash(export TOKEN=abc123)",
+        "Bash(a,ghp_abcdef123)",
+        "/home/me/.local/sk-proj-test123/bin/server",
+        "sk-test-abc123",
+    ];
+    let shown = [
+        "Bash(npm run test *)",
+        "Read(./.env)",
+        "Read(./src/**)",
+        "mcp__jira__search",
+        "acceptEdits",
+        "/usr/local/bin/node",
+        "/opt/homebrew/bin/npx",
+        "/home/me/.npm-global/bin/server",
+        "Edit(/src/auth/token.ts)",
+        "Read(./secrets/password.txt)",
+        "Bash(gh pr view:*)",
+        "WebFetch(domain:github.com)",
+        "Bash(git push --force:*)",
+        "Bash(curl https://api.github.com)",
+        "Bash(npm run build, npm test)",
+    ];
+    assert_eq!(
+        failing(&hidden, |t| !looks_secret(t)),
+        Vec::<usize>::new(),
+        "shown"
+    );
+    assert_eq!(
+        failing(&shown, |t| looks_secret(t)),
+        Vec::<usize>::new(),
+        "hidden"
     );
 }
 

@@ -598,7 +598,11 @@ fn settings(
                     rows.push(
                         Unsupported::new(
                             SETTINGS,
-                            format!("lists {rule} in both {earlier} and {level}"),
+                            if looks_secret(rule) {
+                                format!("lists a rule in both {earlier} and {level} {NOT_SHOWN}")
+                            } else {
+                                format!("lists {rule} in both {earlier} and {level}")
+                            },
                         )
                         .with_fix(format!(
                             "keep it in {level} only, then rerun escadre import"

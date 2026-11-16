@@ -547,6 +547,49 @@ fn never_quotes_tool_text_that_looks_like_a_secret() {
                 "remove them, then rerun escadre import",
             )],
         ),
+        (
+            settings(
+                "\"defaultMode\": \"default\", \"allow\": [\"Bash(API_KEY=test-abcd1234 npm start)\"]",
+            ),
+            mcp("{\"command\": \"npx\"}"),
+            vec![row(
+                S,
+                &format!("has a rule Escadre can't express {hidden}"),
+                "remove it (Claude Code then asks before those calls), then rerun escadre import",
+            )],
+        ),
+        (
+            settings("\"defaultMode\": \"default\", \"deny\": [\"Bash(TOKEN=test-abc123 make)\"]"),
+            mcp("{\"command\": \"npx\"}"),
+            vec![row(
+                S,
+                &format!("has a deny rule Escadre can't express {hidden}"),
+                "leave this agent out of Escadre for now: removing the rule would let it do more",
+            )],
+        ),
+        // The server is plain, the rest of the rule isn't.
+        (
+            settings(
+                "\"defaultMode\": \"default\", \"ask\": [\"mcp__nope__x(Bearer ghp_testtoken1)\"]",
+            ),
+            mcp("{\"command\": \"npx\"}"),
+            vec![row(
+                S,
+                &format!("has a rule for a server .mcp.json doesn't define {hidden}"),
+                "remove it, or add its server to .mcp.json",
+            )],
+        ),
+        (
+            settings(
+                "\"defaultMode\": \"default\", \"allow\": [\"mcp__github__ghp_testtoken1\"], \"deny\": [\"mcp__github__ghp_testtoken1\"]",
+            ),
+            mcp("{\"command\": \"npx\"}"),
+            vec![row(
+                S,
+                &format!("lists a rule in both allow and deny {hidden}"),
+                "keep it in deny only, then rerun escadre import",
+            )],
+        ),
         // A clean pattern is still quoted.
         (
             settings(
@@ -649,6 +692,9 @@ fn ignores_hidden_files_inside_skill_folders_and_never_copies_them() {
     fs.set(&format!("{W}/.claude/skills/sorted/b.md"), "b");
     fs.set_symlink(&format!("{W}/.claude/skills/a/.link"), "/elsewhere");
     fs.set_symlink(&format!("{W}/.claude/skills/.linked"), "/elsewhere");
+    // Files and links of a hidden folder, merged in path order.
+    fs.set(&format!("{W}/.claude/skills/.cache/z.md"), "z");
+    fs.set_symlink(&format!("{W}/.claude/skills/.cache/b-link"), "/elsewhere");
     let agent = list(&fs, &[], &[]).remove(0);
     assert_eq!(agent.unsupported, []);
     let skills: Vec<(&str, Vec<&str>)> = agent
@@ -676,6 +722,8 @@ fn ignores_hidden_files_inside_skill_folders_and_never_copies_them() {
             // A hidden folder at the root of the skills folder isn't a skill, but its files are
             // ones the adoption check names; a hidden file there is ignored (DECISIONS 81).
             format!("file:{W}/.claude/skills/.cache/SKILL.md"),
+            format!("file:{W}/.claude/skills/.cache/b-link"),
+            format!("file:{W}/.claude/skills/.cache/z.md"),
             // A hidden symlink may lead to a folder, so it's named too.
             format!("file:{W}/.claude/skills/.linked"),
             format!("file:{W}/.claude/skills/a/SKILL.md"),
@@ -739,6 +787,13 @@ fn blocks_only_the_workspace_it_cant_read_and_keeps_listing() {
     fs.set("/srv/half/.claude/skills/y/SKILL.md", "y");
     fs.set("/srv/ok/CLAUDE.md", "Ok.\n");
     fs.set("/srv/ok/.claude/settings.json", OK);
+    // An unreadable `.mcp.json` gives its own row only, never a guess about its servers.
+    fs.set("/srv/mcp/CLAUDE.md", "Mcp.\n");
+    fs.set(
+        "/srv/mcp/.claude/settings.json",
+        "{\"permissions\": {\"defaultMode\": \"default\", \"allow\": [\"mcp__github__x\"]}, \"enabledMcpjsonServers\": [\"github\"]}",
+    );
+    fs.set("/srv/mcp/.mcp.json", "{}");
     let broken = Unreadable {
         inner: &fs,
         broken: vec![
@@ -746,12 +801,17 @@ fn blocks_only_the_workspace_it_cant_read_and_keeps_listing() {
             "/srv/half/.claude/settings.json".into(),
             "/srv/half/.claude/skills/x/notes.md".into(),
             "/srv/half/.claude/skills/y".into(),
+            "/srv/mcp/.mcp.json".into(),
         ],
     };
-    let agents = list_on(&broken, &[], &[]);
+    let agents = list_on(&broken, &[], &["/srv/mcp"]);
     assert!(fs.ops().is_empty(), "list never writes");
     let names: Vec<&str> = agents.iter().map(|a| a.name.as_str()).collect();
-    assert_eq!(names, ["locked", "half", "ok"], "no candidate is dropped");
+    assert_eq!(
+        names,
+        ["locked", "half", "ok", "mcp"],
+        "no candidate is dropped"
+    );
     let file = |label: &str| {
         row(
             label,
@@ -784,6 +844,7 @@ fn blocks_only_the_workspace_it_cant_read_and_keeps_listing() {
         ]
     );
     assert_eq!(agents[2].unsupported, []);
+    assert_eq!(agents[3].unsupported, [file(".mcp.json")]);
     for agent in &agents {
         let text = format!("{agent:?}");
         assert!(!text.contains("denied"), "no error text: {text}");
