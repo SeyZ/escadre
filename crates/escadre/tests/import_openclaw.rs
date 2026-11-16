@@ -289,3 +289,23 @@ fn blocks_a_candidate_whose_secrets_it_cant_name_while_env_cant_be_read() {
     );
     tools.assert_only_version();
 }
+
+/// §7.5 rule 4: an OpenClaw channel that's taken is renamed with its account and bindings, in the
+/// entry `import` found it in.
+#[test]
+fn says_to_rename_the_account_when_a_channel_is_taken() {
+    let tools = Tools::new(&["openclaw"]);
+    let p = forgotten(&tools);
+    std::fs::write(
+        p.path("escadre.yaml"),
+        "channels:\n  support:\n    type: slack\n    token: ${OTHER_BOT_TOKEN}\n    app_token: ${OTHER_APP_TOKEN}\nagents: {}\n",
+    )
+    .unwrap();
+    let (code, stdout, stderr) = run(&p, &tools, false, &["import"]);
+    assert_eq!(code, Some(1), "{stdout}");
+    assert!(
+        stderr.contains("  ✕ channels.support in escadre.yaml differs from the one support uses, or another agent listens to it\n    → rename the account and its bindings in agents.entries.support\n"),
+        "{stderr}"
+    );
+    tools.assert_only_version();
+}
