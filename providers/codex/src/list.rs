@@ -395,21 +395,46 @@ fn is_tool_name(name: &str) -> bool {
         && !matches!(name, "shell" | "files" | "web")
 }
 
-/// The name of the first `${NAME}` in `value`: Codex passes it on as text, never expanded.
+/// A variable name as a shell writes it (`[A-Za-z_][A-Za-z0-9_]*`).
+fn is_plain(name: &str) -> bool {
+    name.starts_with(|c: char| c.is_ascii_alphabetic() || c == '_')
+        && name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
+}
+
+/// The name of the first `${NAME}` in `value` that is a plain name DECISIONS 80's check doesn't
+/// flag: Codex passes it on as text, never expanded. A `${NAME:-default}` is never one, so its
+/// default is never quoted.
 fn reference(value: &str) -> Option<&str> {
     let mut rest = value;
     while let Some(start) = rest.find("${") {
         let inner = &rest[start + 2..];
         let end = inner.find('}')?;
         let name = &inner[..end];
-        if name.starts_with(|c: char| c.is_ascii_alphabetic() || c == '_')
-            && name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
-        {
+        if is_plain(name) && !looks_secret(name) {
             return Some(name);
         }
         rest = &inner[end + 1..];
     }
     None
+}
+
+/// `value` without its plain `${NAME}` references: the text around them.
+fn around_references(value: &str) -> String {
+    let mut out = String::new();
+    let mut rest = value;
+    while let Some(start) = rest.find("${") {
+        let inner = &rest[start + 2..];
+        let Some(end) = inner.find('}') else {
+            break;
+        };
+        out.push_str(&rest[..start]);
+        if !is_plain(&inner[..end]) {
+            out.push_str(&rest[start..start + 2 + end + 1]);
+        }
+        rest = &inner[end + 1..];
+    }
+    out.push_str(rest);
+    out
 }
 
 /// DECISIONS 85: `mcp_servers.<t> reads ${NAME} as text, since codex doesn't expand it`.
@@ -511,14 +536,23 @@ fn server_rights(
         }
         let mut env: Vec<(String, String)> = Vec::new();
         for (key, value) in map("env") {
-            if let Some(name) = reference(&value) {
-                rows.push(as_text(
-                    &at,
-                    name,
-                    format!("use env_vars = [{}]", toml::string(name)),
-                ));
+            let named = reference(&value);
+            // DECISIONS 85: a literal secret next to a reference is still a secret.
+            let secret = is_literal(&value)
+                && (is_secret_name(&key)
+                    || (named.is_some() && looks_secret(&around_references(&value))));
+            if let Some(name) = named.filter(|_| !secret) {
+                let fix = if name == key {
+                    format!("use env_vars = [{}]", toml::string(name))
+                } else {
+                    format!(
+                        "use env_vars = [{}] and set {key} where codex runs",
+                        toml::string(&key)
+                    )
+                };
+                rows.push(as_text(&at, name, fix));
             } else if is_literal(&value) {
-                if is_secret_name(&key) {
+                if secret {
                     rows.push(
                         Unsupported::new(
                             LABEL,
@@ -581,12 +615,17 @@ fn server_rights(
         }
         // Codex sends these as written: every literal one is a secret (§7.4).
         for (header, value) in map("http_headers") {
-            if let Some(name) = reference(&value) {
-                rows.push(as_text(
-                    &at,
-                    name,
-                    "use env_http_headers or bearer_token_env_var".into(),
-                ));
+            // DECISIONS 85: a literal secret around a reference gives the `keeps a secret` row.
+            if let Some(name) = reference(&value)
+                && !looks_secret(&around_references(&value))
+            {
+                let whole =
+                    value == format!("${{{name}}}") || value == format!("Bearer ${{{name}}}");
+                let fix = match whole {
+                    true => "use env_http_headers or bearer_token_env_var",
+                    false => "put the whole header value in a variable, then use env_http_headers",
+                };
+                rows.push(as_text(&at, name, fix.into()));
                 continue;
             }
             if !is_literal(&value) {

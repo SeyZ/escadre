@@ -372,9 +372,75 @@ fn says_why_each_workspace_cant_be_imported_as_it_is() {
                 "use env_http_headers or bearer_token_env_var",
             )],
         ),
+        (
+            // DECISIONS 85 amendment: only a plain `${NAME}` is quoted; a default or a literal
+            // secret around a reference gives the `keeps a secret` row, and the scan goes on past
+            // a reference that isn't plain.
+            format!(
+                "{BASE}[mcp_servers.github]\ncommand = \"npx\"\nenv = {{ TOKEN = \"${{TOKEN:-ghp_testtoken0123456789abcdefghijklmn}}\", LOG = \"${{1}}${{API_KEY}}\", URL = \"${{URL:-https://example.com}}\", AUTH_TOKEN = \"${{ghp_testtoken0123456789abcdefghijklmn}}\", GITHUB_TOKEN = \"ghp_testtoken0123456789abcdefghijklmn${{X}}\", DEBUG = \"sk-testtoken0123456789${{Y}}\" }}\n{prompt}"
+            ),
+            vec![
+                row(
+                    "mcp_servers.github keeps a secret in the file: env TOKEN",
+                    "replace it with env_vars = [\"TOKEN\"], then export that variable where you run codex",
+                ),
+                row(
+                    "mcp_servers.github reads ${API_KEY} as text, since codex doesn't expand it",
+                    "use env_vars = [\"LOG\"] and set LOG where codex runs",
+                ),
+                row(
+                    "mcp_servers.github keeps a secret in the file: env AUTH_TOKEN",
+                    "replace it with env_vars = [\"AUTH_TOKEN\"], then export that variable where you run codex",
+                ),
+                row(
+                    "mcp_servers.github keeps a secret in the file: env GITHUB_TOKEN",
+                    "replace it with env_vars = [\"GITHUB_TOKEN\"], then export that variable where you run codex",
+                ),
+                row(
+                    "mcp_servers.github keeps a secret in the file: env DEBUG",
+                    "replace it with env_vars = [\"DEBUG\"], then export that variable where you run codex",
+                ),
+            ],
+        ),
+        (
+            format!(
+                "{BASE}[mcp_servers.docs]\nurl = \"https://mcp.example.com\"\nhttp_headers = {{ Authorization = \"Bearer ${{T:-sk-testtoken0123456789}}\", X-Key = \"Token ${{K}}\", X-Id = \"${{ID}}\", X-Auth = \"sk-testtoken0123456789 ${{K}}\" }}\n{prompt}"
+            ),
+            vec![
+                row(
+                    "mcp_servers.docs keeps a secret in the file: http_headers Authorization",
+                    "replace it with bearer_token_env_var = \"DOCS_TOKEN\" (env_http_headers for other headers), then export DOCS_TOKEN where you run codex",
+                ),
+                row(
+                    "mcp_servers.docs reads ${K} as text, since codex doesn't expand it",
+                    "put the whole header value in a variable, then use env_http_headers",
+                ),
+                row(
+                    "mcp_servers.docs reads ${ID} as text, since codex doesn't expand it",
+                    "use env_http_headers or bearer_token_env_var",
+                ),
+                row(
+                    "mcp_servers.docs keeps a secret in the file: http_headers X-Auth",
+                    "replace it with env_http_headers = { X-Auth = \"DOCS_X_AUTH\" }, then export DOCS_X_AUTH where you run codex",
+                ),
+            ],
+        ),
+        (
+            format!("{BASE}[mcp_servers.github]\ncommand = \"npx\"\n\"\" = 1\n{prompt}"),
+            vec![row(
+                "mcp_servers.github uses settings Escadre doesn't manage: the whole entry",
+                server_out,
+            )],
+        ),
     ];
     for (config, expected) in cases {
-        assert_eq!(rows(&config), expected, "{config}");
+        let found = rows(&config);
+        assert!(
+            !format!("{found:?}").contains("testtoken"),
+            "{config}: {}",
+            format!("{found:?}").replace("testtoken", "<here>")
+        );
+        assert_eq!(found, expected, "{config}");
     }
     let fs = trusted(BASE);
     fs.delete(&format!("{W}/AGENTS.md"));
