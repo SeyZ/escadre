@@ -188,17 +188,16 @@ fn agent(
     if skills.iter().any(|s| !ours(s)) {
         rows.push(row("has skills, and Escadre can't download them"));
     }
-    if let Some(tag) = tag.filter(|_| skills.iter().any(ours)) {
-        warnings.push(
-            Diagnostic::warning(
-                format!("{P}/own-skills"),
-                format!("{tag} uses skills Escadre uploaded, and import can't download them"),
-            )
-            .with_fix(
-                "restore escadre.yaml and its skills folder, then rerun escadre import to adopt it",
-            ),
-        );
-    }
+    // Said once every row is known: with one, restoring escadre.yaml wouldn't adopt it.
+    let own_skills = tag.filter(|_| skills.iter().any(ours)).map(|tag| {
+        Diagnostic::warning(
+            format!("{P}/own-skills"),
+            format!("{tag} uses skills Escadre uploaded, and import can't download them"),
+        )
+        .with_fix(
+            "restore escadre.yaml and its skills folder, then rerun escadre import to adopt it",
+        )
+    });
     // Decision 33: settings outside M6, named, never with their values.
     let mut other: Vec<&str> = Vec::new();
     if !document["multiagent"].is_null() {
@@ -389,6 +388,7 @@ fn agent(
     }
     rows.extend(server_rows);
     rows.extend(tool_rows);
+    warnings.extend(own_skills.filter(|_| rows.is_empty()));
     let mut tools = Vec::new();
     for (name, url) in servers {
         // Text in its query string goes into `escadre.yaml`: you check it isn't a secret.

@@ -234,6 +234,38 @@ fn says_it_cant_download_skills_escadre_didnt_upload() {
             .iter()
             .any(|w| w.code.ends_with("own-skills"))
     );
+    // Its own upload beside one added by hand: restoring escadre.yaml wouldn't adopt it, so no
+    // warning promises that.
+    let account = FakeAccount::new();
+    let (own, own_version) = account.upload_skill(
+        "escadre:writer/cite-sources@sha256-7171133cb720613d",
+        &[("SKILL.md", "Cite.\n")],
+    );
+    let (skill, version) = account.upload_skill("notes", &[("SKILL.md", "Notes.\n")]);
+    let id = account.create_agent(json!({
+        "name": "writer",
+        "model": "claude-opus-5-5",
+        "tools": [toolset(json!([]))],
+        "skills": [
+            { "type": "custom", "skill_id": own, "version": own_version },
+            { "type": "custom", "skill_id": skill, "version": version }
+        ],
+        "metadata": { "escadre_agent": "writer" }
+    }));
+    let agent = list(&ClaudeManagedAgents::default(), &account).remove(0);
+    assert_eq!(
+        agent.unsupported,
+        [Unsupported::new(
+            format!("{id} (writer)"),
+            "has skills, and Escadre can't download them"
+        )]
+    );
+    assert!(
+        !agent
+            .warnings
+            .iter()
+            .any(|w| w.code.ends_with("own-skills"))
+    );
 }
 
 #[test]
@@ -273,7 +305,15 @@ fn names_toolsets_escadre_never_writes() {
         "mcp_servers": [{ "type": "url", "name": "jira", "url": "https://jira.example.com/mcp" }],
         "tools": [
             toolset(json!([])),
-            { "type": "mcp_toolset", "mcp_server_name": "jira", "default_config": { "enabled": false } }
+            {
+                "type": "mcp_toolset",
+                "mcp_server_name": "jira",
+                "default_config": { "enabled": false },
+                "configs": [
+                    { "name": "search", "enabled": true, "permission_policy": { "type": "always_allow" } },
+                    { "name": "search issues", "enabled": true }
+                ]
+            }
         ],
         "metadata": { "escadre_agent": "writer" }
     }));
@@ -284,6 +324,18 @@ fn names_toolsets_escadre_never_writes() {
             "turns mcp server jira off, and Escadre leaves such a server out of the agent"
         )
         .with_fix("remove the server from the agent in the account, then rerun escadre import")]
+    );
+    // Its tools aren't read, even those turned back on: the server is off.
+    assert!(
+        !agent
+            .rights
+            .allow
+            .iter()
+            .chain(&agent.rights.ask)
+            .chain(&agent.rights.deny)
+            .any(|r| r.starts_with("jira.")),
+        "{:?}",
+        agent.rights
     );
     // No agent toolset at all (N4): adding one would widen it.
     let (agent, id) = listed(json!({
