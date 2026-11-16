@@ -644,6 +644,8 @@ fn tells_tool_text_that_looks_like_a_secret_from_text_it_can_quote() {
         "-HCookie: session=abc123",
         // Glued to `(`: the whole text keeps the url.
         "WebFetch(https://u:p@api.example.com)",
+        // Only the parts between blanks keep a second url whole: the whole text reads the first.
+        "Bash(curl https://mirror.example.com/a https://user:hunter2@example.com/x)",
         "Bash(export TOKEN=abc123)",
         "Bash(a,ghp_abcdef123)",
         "/home/me/.local/sk-proj-test123/bin/server",
