@@ -465,6 +465,20 @@ fn says_why_each_workspace_cant_be_imported_as_it_is() {
             ],
         ),
         (
+            // A default holding a reference, a reference left open, text glued to a reference.
+            format!(
+                "{BASE}[mcp_servers.github]\ncommand = \"npx\"\nenv = {{ LOG = \"${{X:-${{ghp_testtoken0123456789abcdefghijklmn}}}}${{API_KEY}}\", LOG2 = \"${{API_KEY}} ${{ghp_testtoken0123456789abcdefghijklmn\", LOG3 = \"a${{API_KEY}}ghp_testtoken0123456789abcdefghijklmn\" }}\n{prompt}"
+            ),
+            ["LOG", "LOG2", "LOG3"]
+                .map(|key| {
+                    row(
+                        &format!("mcp_servers.github keeps a secret in the file: env {key}"),
+                        &format!("replace it with env_vars = [\"{key}\"], then export that variable where you run codex"),
+                    )
+                })
+                .to_vec(),
+        ),
+        (
             format!(
                 "{BASE}[mcp_servers.docs]\nurl = \"https://mcp.example.com\"\nhttp_headers = {{ X-Key = \"${{K}}${{ghp_testtoken0123456789abcdefghijklmn}}\", X-Def = \"${{X:-sk-testtoken0123456789}} ${{K}}\" }}\n{prompt}"
             ),
@@ -485,19 +499,35 @@ fn says_why_each_workspace_cant_be_imported_as_it_is() {
             format!(
                 "{BASE}[mcp_servers.github]\ncommand = \"npx\"\nenv = {{ \"ghp_testtoken0123456789abcdefghijklmn\" = \"debug\", \"GITHUB_TOKEN=ghp_testtoken0123456789abcdefghijklmn\" = \"${{X}}\" }}\nenv_vars = [\"sk-testtoken0123456789\"]\n{prompt}"
             ),
-            vec![row(
-                "mcp_servers.github keeps a secret in the file: env (it looks like it holds a secret, so it isn't shown)",
-                "replace it with env_vars, then export that variable where you run codex",
-            )],
+            vec![
+                row(
+                    "mcp_servers.github keeps a secret in the file: env (it looks like it holds a secret, so it isn't shown)",
+                    "replace it with env_vars, then export that variable where you run codex",
+                ),
+                row(
+                    "mcp_servers.github keeps a secret in the file: env_vars (it looks like it holds a secret, so it isn't shown)",
+                    "rename the variable, then rerun escadre import",
+                ),
+            ],
         ),
         (
             format!(
                 "{BASE}[mcp_servers.docs]\nurl = \"https://mcp.example.com\"\nbearer_token_env_var = \"ghp_testtoken0123456789abcdefghijklmn\"\nenv_http_headers = {{ X-Var = \"sk-testtoken0123456789\" }}\nhttp_headers = {{ \"sk-testtoken0123456789\" = \"lit\" }}\n{prompt}"
             ),
-            vec![row(
-                "mcp_servers.docs keeps a secret in the file: http_headers (it looks like it holds a secret, so it isn't shown)",
-                "replace it with env_http_headers, then export that variable where you run codex",
-            )],
+            vec![
+                row(
+                    "mcp_servers.docs keeps a secret in the file: bearer_token_env_var (it looks like it holds a secret, so it isn't shown)",
+                    "rename the variable, then rerun escadre import",
+                ),
+                row(
+                    "mcp_servers.docs keeps a secret in the file: env_http_headers (it looks like it holds a secret, so it isn't shown)",
+                    "rename the header or its variable, then rerun escadre import",
+                ),
+                row(
+                    "mcp_servers.docs keeps a secret in the file: http_headers (it looks like it holds a secret, so it isn't shown)",
+                    "replace it with env_http_headers, then export that variable where you run codex",
+                ),
+            ],
         ),
         (
             // DECISIONS 80 for keys the rows list: one that looks like a secret isn't shown.

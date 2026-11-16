@@ -417,8 +417,11 @@ fn reference(value: &str) -> Option<&str> {
 
 /// Whether `value` holds a literal secret beside its references (DECISIONS 80, 85): the text
 /// around every `${…}`, each reference's name, and each `:-` default are checked apart, since
-/// [`looks_secret`] splits at `:` and would see `-ghp_…` in a `${X:-ghp_…}`.
+/// [`looks_secret`] splits at `:` and would see `-ghp_…` in a `${X:-ghp_…}`. A default and the
+/// text around are checked with `$`, `{` and `}` read as blanks, so a token after a `${` that
+/// a nested default or an open reference leaves (`${X:-${ghp_…}}`, `${ghp_…`) starts a part.
 fn secret_beside_references(value: &str) -> bool {
+    let bare = |text: &str| looks_secret(&text.replace(['$', '{', '}'], " "));
     let mut around = String::new();
     let mut rest = value;
     while let Some(start) = rest.find("${") {
@@ -429,13 +432,23 @@ fn secret_beside_references(value: &str) -> bool {
         around.push_str(&rest[..start]);
         around.push(' ');
         let (name, default) = inner[..end].split_once(":-").unwrap_or((&inner[..end], ""));
-        if looks_secret(name) || looks_secret(default) {
+        if looks_secret(name) || bare(default) {
             return true;
         }
         rest = &inner[end + 1..];
     }
     around.push_str(rest);
-    looks_secret(&around)
+    bare(&around)
+}
+
+/// [`secret_name`] for a key that names the variables codex reads (`env_vars`,
+/// `bearer_token_env_var`, `env_http_headers`): those are already variables, so the fix renames.
+fn secret_variable(at: &str, place: &str, what: &str) -> Unsupported {
+    Unsupported::new(
+        LABEL,
+        format!("{at} keeps a secret in the file: {place} {NOT_SHOWN}"),
+    )
+    .with_fix(format!("rename {what}, then rerun escadre import"))
 }
 
 /// DECISIONS 80 for names: an env key or header name (or the variable it reads) that looks like
@@ -611,9 +624,10 @@ fn server_rights(
             }
             env.push((key, value));
         }
+        let env_vars = secret_variable(&at, "env_vars", "the variable");
         for key in list("env_vars") {
             if looks_secret(&key) {
-                push_once(rows, env_name.clone());
+                push_once(rows, env_vars.clone());
                 continue;
             }
             let reference = format!("${{{key}}}");
@@ -655,13 +669,14 @@ fn server_rights(
         let mut headers: Vec<(String, String)> = Vec::new();
         if let Some(var) = text(server.get("bearer_token_env_var")) {
             match looks_secret(var) {
-                true => push_once(rows, header_name.clone()),
+                true => rows.push(secret_variable(&at, "bearer_token_env_var", "the variable")),
                 false => headers.push(("Authorization".into(), format!("Bearer ${{{var}}}"))),
             }
         }
+        let env_headers = secret_variable(&at, "env_http_headers", "the header or its variable");
         for (header, var) in map("env_http_headers") {
             match looks_secret(&header) || looks_secret(&var) {
-                true => push_once(rows, header_name.clone()),
+                true => push_once(rows, env_headers.clone()),
                 false => headers.push((header, format!("${{{var}}}"))),
             }
         }
