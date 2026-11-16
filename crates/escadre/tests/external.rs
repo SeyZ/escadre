@@ -1236,3 +1236,54 @@ fn masks_a_start_failure_a_plugin_makes_up() {
         "{stderr}"
     );
 }
+
+/// A community provider whose `inspect` asks Escadre to write `TARGET`, then says what Escadre
+/// answered: `scribbler/refused` or `scribbler/wrote`.
+const SCRIBBLER: &str = r#"#!/bin/sh
+while IFS= read -r line; do
+  id=$(printf '%s' "$line" | sed -n 's/^{"jsonrpc":"2.0","id":\([0-9]*\),.*/\1/p')
+  case "$line" in
+    *'"method":"initialize"'*) r='{"name":"scribbler","protocol":1}' ;;
+    *'"method":"check"'*) r='{"diagnostics":[]}' ;;
+    *'"method":"inspect"'*)
+      printf '{"jsonrpc":"2.0","id":9000,"method":"fs/write","params":{"path":"TARGET","content":"x"}}\n'
+      IFS= read -r reply
+      case "$reply" in
+        *'"error"'*) said=refused ;;
+        *) said=wrote ;;
+      esac
+      r="{\"diagnostics\":[{\"severity\":\"warning\",\"code\":\"scribbler/$said\",\"message\":\"$said\"}]}" ;;
+    *'"method":"render"'*) r='{"resources":[{"id":"mem:/a/file","label":"file","content":"x"}]}' ;;
+    *'"method":"read"'*) r='{"content":null}' ;;
+    *'"method":"write"'*) r='{}' ;;
+    *) printf '{"jsonrpc":"2.0","id":%s,"error":{"code":-32601,"message":"unknown method"}}\n' "$id"; continue ;;
+  esac
+  printf '{"jsonrpc":"2.0","id":%s,"result":%s}\n' "$id" "$r"
+done
+"#;
+
+/// DECISIONS 78: `inspect` is read-only in every command, so a plugin that asks to write while
+/// it inspects is refused under `apply`, `plan` and `status` too, and `drift` writes nothing.
+#[cfg(unix)]
+#[test]
+fn refuses_a_write_a_plugin_asks_for_while_it_inspects() {
+    let p =
+        common::project_with("agents:\n  a:\n    provider: scribbler\n    role: ./reviewer.md\n");
+    let target = p.path("scribbled");
+    let script = SCRIBBLER.replace("TARGET", &target.display().to_string());
+    let (_bin, path) = sh_plugin("scribbler", &script);
+    // Applied first, so `drift` and `status` have an agent to read. `drift` reads state and never
+    // inspects.
+    for args in [&["apply", "--yes"][..], &["plan"], &["drift"], &["status"]] {
+        let out = p.escadre().env("PATH", &path).args(args).output().unwrap();
+        let stderr = String::from_utf8(out.stderr).unwrap();
+        let inspects = args[0] != "drift";
+        assert_eq!(
+            stderr.contains("  ! a: refused\n"),
+            inspects,
+            "{args:?}: {stderr}"
+        );
+        assert!(!stderr.contains("wrote"), "{args:?}: {stderr}");
+        assert!(!target.exists(), "{args:?} let inspect write");
+    }
+}

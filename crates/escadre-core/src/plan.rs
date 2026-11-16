@@ -1476,9 +1476,12 @@ fn inspect_placed(
 ) -> escadre_provider::Result<Vec<Diagnostic>> {
     let name = agent.spec.name.as_str();
     let located = !agent.spec.channels.is_empty() || in_account;
+    // `inspect` never writes or removes, a plugin's `fs/*` calls included, whatever the command
+    // (DECISIONS 78).
+    let fs = ReadOnlyFs::new(ctx.fs, agent.provider.name(), "inspecting");
     Ok(agent
         .provider
-        .inspect(spec, ctx)?
+        .inspect(spec, &ctx.with_fs(&fs))?
         .into_iter()
         .map(|mut d| {
             d.agent.get_or_insert_with(|| name.to_string());
@@ -1541,9 +1544,6 @@ pub fn inspect_on(
         Ok(ctx) => ctx,
         Err(error) => return vec![failed(error, name, key)],
     };
-    // Nothing the provider asks for can write or remove, a plugin's `fs/*` calls included.
-    let fs = ReadOnlyFs::new(ctx.fs, agent.provider.name(), "inspecting");
-    let ctx = ctx.with_fs(&fs);
     let with_values = (!agent.materialized.is_empty()).then(|| agent.spec_with(values));
     let spec = placed(with_values.as_ref().unwrap_or(&agent.spec), key, &ctx.home);
     inspect_placed(agent, &spec, &ctx, key, account.is_some(), config)
