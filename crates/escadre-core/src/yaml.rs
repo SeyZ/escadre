@@ -245,6 +245,11 @@ fn scalar(text: &str, style: ScalarStyle, tag: Option<&Tag>, at: Pos) -> Result<
     Ok(value)
 }
 
+/// Whether the plain scalar `text` reads as the string `text` (not null, a boolean or a number).
+pub(crate) fn reads_as_string(text: &str) -> bool {
+    matches!(plain(text), Value::Str(_))
+}
+
 fn plain(text: &str) -> Value {
     match text {
         "" | "~" | "null" | "Null" | "NULL" => return Value::Null,

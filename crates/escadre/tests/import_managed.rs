@@ -334,7 +334,7 @@ fn lists_the_account_of_the_target_you_name() {
     assert_eq!(
         p.read("escadre.yaml"),
         format!(
-            "{targets}agents:\n  writer:\n    provider: claude-managed-agents\n    \"on\": prod\n    model: claude-opus-5-5\n    role: ./roles/writer.md\n"
+            "{targets}agents:\n  writer:\n    provider: claude-managed-agents\n    on: prod\n    model: claude-opus-5-5\n    role: ./roles/writer.md\n"
         )
     );
     assert_eq!(

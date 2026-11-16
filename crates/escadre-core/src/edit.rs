@@ -73,15 +73,20 @@ fn is_number(s: &str) -> bool {
         || matches!(t.to_ascii_lowercase().as_str(), ".inf" | ".nan")
 }
 
+/// Whether every character of `text` may stand in a plain scalar: `^[A-Za-z0-9_./~-]+$` without
+/// the anchors (callers check emptiness).
+fn in_charset(text: &str) -> bool {
+    text.chars()
+        .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '.' | '/' | '~' | '-'))
+}
+
 /// A scalar as §7.7.1 writes it: plain when it matches `^[A-Za-z0-9_./~-]+$` and isn't a number
 /// or a reserved word, plain as one `${NAME}` outside flow lists, otherwise a JSON string. A lone
 /// `-` is quoted too: plain, it starts a block sequence or can't end a flow item.
 pub fn scalar(value: &str, in_list: bool) -> String {
     let plain = !value.is_empty()
         && value != "-"
-        && value
-            .chars()
-            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '.' | '/' | '~' | '-'))
+        && in_charset(value)
         && !is_number(value)
         && !RESERVED.iter().any(|w| w.eq_ignore_ascii_case(value));
     if plain || (!in_list && is_variable(value)) {
@@ -91,9 +96,21 @@ pub fn scalar(value: &str, in_list: bool) -> String {
     }
 }
 
+/// A mapping key: plain when it matches `^[A-Za-z0-9_./~-]+$` and Escadre's own YAML 1.2 reads
+/// it back as that string (so `on` and `yes` stay plain, plan Decision 34), a JSON string
+/// otherwise.
+fn key(name: &str) -> String {
+    let plain = name != "-" && in_charset(name) && crate::yaml::reads_as_string(name);
+    if plain {
+        name.to_string()
+    } else {
+        serde_json::Value::from(name).to_string()
+    }
+}
+
 fn write_fields(out: &mut Vec<String>, fields: &[(String, Field)], indent: &str, step: &str) {
-    for (key, field) in fields {
-        let key = scalar(key, false);
+    for (key_name, field) in fields {
+        let key = key(key_name);
         match field {
             Field::Scalar(value) => out.push(format!("{indent}{key}: {}", scalar(value, false))),
             Field::List(items) => {
@@ -110,7 +127,7 @@ fn write_fields(out: &mut Vec<String>, fields: &[(String, Field)], indent: &str,
 
 /// The lines of `entry` at `indent`, nested a further `indent` per level.
 fn entry_lines(entry: &NewEntry, indent: &str) -> Vec<String> {
-    let mut out = vec![format!("{indent}{}:", scalar(&entry.name, false))];
+    let mut out = vec![format!("{indent}{}:", key(&entry.name))];
     write_fields(
         &mut out,
         &entry.fields,

@@ -20,6 +20,7 @@ use crate::api::account_id;
 use crate::detect::detect_on;
 use crate::edit::{Field, NewEntry, Section, add_entries};
 use crate::hosts::{Hosts, display_label, located_id, provider_context};
+use crate::init::{Link, link_on_the_way};
 use crate::load::{LoadedConfig, RawConfig, RawTool, load_config_source};
 use crate::paths::resolve_path;
 use crate::plan::{
@@ -1360,6 +1361,22 @@ impl<'a> Engine<'a> {
             }
             writes.push(format!("{base}/"));
             skill_paths.push(format!("./{base}"));
+        }
+        // Never through a link that leads out of the project, or to nothing.
+        for (path, _) in &files {
+            if let Some((link, why)) = link_on_the_way(&dir, path) {
+                let message = match why {
+                    Link::Outside => format!(
+                        "{link} leads outside this project, so import won't write {path} through it"
+                    ),
+                    Link::Dangling => format!(
+                        "{link} is a link to nothing, so import can't write {path} through it"
+                    ),
+                };
+                let reason = Unsupported::new("", message)
+                    .with_fix("remove the link, then rerun escadre import");
+                return Err(Box::new(self.blocked(name_of, agent, vec![reason])));
+            }
         }
         for tool in &agent.tools {
             let t = tool.name();

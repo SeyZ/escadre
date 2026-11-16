@@ -233,8 +233,33 @@ pub fn existing(dir: &Path, config: &str, others: &[String]) -> Vec<Diagnostic> 
 
 /// The first directory of `file` (relative to `dir`) that `init` won't or can't write through,
 /// as a code and a message: a link to somewhere outside `dir` (`init/outside`), or a link to
-/// nothing (`init/dangling-link`), whose target is judged by its path alone.
+/// nothing (`init/dangling-link`).
 fn link_in_the_way(dir: &Path, file: &str) -> Option<(&'static str, String)> {
+    Some(match link_on_the_way(dir, file)? {
+        (name, Link::Outside) => (
+            "init/outside",
+            format!("{name} leads outside this project, so init won't write {file} through it"),
+        ),
+        (name, Link::Dangling) => (
+            "init/dangling-link",
+            format!("{name} is a link to nothing, so init can't write {file} through it"),
+        ),
+    })
+}
+
+/// Why a command won't write through a link in a project.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Link {
+    /// It leads outside the project.
+    Outside,
+    /// It leads to nothing.
+    Dangling,
+}
+
+/// The first directory of `file` (relative to `dir`) that is a link a write mustn't go through,
+/// named relative to `dir`: one leading outside `dir`, or to nothing, whose target is judged by
+/// its path alone.
+pub(crate) fn link_on_the_way(dir: &Path, file: &str) -> Option<(String, Link)> {
     let root = std::fs::canonicalize(dir).ok()?;
     let parent = Path::new(file).parent()?;
     let mut at = PathBuf::new();
@@ -245,7 +270,7 @@ fn link_in_the_way(dir: &Path, file: &str) -> Option<(&'static str, String)> {
         if !meta.is_symlink() {
             continue;
         }
-        let name = at.to_string_lossy();
+        let name = at.to_string_lossy().into_owned();
         let target = match std::fs::canonicalize(&link) {
             Ok(target) => target,
             Err(_) => {
@@ -256,14 +281,10 @@ fn link_in_the_way(dir: &Path, file: &str) -> Option<(&'static str, String)> {
             }
         };
         if !target.starts_with(&root) {
-            let message =
-                format!("{name} leads outside this project, so init won't write {file} through it");
-            return Some(("init/outside", message));
+            return Some((name, Link::Outside));
         }
         if !target.exists() {
-            let message =
-                format!("{name} is a link to nothing, so init can't write {file} through it");
-            return Some(("init/dangling-link", message));
+            return Some((name, Link::Dangling));
         }
     }
     None

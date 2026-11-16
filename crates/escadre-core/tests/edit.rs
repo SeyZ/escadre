@@ -370,3 +370,53 @@ fn checks_a_config_before_its_files_exist() {
         "a byte order mark reads like none"
     );
 }
+
+#[test]
+fn writes_keys_plain_only_when_escadre_reads_them_back_the_same() {
+    // Escadre reads YAML 1.2, so `on`, `yes` and `Y` are strings; `~`, `null`, `True` and
+    // numbers aren't, and neither is a key a plain scalar can't hold.
+    let cases = [
+        ("on", "on"),
+        ("yes", "yes"),
+        ("Y", "Y"),
+        ("GITHUB_TOKEN", "GITHUB_TOKEN"),
+        ("X-Api-Key", "X-Api-Key"),
+        ("-y", "-y"),
+        ("~", "\"~\""),
+        ("null", "\"null\""),
+        ("True", "\"True\""),
+        ("12", "\"12\""),
+        ("1.0", "\"1.0\""),
+        ("0x1F", "\"0x1F\""),
+        (".inf", "\".inf\""),
+        ("-", "\"-\""),
+        ("a b", "\"a b\""),
+        ("${X}", "\"${X}\""),
+    ];
+    let env: Vec<(String, Field)> = cases.iter().map(|(k, _)| (k.to_string(), s("v"))).collect();
+    let entry = NewEntry {
+        section: Section::Tools,
+        name: "on".into(),
+        fields: vec![("env".into(), Field::Map(env))],
+    };
+    let text = add_entries(Some("agents: {}\n"), &[entry], "escadre.yaml").unwrap();
+    let written: String = cases
+        .iter()
+        .map(|(_, key)| format!("      {key}: v\n"))
+        .collect();
+    assert_eq!(
+        text,
+        format!("tools:\n  on:\n    env:\n{written}\nagents: {{}}\n"),
+        "{text}"
+    );
+    let raw = parse(&text);
+    let keys: Vec<&str> = raw.tools["on"]
+        .env
+        .as_ref()
+        .unwrap()
+        .keys()
+        .map(String::as_str)
+        .collect();
+    let expected: Vec<&str> = cases.iter().map(|(k, _)| *k).collect();
+    assert_eq!(keys, expected);
+}
