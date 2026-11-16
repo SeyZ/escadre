@@ -378,6 +378,8 @@ fn writes_keys_plain_only_when_escadre_reads_them_back_the_same() {
     let cases = [
         ("on", "on"),
         ("yes", "yes"),
+        ("off", "off"),
+        ("no", "no"),
         ("Y", "Y"),
         ("GITHUB_TOKEN", "GITHUB_TOKEN"),
         ("X-Api-Key", "X-Api-Key"),
@@ -392,6 +394,7 @@ fn writes_keys_plain_only_when_escadre_reads_them_back_the_same() {
         ("-", "\"-\""),
         ("a b", "\"a b\""),
         ("${X}", "\"${X}\""),
+        ("", "\"\""),
     ];
     let env: Vec<(String, Field)> = cases.iter().map(|(k, _)| (k.to_string(), s("v"))).collect();
     let entry = NewEntry {

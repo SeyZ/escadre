@@ -1324,8 +1324,33 @@ impl<'a> Engine<'a> {
             let reason = Unsupported::new(path, "already exists with other content");
             Box::new(engine.blocked(name_of, agent, vec![reason]))
         };
+        // DECISIONS 89: never through a link that leads out of the project, or to nothing;
+        // judged before what the file holds, since what's behind the link isn't the project's.
+        let linked = |engine: &mut Engine, path: &str| {
+            let (link, why) = link_on_the_way(&dir, path)?;
+            let (code, message, fix) = match why {
+                Link::Outside => (
+                    "import/outside",
+                    format!("leads outside this project, so import won't write {path} through it"),
+                    "replace the link with a folder in this project, then rerun escadre import",
+                ),
+                Link::Dangling => (
+                    "import/dangling-link",
+                    format!("is a link to nothing, so import can't write {path} through it"),
+                    "remove the link, then rerun escadre import",
+                ),
+            };
+            engine
+                .diagnostics
+                .push(d(code, format!("{link} {message}")).with_fix(fix));
+            let reason = Unsupported::new(link, message);
+            Some(Box::new(engine.blocked(name_of, agent, vec![reason])))
+        };
         let role_path = format!("roles/{}.md", agent.name);
         let role_text = role_file(&agent.role);
+        if let Some(blocked) = linked(self, &role_path) {
+            return Err(blocked);
+        }
         match on_disk(&dir.join(&role_path)) {
             OnDisk::Missing => files.push((role_path.clone(), role_text.clone())),
             OnDisk::File(text) if text == role_text => {
@@ -1344,10 +1369,17 @@ impl<'a> Engine<'a> {
             ours.sort();
             let first = format!("skills/{}", skill.name);
             let second = format!("skills/{}/{}", agent.name, skill.name);
-            let chosen = [first, second].into_iter().find_map(|base| {
-                self.skill_place(&base, &ours, &files)
-                    .map(|fresh| (base, fresh))
-            });
+            // Each place is judged for links first, then for what it holds.
+            let mut chosen = None;
+            for base in [first, second] {
+                if let Some(blocked) = linked(self, &format!("{base}/SKILL.md")) {
+                    return Err(blocked);
+                }
+                if let Some(fresh) = self.skill_place(&base, &ours, &files) {
+                    chosen = Some((base, fresh));
+                    break;
+                }
+            }
             let Some((base, fresh)) = chosen else {
                 return Err(taken(self, format!("skills/{}/", skill.name)));
             };
@@ -1362,20 +1394,10 @@ impl<'a> Engine<'a> {
             writes.push(format!("{base}/"));
             skill_paths.push(format!("./{base}"));
         }
-        // Never through a link that leads out of the project, or to nothing.
+        // And never through a link deeper in a skill folder (DECISIONS 89).
         for (path, _) in &files {
-            if let Some((link, why)) = link_on_the_way(&dir, path) {
-                let message = match why {
-                    Link::Outside => format!(
-                        "{link} leads outside this project, so import won't write {path} through it"
-                    ),
-                    Link::Dangling => format!(
-                        "{link} is a link to nothing, so import can't write {path} through it"
-                    ),
-                };
-                let reason = Unsupported::new("", message)
-                    .with_fix("remove the link, then rerun escadre import");
-                return Err(Box::new(self.blocked(name_of, agent, vec![reason])));
+            if let Some(blocked) = linked(self, path) {
+                return Err(blocked);
             }
         }
         for tool in &agent.tools {

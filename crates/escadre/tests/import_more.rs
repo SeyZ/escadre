@@ -175,6 +175,8 @@ fn moves_to_the_next_free_variable_name() {
         String::from_utf8(out.stderr).unwrap(),
         plaintext("SUPPORT_SUPPORT_SLACK_BOT_TOKEN")
     );
+    assert!(!tools.runs().is_empty());
+    tools.assert_only_version();
 
     // Taken in `.env`, where the environment wins: `.env`'s other app token doesn't count.
     let (p, tools) = openclaw("xoxb-canary-4f1d9c-6666", "xapp-canary-77ab01-6666");
@@ -232,6 +234,8 @@ fn moves_to_the_next_free_variable_name() {
         String::from_utf8(plan.stdout).unwrap(),
         "\n  No changes. Your agents match escadre.yaml.\n"
     );
+    assert!(!tools.runs().is_empty());
+    tools.assert_only_version();
 }
 
 #[test]
@@ -253,6 +257,8 @@ fn refuses_when_every_variable_name_is_taken_and_values_that_fail_m4s_rules() {
         String::from_utf8(out.stderr).unwrap(),
         "  ✕ every name import tried for the secret of channels.support (SLACK_BOT_TOKEN) is taken: SUPPORT_SLACK_BOT_TOKEN, SUPPORT_SUPPORT_SLACK_BOT_TOKEN\n    → import support under another name with --as, or unset SUPPORT_SLACK_BOT_TOKEN where you run escadre\n"
     );
+    assert!(!tools.runs().is_empty());
+    tools.assert_only_version();
 
     // A token too short and one with other characters: each row names the variable only.
     let (bot, app) = ("xoxb-q1", "xapp-canary 77ab01-4444");
@@ -281,6 +287,8 @@ fn refuses_when_every_variable_name_is_taken_and_values_that_fail_m4s_rules() {
         assert!(!text.contains(bot) && !text.contains("canary"), "{text}");
     }
     assert!(!p.path("escadre.yaml").exists() && !p.path(".escadre").exists());
+    assert!(!tools.runs().is_empty());
+    tools.assert_only_version();
 
     // A token another channel's bot already uses (`channel/shared-token`).
     let (p, tools) = openclaw("xoxb-canary-4f1d9c-5555", "xapp-canary-77ab01-5555");
@@ -302,6 +310,8 @@ fn refuses_when_every_variable_name_is_taken_and_values_that_fail_m4s_rules() {
         "\n  ✕ support  openclaw  agents.entries.support\n      channels ops and support use the same bot (OPS_BOT and SUPPORT_SLACK_BOT_TOKEN have the same value)\n\n  1 can't be imported\n"
     );
     assert!(!String::from_utf8(out.stderr).unwrap().contains("canary"));
+    assert!(!tools.runs().is_empty());
+    tools.assert_only_version();
 }
 
 #[test]
@@ -333,6 +343,8 @@ fn blocks_symlinks_in_skills_without_following_a_loop() {
         String::from_utf8(out.stdout).unwrap(),
         "\n  ✕ reviewer  claude-code  ~/agents/reviewer\n      .claude/skills/other is a symbolic link, and Escadre copies files\n        → replace it with the file it points to, or remove it\n      .claude/skills/review/loop is a symbolic link, and Escadre copies files\n        → replace it with the file it points to, or remove it\n\n  1 can't be imported\n"
     );
+    assert!(!tools.runs().is_empty());
+    tools.assert_only_version();
 }
 
 #[test]
@@ -376,6 +388,8 @@ fn keeps_role_text_that_starts_with_a_front_matter_marker() {
     );
     let drift = p.escadre_with(&tools).arg("drift").output().unwrap();
     assert_eq!(drift.status.code(), Some(0));
+    assert!(!tools.runs().is_empty());
+    tools.assert_only_version();
 }
 
 /// A project whose `notes` agent (claude-code, with a `tidy` skill) is ready to import.
@@ -393,51 +407,86 @@ fn notes() -> (Project, Tools) {
 
 #[test]
 fn never_writes_through_a_link_that_leads_outside_the_project() {
+    const OUTSIDE: &str =
+        "replace the link with a folder in this project, then rerun escadre import";
+    const REMOVE: &str = "remove the link, then rerun escadre import";
     let outside = tempfile::TempDir::new().unwrap();
-    for (link, to, row) in [
+    // `roles` leads to a folder holding another `notes.md`: the link is the reason, not the file.
+    let taken = tempfile::TempDir::new().unwrap();
+    std::fs::write(taken.path().join("notes.md"), "Other notes.\n").unwrap();
+    for (link, to, code, message, fix) in [
         (
             "roles",
             outside.path().to_path_buf(),
-            "      roles leads outside this project, so import won't write roles/notes.md through it\n",
+            "import/outside",
+            "leads outside this project, so import won't write roles/notes.md through it",
+            OUTSIDE,
         ),
         (
             "skills",
             outside.path().to_path_buf(),
-            "      skills leads outside this project, so import won't write skills/tidy/SKILL.md through it\n",
+            "import/outside",
+            "leads outside this project, so import won't write skills/tidy/SKILL.md through it",
+            OUTSIDE,
         ),
         (
             "roles",
             std::path::PathBuf::from("gone"),
-            "      roles is a link to nothing, so import can't write roles/notes.md through it\n",
+            "import/dangling-link",
+            "is a link to nothing, so import can't write roles/notes.md through it",
+            REMOVE,
+        ),
+        (
+            "roles",
+            taken.path().to_path_buf(),
+            "import/outside",
+            "leads outside this project, so import won't write roles/notes.md through it",
+            OUTSIDE,
         ),
     ] {
         let (p, tools) = notes();
         std::os::unix::fs::symlink(&to, p.path(link)).unwrap();
         for args in [&["import", "notes"][..], &["import", "notes", "--yes"]] {
             let out = p.escadre_with(&tools).args(args).output().unwrap();
-            assert_eq!(
-                out.status.code(),
-                Some(1),
-                "{link} {args:?} {}",
-                String::from_utf8_lossy(&out.stdout)
-            );
+            assert_eq!(out.status.code(), Some(1), "{link} {args:?}");
             assert_eq!(
                 String::from_utf8(out.stdout).unwrap(),
                 format!(
-                    "\n  ✕ notes  claude-code  ~/agents/notes\n{row}        → remove the link, then rerun escadre import\n\n  1 can't be imported\n"
+                    "\n  ✕ notes  claude-code  ~/agents/notes\n      {link} {message}\n\n  1 can't be imported\n"
                 ),
                 "{link} {args:?}"
             );
             assert_eq!(
                 String::from_utf8(out.stderr).unwrap(),
-                "  ✕ notes can't be imported\n",
+                format!("  ✕ {link} {message}\n    → {fix}\n  ✕ notes can't be imported\n"),
                 "{link} {args:?}"
             );
         }
+        let out = p
+            .escadre_with(&tools)
+            .args(["import", "notes", "--json"])
+            .output()
+            .unwrap();
+        let doc: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+        assert_eq!(
+            doc["candidates"][0]["reasons"],
+            json!([{ "label": link, "message": message }])
+        );
+        assert_eq!(
+            doc["diagnostics"][0],
+            json!({ "severity": "error", "code": code, "message": format!("{link} {message}"), "fix": fix })
+        );
         assert_eq!(p.read("escadre.yaml"), "agents: {}\n");
         assert!(!p.path(".escadre").exists());
-        assert_eq!(std::fs::read_dir(outside.path()).unwrap().count(), 0);
+        assert!(!tools.runs().is_empty());
+        tools.assert_only_version();
     }
+    assert_eq!(std::fs::read_dir(outside.path()).unwrap().count(), 0);
+    assert_eq!(std::fs::read_dir(taken.path()).unwrap().count(), 1);
+    assert_eq!(
+        std::fs::read_to_string(taken.path().join("notes.md")).unwrap(),
+        "Other notes.\n"
+    );
     // A link that stays in the project is written through.
     let (p, tools) = notes();
     std::fs::create_dir(p.path("mine")).unwrap();
@@ -454,4 +503,6 @@ fn never_writes_through_a_link_that_leads_outside_the_project() {
         String::from_utf8_lossy(&out.stderr)
     );
     assert_eq!(p.read("mine/notes.md"), "Take notes.\n");
+    assert!(!tools.runs().is_empty());
+    tools.assert_only_version();
 }
