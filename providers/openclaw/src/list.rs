@@ -82,6 +82,17 @@ fn reference_looks_secret(value: &str) -> bool {
     )
 }
 
+/// W8 (DECISIONS 86): `$include` inside one entry or account hides some of its settings.
+fn included(label: &str, who: &str) -> Unsupported {
+    Unsupported::new(
+        label,
+        "uses $include, so Escadre can't see all of its settings",
+    )
+    .with_fix(format!(
+        "leave {who} out of Escadre for now, or move the included settings into openclaw.json"
+    ))
+}
+
 fn k(s: &str) -> Segment {
     Segment::Key(s.to_string())
 }
@@ -221,6 +232,7 @@ impl File<'_> {
         }
         let entry = entry.as_object().cloned().unwrap_or_default();
         let mut other: Vec<String> = Vec::new();
+        let mut is_default = false;
         for (key, value) in &entry {
             match (key.as_str(), value) {
                 ("workspace" | "contextInjection", _) => {}
@@ -248,19 +260,21 @@ impl File<'_> {
                         "leave {who} out of Escadre for now: removing the policy would let it use more tools"
                     )),
                 ),
+                ("$include", _) => rows.push(included(&label, who)),
                 // R18: the default agent answers unrouted messages; removing it is no fix.
-                ("default", Value::Bool(true)) => rows.push(
-                    Unsupported::new(&label, "holds settings Escadre doesn't manage: default")
-                        .with_fix(format!("leave {who} out of Escadre for now")),
-                ),
+                ("default", Value::Bool(true)) => {
+                    is_default = true;
+                    other.push(key.clone());
+                }
                 _ => other.push(key.clone()),
             }
         }
         if !other.is_empty() {
-            rows.push(
-                Unsupported::new(&label, beyond(&other))
-                    .with_fix(format!("leave {who} {KEEP_OUT}")),
-            );
+            let fix = match is_default {
+                true => format!("leave {who} out of Escadre for now"),
+                false => format!("leave {who} {KEEP_OUT}"),
+            };
+            rows.push(Unsupported::new(&label, beyond(&other)).with_fix(fix));
         }
         if entry.get("contextInjection").and_then(Value::as_str) != Some("always") {
             rows.push(
@@ -374,15 +388,19 @@ impl File<'_> {
                 continue;
             }
             if kind != "slack" && kind != "telegram" {
-                let what = match kind.as_str() {
-                    "" => "an account of no type".to_string(),
-                    _ if looks_secret(&kind) => format!("an account of another type {NOT_SHOWN}"),
-                    _ => format!("a {kind} account"),
+                let message = match kind.as_str() {
+                    "" => {
+                        "has no match.channel, and Escadre manages slack and telegram channels only"
+                            .to_string()
+                    }
+                    _ if looks_secret(&kind) => {
+                        format!("routes an account of a type Escadre doesn't manage {NOT_SHOWN}")
+                    }
+                    _ => format!(
+                        "routes a {kind} account, and Escadre manages slack and telegram channels only"
+                    ),
                 };
-                rows.push(Unsupported::new(
-                    &at,
-                    format!("routes {what}, and Escadre manages slack and telegram channels only"),
-                ));
+                rows.push(Unsupported::new(&at, message));
                 continue;
             }
             let place = match matched.get("peer") {
@@ -391,15 +409,18 @@ impl File<'_> {
                     let wanted = if kind == "slack" { "channel" } else { "group" };
                     let found = peer.get("kind").and_then(Value::as_str).unwrap_or_default();
                     if found != wanted {
-                        let what = match found {
-                            "" => "no kind".to_string(),
+                        const ONLY: &str = "and Escadre writes channel places (Slack) and group places (Telegram) only";
+                        let message = match found {
+                            "" => format!("matches a peer without a kind, {ONLY}"),
                             _ if looks_secret(found) => {
-                                format!("a kind Escadre doesn't write {NOT_SHOWN}")
+                                format!(
+                                    "matches a peer of a kind Escadre doesn't write {NOT_SHOWN}"
+                                )
                             }
-                            _ => format!("kind {found}"),
+                            _ => format!("matches a peer of kind {found}, {ONLY}"),
                         };
                         rows.push(
-                            Unsupported::new(&at, format!("matches a peer of {what}, and Escadre writes channel places (Slack) and group places (Telegram) only"))
+                            Unsupported::new(&at, message)
                                 .with_fix(format!("leave {who} out of Escadre for now")),
                         );
                         continue;
@@ -407,8 +428,14 @@ impl File<'_> {
                     // M4's place grammars, so a place id can't show a secret anywhere.
                     let id = peer.get("id").and_then(Value::as_str).unwrap_or_default();
                     let (valid, what) = match kind.as_str() {
-                        "slack" => (is_slack_channel(id), "a Slack channel ID"),
-                        _ => (is_telegram_chat(id), "a Telegram chat ID"),
+                        "slack" => (
+                            is_slack_channel(id),
+                            "a Slack channel ID, and Escadre writes channel IDs only",
+                        ),
+                        _ => (
+                            is_telegram_chat(id),
+                            "a Telegram chat ID, and Escadre writes chat IDs only",
+                        ),
                     };
                     if !valid {
                         rows.push(
@@ -420,6 +447,19 @@ impl File<'_> {
                     Some(id.to_string())
                 }
             };
+            // `*` is every account (OpenClaw's wildcard); Escadre's bindings name one.
+            if account == Some("*") {
+                rows.push(
+                    Unsupported::new(
+                        &at,
+                        format!(
+                            "routes every {kind} account to {who}, and Escadre's bindings name one"
+                        ),
+                    )
+                    .with_fix(format!("leave {who} out of Escadre for now")),
+                );
+                continue;
+            }
             let comment = binding
                 .get("comment")
                 .and_then(Value::as_str)
@@ -429,44 +469,64 @@ impl File<'_> {
                     rows.push(
                         Unsupported::new(
                             &at,
-                            format!("routes {kind} to {who} without an accountId, and Escadre's bindings name one"),
+                            format!("routes {kind} messages to {who} without an accountId, and Escadre's bindings always name one"),
                         )
                         .with_fix(format!("leave {who} out of Escadre for now")),
                     );
                     continue;
                 };
-                let (shown, its) = match looks_secret(c) {
-                    false => (c, c),
-                    true => (NOT_SHOWN, "<its accountId>"),
+                let hidden = looks_secret(c);
+                let its = match hidden {
+                    true => "<its accountId>",
+                    false => c,
                 };
                 let add = match &place {
                     Some(_) => format!("\"escadre:{its}:<peer id>\""),
                     None => format!("\"escadre:{its}\""),
                 };
+                let message = match hidden {
+                    true => format!(
+                        "routes a {kind} account to {who} without Escadre's comment {NOT_SHOWN}"
+                    ),
+                    false => {
+                        format!("routes {kind} account {c} to {who} without Escadre's comment")
+                    }
+                };
                 rows.push(
-                    Unsupported::new(
-                        &at,
-                        format!("routes {kind} account {shown} to {who} without Escadre's comment"),
-                    )
-                    .with_fix(format!("add \"comment\": {add} to {at}")),
+                    Unsupported::new(&at, message)
+                        .with_fix(format!("add \"comment\": {add} to {at}")),
                 );
                 continue;
             };
+            const SET_IT: &str = "escadre:<its accountId> (escadre:<its accountId>:<peer id> for a place), then rerun escadre import";
             // Every later row may name the account, which the comment holds: never one that
-            // looks like a secret (DECISIONS 80).
+            // looks like a secret (DECISIONS 80). The fix follows what looks like one.
             if looks_secret(comment) {
+                let fix = match account.is_some_and(looks_secret) {
+                    true => "rename the account and its bindings in openclaw.json".to_string(),
+                    false => format!("set its comment to {SET_IT}"),
+                };
                 rows.push(
                     Unsupported::new(&at, format!("has Escadre's comment {NOT_SHOWN}"))
-                        .with_fix("rename the account and its bindings in openclaw.json"),
+                        .with_fix(fix),
                 );
                 continue;
             }
-            let channel = marker.split(':').next().unwrap_or_default().to_string();
-            let expected = match &place {
-                Some(place) => format!("{channel}:{place}"),
-                None => channel.clone(),
+            if !is_marker(comment) {
+                rows.push(
+                    Unsupported::new(
+                        &at,
+                        format!("has the comment {comment}, which isn't one Escadre writes"),
+                    )
+                    .with_fix(format!("set it to {SET_IT}")),
+                );
+                continue;
+            }
+            let (channel, marked) = match marker.split_once(':') {
+                Some((channel, place)) => (channel.to_string(), Some(place)),
+                None => (marker.to_string(), None),
             };
-            if account != Some(channel.as_str()) || !is_marker(comment) || marker != expected {
+            if account != Some(channel.as_str()) {
                 rows.push(
                     Unsupported::new(
                         &at,
@@ -475,6 +535,32 @@ impl File<'_> {
                     .with_fix(
                         "set its comment to escadre:<its accountId>; a binding without accountId can't be imported",
                     ),
+                );
+                continue;
+            }
+            // The place in the comment and the binding's peer: rewriting the comment routes
+            // nothing differently, so these fixes never widen.
+            let mismatch = match (place.as_deref(), marked) {
+                (Some(p), Some(q)) if p != q => Some((
+                    format!("but routes place {p}"),
+                    format!("escadre:{channel}:{p}"),
+                )),
+                (None, Some(_)) => Some((
+                    "but matches no place".to_string(),
+                    format!("escadre:{channel}"),
+                )),
+                (Some(p), None) => Some((
+                    format!("but matches place {p}"),
+                    format!("escadre:{channel}:{p}"),
+                )),
+                _ => None,
+            };
+            if let Some((what, wanted)) = mismatch {
+                rows.push(
+                    Unsupported::new(&at, format!("has Escadre's comment {comment} {what}"))
+                        .with_fix(format!(
+                            "set its comment to {wanted}, then rerun escadre import"
+                        )),
                 );
                 continue;
             }
@@ -575,6 +661,10 @@ impl File<'_> {
                 ],
                 _ => &[("botToken", "TELEGRAM_BOT_TOKEN")],
             };
+            if account.contains_key("$include") {
+                rows.push(included(&account_label, who));
+                continue;
+            }
             let other: Vec<String> = account
                 .keys()
                 .filter(|key| !keys.iter().any(|(k, _)| k == key))
@@ -642,9 +732,19 @@ impl File<'_> {
                         rows.push(
                             Unsupported::new(
                                 &account_label,
-                                format!("has no {key}, and Escadre writes the token itself"),
+                                format!("has no {key}, and Escadre always writes it"),
                             )
                             .with_fix(format!("add {key}, then rerun escadre import")),
+                        );
+                        broken = true;
+                    }
+                    Some(Value::Object(_)) => {
+                        rows.push(
+                            Unsupported::new(
+                                &account_label,
+                                format!("keeps {key} in a file or a secret reference, and Escadre writes the token itself"),
+                            )
+                            .with_fix(format!("put the token itself in {key}, then rerun escadre import")),
                         );
                         broken = true;
                     }
@@ -652,9 +752,11 @@ impl File<'_> {
                         rows.push(
                             Unsupported::new(
                                 &account_label,
-                                format!("keeps {key} in a file or a secret reference, and Escadre writes the token itself"),
+                                format!("sets {key} to something that isn't a token"),
                             )
-                            .with_fix(format!("put the token itself in {key}, then rerun escadre import")),
+                            .with_fix(format!(
+                                "put the token itself in {key}, then rerun escadre import"
+                            )),
                         );
                         broken = true;
                     }

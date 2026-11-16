@@ -72,6 +72,29 @@ fn slack(account: &str) -> Value {
     json!({ "accountId": account, "channel": "slack" })
 }
 
+const SET_IT: &str = "set its comment to escadre:<its accountId> (escadre:<its accountId>:<peer id> for a place), then rerun escadre import";
+
+/// A Slack match on account `support` limited to channel `id`.
+fn place(id: &str) -> Value {
+    json!({ "accountId": "support", "channel": "slack", "peer": { "kind": "channel", "id": id } })
+}
+
+/// `support` with a Telegram account `alerts`, routed by `bindings`.
+fn tg_doc(bindings: Value) -> Value {
+    json!({
+        "agents": { "ownership": "explicit", "entries": { "support": entry() } },
+        "channels": { "telegram": { "accounts": { "alerts": { "botToken": "123:abc" } } } },
+        "bindings": bindings
+    })
+}
+
+fn tg_binding(comment: &str, peer: Value) -> Value {
+    binding(
+        Some(comment),
+        json!({ "accountId": "alerts", "channel": "telegram", "peer": peer }),
+    )
+}
+
 fn row(l: &str, m: &str, f: Option<&str>) -> Unsupported {
     let r = Unsupported::new(l, m);
     match f {
@@ -560,7 +583,7 @@ fn says_why_each_entry_cant_be_imported_as_it_is() {
             ),
             vec![row(
                 "channels.slack.accounts.support",
-                "has no botToken, and Escadre writes the token itself",
+                "has no botToken, and Escadre always writes it",
                 Some("add botToken, then rerun escadre import"),
             )],
         ),
@@ -587,11 +610,211 @@ fn says_why_each_entry_cant_be_imported_as_it_is() {
             ),
             vec![row(
                 "bindings[0]",
-                "matches a peer id that isn't a Slack channel ID",
+                "matches a peer id that isn't a Slack channel ID, and Escadre writes channel IDs only",
                 Some("leave support out of Escadre for now"),
             )],
         ),
+        // DECISIONS 86, W2b to W9.
+        (
+            tg_doc(json!([tg_binding(
+                "escadre:alerts:-0012",
+                json!({ "kind": "group", "id": "-0012" })
+            )])),
+            vec![row(
+                "bindings[0]",
+                "matches a peer id that isn't a Telegram chat ID, and Escadre writes chat IDs only",
+                Some("leave support out of Escadre for now"),
+            )],
+        ),
+        (
+            doc(
+                entry(),
+                ok_accounts(),
+                one(binding(None, json!({ "channel": "slack" }))),
+            ),
+            vec![row(
+                "bindings[0]",
+                "routes slack messages to support without an accountId, and Escadre's bindings always name one",
+                Some("leave support out of Escadre for now"),
+            )],
+        ),
+        (
+            doc(
+                entry(),
+                ok_accounts(),
+                one(binding(Some("escadre:*"), slack("*"))),
+            ),
+            vec![row(
+                "bindings[0]",
+                "routes every slack account to support, and Escadre's bindings name one",
+                Some("leave support out of Escadre for now"),
+            )],
+        ),
+        (
+            doc(entry(), ok_accounts(), one(binding(None, slack("*")))),
+            vec![row(
+                "bindings[0]",
+                "routes every slack account to support, and Escadre's bindings name one",
+                Some("leave support out of Escadre for now"),
+            )],
+        ),
+        (
+            doc(
+                entry(),
+                ok_accounts(),
+                one(binding(
+                    Some("escadre:support"),
+                    json!({ "accountId": "support" }),
+                )),
+            ),
+            vec![row(
+                "bindings[0]",
+                "has no match.channel, and Escadre manages slack and telegram channels only",
+                None,
+            )],
+        ),
+        (
+            doc(
+                entry(),
+                ok_accounts(),
+                one(binding(
+                    Some("escadre:support:C0123456789"),
+                    json!({ "accountId": "support", "channel": "slack", "peer": { "id": "C0123456789" } }),
+                )),
+            ),
+            vec![row(
+                "bindings[0]",
+                "matches a peer without a kind, and Escadre writes channel places (Slack) and group places (Telegram) only",
+                Some("leave support out of Escadre for now"),
+            )],
+        ),
+        (
+            doc(
+                entry(),
+                ok_accounts(),
+                one(binding(
+                    Some("escadre:support:C0000000002"),
+                    place("C0000000001"),
+                )),
+            ),
+            vec![row(
+                "bindings[0]",
+                "has Escadre's comment escadre:support:C0000000002 but routes place C0000000001",
+                Some("set its comment to escadre:support:C0000000001, then rerun escadre import"),
+            )],
+        ),
+        (
+            doc(
+                entry(),
+                ok_accounts(),
+                one(binding(
+                    Some("escadre:support:C0000000001"),
+                    slack("support"),
+                )),
+            ),
+            vec![row(
+                "bindings[0]",
+                "has Escadre's comment escadre:support:C0000000001 but matches no place",
+                Some("set its comment to escadre:support, then rerun escadre import"),
+            )],
+        ),
+        (
+            doc(
+                entry(),
+                ok_accounts(),
+                one(binding(Some("escadre:support"), place("C0000000001"))),
+            ),
+            vec![row(
+                "bindings[0]",
+                "has Escadre's comment escadre:support but matches place C0000000001",
+                Some("set its comment to escadre:support:C0000000001, then rerun escadre import"),
+            )],
+        ),
+        (
+            doc(
+                entry(),
+                ok_accounts(),
+                one(binding(Some("escadre:a:b:c"), slack("support"))),
+            ),
+            vec![row(
+                "bindings[0]",
+                "has the comment escadre:a:b:c, which isn't one Escadre writes",
+                Some(
+                    "set it to escadre:<its accountId> (escadre:<its accountId>:<peer id> for a place), then rerun escadre import",
+                ),
+            )],
+        ),
+        (
+            doc(
+                entry(),
+                ok_accounts(),
+                one(binding(Some("escadre:"), slack("support"))),
+            ),
+            vec![row(
+                "bindings[0]",
+                "has the comment escadre:, which isn't one Escadre writes",
+                Some(
+                    "set it to escadre:<its accountId> (escadre:<its accountId>:<peer id> for a place), then rerun escadre import",
+                ),
+            )],
+        ),
+        (
+            doc(
+                json!({ "contextInjection": "always", "workspace": W, "default": true, "sandbox": {} }),
+                json!({}),
+                json!([]),
+            ),
+            vec![row(
+                label,
+                "holds settings Escadre doesn't manage: default, sandbox",
+                Some("leave support out of Escadre for now"),
+            )],
+        ),
+        (
+            doc(
+                json!({ "contextInjection": "always", "workspace": W, "$include": "./more.json5" }),
+                json!({}),
+                json!([]),
+            ),
+            vec![row(
+                label,
+                "uses $include, so Escadre can't see all of its settings",
+                Some(
+                    "leave support out of Escadre for now, or move the included settings into openclaw.json",
+                ),
+            )],
+        ),
+        (
+            doc(
+                entry(),
+                json!({ "support": { "botToken": "x", "appToken": "y", "$include": "./a.json5" } }),
+                one(binding(Some("escadre:support"), slack("support"))),
+            ),
+            vec![row(
+                "channels.slack.accounts.support",
+                "uses $include, so Escadre can't see all of its settings",
+                Some(
+                    "leave support out of Escadre for now, or move the included settings into openclaw.json",
+                ),
+            )],
+        ),
     ];
+    for token in [json!(null), json!(42), json!(true)] {
+        let document = doc(
+            entry(),
+            json!({ "support": { "botToken": token, "appToken": "y" } }),
+            json!([binding(Some("escadre:support"), slack("support"))]),
+        );
+        assert_eq!(
+            list(&document).unwrap()[0].unsupported,
+            [row(
+                "channels.slack.accounts.support",
+                "sets botToken to something that isn't a token",
+                Some("put the token itself in botToken, then rerun escadre import"),
+            )],
+            "{document}"
+        );
+    }
     for (document, expected) in cases {
         assert_eq!(
             list(&document).unwrap()[0].unsupported,
@@ -612,6 +835,36 @@ fn says_why_each_entry_cant_be_imported_as_it_is() {
         "a # in an id blocks only that entry"
     );
     let main = json!({ "agents": { "entries": { "Main_Bot": entry() } } });
+    assert_eq!(
+        list(&main).unwrap()[0].name,
+        "main-bot",
+        "the name rule (§7.2)"
+    );
+    // M1's names stop at 63 characters: a longer lowercase id isn't one.
+    let long = "a".repeat(64);
+    let listed = list(&json!({ "agents": { "entries": { &long: entry() } } })).unwrap();
+    assert_eq!(
+        (
+            listed[0].name.len(),
+            listed[0].unsupported[0].message.as_str()
+        ),
+        (63, "has an id Escadre can't use as an agent name")
+    );
+    let slash = list(&doc(
+        json!({ "contextInjection": "always", "workspace": format!("{W}/") }),
+        json!({}),
+        json!([]),
+    ))
+    .unwrap();
+    assert_eq!(
+        (
+            slash[0].workspace.as_deref(),
+            slash[0].files[0].as_str(),
+            &slash[0].unsupported
+        ),
+        (Some(W), format!("file:{W}/AGENTS.md").as_str(), &vec![]),
+        "a trailing / is trimmed"
+    );
     assert_eq!(
         list(&main).unwrap()[0].unsupported,
         [row(
@@ -710,9 +963,7 @@ fn never_quotes_file_text_that_looks_like_a_secret() {
             ),
             vec![row(
                 "bindings[0]",
-                &format!(
-                    "matches a peer of a kind Escadre doesn't write {NOT_SHOWN}, and Escadre writes channel places (Slack) and group places (Telegram) only"
-                ),
+                &format!("matches a peer of a kind Escadre doesn't write {NOT_SHOWN}"),
                 Some("leave support out of Escadre for now"),
             )],
         ),
@@ -727,9 +978,7 @@ fn never_quotes_file_text_that_looks_like_a_secret() {
             ),
             vec![row(
                 "bindings[0]",
-                &format!(
-                    "routes an account of another type {NOT_SHOWN}, and Escadre manages slack and telegram channels only"
-                ),
+                &format!("routes an account of a type Escadre doesn't manage {NOT_SHOWN}"),
                 None,
             )],
         ),
@@ -742,7 +991,23 @@ fn never_quotes_file_text_that_looks_like_a_secret() {
             vec![row(
                 "bindings[0]",
                 &format!("has Escadre's comment {NOT_SHOWN}"),
-                Some("rename the account and its bindings in openclaw.json"),
+                Some(SET_IT),
+            )],
+        ),
+        // W6e: the place looks like a secret, not the account, so renaming it is no fix.
+        (
+            doc(
+                entry(),
+                ok_accounts(),
+                one(binding(
+                    Some("escadre:support:xoxb-testtoken-0000"),
+                    place("C0123456789"),
+                )),
+            ),
+            vec![row(
+                "bindings[0]",
+                &format!("has Escadre's comment {NOT_SHOWN}"),
+                Some(SET_IT),
             )],
         ),
         // A name M1's grammar accepts can still look like a secret: the comment that routes it
@@ -766,7 +1031,7 @@ fn never_quotes_file_text_that_looks_like_a_secret() {
             doc(entry(), ok_accounts(), one(binding(None, slack(TOKEN)))),
             vec![row(
                 "bindings[0]",
-                &format!("routes slack account {NOT_SHOWN} to support without Escadre's comment"),
+                &format!("routes a slack account to support without Escadre's comment {NOT_SHOWN}"),
                 Some("add \"comment\": \"escadre:<its accountId>\" to bindings[0]"),
             )],
         ),
@@ -837,24 +1102,64 @@ fn never_quotes_file_text_that_looks_like_a_secret() {
     }
     // An id that isn't a name and looks like a secret names nothing of it, not even as the
     // candidate's name or native place.
-    let agents = list(&json!({ "agents": { "entries": { TOKEN: entry() } } })).unwrap();
+    // Its fixes say "this agent", whatever rows it gets: a tool policy, another key, a
+    // binding without Escadre's comment and one with it.
+    let to_it = |comment: Option<&str>| {
+        let mut b = json!({ "agentId": TOKEN, "match": slack("support") });
+        if let Some(c) = comment {
+            b["comment"] = json!(c);
+        }
+        b
+    };
+    let agents = list(&json!({
+        "agents": { "ownership": "explicit", "entries": { TOKEN: {
+            "contextInjection": "always", "workspace": W, "tools": {}, "sandbox": {}
+        } } },
+        "channels": { "slack": { "accounts": {
+            "support": { "appToken": "xapp-1", "botToken": "xoxb-1", "dmPolicy": "open" }
+        } } },
+        "bindings": [to_it(None), to_it(Some("escadre:support:C0123456789"))]
+    }))
+    .unwrap();
     assert_eq!(
-        (
-            agents[0].name.as_str(),
-            agents[0].native.as_str(),
-            &agents[0].unsupported
-        ),
-        (
-            "agent-1",
-            "agents.entries",
-            &vec![row(
+        (agents[0].name.as_str(), agents[0].native.as_str()),
+        ("agent-1", "agents.entries")
+    );
+    assert_eq!(
+        agents[0].unsupported,
+        [
+            row(
                 "agents.entries",
                 &format!("has an id Escadre can't use as an agent name {NOT_SHOWN}"),
                 Some(
                     "rename it and its bindings in openclaw.json with lowercase letters, digits and dashes"
                 ),
-            )]
-        )
+            ),
+            row(
+                "agents.entries",
+                "has a tool policy, and Escadre can't set rights on openclaw yet",
+                Some(
+                    "leave this agent out of Escadre for now: removing the policy would let it use more tools"
+                ),
+            ),
+            row(
+                "agents.entries",
+                "holds settings Escadre doesn't manage: sandbox",
+                Some(
+                    "leave this agent out of Escadre for now if they restrict it (sandbox and skills do); otherwise remove them, then rerun escadre import"
+                ),
+            ),
+            row(
+                "bindings[1]",
+                "has Escadre's comment escadre:support:C0123456789 but matches no place",
+                Some("set its comment to escadre:support, then rerun escadre import"),
+            ),
+            row(
+                "bindings[0]",
+                "routes slack account support to this agent without Escadre's comment",
+                Some("add \"comment\": \"escadre:support\" to bindings[0]"),
+            ),
+        ]
     );
     // Only `identity` and `files` hold it, for matching and the adoption check; neither prints.
     let printed = format!("{:?} {:?}", agents[0].unsupported, agents[0].secrets);

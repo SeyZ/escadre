@@ -163,8 +163,10 @@ fn hands_an_imported_bot_over_only_with_handover() {
     let (code, _, stderr) = run(&p, &tools, true, &["apply", "--yes"]);
     assert_eq!(code, Some(1));
     assert!(
-        stderr.contains("support") && stderr.contains("--handover"),
-        "{stderr}"
+        stderr.starts_with(
+            "  ✕ the bot behind support (SUPPORT_SLACK_BOT_TOKEN) is held by support on openclaw  escadre.yaml:4:3\n    → stop the OpenClaw gateway, then run escadre apply --handover\n"
+        ),
+        "M4's channel/handover, recorded by import: {stderr}"
     );
     let (code, stdout, stderr) = run(&p, &tools, true, &["apply", "--yes", "--handover"]);
     assert_eq!(code, Some(0), "{stderr}");
