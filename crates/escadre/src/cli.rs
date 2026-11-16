@@ -12,10 +12,10 @@ use clap::{Parser, Subcommand};
 pub struct Cli {
     #[command(subcommand)]
     pub command: Command,
-    /// Path to escadre.yaml (default: the nearest one in this directory or a parent)
+    /// Path to escadre.yaml (default: the nearest one in this directory or a parent; init writes ./escadre.yaml)
     #[arg(long, global = true, value_name = "path")]
     pub config: Option<PathBuf>,
-    /// Apply or destroy without asking
+    /// Don't ask; with import, write what the preview shows
     #[arg(short = 'y', long, global = true)]
     pub yes: bool,
     /// Print one JSON document instead of text, and never prompt
