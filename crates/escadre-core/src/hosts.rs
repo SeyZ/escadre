@@ -3,11 +3,12 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::ffi::OsString;
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 use escadre_provider::{Diagnostic, Error, Probe, Provider, ProviderContext, Result};
 
 use crate::api::Accounts;
-use crate::probe::LocalProbe;
+use crate::probe::{LocalProbe, VERSION_TIMEOUT};
 use crate::ssh::{SshFs, SshProbe, SshRunner, ssh_context};
 use crate::state::State;
 use crate::targets::{Host, ResolvedTarget, parse_host};
@@ -110,6 +111,8 @@ pub struct HostPool<'a> {
     accounts: Accounts,
     /// M7: the `PATH` this machine's probe searches; `None` finds nothing.
     path: Option<OsString>,
+    /// How long this machine's probe waits for `--version`.
+    probe_timeout: Duration,
 }
 
 impl<'a> HostPool<'a> {
@@ -128,12 +131,20 @@ impl<'a> HostPool<'a> {
             contexts: Mutex::new(HashMap::new()),
             accounts: Accounts::none(),
             path: None,
+            probe_timeout: VERSION_TIMEOUT,
         }
     }
 
     /// The pool, probing this machine's `path` (the process's `PATH`).
     pub fn with_path(mut self, path: Option<OsString>) -> HostPool<'a> {
         self.path = path;
+        self
+    }
+
+    /// The pool, whose local probe waits `timeout` for `--version` instead of 5 seconds: a test
+    /// hook (DECISIONS 91 (i)).
+    pub fn with_probe_timeout(mut self, timeout: Duration) -> HostPool<'a> {
+        self.probe_timeout = timeout;
         self
     }
 
@@ -214,7 +225,9 @@ impl Hosts for HostPool<'_> {
 
     fn probe(&self, host: Option<&str>) -> Result<Box<dyn Probe + '_>> {
         match host {
-            None => Ok(Box::new(LocalProbe::new(self.path.clone()))),
+            None => Ok(Box::new(
+                LocalProbe::new(self.path.clone()).with_timeout(self.probe_timeout),
+            )),
             Some(key) => Ok(Box::new(SshProbe::new(self.known_remote(key)?))),
         }
     }

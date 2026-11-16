@@ -73,7 +73,8 @@ impl Project {
     /// environment: no provider home (`CLAUDE_CONFIG_DIR`, `CODEX_HOME`, `OPENCLAW_*`), no API
     /// key, no proxy, no value a test resolves unless the test sets it, and no agent tool on
     /// `PATH`. API requests may reach only `127.0.0.1` and `[::1]` (M6 spec §10), by default a
-    /// closed port: a test that forgets its fake server fails with `api/unreachable`.
+    /// closed port: a test that forgets its fake server fails with `api/unreachable`. A probe
+    /// waits 60 seconds for `--version`, not 5, so a fake tool answers on a loaded machine.
     pub fn escadre_in(&self, cwd: &Path) -> Command {
         let mut cmd = Command::new(env!("CARGO_BIN_EXE_escadre"));
         cmd.current_dir(cwd)
@@ -83,7 +84,8 @@ impl Project {
             .env("NO_COLOR", "1")
             .env("GITHUB_TOKEN", "s3cret")
             .env("ESCADRE_TEST_LOOPBACK_ONLY", "1")
-            .env("ESCADRE_ANTHROPIC_BASE_URL", "http://127.0.0.1:9");
+            .env("ESCADRE_ANTHROPIC_BASE_URL", "http://127.0.0.1:9")
+            .env("ESCADRE_TEST_PROBE_TIMEOUT", "60");
         cmd
     }
 

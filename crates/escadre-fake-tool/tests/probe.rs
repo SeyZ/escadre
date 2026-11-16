@@ -12,6 +12,11 @@ use escadre_core::{Host, HostPool, Hosts, LocalFs, LocalProbe, SshOutput};
 use escadre_provider::{Probe, ProviderContext, VersionOutput};
 use tempfile::TempDir;
 
+/// How long a probe that must get an answer waits: long enough for a freshly copied fake to
+/// answer on a loaded machine (DECISIONS 91 (i)). The 5 second deadline itself is pinned by
+/// `kills_a_tool_that_doesnt_answer_within_five_seconds`.
+const ANSWERS: Duration = Duration::from_secs(60);
+
 /// A temp `bin` holding copies of the fake tool, and the log every copy appends to.
 struct Tools {
     bin: TempDir,
@@ -180,7 +185,7 @@ fn answers_version_and_nothing_else() {
 #[test]
 fn runs_only_version_in_an_empty_home_without_the_environment() {
     let tools = Tools::new(&["claude", "codex", "openclaw", "hermes"]);
-    let probe = LocalProbe::new(Some(tools.search_path("")));
+    let probe = LocalProbe::new(Some(tools.search_path(""))).with_timeout(ANSWERS);
     for (name, line) in [
         ("claude", "2.1.322 (Claude Code)"),
         ("codex", "codex-cli 0.167.0"),
@@ -235,7 +240,7 @@ fn gives_no_version_with_its_own_stdin_left_open() {
     tools.mode("hermes", "silent");
     tools.mode("openclaw", "fail");
     tools.mode("codex", "stdin");
-    let probe = LocalProbe::new(Some(tools.search_path("")));
+    let probe = LocalProbe::new(Some(tools.search_path(""))).with_timeout(ANSWERS);
     let started = Instant::now();
     for (name, output) in [
         ("hermes", VersionOutput::Exited(0)),
@@ -245,8 +250,9 @@ fn gives_no_version_with_its_own_stdin_left_open() {
         let path = probe.which(name).unwrap().unwrap();
         assert_eq!(probe.version(&path).unwrap(), output, "{name}");
     }
+    // A tool waiting for input would only end at the deadline, as `TimedOut`.
     assert!(
-        started.elapsed() < Duration::from_secs(5),
+        started.elapsed() < ANSWERS / 2,
         "stdin is closed, so a tool waiting for input ends at once"
     );
     tools.assert_only_version();
@@ -295,7 +301,8 @@ fn kills_the_group_with_the_system_kill_before_any_on_path() {
     std::fs::set_permissions(&planted, std::fs::Permissions::from_mode(0o755)).unwrap();
     let probe = LocalProbe::new(Some(
         tools.search_path(&format!("{}:", early.path().display())),
-    ));
+    ))
+    .with_timeout(ANSWERS);
     let path = probe.which("claude").unwrap().unwrap();
     let version = probe.version(&path);
     let helper = tools.helper("claude");
@@ -357,7 +364,7 @@ fn never_runs_a_kill_from_the_current_directory() {
 fn kills_the_group_with_a_kill_from_an_absolute_path() {
     let tools = Tools::new(&["claude"]);
     tools.mode("claude", "group");
-    let probe = LocalProbe::new(Some(tools.search_path(":.:")));
+    let probe = LocalProbe::new(Some(tools.search_path(":.:"))).with_timeout(ANSWERS);
     let path = probe.which("claude").unwrap().unwrap();
     let version = probe.version(&path);
     // Killed before asserting, so a failure never leaves the helper behind.
@@ -457,7 +464,8 @@ fn gives_each_detect_a_fresh_probe() {
         Arc::new(run),
         None,
     )
-    .with_path(Some(tools.search_path("")));
+    .with_path(Some(tools.search_path("")))
+    .with_probe_timeout(ANSWERS);
     let detect = pool.probe(None).unwrap();
     let path = detect.which("claude").unwrap().unwrap();
     assert!(

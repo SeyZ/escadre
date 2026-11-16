@@ -16,6 +16,7 @@ use crate::mask::Masker;
 use crate::paths::absolutize;
 use crate::providers::Providers;
 use crate::report::Report;
+use crate::run::probe_timeout;
 
 mod examples {
     include!(concat!(env!("OUT_DIR"), "/examples.rs"));
@@ -93,7 +94,8 @@ pub fn run(
     };
     // Nothing remote: detection runs on this machine only.
     let hosts = HostPool::new(local, Vec::new(), Arc::new(SpawnSsh::default()), None)
-        .with_path(std::env::var_os("PATH"));
+        .with_path(std::env::var_os("PATH"))
+        .with_probe_timeout(probe_timeout(env));
     let detected = detect_starters(&providers, &hosts, &dir, &config_name);
     let mut diagnostics: Vec<Diagnostic> = nested(&dir).into_iter().collect();
     diagnostics.extend(detected.diagnostics.iter().cloned());

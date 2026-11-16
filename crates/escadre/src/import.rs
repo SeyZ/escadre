@@ -20,7 +20,7 @@ use crate::mask::Masker;
 use crate::paths::{absolutize, display_path};
 use crate::providers::{Providers, registry};
 use crate::report::Report;
-use crate::run::{control_path, default_keys, host_ssh, known};
+use crate::run::{control_path, default_keys, host_ssh, known, probe_timeout};
 
 /// The flags of `escadre import`.
 pub struct Args<'a> {
@@ -159,7 +159,8 @@ pub fn run(
         control_path.clone(),
     )
     .with_accounts(accounts)
-    .with_path(std::env::var_os("PATH"));
+    .with_path(std::env::var_os("PATH"))
+    .with_probe_timeout(probe_timeout(&env));
     // Local `--path`s are relative to the current directory; remote ones `/` or `~/` (§7.1).
     let paths = args
         .paths

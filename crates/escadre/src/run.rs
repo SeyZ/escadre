@@ -3,16 +3,17 @@ use std::ffi::OsString;
 use std::io::IsTerminal;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 use clap::Parser;
 use escadre_core::{
     Accounts, DriftKind, HostPool, Hosts, LoadedConfig, LocalFs, PlanInputs, ProviderResolver,
-    Registry, Resolution, Secrets, SpawnSsh, SshRunner, State, StateLock, ThreadSleeper, ValueMode,
-    Values, accounts_in_use, agent_statuses, apply_plan_with, compute_plan_with, config_keys,
-    config_not_found, core_order, detect_drift_with, find_config, has_errors, key_variables,
-    known_hosts, known_values, load_config, plan_columns, plan_texts, read_state, resolve_config,
-    resolve_values, ssh_exit_args, state_keys, status_exit_code, system_processes, values_of_names,
-    written_names,
+    Registry, Resolution, Secrets, SpawnSsh, SshRunner, State, StateLock, ThreadSleeper,
+    VERSION_TIMEOUT, ValueMode, Values, accounts_in_use, agent_statuses, apply_plan_with,
+    compute_plan_with, config_keys, config_not_found, core_order, detect_drift_with, find_config,
+    has_errors, key_variables, known_hosts, known_values, load_config, plan_columns, plan_texts,
+    read_state, resolve_config, resolve_values, ssh_exit_args, state_keys, status_exit_code,
+    system_processes, values_of_names, written_names,
 };
 use escadre_provider::{Diagnostic, HostInfo, ProviderContext};
 
@@ -99,6 +100,21 @@ pub(crate) fn host_ssh(
 pub(crate) fn control_path(env: &BTreeMap<String, String>) -> Option<String> {
     (env.get("ESCADRE_SSH_MULTIPLEX").map(String::as_str) != Some("0"))
         .then(|| format!("/tmp/escadre-{}-%C", std::process::id()))
+}
+
+/// How long this machine's probe waits for `--version`: 5 seconds, or in a debug build the
+/// seconds `ESCADRE_TEST_PROBE_TIMEOUT` gives, a test hook so a fake tool answers on a loaded
+/// machine (DECISIONS 91 (i)). A release build never changes it.
+#[cfg(debug_assertions)]
+pub(crate) fn probe_timeout(env: &BTreeMap<String, String>) -> Duration {
+    env.get("ESCADRE_TEST_PROBE_TIMEOUT")
+        .and_then(|s| s.parse().ok())
+        .map_or(VERSION_TIMEOUT, Duration::from_secs)
+}
+
+#[cfg(not(debug_assertions))]
+pub(crate) fn probe_timeout(_env: &BTreeMap<String, String>) -> Duration {
+    VERSION_TIMEOUT
 }
 
 /// Runs one command and returns the exit code: 0 success, 1 error, 2 drift found.

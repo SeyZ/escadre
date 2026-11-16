@@ -22,7 +22,7 @@ use crate::mask::Masker;
 use crate::paths::{absolutize, display_path};
 use crate::providers::{Providers, registry};
 use crate::report::{JsonCheck, Report};
-use crate::run::{control_path, default_keys, host_ssh, known};
+use crate::run::{control_path, default_keys, host_ssh, known, probe_timeout};
 
 /// The report as it goes: counts and the `--json` checks.
 struct Checks<'a> {
@@ -270,7 +270,8 @@ pub fn run(cli: &Cli, env: BTreeMap<String, String>, report: &Report, masker: &M
         control_path.clone(),
     )
     .with_accounts(accounts)
-    .with_path(std::env::var_os("PATH"));
+    .with_path(std::env::var_os("PATH"))
+    .with_probe_timeout(probe_timeout(&env));
     let mut answered: HashSet<&str> = HashSet::new();
     let mut tried: HashSet<&str> = HashSet::new();
     for target in &r.targets {

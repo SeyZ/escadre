@@ -108,6 +108,32 @@ fn writes_the_starter_for_every_combination_of_tools() {
     }
 }
 
+/// DECISIONS 91 (i): CLI tests give probes a long deadline, so a fake tool's `--version` answers
+/// on a loaded machine; a test that wants a short one sets its own, and the probe keeps it.
+#[test]
+fn keeps_the_probe_deadline_a_test_sets() {
+    assert!(
+        empty_project().escadre().get_envs().any(|(name, value)| {
+            name == "ESCADRE_TEST_PROBE_TIMEOUT" && value.is_some_and(|v| v == "60")
+        }),
+        "CLI tests probe with a 60 second deadline"
+    );
+    let (p, tools) = machine(1);
+    tools.mode("claude", "sleep");
+    let started = std::time::Instant::now();
+    let out = p
+        .escadre_with(&tools)
+        .env("ESCADRE_TEST_PROBE_TIMEOUT", "1")
+        .arg("init")
+        .output()
+        .unwrap();
+    let took = started.elapsed();
+    assert!(took < std::time::Duration::from_secs(4), "{took:?}");
+    let stderr = String::from_utf8(out.stderr).unwrap();
+    assert!(stderr.contains("it didn't answer"), "{stderr}");
+    tools.assert_only_version();
+}
+
 #[test]
 fn leaves_out_a_tool_whose_starter_wouldnt_plan() {
     let (p, tools) = machine(1 | 4);
