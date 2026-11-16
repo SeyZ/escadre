@@ -102,6 +102,35 @@ fn previews_a_workspace_escadre_could_have_written() {
     tools.assert_only_version();
 }
 
+/// §7.4, DECISIONS 91 (b): a `model` that looks like a secret never reaches `escadre.yaml`.
+#[test]
+fn blocks_a_model_that_looks_like_it_holds_a_secret() {
+    let canary = "sk-ant-api03-canaryMODEL0000";
+    let p = empty_project();
+    let tools = Tools::new(&["claude"]);
+    workspace(
+        &p,
+        "reviewer",
+        &[
+            ("CLAUDE.md", &format!("{HEADER}Review pull requests.\n")),
+            (
+                ".claude/settings.json",
+                &SETTINGS.replacen("{\n", &format!("{{\n  \"model\": \"{canary}\",\n"), 1),
+            ),
+        ],
+    );
+    let (code, stdout, stderr) = import(&p, &tools, &["--yes"]);
+    assert_eq!((code, stderr.as_str()), (Some(0), ""));
+    assert_eq!(
+        stdout,
+        "\n  ✕ reviewer  claude-code  ~/agents/reviewer\n      has a model that looks like it holds a secret, so it isn't shown\n        → set the model in the tool's settings to a model name, then rerun escadre import\n\n  1 can't be imported\n"
+    );
+    assert!(files_of(&p).is_empty(), "nothing is written");
+    let (code, _, stderr) = import(&p, &tools, &["reviewer", "--json"]);
+    assert_eq!(code, Some(1));
+    assert!(!stderr.contains(canary));
+}
+
 #[test]
 fn lists_the_files_whose_formatting_the_next_apply_rewrites() {
     let p = empty_project();

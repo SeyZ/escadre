@@ -8,7 +8,7 @@ use std::sync::Arc;
 
 use escadre_provider::kit::detect::tilde;
 use escadre_provider::kit::import::{
-    SecretSlot, follows_value_rules, role_file, variable_candidates,
+    SecretSlot, follows_value_rules, looks_secret, role_file, variable_candidates,
 };
 use escadre_provider::{
     ChannelSpec, Diagnostic, HostInfo, ImportedAgent, ImportedSecret, ListContext, Provider,
@@ -1069,6 +1069,17 @@ impl<'a> Engine<'a> {
         let config = inputs.config;
         let mut reasons: Vec<Unsupported> = agent.unsupported.clone();
         self.diagnostics.extend(agent.warnings.iter().cloned());
+        // A model import would write into `escadre.yaml` as it is, for every provider
+        // (DECISIONS 91 (b)).
+        if agent.model.as_deref().is_some_and(looks_secret) {
+            reasons.push(
+                Unsupported::new(
+                    "",
+                    "has a model that looks like it holds a secret, so it isn't shown",
+                )
+                .with_fix("set the model in the tool's settings to a model name, then rerun escadre import"),
+            );
+        }
         // What the provider can't import blocks it first, before any rule builds a fix from its
         // files (DECISIONS 87).
         if !reasons.is_empty() {
@@ -2303,6 +2314,34 @@ mod tests {
             )]
         );
         assert!(preview.writes.records.is_empty());
+    }
+
+    /// DECISIONS 91 (b): the core blocks a model that looks like a secret, whatever provider
+    /// lists it, and writes nothing of it; a model name still imports.
+    #[test]
+    fn blocks_a_model_that_looks_like_it_holds_a_secret() {
+        let mut secret = listed("helper", CANARY);
+        secret.model = Some("sk-ant-api03-test-0000".into());
+        let (blocked, _) = preview(vec![secret], true);
+        let c = &blocked.candidates[0];
+        assert_eq!(c.action, Action::Blocked);
+        assert_eq!(
+            c.reasons,
+            [Unsupported::new(
+                "",
+                "has a model that looks like it holds a secret, so it isn't shown"
+            )
+            .with_fix(
+                "set the model in the tool's settings to a model name, then rerun escadre import"
+            )]
+        );
+        assert!(blocked.writes.entries.is_empty() && blocked.writes.config_after.is_none());
+        let mut named = listed("helper", CANARY);
+        named.model = Some("claude-sonnet-4-5".into());
+        assert_eq!(
+            preview(vec![named], true).0.candidates[0].action,
+            Action::Import
+        );
     }
 
     /// `agent` with its tool `tool` reading `${var}` under `key` too, `var` found set to `value`
