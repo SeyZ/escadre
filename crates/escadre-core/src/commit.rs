@@ -8,6 +8,7 @@ use std::path::{Path, PathBuf};
 
 use escadre_provider::{Diagnostic, ReadOnlyFs};
 
+use crate::create::{create_new, create_parents, remove_created};
 use crate::edit::{NewEntry, add_entries};
 use crate::hosts::provider_context;
 use crate::import::{Adopted, ImportInputs, Preview, Seen, pairs, through_link};
@@ -293,20 +294,11 @@ fn steps(
     for (relative, content) in &writes.files {
         let path = dir.join(relative);
         let fail = |e: std::io::Error| failed(relative, e);
-        if let Some(parent) = path.parent() {
-            let missing: Vec<PathBuf> = parent
-                .ancestors()
-                .take_while(|a| a.symlink_metadata().is_err())
-                .map(Path::to_path_buf)
-                .collect();
-            for made in missing.into_iter().rev() {
-                if fault("dir") {
-                    return Err(fail(injected()));
-                }
-                std::fs::create_dir(&made).map_err(fail)?;
-                done.dirs.push(made);
-            }
-        }
+        let allow = || match fault("dir") {
+            true => Err(injected()),
+            false => Ok(()),
+        };
+        create_parents(&path, &mut done.dirs, allow).map_err(fail)?;
         let kind = match relative.starts_with("roles/") {
             true => "role",
             false => "skill",
@@ -314,12 +306,8 @@ fn steps(
         if fault(kind) {
             return Err(fail(injected()));
         }
-        let mut file = match std::fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&path)
-        {
-            Ok(file) => file,
+        match create_new(&path, content, &mut done.files) {
+            Ok(()) => {}
             Err(e) if e.kind() == ErrorKind::AlreadyExists => {
                 return Err(Box::new(
                     Diagnostic::error(
@@ -330,9 +318,7 @@ fn steps(
                 ));
             }
             Err(e) => return Err(fail(e)),
-        };
-        done.files.push(path);
-        file.write_all(content.as_bytes()).map_err(fail)?;
+        }
         written.push(relative.clone());
     }
     // Step 3: escadre.yaml.
@@ -600,29 +586,20 @@ fn rollback(
         restored.map_err(|_| Restore::Config)?;
     }
     // Each removal that fails leaves its path behind, said in a warning.
-    let undo = |path: &PathBuf, remove: fn(&Path) -> std::io::Result<()>| {
-        let removed = match fault("remove") {
-            true => Err(injected()),
-            false => remove(path),
-        };
-        let error = removed.err()?;
-        let name = path.strip_prefix(dir).unwrap_or(path).display().to_string();
-        Some(
+    let fault = || fault("remove").then(injected);
+    Ok(remove_created(
+        dir,
+        &done.files,
+        &done.dirs,
+        fault,
+        |name, error| {
             Diagnostic::warning(
                 "import/left-behind",
                 format!("couldn't remove {name}: {error}"),
             )
-            .with_fix("remove it yourself before you rerun escadre import"),
-        )
-    };
-    let mut left = Vec::new();
-    for file in done.files.iter().rev() {
-        left.extend(undo(file, |p| std::fs::remove_file(p)));
-    }
-    for made in done.dirs.iter().rev() {
-        left.extend(undo(made, |p| std::fs::remove_dir(p)));
-    }
-    Ok(left)
+            .with_fix("remove it yourself before you rerun escadre import")
+        },
+    ))
 }
 
 #[cfg(test)]

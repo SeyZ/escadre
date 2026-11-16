@@ -6,6 +6,7 @@ mod api;
 mod apply;
 mod channels;
 mod commit;
+mod create;
 mod detect;
 mod diagnostics;
 mod drift;

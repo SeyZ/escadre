@@ -1,12 +1,13 @@
 //! `init` (M7 spec §6): the starter agents for the tools this machine has, the files they go in,
 //! and what `init` prints. Nothing here overwrites a file.
 
-use std::io::{ErrorKind, Write};
+use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 
 use escadre_provider::{AgentSpec, Diagnostic, Provider, ReadOnlyFs, Rights, Starter};
 
 use crate::ansi::green;
+use crate::create::{create_new, create_parents, remove_created};
 use crate::detect::detect_on;
 use crate::hosts::Hosts;
 use crate::resolve::ProviderResolver;
@@ -359,55 +360,30 @@ fn create_file(
         return Err(message);
     }
     let path = dir.join(relative);
-    if let Some(parent) = path.parent() {
-        let missing: Vec<PathBuf> = parent
-            .ancestors()
-            .take_while(|a| std::fs::symlink_metadata(a).is_err())
-            .map(Path::to_path_buf)
-            .collect();
-        let made = std::fs::create_dir_all(parent);
-        // Outermost first, and only the levels that now exist: a deeper one may have failed.
-        dirs.extend(
-            missing
-                .into_iter()
-                .rev()
-                .filter(|d| std::fs::symlink_metadata(d).is_ok_and(|m| m.is_dir())),
-        );
-        made.map_err(|e| format!("can't write {relative}: {e}"))?;
-    }
-    let mut file = std::fs::OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .open(&path)
-        .map_err(|e| match e.kind() {
-            // It appeared since the check: still never overwritten.
-            ErrorKind::AlreadyExists => format!("{relative} already exists"),
-            _ => format!("can't write {relative}: {e}"),
-        })?;
-    created.push(path);
-    file.write_all(content.as_bytes())
-        .map_err(|e| format!("can't write {relative}: {e}"))
+    create_parents(&path, dirs, || Ok(())).map_err(|e| format!("can't write {relative}: {e}"))?;
+    create_new(&path, content, created).map_err(|e| match e.kind() {
+        // It appeared since the check: still never overwritten.
+        ErrorKind::AlreadyExists => format!("{relative} already exists"),
+        _ => format!("can't write {relative}: {e}"),
+    })
 }
 
 /// Deletes `created`, then `dirs`, newest first: an `init/left-behind` warning for each one that
 /// stays, named relative to `dir`.
 fn undo(dir: &Path, created: &[PathBuf], dirs: &[PathBuf]) -> Vec<Diagnostic> {
-    let files = created.iter().rev().map(|f| (f, std::fs::remove_file(f)));
-    let dirs = dirs.iter().rev().map(|d| (d, std::fs::remove_dir(d)));
-    files
-        .chain(dirs)
-        .filter_map(|(path, removed)| {
-            let error = removed.err()?;
-            let name = path.strip_prefix(dir).unwrap_or(path).display().to_string();
-            Some(
-                Diagnostic::warning(
-                    "init/left-behind",
-                    format!("couldn't remove {name}: {error}"),
-                )
-                .with_fix("remove it yourself before you rerun escadre init"),
+    remove_created(
+        dir,
+        created,
+        dirs,
+        || None,
+        |name, error| {
+            Diagnostic::warning(
+                "init/left-behind",
+                format!("couldn't remove {name}: {error}"),
             )
-        })
-        .collect()
+            .with_fix("remove it yourself before you rerun escadre init")
+        },
+    )
 }
 
 /// §6.5: one `✓` line per agent, padded like a plan, then where the files went.
