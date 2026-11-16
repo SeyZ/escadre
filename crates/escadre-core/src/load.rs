@@ -278,6 +278,40 @@ pub fn load_config_source(source: &str, path: &Path, display_path: &str) -> Load
     }
 }
 
+/// `load_config_source` as `import` reads `escadre.yaml` (DECISIONS 91 (a)): a file without an
+/// `agents` key (only `targets:`, only `version: 1`) loads as if it ended with `agents: {}`, since
+/// import adds the section itself. The text import edits stays as it is. Where that can't be
+/// appended (a flow map), M1's error says how to add it.
+pub fn load_import_config(source: &str, path: &Path, display_path: &str) -> LoadOutcome {
+    let mut loaded = load_config_source(source, path, display_path);
+    let missing = |d: &Diagnostic| {
+        d.code == "config/missing-key" && d.path.is_empty() && d.message.ends_with("\"agents\"")
+    };
+    if !loaded.diagnostics.iter().any(missing) {
+        return loaded;
+    }
+    let newline = match source.is_empty() || source.ends_with('\n') {
+        true => "",
+        false => "\n",
+    };
+    let appended = load_config_source(
+        &format!("{source}{newline}agents: {{}}\n"),
+        path,
+        display_path,
+    );
+    if appended.config.is_some() {
+        return appended;
+    }
+    let name = path
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    for d in loaded.diagnostics.iter_mut().filter(|d| missing(d)) {
+        d.fix = Some(format!("write agents: {{}} in {name}"));
+    }
+    loaded
+}
+
 /// `quote it: provider: "@escadre/codex"` when the error points at a plain value starting with `@`,
 /// which YAML reserves. Inside a flow list or map, just the quoted value.
 fn quote_fix(source: &str, pos: Pos) -> Option<String> {

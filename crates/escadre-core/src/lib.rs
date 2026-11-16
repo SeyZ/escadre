@@ -56,7 +56,7 @@ pub use init::{
 };
 pub use load::{
     LoadOutcome, LoadedConfig, RawAgent, RawChannel, RawConfig, RawId, RawRights, RawTarget,
-    RawTool, config_not_found, find_config, load_config, load_config_source,
+    RawTool, config_not_found, find_config, load_config, load_config_source, load_import_config,
 };
 pub use lock::{
     LockStatus, ProcFs, ProcessCheck, Ps, StateLock, lock_status, locked, system_processes,

@@ -9,8 +9,8 @@ use std::sync::Arc;
 use escadre_core::{
     AccountUse, Accounts, Action, HostPool, ImportInputs, ImportRequest, KeyUse, LocalFs,
     ProviderResolver, Resolution, Secrets, ThreadSleeper, ValueMode, Values, accounts_in_use,
-    commit_import, find_config, known_hosts, load_config, load_config_source, preview_import,
-    read_state_text, resolve_config, ssh_exit_args, system_processes,
+    commit_import, find_config, known_hosts, load_config, load_config_source, load_import_config,
+    preview_import, read_state_text, resolve_config, ssh_exit_args, system_processes,
 };
 use escadre_provider::{Diagnostic, HostInfo, ProviderContext};
 
@@ -67,7 +67,8 @@ pub fn run(
         .then(|| std::fs::read_to_string(&path).ok())
         .flatten();
     let loaded = match (&text, exists) {
-        (Some(text), _) => load_config_source(text, &path, &display),
+        // Without an `agents` key it reads as one without agents: import adds the section.
+        (Some(text), _) => load_import_config(text, &path, &display),
         (None, true) => load_config(&path, &display),
         // No config yet: it reads as one without agents until import writes it.
         (None, false) => load_config_source("agents: {}\n", &path, &display),

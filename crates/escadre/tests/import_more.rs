@@ -118,6 +118,60 @@ fn imports_from_a_target_only_when_every_host_matches() {
     );
 }
 
+/// §7.1, §7.7.1, DECISIONS 91 (a): `--on` needs a target, so the first `escadre.yaml` of a fleet
+/// holds only `targets:`; import adds the `agents` section itself.
+#[test]
+fn imports_on_a_target_from_an_escadre_yaml_that_holds_only_targets() {
+    let ci = "targets:\n  ci:\n    hosts: [ci-1.internal]\n";
+    let fleet = Fleet::new(&format!(
+        "{ci}agents:\n  reviewer:\n    provider: claude-code\n    on: ci\n    workspace: ~/agents/reviewer\n    role: ./reviewer.md\n"
+    ));
+    std::fs::write(fleet.project.path("reviewer.md"), "Review pull requests.\n").unwrap();
+    fleet.escadre().args(["apply", "--yes"]).assert().code(0);
+    trust(
+        &fleet.home("ci-1.internal"),
+        &fleet.home("ci-1.internal").join("agents/reviewer"),
+    );
+    fleet.configure(ci);
+    std::fs::remove_dir_all(fleet.project.path(".escadre")).unwrap();
+    let out = fleet
+        .escadre()
+        .args(["import", "--on", "ci", "--provider", "claude-code"])
+        .output()
+        .unwrap();
+    assert_eq!(String::from_utf8(out.stderr).unwrap(), "");
+    assert_eq!(
+        String::from_utf8(out.stdout).unwrap(),
+        "\n  + reviewer  claude-code  ~/agents/reviewer  on ci\n      + roles/reviewer.md\n\n  1 to import\n  Run escadre import --yes to bring it under management.\n"
+    );
+    assert_eq!(out.status.code(), Some(0));
+    assert_eq!(
+        fleet.project.read("escadre.yaml"),
+        ci,
+        "the preview wrote nothing"
+    );
+    let out = fleet
+        .escadre()
+        .args(["import", "--on", "ci", "--provider", "claude-code", "--yes"])
+        .output()
+        .unwrap();
+    assert_eq!(
+        (out.status.code(), String::from_utf8(out.stderr).unwrap()),
+        (Some(0), String::new())
+    );
+    assert_eq!(
+        fleet.project.read("escadre.yaml"),
+        format!(
+            "{ci}\nagents:\n  reviewer:\n    provider: claude-code\n    on: ci\n    workspace: ~/agents/reviewer\n    role: ./roles/reviewer.md\n"
+        )
+    );
+    let plan = fleet.escadre().arg("plan").output().unwrap();
+    assert_eq!(
+        String::from_utf8(plan.stdout).unwrap(),
+        "\n  No changes. Your agents match escadre.yaml.\n"
+    );
+}
+
 /// An OpenClaw `support` agent whose Slack account holds `bot` and `app`.
 fn openclaw(bot: &str, app: &str) -> (Project, Tools) {
     let p = empty_project();

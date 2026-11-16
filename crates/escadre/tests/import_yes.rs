@@ -116,6 +116,38 @@ fn imports_an_identical_workspace_and_plans_no_changes() {
     tools.assert_only_version();
 }
 
+/// §7.7.1, DECISIONS 91 (a): an `escadre.yaml` without an `agents` key gains the section.
+#[test]
+fn adds_the_agents_section_to_an_escadre_yaml_that_has_none() {
+    let p = empty_project();
+    let tools = Tools::new(&["claude"]);
+    reviewer(&p, false);
+    std::fs::write(p.path("escadre.yaml"), "version: 1\n").unwrap();
+    let (code, stdout, stderr) = run(&p, &tools, &["import", "--yes"]);
+    assert_eq!((code, stderr.as_str()), (Some(0), ""));
+    assert!(stdout.ends_with("\n  Done. 1 imported.\n"), "{stdout}");
+    assert_eq!(p.read("escadre.yaml"), CONFIG);
+    assert_eq!(
+        run(&p, &tools, &["plan"]).1,
+        "\n  No changes. Your agents match escadre.yaml.\n"
+    );
+}
+
+/// DECISIONS 91 (a): where import can't append `agents: {}` (a flow map), M1's error says how.
+#[test]
+fn says_how_to_add_agents_where_import_cant_add_them() {
+    let p = empty_project();
+    let tools = Tools::new(&["claude"]);
+    reviewer(&p, false);
+    std::fs::write(p.path("escadre.yaml"), "{version: 1}\n").unwrap();
+    let (code, stdout, stderr) = run(&p, &tools, &["import"]);
+    assert_eq!((code, stdout.as_str()), (Some(1), ""));
+    assert_eq!(
+        stderr,
+        "  ✕ escadre.yaml is missing \"agents\"  escadre.yaml:1:1\n    → write agents: {} in escadre.yaml\n"
+    );
+}
+
 #[test]
 fn imports_an_equivalent_workspace_and_plans_exactly_its_formatting_updates() {
     let p = empty_project();
