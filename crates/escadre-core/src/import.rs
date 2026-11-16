@@ -1062,8 +1062,36 @@ impl<'a> Engine<'a> {
         Ok((to_set, taking))
     }
 
-    /// §7.4 to §7.6 for a candidate to import, or (`existing`) one to adopt.
+    /// §7.4 to §7.6 for a candidate to import, or (`existing`) one to adopt, then its listing's
+    /// warnings, where they'd have been said first. A literal import keeps names its agent and
+    /// goes with a blocked candidate, since nothing of it is written (DECISIONS 91 (e)); a fix to
+    /// adopt it after restoring `escadre.yaml` goes with an agent it already adopts (DECISIONS 88
+    /// amendment).
     fn check(
+        &mut self,
+        provider: &dyn Provider,
+        agent: ImportedAgent,
+        existing: Option<&ResolvedAgent>,
+    ) -> Candidate {
+        let warnings = agent.warnings.clone();
+        let at = self.diagnostics.len();
+        let candidate = self.judge(provider, agent, existing);
+        let blocked = candidate.action == Action::Blocked;
+        let kept: Vec<Diagnostic> = warnings
+            .into_iter()
+            .filter_map(|w| match w.code.as_str() {
+                "import/literal-value" if blocked => None,
+                "import/literal-value" => Some(w.with_agent(candidate.name.as_str())),
+                "claude-managed-agents/own-skills" if existing.is_some() => None,
+                _ => Some(w),
+            })
+            .collect();
+        self.diagnostics.splice(at..at, kept);
+        candidate
+    }
+
+    /// `check` without the listing's warnings.
+    fn judge(
         &mut self,
         provider: &dyn Provider,
         mut agent: ImportedAgent,
@@ -1073,7 +1101,6 @@ impl<'a> Engine<'a> {
         let name_of = provider.name().to_string();
         let config = inputs.config;
         let mut reasons: Vec<Unsupported> = agent.unsupported.clone();
-        self.diagnostics.extend(agent.warnings.iter().cloned());
         // A model import would write into `escadre.yaml` as it is, for every provider
         // (DECISIONS 91 (b)).
         if agent.model.as_deref().is_some_and(looks_secret) {
@@ -2379,6 +2406,22 @@ mod tests {
         assert!(!read.holds(&folder));
         std::fs::remove_dir_all(&folder).unwrap();
         assert!(!read.holds(&folder));
+    }
+
+    /// DECISIONS 91 (e): `import/literal-value` warnings name their agent, and a blocked
+    /// candidate's are dropped, since nothing of it is written.
+    #[test]
+    fn names_the_agent_of_each_literal_kept_and_drops_a_blocked_ones() {
+        let literal = escadre_provider::kit::import::literal_value("tools.t.args");
+        let mut kept = listed("alpha", "test-value-alpha-0001");
+        kept.warnings = vec![literal.clone()];
+        let mut blocked = listed("beta", "test-value-beta-0002");
+        blocked.warnings = vec![literal.clone()];
+        blocked.unsupported = vec![Unsupported::new("", "has an argument that holds a secret")];
+        let (preview, _) = preview(vec![kept, blocked], true);
+        let actions: Vec<Action> = preview.candidates.iter().map(|c| c.action).collect();
+        assert_eq!(actions, [Action::Import, Action::Blocked]);
+        assert_eq!(preview.diagnostics, [literal.with_agent("alpha")]);
     }
 
     /// DECISIONS 91 (b): the core blocks a model that looks like a secret, whatever provider

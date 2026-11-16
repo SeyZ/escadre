@@ -194,21 +194,15 @@ fn adopts_an_agent_escadre_yaml_has_when_its_state_is_lost() {
         stdout.starts_with("\n  ~ researcher  claude-managed-agents  agent_test0001 (researcher)  (in escadre.yaml, not in state yet)\n"),
         "{stdout}"
     );
-    assert!(
-        stderr.ends_with(&format!(
-            "{}{}",
-            tagged("researcher"),
-            own_skills("researcher")
-        )),
-        "{stderr}"
-    );
+    // DECISIONS 88 amendment: escadre.yaml already names its skills, so no own-skills warning.
+    assert!(stderr.ends_with(&tagged("researcher")), "{stderr}");
+    assert!(!stderr.contains("uses skills Escadre uploaded"), "{stderr}");
     assert_eq!(p.read("escadre.yaml"), config, "adopting writes state only");
     let (code, stdout, _) = run(&p, &server, &["plan"]);
     assert_eq!(
         (code, stdout.as_str()),
         (Some(0), "\n  No changes. Your agents match escadre.yaml.\n")
     );
-    assert!(only_gets(&server, before), "import sends only GETs");
     for text in [stdout, stderr, p.read(".escadre/state.json")] {
         assert!(!text.contains(KEY));
     }
@@ -228,6 +222,7 @@ fn adopts_an_agent_escadre_yaml_has_when_its_state_is_lost() {
             format!("{}{}", tagged("researcher"), own_skills("researcher"))
         )
     );
+    assert!(only_gets(&server, before), "import sends only GETs");
 }
 
 #[test]
