@@ -309,3 +309,69 @@ fn says_to_rename_the_account_when_a_channel_is_taken() {
     );
     tools.assert_only_version();
 }
+
+/// A host `cat` that reads `openclaw.json` once, for the listing, then fails every later read
+/// of it, copying the file's bot token line to stderr, as a broken host might.
+const CAT_ONCE: &str = r#"#!/bin/sh
+case "$*" in
+  *openclaw.json*)
+    count="$HOME/../cat-count"
+    if [ -e "$count" ]; then
+      /usr/bin/grep -m 1 botToken "$1" >&2
+      exit 1
+    fi
+    : > "$count" ;;
+esac
+exec /bin/cat "$@"
+"#;
+
+/// DECISIONS 46, 73: a value a listing finds masks what's printed from the moment `list`
+/// returns. For `support`, which you didn't name, that is the only way its token reaches the
+/// masker, and the host error about `helper`, which you named, quotes the line that holds it.
+#[test]
+fn masks_a_value_the_listing_found_in_a_host_error_that_follows() {
+    let ci = "targets:\n  ci:\n    hosts: [ci-1.internal]\n";
+    let fleet = common::Fleet::new(&format!(
+        "{ci}{}",
+        ORIGINAL.replace(
+            "    provider: openclaw\n",
+            "    provider: openclaw\n    on: ci\n"
+        ) + "  helper:\n    provider: openclaw\n    on: ci\n    workspace: ~/agents/helper\n    role: ./reviewer.md\n"
+    ));
+    let oc = fleet.home("ci-1.internal").join(".openclaw");
+    std::fs::create_dir_all(&oc).unwrap();
+    std::fs::write(
+        oc.join("openclaw.json"),
+        "{\"agents\": {\"ownership\": \"explicit\"}}\n",
+    )
+    .unwrap();
+    let mut apply = fleet.escadre();
+    apply
+        .env("SLACK_BOT_TOKEN", BOT)
+        .env("SLACK_APP_TOKEN", APP);
+    let (code, _, stderr) = sweep().check(&mut apply, &["apply", "--yes"]);
+    assert_eq!(code, Some(0), "{stderr}");
+    std::fs::remove_dir_all(fleet.project.path(".escadre")).unwrap();
+    fleet.configure(ci);
+    let bin = fleet.root.path().join("ci-1.internal/bin");
+    std::fs::create_dir_all(&bin).unwrap();
+    let tools = Tools::new(&[]);
+    tools.install(&bin, "openclaw");
+    std::fs::write(bin.join("cat"), CAT_ONCE).unwrap();
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(bin.join("cat"), std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    let (code, stdout, stderr) =
+        sweep().check(&mut fleet.escadre(), &["import", "--on", "ci", "helper"]);
+    assert_eq!(
+        (code, stderr.as_str()),
+        (Some(1), "  ✕ helper can't be imported\n"),
+        "{stdout}"
+    );
+    assert_eq!(
+        stdout,
+        "\n  ✕ helper  openclaw  agents.entries.helper  on ci\n      command failed on ci-1.internal: \"botToken\": \"${SUPPORT_SLACK_BOT_TOKEN}\"\n\n  1 can't be imported\n"
+    );
+    tools.assert_only_version();
+}
