@@ -11,7 +11,7 @@ use escadre_core::{
     Plan, StatusLine, Summary, format_diagnostic, has_errors, render_apply_line,
     render_apply_summary, render_drift, render_hint, render_plan, render_status, render_valid,
 };
-use escadre_core::{Preview, RightsChange, render_import_hint, render_preview};
+use escadre_core::{Preview, RightsChange, render_applied, render_import_hint, render_preview};
 use escadre_provider::plugin::StderrSink;
 use escadre_provider::{Diagnostic, ImportedSecret, Unsupported};
 use serde::Serialize;
@@ -395,6 +395,18 @@ impl Report {
         self.document(|d| {
             d.candidates = Some(candidates);
             d.variables = (!preview.variables.is_empty()).then(|| preview.variables.clone());
+        });
+    }
+
+    /// What `import --yes` did, after the preview: `written` relative to the config's directory,
+    /// in write order.
+    pub fn import_applied(&self, preview: &Preview, written: Vec<String>) {
+        self.out(&render_applied(preview, self.color));
+        self.document(|d| {
+            for c in d.candidates.iter_mut().flatten() {
+                c.applied = matches!(c.action, "import" | "adopt");
+            }
+            d.written = Some(written);
         });
     }
 

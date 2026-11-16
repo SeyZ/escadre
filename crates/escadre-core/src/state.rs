@@ -186,16 +186,26 @@ fn state_path(dir: &Path) -> PathBuf {
 
 /// `<dir>/.escadre/state.json`; a missing file is the empty state.
 pub fn read_state(dir: &Path) -> Result<State> {
+    read_state_text(dir).map(|(state, _)| state)
+}
+
+/// `read_state`, with the text it parsed (`None` without a state file), read once, so a
+/// command that checks later that state hasn't changed compares the very bytes it parsed.
+pub fn read_state_text(dir: &Path) -> Result<(State, Option<String>)> {
     let path = state_path(dir);
     let text = match std::fs::read_to_string(&path) {
         Ok(text) => text,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(State::empty()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok((State::empty(), None)),
         Err(e) => {
             return Err(Error::Message(format!(
                 "can't read .escadre/state.json: {e}"
             )));
         }
     };
+    parse_state(&text).map(|state| (state, Some(text)))
+}
+
+fn parse_state(text: &str) -> Result<State> {
     // M7 §12: a line and a column only, never text from the file.
     let invalid = |e: serde_json::Error| {
         Error::from(
@@ -210,7 +220,7 @@ pub fn read_state(dir: &Path) -> Result<State> {
             .with_fix("restore it from git or a backup"),
         )
     };
-    let value: serde_json::Value = serde_json::from_str(&text).map_err(invalid)?;
+    let value: serde_json::Value = serde_json::from_str(text).map_err(invalid)?;
     if value
         .get("version")
         .and_then(serde_json::Value::as_u64)
@@ -224,7 +234,7 @@ pub fn read_state(dir: &Path) -> Result<State> {
         .into());
     }
     // Parsed again from the text, so a shape error has its position too.
-    serde_json::from_str(&text).map_err(invalid)
+    serde_json::from_str(text).map_err(invalid)
 }
 
 /// Writes `state.json.tmp`, then renames it over `state.json`.

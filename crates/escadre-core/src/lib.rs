@@ -5,6 +5,7 @@ mod ansi;
 mod api;
 mod apply;
 mod channels;
+mod commit;
 mod detect;
 mod diagnostics;
 mod drift;
@@ -36,6 +37,7 @@ pub use api::{
     Sleeper, ThreadSleeper, account_id, accounts_in_use, base_url, id_in_account, request_url,
 };
 pub use apply::{ChangeReport, apply_plan, apply_plan_with};
+pub use commit::{Fault, commit_import};
 pub use detect::{detect_account, detect_on};
 pub use diagnostics::{format_diagnostic, has_errors};
 pub use drift::{DriftItem, DriftKind, DriftOutput, detect_drift, detect_drift_with, render_drift};
@@ -86,7 +88,7 @@ pub use ssh::{
 };
 pub use state::{
     AgentState, Released, ResourceState, RetiringState, RightsState, State, hash_content,
-    read_state, write_state,
+    read_state, read_state_text, write_state,
 };
 pub use status::{AgentStatus, StatusLine, agent_statuses, render_status, status_exit_code};
 pub use targets::{BadHost, Host, ResolvedTarget, parse_host};

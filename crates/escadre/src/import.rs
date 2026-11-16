@@ -1,15 +1,16 @@
-//! `escadre import` (M7 spec §7): the agents your tools already have, previewed. Without `--yes`
-//! nothing is written anywhere: no `escadre.yaml`, role or skill file, state or lock.
+//! `escadre import` (M7 spec §7): the agents your tools already have, previewed, then with
+//! `--yes` brought under management. Without `--yes` nothing is written anywhere: no
+//! `escadre.yaml`, role or skill file, state or lock.
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use escadre_core::{
-    AccountUse, Accounts, HostPool, ImportInputs, ImportRequest, KeyUse, LocalFs, ProviderResolver,
-    Resolution, Secrets, ThreadSleeper, ValueMode, Values, accounts_in_use, find_config,
-    known_hosts, load_config, load_config_source, preview_import, read_state, resolve_config,
-    ssh_exit_args,
+    AccountUse, Accounts, Action, HostPool, ImportInputs, ImportRequest, KeyUse, LocalFs,
+    ProviderResolver, Resolution, Secrets, ThreadSleeper, ValueMode, Values, accounts_in_use,
+    commit_import, find_config, known_hosts, load_config, load_config_source, preview_import,
+    read_state_text, resolve_config, ssh_exit_args, system_processes,
 };
 use escadre_provider::{Diagnostic, HostInfo, ProviderContext};
 
@@ -61,13 +62,15 @@ pub fn run(
     // As `run` does, so `roles/`, `.env` and `.escadre/` are where `plan` and `apply` look.
     let path = std::fs::canonicalize(&path).unwrap_or(path);
     let display = display_path(&cwd, &path);
-    let (text, loaded) = match exists {
-        true => (
-            std::fs::read_to_string(&path).ok(),
-            load_config(&path, &display),
-        ),
+    // Read once: `--yes` checks the very bytes it parsed haven't changed (§7.7 step 1).
+    let text = exists
+        .then(|| std::fs::read_to_string(&path).ok())
+        .flatten();
+    let loaded = match (&text, exists) {
+        (Some(text), _) => load_config_source(text, &path, &display),
+        (None, true) => load_config(&path, &display),
         // No config yet: it reads as one without agents until import writes it.
-        false => (None, load_config_source("agents: {}\n", &path, &display)),
+        (None, false) => load_config_source("agents: {}\n", &path, &display),
     };
     report.diagnostics(&loaded.diagnostics);
     let Some(config) = loaded.config else {
@@ -83,8 +86,8 @@ pub fn run(
         home: home.to_string_lossy().into_owned(),
         env: env.clone(),
     };
-    let state = match read_state(&config.dir) {
-        Ok(state) => state,
+    let (state, state_text) = match read_state_text(&config.dir) {
+        Ok(read) => read,
         Err(error) => return report.fail(error.into_diagnostic("state/invalid")),
     };
     // As `run` sets them up: plugins print masked with every value Escadre could know, and
@@ -181,6 +184,7 @@ pub fn run(
         config: &config,
         text,
         state: &state,
+        state_text,
         providers: &providers,
         hosts: &hosts,
         env: &env,
@@ -200,12 +204,53 @@ pub fn run(
     if !preview.stopped {
         report.import_preview(&preview, !cli.yes && !failed);
     }
+    let ready = preview
+        .candidates
+        .iter()
+        .any(|c| matches!(c.action, Action::Import | Action::Adopt));
+    let mut code = u8::from(failed);
+    if cli.yes && !failed && ready {
+        let faults = faults(&env);
+        let fault = |point: &str| faults.iter().any(|f| f == point);
+        match commit_import(&preview, &inputs, &*system_processes(), &fault) {
+            Ok((written, warning)) => {
+                report.diagnostics(warning.as_slice());
+                report.import_applied(&preview, written);
+                // Said again after `Done.` (§7.8); `--json` has them once.
+                if !report.is_json() {
+                    let again: Vec<Diagnostic> = preview
+                        .diagnostics
+                        .iter()
+                        .filter(|d| d.code == "import/literal-value")
+                        .cloned()
+                        .collect();
+                    report.diagnostics(&again);
+                }
+            }
+            Err(error) => code = report.fail(*error),
+        }
+    }
     if let Some(control_path) = &control_path {
         for host in hosts.contacted() {
             ssh.run(&ssh_exit_args(host, control_path), None);
         }
     }
-    u8::from(failed)
+    code
+}
+
+/// `ESCADRE_TEST_IMPORT_FAULT=<point>[,<point>]`: a test hook that makes `import --yes` fail on
+/// purpose at those points of §7.7 (plan Decision 30). Debug builds only, so a release `import`
+/// never fails on purpose (DECISIONS 73, R12).
+#[cfg(debug_assertions)]
+fn faults(env: &BTreeMap<String, String>) -> Vec<String> {
+    env.get("ESCADRE_TEST_IMPORT_FAULT")
+        .map(|v| v.split(',').map(String::from).collect())
+        .unwrap_or_default()
+}
+
+#[cfg(not(debug_assertions))]
+fn faults(_env: &BTreeMap<String, String>) -> Vec<String> {
+    Vec::new()
 }
 
 /// The accounts the listing itself reaches (§7.1): an API target's with `--on`, else the

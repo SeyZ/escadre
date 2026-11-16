@@ -21,8 +21,7 @@ use crate::hosts::{Hosts, display_label, located_id, provider_context};
 use crate::load::{LoadedConfig, RawConfig, RawTool, load_config_source};
 use crate::paths::resolve_path;
 use crate::plan::{
-    AgentChange, Placement, PlanInputs, RightsChange, Sign, agent_placements, compute_plan_with,
-    diff_rights, inspect_on, placed, seen,
+    Placement, RightsChange, Sign, agent_placements, diff_rights, inspect_on, placed, seen,
 };
 use crate::resolve::{ProviderResolver, Resolution, ResolvedAgent, resolve_config};
 use crate::secrets::{Secrets, ValueMode, plan_texts, resolve_values};
@@ -98,6 +97,9 @@ pub(crate) struct Seen {
     pub placement: Placement,
     pub id: String,
     pub label: String,
+    /// The variables its agent materializes, which this machine's `env_present` leaves out, as
+    /// when the preview read it.
+    pub materialized: Vec<String>,
     pub content: Option<String>,
 }
 
@@ -106,6 +108,8 @@ pub(crate) struct Seen {
 pub struct Writes {
     /// `escadre.yaml`'s bytes as read, `None` when there was none.
     pub config_before: Option<String>,
+    /// The state's bytes as read, `None` when there was no state file.
+    pub state_before: Option<String>,
     /// Its bytes with the new entries, `None` when it gains none.
     pub config_after: Option<String>,
     /// Role and skill files to create, relative to the config's directory.
@@ -117,12 +121,14 @@ pub struct Writes {
     /// The entries `escadre.yaml` gains, for the final check.
     pub entries: Vec<NewEntry>,
     pub(crate) seen: Vec<Seen>,
-    /// Every other agent's plan before the import.
-    pub(crate) others: Vec<AgentChange>,
     /// Imported and adopted agents, and the located ids of their formatting updates.
     pub(crate) formatting: BTreeMap<String, Vec<String>>,
     /// Every value this run holds in memory, by variable name: to mask, never to print.
     pub values: BTreeMap<String, String>,
+    /// The values the accepted agents hold, under their final names: what the final plan needs
+    /// beyond the environment and `.env` (plan Decision 32). A listing's proposed names never
+    /// get here, so one value can't sit under two names.
+    pub(crate) plan_values: BTreeMap<String, String>,
 }
 
 /// The preview (§7.8), and what `--yes` would write.
@@ -159,6 +165,8 @@ pub struct ImportInputs<'a> {
     /// `escadre.yaml`'s text, `None` when there's none yet.
     pub text: Option<String>,
     pub state: &'a State,
+    /// The state file's text, the bytes `state` was parsed from; `None` without one.
+    pub state_text: Option<String>,
     pub providers: &'a dyn ProviderResolver,
     pub hosts: &'a dyn Hosts,
     /// This process's environment.
@@ -684,42 +692,23 @@ pub fn preview_import(inputs: &ImportInputs, request: &ImportRequest) -> Preview
     }
     let mut writes = engine.writes;
     writes.config_before = inputs.text.clone();
+    writes.state_before = inputs.state_text.clone();
     writes.config_after = (!writes.entries.is_empty()).then_some(engine.text);
     // The values the config's agents use are held too: they mask what's printed.
     let secrets = Secrets::new(inputs.env.clone(), config);
     let values = resolve_values(&current, config, &secrets, ValueMode::Plan);
     (inputs.found)(&pairs(&values.values));
-    for (name, value) in &values.values {
-        writes
-            .values
-            .entry(name.clone())
-            .or_insert_with(|| value.clone());
+    for (name, value) in values.values {
+        writes.values.entry(name).or_insert(value);
     }
-    // Every other agent's plan before the import, for the final check (§7.7 step 5), when
-    // there's something to write. Read only, with no value render.
-    if !writes.records.is_empty() {
-        let plan_inputs = PlanInputs {
-            values: values.values,
-            refuse_handovers: false,
-            for_apply: false,
-            config: Some(config),
-        };
-        writes.others = compute_plan_with(
-            &current.agents,
-            inputs.state,
-            providers,
-            inputs.hosts,
-            &plan_inputs,
-        )
-        .plan
-        .changes;
-    }
+    // Every other agent's plan is computed by `--yes` only, under the lock (§7.7): a preview
+    // never reaches a host or an account for an agent it doesn't import.
     preview.writes = writes;
     preview
 }
 
 /// `values` as name and value pairs, for `found`.
-fn pairs(values: &BTreeMap<String, String>) -> Vec<(String, String)> {
+pub(crate) fn pairs(values: &BTreeMap<String, String>) -> Vec<(String, String)> {
     values.iter().map(|(k, v)| (k.clone(), v.clone())).collect()
 }
 
@@ -1177,6 +1166,7 @@ impl<'a> Engine<'a> {
         self.writes
             .formatting
             .insert(name.clone(), round.formatting_ids);
+        self.writes.plan_values.extend(vars.clone());
         self.writes.values.extend(vars);
         self.taken.extend(taking);
         for (path, content) in &files {
@@ -1249,19 +1239,12 @@ impl<'a> Engine<'a> {
                 .map(|f| (f.path.clone(), f.content.clone()))
                 .collect();
             ours.sort();
-            // `Some(true)`: free, so written; `Some(false)`: identical, so adopted as it is.
-            let free_or_same = |base: &str| {
-                let root = dir.join(base);
-                if !root.exists() && root.symlink_metadata().is_err() {
-                    return Some(true);
-                }
-                (skill_folder(&root).as_ref() == Some(&ours)).then_some(false)
-            };
             let first = format!("skills/{}", skill.name);
             let second = format!("skills/{}/{}", agent.name, skill.name);
-            let chosen = [first, second]
-                .into_iter()
-                .find_map(|base| free_or_same(&base).map(|fresh| (base, fresh)));
+            let chosen = [first, second].into_iter().find_map(|base| {
+                self.skill_place(&base, &ours, &files)
+                    .map(|fresh| (base, fresh))
+            });
             let Some((base, fresh)) = chosen else {
                 return Err(taken(self, format!("skills/{}/", skill.name)));
             };
@@ -1386,6 +1369,64 @@ impl<'a> Engine<'a> {
         Ok((writes, files, entries))
     }
 
+    /// Whether the skill folder `base` (relative to the config's directory) can hold `ours`:
+    /// `Some(true)` when it's free, so written; `Some(false)` when it already holds exactly
+    /// `ours`, on disk or planned by this run, so used as it is; `None` when it's taken, or
+    /// inside a skill folder. A folder is either planned whole or not at all, so the overlay
+    /// always holds a planned folder's complete content (`resolve` reads a folder from the
+    /// overlay only when its `SKILL.md` is there).
+    fn skill_place(
+        &self,
+        base: &str,
+        ours: &[(String, String)],
+        files: &[(String, String)],
+    ) -> Option<bool> {
+        let dir = &self.inputs.config.dir;
+        let root = dir.join(base);
+        // The files this run plans under `base`, earlier candidates' and this one's.
+        let planned_under = |prefix: &Path| -> Vec<(String, String)> {
+            let planned = self.overlay.iter().map(|(p, c)| (p.clone(), c));
+            let mine = files.iter().map(|(p, c)| (dir.join(p), c));
+            planned
+                .chain(mine)
+                .filter_map(|(path, content)| {
+                    let rest = path.strip_prefix(prefix).ok()?;
+                    let parts: Vec<&str> = rest.iter().filter_map(|p| p.to_str()).collect();
+                    (!parts.is_empty()).then(|| (parts.join("/"), content.clone()))
+                })
+                .collect()
+        };
+        // Never inside another skill folder, on disk or planned.
+        let skills = dir.join("skills");
+        let mut above = root.parent();
+        while let Some(folder) = above.filter(|f| f.starts_with(&skills) && *f != skills) {
+            let skill_md = folder.join("SKILL.md");
+            if skill_md.symlink_metadata().is_ok()
+                || planned_under(folder).iter().any(|(p, _)| p == "SKILL.md")
+            {
+                return None;
+            }
+            above = folder.parent();
+        }
+        let planned = planned_under(&root);
+        let on_disk = root.symlink_metadata().is_ok();
+        if !on_disk && planned.is_empty() {
+            return Some(true);
+        }
+        let mut have = match on_disk {
+            true => skill_folder(&root)?,
+            false => Vec::new(),
+        };
+        for (path, content) in planned {
+            if have.iter().any(|(p, _)| *p == path) {
+                return None;
+            }
+            have.push((path, content));
+        }
+        have.sort();
+        (have == ours).then_some(false)
+    }
+
     /// §7.6 steps 4 to 6 on every placement of `resolved`: `inspect`, then each rendered
     /// resource read back and compared the way `plan` compares it (`seen`, against the
     /// placeholder render), then the listed files nothing renders, on the listed placement only
@@ -1476,6 +1517,7 @@ impl<'a> Engine<'a> {
                     placement: place.clone(),
                     id: resource.id.clone(),
                     label: label.clone(),
+                    materialized: resolved.materialized.clone(),
                     content: actual.clone(),
                 });
                 let id = match account {
@@ -2022,6 +2064,7 @@ mod tests {
             config: &config,
             text: None,
             state: &State::empty(),
+            state_text: None,
             providers: &providers,
             hosts: &hosts,
             env: &BTreeMap::new(),
