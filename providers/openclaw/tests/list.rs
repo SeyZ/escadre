@@ -678,6 +678,21 @@ fn says_why_each_entry_cant_be_imported_as_it_is() {
                 entry(),
                 ok_accounts(),
                 one(binding(
+                    Some("escadre:support"),
+                    json!({ "accountId": "support", "channel": 5 }),
+                )),
+            ),
+            vec![row(
+                "bindings[0]",
+                "has a match.channel that isn't text, and Escadre manages slack and telegram channels only",
+                None,
+            )],
+        ),
+        (
+            doc(
+                entry(),
+                ok_accounts(),
+                one(binding(
                     Some("escadre:support:C0123456789"),
                     json!({ "accountId": "support", "channel": "slack", "peer": { "id": "C0123456789" } }),
                 )),
@@ -992,6 +1007,22 @@ fn never_quotes_file_text_that_looks_like_a_secret() {
                 "bindings[0]",
                 &format!("has Escadre's comment {NOT_SHOWN}"),
                 Some(SET_IT),
+            )],
+        ),
+        // Without an accountId, no comment makes it importable: the fix says so at once.
+        (
+            doc(
+                entry(),
+                ok_accounts(),
+                one(binding(
+                    Some("escadre:support:xoxb-testtoken-0000"),
+                    json!({ "channel": "slack", "peer": { "kind": "channel", "id": "C0123456789" } }),
+                )),
+            ),
+            vec![row(
+                "bindings[0]",
+                &format!("has Escadre's comment {NOT_SHOWN}"),
+                Some("leave support out of Escadre for now"),
             )],
         ),
         // W6e: the place looks like a secret, not the account, so renaming it is no fix.

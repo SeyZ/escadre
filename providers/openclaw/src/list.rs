@@ -389,6 +389,10 @@ impl File<'_> {
             }
             if kind != "slack" && kind != "telegram" {
                 let message = match kind.as_str() {
+                    "" if matched.get("channel").is_some_and(|c| !c.is_string()) => {
+                        "has a match.channel that isn't text, and Escadre manages slack and telegram channels only"
+                            .to_string()
+                    }
                     "" => {
                         "has no match.channel, and Escadre manages slack and telegram channels only"
                             .to_string()
@@ -502,9 +506,13 @@ impl File<'_> {
             // Every later row may name the account, which the comment holds: never one that
             // looks like a secret (DECISIONS 80). The fix follows what looks like one.
             if looks_secret(comment) {
-                let fix = match account.is_some_and(looks_secret) {
-                    true => "rename the account and its bindings in openclaw.json".to_string(),
-                    false => format!("set its comment to {SET_IT}"),
+                // Without an accountId no comment makes it importable (W3), so no round trip.
+                let fix = match account {
+                    None => format!("leave {who} out of Escadre for now"),
+                    Some(a) if looks_secret(a) => {
+                        "rename the account and its bindings in openclaw.json".to_string()
+                    }
+                    Some(_) => format!("set its comment to {SET_IT}"),
                 };
                 rows.push(
                     Unsupported::new(&at, format!("has Escadre's comment {NOT_SHOWN}"))
