@@ -1068,10 +1068,10 @@ impl<'a> Engine<'a> {
     }
 
     /// §7.4 to §7.6 for a candidate to import, or (`existing`) one to adopt, then its listing's
-    /// warnings, where they'd have been said first. A literal import keeps names its agent and
-    /// goes with a blocked candidate, since nothing of it is written (DECISIONS 91 (e)); a fix to
-    /// adopt it after restoring `escadre.yaml` goes with an agent it already adopts (DECISIONS 88
-    /// amendment).
+    /// warnings, at the place they were said before. An `import/literal-value` warning names the
+    /// agent, and is dropped for a blocked candidate, since nothing of it is written (DECISIONS
+    /// 91 (e)). `claude-managed-agents/own-skills` is dropped for an agent to adopt, since
+    /// `escadre.yaml` already names it (DECISIONS 88 amendment).
     fn check(
         &mut self,
         provider: &dyn Provider,
