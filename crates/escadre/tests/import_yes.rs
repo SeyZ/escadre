@@ -466,6 +466,33 @@ fn keeps_the_files_it_wrote_when_escadre_yaml_changed_meanwhile() {
     assert!(!p.path(".escadre/state.json").exists());
 }
 
+/// DECISIONS 89: a folder that became a link since the preview is refused before anything is
+/// written.
+#[test]
+fn checks_for_links_again_before_it_writes() {
+    let p = empty_project();
+    let tools = Tools::new(&["claude"]);
+    reviewer(&p, false);
+    let out = p
+        .escadre_with(&tools)
+        .env("ESCADRE_TEST_IMPORT_FAULT", "link")
+        .args(["import", "--yes"])
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(1));
+    assert_eq!(
+        String::from_utf8(out.stderr).unwrap(),
+        "  ✕ roles is a link to nothing, so import can't write roles/reviewer.md through it\n    → remove the link, then rerun escadre import\n"
+    );
+    let mut left: Vec<String> = std::fs::read_dir(p.dir.path())
+        .unwrap()
+        .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+        .collect();
+    left.sort();
+    assert_eq!(left, ["roles"], "only the link the test made");
+    assert!(p.path("roles").symlink_metadata().unwrap().is_symlink());
+}
+
 #[test]
 fn adopts_an_identical_role_file_and_never_deletes_it() {
     let p = project_with("agents: {}\n");

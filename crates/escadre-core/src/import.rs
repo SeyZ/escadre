@@ -1370,23 +1370,8 @@ impl<'a> Engine<'a> {
         // DECISIONS 89: never through a link that leads out of the project, or to nothing;
         // judged before what the file holds, since what's behind the link isn't the project's.
         let linked = |engine: &mut Engine, path: &str| {
-            let (link, why) = link_on_the_way(&dir, path)?;
-            let (code, message, fix) = match why {
-                Link::Outside => (
-                    "import/outside",
-                    format!("leads outside this project, so import won't use {path} through it"),
-                    "replace the link with a folder in this project, then rerun escadre import",
-                ),
-                Link::Dangling => (
-                    "import/dangling-link",
-                    format!("is a link to nothing, so import can't write {path} through it"),
-                    "remove the link, then rerun escadre import",
-                ),
-            };
-            engine
-                .diagnostics
-                .push(d(code, format!("{link} {message}")).with_fix(fix));
-            let reason = Unsupported::new(link, message);
+            let (error, reason) = through_link(&dir, path)?;
+            engine.diagnostics.push(error);
             Some(Box::new(engine.blocked(name_of, agent, vec![reason])))
         };
         let role_path = format!("roles/{}.md", agent.name);
@@ -1878,6 +1863,27 @@ struct RoundTrip {
     /// Each rendered resource's located id and record, in render order.
     records: Vec<(String, ResourceState)>,
     seen: Vec<Seen>,
+}
+
+/// DECISIONS 89: the error and the candidate's row for the first link on the way to `path`
+/// (relative to `dir`) that import mustn't write through: one leading outside the project, or to
+/// nothing.
+pub(crate) fn through_link(dir: &Path, path: &str) -> Option<(Diagnostic, Unsupported)> {
+    let (link, why) = link_on_the_way(dir, path)?;
+    let (code, message, fix) = match why {
+        Link::Outside => (
+            "import/outside",
+            format!("leads outside this project, so import won't use {path} through it"),
+            "replace the link with a folder in this project, then rerun escadre import",
+        ),
+        Link::Dangling => (
+            "import/dangling-link",
+            format!("is a link to nothing, so import can't write {path} through it"),
+            "remove the link, then rerun escadre import",
+        ),
+    };
+    let error = d(code, format!("{link} {message}")).with_fix(fix);
+    Some((error, Unsupported::new(link, message)))
 }
 
 /// The native file that defines `agent`'s tools, as messages name it: its `.mcp.json`,

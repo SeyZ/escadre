@@ -10,7 +10,7 @@ use escadre_provider::{Diagnostic, ReadOnlyFs};
 
 use crate::edit::{NewEntry, add_entries};
 use crate::hosts::provider_context;
-use crate::import::{Adopted, ImportInputs, Preview, Seen, pairs};
+use crate::import::{Adopted, ImportInputs, Preview, Seen, pairs, through_link};
 use crate::load::{LoadedConfig, RawConfig, load_config_source};
 use crate::lock::{ProcessCheck, StateLock};
 use crate::plan::{
@@ -26,8 +26,9 @@ use crate::state::{State, write_state};
 /// formatting updates; `edit` makes step 3 write one more key (`version: 1` in front), and
 /// `reformat` adds a comment to `escadre.yaml` right after step 3 wrote it; `touch`
 /// changes the first local native file before the final check, `adopted` edits the first role
-/// file of yours the preview read for a candidate, before step 1. Outside tests it answers `false`
-/// everywhere.
+/// file of yours the preview read for a candidate, before step 1, and `link` makes the first
+/// folder of the first file to write a link to nothing, before step 1. Outside tests it answers
+/// `false` everywhere.
 pub type Fault<'a> = &'a dyn Fn(&str) -> bool;
 
 const STATE: &str = ".escadre/state.json";
@@ -221,6 +222,12 @@ fn locked(
     {
         let _ = std::fs::write(path, format!("{text}Edited by hand.\n"));
     }
+    if fault("link")
+        && let Some((relative, _)) = writes.files.first()
+        && let Some(first) = Path::new(relative).components().next()
+    {
+        let _ = std::os::unix::fs::symlink(config.dir.join("missing"), config.dir.join(first));
+    }
     // Step 1: nothing changed since the preview read it.
     if read(&config.path) != writes.config_before {
         return Err(changed(&config.file_name()));
@@ -233,6 +240,12 @@ fn locked(
     for (shown, path, adopted) in &writes.adopted {
         if !adopted.holds(path) {
             return Err(changed(shown));
+        }
+    }
+    // Nothing on the way to the files it writes became a link since (DECISIONS 89).
+    for (relative, _) in &writes.files {
+        if let Some((error, _)) = through_link(&config.dir, relative) {
+            return Err(Box::new(error));
         }
     }
     check_seen(&writes.seen, inputs)?;
