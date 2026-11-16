@@ -1016,7 +1016,9 @@ impl<'a> Engine<'a> {
                         return Err(Box::new(self.blocked(name_of, agent, vec![reason])));
                     }
                 };
-                let in_yaml = self.used.contains(n);
+                // Read in `escadre.yaml` already: free only for the value it's set to, which
+                // the next `apply` writes anyway (DECISIONS 91 (d)).
+                let in_yaml = self.used.contains(n) && set.as_ref() != Some(&value);
                 let this_run = self
                     .taken
                     .get(n)
@@ -2291,9 +2293,20 @@ mod tests {
         renders: bool,
         request: &ImportRequest,
     ) -> (Preview, Arc<Seen>) {
+        preview_in("agents: {}\n", &BTreeMap::new(), agents, renders, request)
+    }
+
+    /// `preview_of` with `text` as `escadre.yaml` and `env` as this process's environment.
+    fn preview_in(
+        text: &str,
+        env: &BTreeMap<String, String>,
+        agents: Vec<ImportedAgent>,
+        renders: bool,
+        request: &ImportRequest,
+    ) -> (Preview, Arc<Seen>) {
         let dir = tempfile::TempDir::new().unwrap();
         let path = dir.path().join("escadre.yaml");
-        let config = load_config_source("agents: {}\n", &path, "escadre.yaml")
+        let config = load_config_source(text, &path, "escadre.yaml")
             .config
             .unwrap();
         let seen = Arc::new(Seen::default());
@@ -2317,17 +2330,58 @@ mod tests {
         };
         let inputs = ImportInputs {
             config: &config,
-            text: None,
+            text: Some(text.to_string()),
             state: &State::empty(),
             state_text: None,
             providers: &providers,
             hosts: &hosts,
-            env: &BTreeMap::new(),
+            env,
             host: &HostInfo::default(),
             found: &found,
         };
         let preview = preview_import(&inputs, request);
         (preview, seen)
+    }
+
+    /// DECISIONS 91 (d): a variable `escadre.yaml` already reads is free for a found value it's
+    /// set to, since the next `apply` writes that same value; set to another, or not at all, the
+    /// secret moves to its next name.
+    #[test]
+    fn shares_a_variable_escadre_yaml_reads_when_it_holds_the_value_found() {
+        let text = "tools:\n  other:\n    command: npx\n    env:\n      K: ${K}\nagents: {}\n";
+        let value = "test-value-shared-0005";
+        let request = ImportRequest {
+            provider: Some("fake".into()),
+            ..ImportRequest::default()
+        };
+        let named = |env: &[(&str, &str)]| {
+            let env = env
+                .iter()
+                .map(|(k, v)| (k.to_string(), v.to_string()))
+                .collect();
+            let (preview, _) =
+                preview_in(text, &env, vec![listed("helper", value)], true, &request);
+            assert_eq!(preview.candidates[0].action, Action::Import);
+            let tools: Vec<&NewEntry> = preview
+                .writes
+                .entries
+                .iter()
+                .filter(|e| e.section == Section::Tools)
+                .collect();
+            let read = match &tools[0].fields[1] {
+                (_, Field::Map(env)) => env[0].1.clone(),
+                other => panic!("{other:?}"),
+            };
+            let set: Vec<String> = preview.variables.iter().map(|v| v.name.clone()).collect();
+            (read, set)
+        };
+        assert_eq!(
+            named(&[("K", value)]),
+            (Field::Scalar("${K}".into()), Vec::new())
+        );
+        let moved = (Field::Scalar("${T_K}".into()), vec!["T_K".to_string()]);
+        assert_eq!(named(&[("K", "test-value-other-0006")]), moved);
+        assert_eq!(named(&[]), moved);
     }
 
     /// DECISIONS 83 (e), (g): `--as` on an agent whose name is native, and names that all miss,
