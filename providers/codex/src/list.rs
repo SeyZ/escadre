@@ -442,13 +442,14 @@ fn secret_beside_references(value: &str) -> bool {
 }
 
 /// [`secret_name`] for a key that names the variables codex reads (`env_vars`,
-/// `bearer_token_env_var`, `env_http_headers`): those are already variables, so the fix renames.
-fn secret_variable(at: &str, place: &str, what: &str) -> Unsupported {
+/// `bearer_token_env_var`, `env_http_headers`): what looks like a secret there is almost always a
+/// value pasted where a variable's name goes, so `fix` says to put the name back.
+fn secret_variable(at: &str, place: &str, fix: &str) -> Unsupported {
     Unsupported::new(
         LABEL,
         format!("{at} keeps a secret in the file: {place} {NOT_SHOWN}"),
     )
-    .with_fix(format!("rename {what}, then rerun escadre import"))
+    .with_fix(fix)
 }
 
 /// DECISIONS 80 for names: an env key or header name (or the variable it reads) that looks like
@@ -624,7 +625,11 @@ fn server_rights(
             }
             env.push((key, value));
         }
-        let env_vars = secret_variable(&at, "env_vars", "the variable");
+        let env_vars = secret_variable(
+            &at,
+            "env_vars",
+            "put the variable's name in env_vars, not its value, then rerun escadre import",
+        );
         for key in list("env_vars") {
             if looks_secret(&key) {
                 push_once(rows, env_vars.clone());
@@ -669,11 +674,19 @@ fn server_rights(
         let mut headers: Vec<(String, String)> = Vec::new();
         if let Some(var) = text(server.get("bearer_token_env_var")) {
             match looks_secret(var) {
-                true => rows.push(secret_variable(&at, "bearer_token_env_var", "the variable")),
+                true => rows.push(secret_variable(
+                    &at,
+                    "bearer_token_env_var",
+                    "set bearer_token_env_var to the variable's name, not its value, then rerun escadre import",
+                )),
                 false => headers.push(("Authorization".into(), format!("Bearer ${{{var}}}"))),
             }
         }
-        let env_headers = secret_variable(&at, "env_http_headers", "the header or its variable");
+        let env_headers = secret_variable(
+            &at,
+            "env_http_headers",
+            "map each header to the name of a variable in env_http_headers, not its value, then rerun escadre import",
+        );
         for (header, var) in map("env_http_headers") {
             match looks_secret(&header) || looks_secret(&var) {
                 true => push_once(rows, env_headers.clone()),

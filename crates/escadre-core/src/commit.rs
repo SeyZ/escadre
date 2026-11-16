@@ -271,10 +271,18 @@ fn locked(
             "import couldn't restore {}, so it kept the role and skill files it wrote",
             config.file_name()
         ))),
-        Err(Restore::Changed) => Err(internal(format!(
-            "import couldn't restore {} because it changed while import was running, so it kept the role and skill files it wrote",
-            config.file_name()
-        ))),
+        Err(Restore::Changed) => {
+            let name = config.file_name();
+            Err(Box::new(
+                Diagnostic::error(
+                    "import/internal",
+                    format!(
+                        "import couldn't restore {name} because it changed while import was running, so it kept the role and skill files it wrote"
+                    ),
+                )
+                .with_fix(format!("check {name}, then run escadre plan")),
+            ))
+        }
     }
 }
 

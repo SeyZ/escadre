@@ -454,7 +454,7 @@ fn keeps_the_files_it_wrote_when_escadre_yaml_changed_meanwhile() {
     assert_eq!(out.status.code(), Some(1));
     assert_eq!(
         String::from_utf8(out.stderr).unwrap(),
-        "  ✕ import couldn't restore escadre.yaml because it changed while import was running, so it kept the role and skill files it wrote\n    → please report this with escadre --version\n"
+        "  ✕ import couldn't restore escadre.yaml because it changed while import was running, so it kept the role and skill files it wrote\n    → check escadre.yaml, then run escadre plan\n"
     );
     assert_eq!(
         p.read("escadre.yaml"),

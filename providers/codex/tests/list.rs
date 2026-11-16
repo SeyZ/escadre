@@ -506,7 +506,7 @@ fn says_why_each_workspace_cant_be_imported_as_it_is() {
                 ),
                 row(
                     "mcp_servers.github keeps a secret in the file: env_vars (it looks like it holds a secret, so it isn't shown)",
-                    "rename the variable, then rerun escadre import",
+                    "put the variable's name in env_vars, not its value, then rerun escadre import",
                 ),
             ],
         ),
@@ -517,11 +517,11 @@ fn says_why_each_workspace_cant_be_imported_as_it_is() {
             vec![
                 row(
                     "mcp_servers.docs keeps a secret in the file: bearer_token_env_var (it looks like it holds a secret, so it isn't shown)",
-                    "rename the variable, then rerun escadre import",
+                    "set bearer_token_env_var to the variable's name, not its value, then rerun escadre import",
                 ),
                 row(
                     "mcp_servers.docs keeps a secret in the file: env_http_headers (it looks like it holds a secret, so it isn't shown)",
-                    "rename the header or its variable, then rerun escadre import",
+                    "map each header to the name of a variable in env_http_headers, not its value, then rerun escadre import",
                 ),
                 row(
                     "mcp_servers.docs keeps a secret in the file: http_headers (it looks like it holds a secret, so it isn't shown)",
