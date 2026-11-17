@@ -1,0 +1,195 @@
+//! The import rows every listing shares (M7 spec §7.3, §7.4; DECISIONS 74, 80, 82, 85, 87, 94),
+//! each with one case whose text looks like a secret: such text is never quoted.
+
+use escadre_provider::kit::import::{
+    NOT_SHOWN, RENAME_SERVER, SECRET_RULE_FIX, args_secret, bad_server_name, command_warnings,
+    credential_in_url, listed, push_once, quotable, quoted, secret_rule, server_name_row,
+};
+use escadre_provider::{Diagnostic, Unsupported};
+
+/// Fake tokens of the shapes DECISIONS 74 knows.
+const TOKEN: &str = "ghp_abcdefghijklmnopqrstuvwxyz0123456789";
+const TOOL_SHAPED: &str = "sk-abcdefghijklmnopqrstu";
+
+fn json(name: &str) -> String {
+    serde_json::Value::from(name).to_string()
+}
+
+#[test]
+fn quotes_text_only_when_it_doesnt_look_like_a_secret() {
+    assert_eq!(quoted("theme"), Some("theme"));
+    assert_eq!(
+        quoted("/opt/homebrew/bin/npx"),
+        Some("/opt/homebrew/bin/npx")
+    );
+    assert_eq!(quoted(TOKEN), None);
+    assert_eq!(quoted(&format!("Bash(API_KEY={TOKEN} make)")), None);
+}
+
+#[test]
+fn lists_the_keys_it_can_quote_and_says_when_it_left_one_out() {
+    let hidden = format!(" {NOT_SHOWN}");
+    assert_eq!(
+        quotable(&["theme", "ui"]),
+        ("theme, ui".to_string(), String::new())
+    );
+    assert_eq!(
+        quotable(&["theme", TOKEN]),
+        ("theme".to_string(), hidden.clone())
+    );
+    assert_eq!(listed(&["theme", "ui"]), ": theme, ui");
+    assert_eq!(listed(&["theme", TOKEN]), format!(": theme{hidden}"));
+    assert_eq!(listed(&[TOKEN]), hidden);
+    assert_eq!(listed::<&str>(&[]), "");
+    // A nested key is judged part by part (DECISIONS 94).
+    let nested = format!("mcp.{TOKEN}");
+    assert_eq!(
+        listed(&["model.name", nested.as_str()]),
+        format!(": model.name{hidden}")
+    );
+}
+
+#[test]
+fn refuses_a_server_name_that_isnt_a_tool_name_or_looks_like_a_secret() {
+    let row = |shown: &str| {
+        Unsupported::new(
+            ".mcp.json",
+            format!("has a server name Escadre can't use{shown}"),
+        )
+        .with_fix(RENAME_SERVER)
+    };
+    assert_eq!(bad_server_name(".mcp.json", "github", json), None);
+    assert_eq!(
+        bad_server_name(".mcp.json", "Git Hub", json),
+        Some(row(": \"Git Hub\""))
+    );
+    assert_eq!(
+        bad_server_name(".mcp.json", "web", json),
+        Some(row(": \"web\""))
+    );
+    // A valid tool name that looks like a secret, and one that isn't valid either.
+    for name in [TOOL_SHAPED, TOKEN] {
+        assert_eq!(
+            bad_server_name(".mcp.json", name, json),
+            Some(row(&format!(" {NOT_SHOWN}"))),
+            "{name}"
+        );
+    }
+    assert_eq!(
+        server_name_row(".codex/config.toml", "a\tb", |n| format!("<{n}>")).message,
+        "has a server name Escadre can't use: <a\tb>"
+    );
+    assert_eq!(
+        RENAME_SERVER,
+        "rename it with lowercase letters, digits and dashes (not shell, files or web)"
+    );
+}
+
+#[test]
+fn refuses_a_rule_that_looks_like_a_secret_once() {
+    let row = Unsupported::new(
+        ".claude/settings.json",
+        "has a rule that looks like it holds a secret, so it isn't shown",
+    )
+    .with_fix("remove it from the tool's settings, then add it to escadre.yaml as a variable");
+    assert_eq!(secret_rule(".claude/settings.json"), row);
+    assert_eq!(row.fix.as_deref(), Some(SECRET_RULE_FIX));
+    let mut rows = Vec::new();
+    push_once(&mut rows, secret_rule(".claude/settings.json"));
+    push_once(&mut rows, secret_rule(".claude/settings.json"));
+    push_once(&mut rows, secret_rule(".mcp.json"));
+    assert_eq!(rows.len(), 2);
+}
+
+#[test]
+fn names_only_the_flag_of_a_secret_in_args() {
+    let args = |list: &[&str]| list.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+    assert_eq!(
+        args_secret(
+            ".mcp.json",
+            "server github",
+            "npx",
+            &args(&["--api-key", TOKEN])
+        ),
+        Some(
+            Unsupported::new(
+                ".mcp.json",
+                "server github keeps a secret in its args: --api-key"
+            )
+            .with_fix("pass it through an environment variable, then rerun escadre import")
+        )
+    );
+    let hidden = args_secret(".mcp.json", "server github", "npx", &args(&[TOKEN])).unwrap();
+    assert_eq!(
+        hidden.message,
+        "server github keeps a secret in its args: an argument"
+    );
+    assert_eq!(
+        args_secret(
+            ".mcp.json",
+            "server github",
+            "npx",
+            &args(&["-y", "${TOKEN}"])
+        ),
+        None
+    );
+}
+
+#[test]
+fn warns_about_literal_args_and_an_absolute_command_never_quoting_a_secret_path() {
+    let args = |list: &[&str]| list.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+    let absolute = |message: &str| {
+        Diagnostic::warning("import/absolute-command", message)
+            .with_fix("use the command's name if it's on PATH")
+    };
+    let literal = Diagnostic::warning(
+        "import/literal-value",
+        "tools.github.args stays as text in escadre.yaml",
+    )
+    .with_fix("make it a variable if it's a secret");
+    assert_eq!(
+        command_warnings("github", "/opt/bin/npx", &args(&["-y"])),
+        [
+            literal,
+            absolute(
+                "tools.github.command is an absolute path (/opt/bin/npx), so it only works where that file exists"
+            )
+        ]
+    );
+    assert_eq!(
+        command_warnings("github", &format!("/opt/{TOKEN}/npx"), &args(&["${A}"])),
+        [absolute(&format!(
+            "tools.github.command runs a command by absolute path {NOT_SHOWN}"
+        ))]
+    );
+    assert!(command_warnings("github", "npx", &[]).is_empty());
+}
+
+#[test]
+fn refuses_a_credential_in_a_url() {
+    let fix = "move it to a header read from a variable, then rerun escadre import";
+    assert_eq!(
+        credential_in_url(
+            ".codex/config.toml",
+            "mcp_servers.docs",
+            &format!("https://docs.example.com/mcp?api_key={TOKEN}"),
+            fix
+        ),
+        Some(
+            Unsupported::new(
+                ".codex/config.toml",
+                "mcp_servers.docs has a credential in its url"
+            )
+            .with_fix(fix)
+        )
+    );
+    assert_eq!(
+        credential_in_url(
+            ".codex/config.toml",
+            "mcp_servers.docs",
+            "https://docs.example.com/mcp?api_key=${DOCS_KEY}",
+            fix
+        ),
+        None
+    );
+}

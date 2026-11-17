@@ -106,6 +106,10 @@ pub fn home_var(ctx: &ProviderContext, name: &str) -> HomeVar {
     if value.is_empty() {
         return HomeVar::Unset;
     }
+    // Without a home, `~` can't be expanded: fail closed.
+    if value.starts_with('~') && ctx.home.trim_end_matches('/').is_empty() {
+        return HomeVar::Relative;
+    }
     let expanded = expand(value, &ctx.home);
     if !expanded.starts_with('/') {
         return HomeVar::Relative;

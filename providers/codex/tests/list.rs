@@ -750,6 +750,14 @@ fn never_quotes_tool_text_that_looks_like_a_secret() {
                 "rename it with lowercase letters, digits and dashes (not shell, files or web)",
             )],
         ),
+        // A valid tool name that looks like a secret goes through the same gate (DECISIONS 94).
+        (
+            format!("{BASE}[mcp_servers.sk-testtoken1234567890]\ncommand = \"npx\"\n"),
+            vec![row(
+                "has a server name Escadre can't use (it looks like it holds a secret, so it isn't shown)",
+                "rename it with lowercase letters, digits and dashes (not shell, files or web)",
+            )],
+        ),
     ];
     for (config, expected) in cases {
         let agent = list(&trusted(&config)).remove(0);

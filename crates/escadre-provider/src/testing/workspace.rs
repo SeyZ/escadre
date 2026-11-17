@@ -162,10 +162,8 @@ fn check_inspect(
         ),
     ];
     for (label, state) in states {
-        // As the core runs it: on a file system that refuses writes, here noted before refused.
         let fs = MemoryFs::new();
-        let read_only = ReadOnlyFs::new(&fs, provider.name(), "inspecting");
-        let recording = Recording::new(&read_only);
+        let recording = inspect_fs(&fs, provider.name());
         let ctx = context(&recording, host, SYSTEM_ROOT, state);
         let inspected = provider.inspect(agent, &ctx);
         let touched = recording.take();
@@ -258,10 +256,21 @@ fn context<'a>(
     }
 }
 
+/// The file system rule 14 hands `inspect`, as the core does: `fs` behind a [`ReadOnlyFs`], with
+/// every call noted before the refusal, so an attempted write is still reported.
+pub(crate) fn inspect_fs<'a>(fs: &'a MemoryFs, provider: &str) -> Recording<'a> {
+    Recording {
+        read_only: Some(ReadOnlyFs::new(fs, provider, "inspecting")),
+        ..Recording::new(fs)
+    }
+}
+
 /// A file system that notes every path each call touches before passing it on: `read`, `write`
 /// (both kinds), `remove` and its `prune_up_to`, `exists`, `list`.
-struct Recording<'a> {
+pub(crate) struct Recording<'a> {
     inner: &'a dyn FileSystem,
+    /// When set, calls go through it instead of `inner`.
+    read_only: Option<ReadOnlyFs<'a>>,
     seen: Mutex<Vec<(&'static str, String)>>,
 }
 
@@ -269,7 +278,15 @@ impl<'a> Recording<'a> {
     fn new(inner: &'a dyn FileSystem) -> Recording<'a> {
         Recording {
             inner,
+            read_only: None,
             seen: Mutex::new(Vec::new()),
+        }
+    }
+
+    fn fs(&self) -> &dyn FileSystem {
+        match &self.read_only {
+            Some(read_only) => read_only,
+            None => self.inner,
         }
     }
 
@@ -281,7 +298,7 @@ impl<'a> Recording<'a> {
     }
 
     /// What was touched since the last call, in call order.
-    fn take(&self) -> Vec<(&'static str, String)> {
+    pub(crate) fn take(&self) -> Vec<(&'static str, String)> {
         std::mem::take(&mut *self.seen.lock().unwrap_or_else(|p| p.into_inner()))
     }
 
@@ -297,33 +314,33 @@ impl<'a> Recording<'a> {
 impl FileSystem for Recording<'_> {
     fn read(&self, path: &str) -> crate::Result<Option<String>> {
         self.note("read", path);
-        self.inner.read(path)
+        self.fs().read(path)
     }
     fn write(&self, path: &str, content: &str) -> crate::Result<()> {
         self.note("write", path);
-        self.inner.write(path, content)
+        self.fs().write(path, content)
     }
     fn write_private(&self, path: &str, content: &str) -> crate::Result<()> {
         self.note("write", path);
-        self.inner.write_private(path, content)
+        self.fs().write_private(path, content)
     }
     fn remove(&self, path: &str, prune_up_to: Option<&str>) -> crate::Result<()> {
         self.note("remove", path);
         if let Some(stop) = prune_up_to {
             self.note("prune", stop);
         }
-        self.inner.remove(path, prune_up_to)
+        self.fs().remove(path, prune_up_to)
     }
     fn exists(&self, path: &str) -> crate::Result<bool> {
         self.note("exists", path);
-        self.inner.exists(path)
+        self.fs().exists(path)
     }
     fn list_dir(&self, path: &str) -> crate::Result<Option<Vec<String>>> {
         self.note("list", path);
-        self.inner.list_dir(path)
+        self.fs().list_dir(path)
     }
     fn entries(&self, path: &str) -> crate::Result<Option<Vec<DirEntry>>> {
         self.note("list", path);
-        self.inner.entries(path)
+        self.fs().entries(path)
     }
 }

@@ -338,6 +338,11 @@ fn gives_section_2_7_s_four_front_matter_rows_verbatim() {
         )
     );
     assert!(rows(SKILL_MD).is_empty());
+    // The name is written as a JSON string, so a quote in it stays balanced.
+    assert_eq!(
+        rows("---\nname: re\"view\ndescription: x\n---\n")[0].0,
+        "./skills/code-review/SKILL.md is named \"re\\\"view\", but opencode needs the folder's name, \"code-review\""
+    );
 }
 
 #[test]
@@ -487,6 +492,19 @@ fn reads_home_variables_trimmed_with_tilde_expanded() {
         paths::home_var(&ctx(&fs), "PI_CODING_AGENT_DIR"),
         HomeVar::Unset
     );
+    // Without a home, `~` can't be expanded: it fails closed.
+    for value in ["~/pi", "~"] {
+        let homeless = ProviderContext {
+            home: String::new(),
+            env: BTreeMap::from([("PI_CODING_AGENT_DIR".to_string(), value.to_string())]),
+            ..ctx(&fs)
+        };
+        assert_eq!(
+            paths::home_var(&homeless, "PI_CODING_AGENT_DIR"),
+            HomeVar::Relative,
+            "{value}"
+        );
+    }
 }
 
 #[test]

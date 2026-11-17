@@ -1,0 +1,181 @@
+//! `escadre import` never shows a token-shaped name or key from a claude-code workspace
+//! (DECISIONS 80, 94): each row ends with its fixed label and `NOT_SHOWN`, and the token reaches
+//! neither stdout, stderr, `--json` nor `escadre.yaml`.
+
+mod common;
+
+use common::{Project, Tools, empty_project};
+use serde_json::{Value, json};
+
+const HEADER: &str = "<!-- Managed by Escadre. Edit escadre.yaml instead. -->\n\n";
+/// A fake token of a shape DECISIONS 74 knows.
+const TOKEN: &str = "ghp_abcdefghijklmnopqrstuvwxyz0123456789";
+const HIDDEN: &str = "(it looks like it holds a secret, so it isn't shown)";
+const KEEP_OUT: &str = "leave this agent out of Escadre for now if they restrict it; otherwise remove them, then rerun escadre import";
+
+/// `~/agents/reviewer`, trusted in `~/.claude.json`, with `CLAUDE.md`, `.mcp.json` and
+/// `.claude/settings.json` (enabling `enabled`, plus `extra` at its top level).
+fn workspace(p: &Project, mcp: Value, enabled: &[&str], extra: Value) {
+    let home = p.home.path();
+    let dir = home.join("agents").join("reviewer");
+    let projects = json!({ "projects": { dir.to_string_lossy(): {} } });
+    std::fs::write(home.join(".claude.json"), projects.to_string()).unwrap();
+    let mut settings = json!({
+        "permissions": { "defaultMode": "default", "allow": ["Read"], "deny": ["Bash"] },
+        "enabledMcpjsonServers": enabled,
+    });
+    if let (Some(settings), Some(extra)) = (settings.as_object_mut(), extra.as_object()) {
+        settings.extend(extra.clone());
+    }
+    std::fs::create_dir_all(dir.join(".claude")).unwrap();
+    std::fs::write(
+        dir.join("CLAUDE.md"),
+        format!("{HEADER}Review pull requests.\n"),
+    )
+    .unwrap();
+    std::fs::write(dir.join(".mcp.json"), mcp.to_string()).unwrap();
+    std::fs::write(dir.join(".claude/settings.json"), settings.to_string()).unwrap();
+}
+
+fn run(p: &Project, tools: &Tools, args: &[&str]) -> String {
+    let out = p
+        .escadre_with(tools)
+        .arg("import")
+        .args(args)
+        .output()
+        .unwrap();
+    String::from_utf8(out.stdout).unwrap() + &String::from_utf8(out.stderr).unwrap()
+}
+
+/// The preview of `reviewer` shows `row` (`<label> <message>`, then its fix), and no run, `--json` or
+/// `--yes` shows the token, as written or upper-cased, or writes it into `escadre.yaml`.
+fn hides(mcp: Value, enabled: &[&str], extra: Value, row: &str, fix: &str) {
+    let p = empty_project();
+    let tools = Tools::new(&["claude"]);
+    workspace(&p, mcp, enabled, extra);
+    // Named, the preview shows every row of the agent.
+    let preview = run(&p, &tools, &["reviewer"]);
+    assert!(
+        preview.contains(&format!("      {row}\n        → {fix}\n")),
+        "{preview}"
+    );
+    let all = [
+        preview,
+        run(&p, &tools, &["--json"]),
+        run(&p, &tools, &[]),
+        run(&p, &tools, &["reviewer", "--json"]),
+        run(&p, &tools, &["--yes"]),
+        std::fs::read_to_string(p.path("escadre.yaml")).unwrap_or_default(),
+    ]
+    .concat();
+    for token in [TOKEN.to_string(), TOKEN.to_uppercase()] {
+        assert!(!all.contains(&token), "{all}");
+    }
+    tools.assert_only_version();
+}
+
+fn stdio() -> Value {
+    json!({ "command": "npx", "args": ["-y", "@modelcontextprotocol/server-github"] })
+}
+
+#[test]
+fn hides_a_server_name_that_looks_like_a_secret() {
+    hides(
+        json!({ "mcpServers": { TOKEN: stdio() } }),
+        &[TOKEN],
+        json!({}),
+        &format!(".mcp.json has a server name Escadre can't use {HIDDEN}"),
+        "rename it with lowercase letters, digits and dashes (not shell, files or web)",
+    );
+}
+
+#[test]
+fn hides_the_servers_enabled_mcpjson_servers_should_list_when_one_looks_like_a_secret() {
+    hides(
+        json!({ "mcpServers": { TOKEN: stdio(), "github": stdio() } }),
+        &["github"],
+        json!({}),
+        &format!(
+            ".claude/settings.json should set enabledMcpjsonServers to the servers of .mcp.json in order {HIDDEN}"
+        ),
+        "set it to the names of the servers in .mcp.json, in order",
+    );
+}
+
+#[test]
+fn hides_a_secret_env_key_holding_a_literal_secret() {
+    let key = format!("{TOKEN}_TOKEN");
+    hides(
+        json!({ "mcpServers": { "github": { "command": "npx", "env": { key: "literal-value-123" } } } }),
+        &["github"],
+        json!({}),
+        &format!(".mcp.json server github keeps a secret in the file: env {HIDDEN}"),
+        "rename that env key, then rerun escadre import",
+    );
+}
+
+#[test]
+fn hides_a_header_name_that_looks_like_a_secret() {
+    hides(
+        json!({ "mcpServers": { "docs": { "type": "http", "url": "https://mcp.example.com/mcp", "headers": { TOKEN: "${DOCS_TOKEN}" } } } }),
+        &["docs"],
+        json!({}),
+        &format!(".mcp.json server docs keeps a secret in the file: header {HIDDEN}"),
+        "rename that header, then rerun escadre import",
+    );
+}
+
+#[test]
+fn never_writes_a_secret_env_key_with_a_short_literal_value_into_escadre_yaml() {
+    hides(
+        json!({ "mcpServers": { "github": { "command": "npx", "env": { TOKEN: "info" } } } }),
+        &["github"],
+        json!({}),
+        &format!(".mcp.json server github keeps a secret in the file: env {HIDDEN}"),
+        "rename that env key, then rerun escadre import",
+    );
+}
+
+#[test]
+fn never_writes_a_secret_env_key_reading_a_variable_into_escadre_yaml() {
+    hides(
+        json!({ "mcpServers": { "github": { "command": "npx", "env": { TOKEN: "${GITHUB_TOKEN}" } } } }),
+        &["github"],
+        json!({}),
+        &format!(".mcp.json server github keeps a secret in the file: env {HIDDEN}"),
+        "rename that env key, then rerun escadre import",
+    );
+}
+
+#[test]
+fn hides_a_top_level_key_of_mcp_json_that_looks_like_a_secret() {
+    hides(
+        json!({ "mcpServers": { "github": stdio() }, TOKEN: true }),
+        &["github"],
+        json!({}),
+        &format!(".mcp.json holds settings Escadre doesn't manage {HIDDEN}"),
+        KEEP_OUT,
+    );
+}
+
+#[test]
+fn hides_a_server_key_that_looks_like_a_secret() {
+    hides(
+        json!({ "mcpServers": { "github": { "command": "npx", TOKEN: 1 } } }),
+        &["github"],
+        json!({}),
+        &format!(".mcp.json server github uses settings Escadre doesn't manage {HIDDEN}"),
+        "remove them, then rerun escadre import",
+    );
+}
+
+#[test]
+fn hides_a_settings_key_that_looks_like_a_secret() {
+    hides(
+        json!({ "mcpServers": { "github": stdio() } }),
+        &["github"],
+        json!({ TOKEN: 1 }),
+        &format!(".claude/settings.json holds settings Escadre doesn't manage {HIDDEN}"),
+        KEEP_OUT,
+    );
+}

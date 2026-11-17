@@ -2,13 +2,15 @@ use std::collections::BTreeMap;
 
 use serde_json::json;
 
-use super::{check_all_workspace, conformance_workspace};
+use super::{check_all_workspace, conformance_workspace, inspect_fs};
+use crate::FileSystem;
 use crate::kit::inspect::{first_apply, non_empty, other_skills};
 use crate::kit::paths::{self, HomeVar};
 use crate::kit::skills::{self, NameRule};
 use crate::kit::toml_write;
 use crate::kit::workspace::{self, Layout, Shape};
 use crate::testing::Case;
+use crate::testing::MemoryFs;
 use crate::{
     AgentSpec, Diagnostic, Error, HostInfo, Provider, ProviderContext, Resource, Result, SkillFile,
     SkillSpec,
@@ -25,6 +27,7 @@ enum Flaw {
     PrunesAbove,
     InspectFails,
     InspectWrites,
+    InspectRemoves,
     ReadsSystemPath,
     BadJson,
     BadToml,
@@ -145,6 +148,9 @@ impl Provider for Sample {
         if !first_apply(ctx) && self.0 == Flaw::InspectWrites {
             ctx.fs.write(&format!("{w}/.sample/seen"), "")?;
         }
+        if self.0 == Flaw::InspectRemoves {
+            ctx.fs.remove(&format!("{w}/.sample/seen"), None)?;
+        }
         Ok(found)
     }
     fn read(&self, id: &str, ctx: &ProviderContext) -> Result<Option<String>> {
@@ -249,6 +255,10 @@ fn names_the_workspace_rule_a_provider_breaks() {
             "rule 14, inspect (no state) failed: no settings",
         ),
         (
+            Flaw::InspectRemoves,
+            "rule 14, inspect (no state) tried to remove /w/reviewer/.sample/seen",
+        ),
+        (
             Flaw::InspectWrites,
             "rule 14, inspect (managed) tried to write /w/reviewer/.sample/seen",
         ),
@@ -303,4 +313,26 @@ fn needs_a_workspace_in_every_case() {
 )]
 fn panics_so_the_calling_test_fails() {
     conformance_workspace(&Sample(Flaw::NoHeader), &[Case::new("reviewer", agent())]);
+}
+
+/// Rule 14's `inspect` runs as the core runs it: the file system refuses writes and removes, and
+/// the recorder still notes them, so a provider can't depend on a write succeeding.
+#[test]
+fn inspects_on_a_file_system_that_refuses_writes_and_notes_them() {
+    let fs = MemoryFs::new();
+    let recording = inspect_fs(&fs, "sample");
+    let refused = Err(Error::Message(
+        "sample tried to write while inspecting".into(),
+    ));
+    assert_eq!(recording.write("/w/a", "x"), refused);
+    assert_eq!(recording.remove("/w/a", Some("/w")), refused);
+    assert!(fs.ops().is_empty() && fs.files().is_empty());
+    assert_eq!(
+        recording.take(),
+        [
+            ("write", "/w/a".to_string()),
+            ("remove", "/w/a".to_string()),
+            ("prune", "/w".to_string()),
+        ]
+    );
 }

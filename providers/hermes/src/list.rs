@@ -6,11 +6,11 @@
 //! or doesn't look like a secret (DECISIONS 80).
 
 use escadre_provider::kit::dotenv::{self, EnvLine};
-use escadre_provider::kit::grammar::{is_slack_user, is_telegram_user, is_tool_name};
+use escadre_provider::kit::grammar::{is_slack_user, is_telegram_user};
 use escadre_provider::kit::import::{
-    NOT_SHOWN, SecretSlot, agent_name, args_secret, command_warnings, follows_value_rules,
-    instruction_body, is_secret_name, is_variable, literal_url, literal_value, looks_secret,
-    push_once, server_name_row, url_has_credential, variable_candidates,
+    NOT_SHOWN, SecretSlot, agent_name, args_secret, bad_server_name, command_warnings,
+    follows_value_rules, instruction_body, is_secret_name, is_variable, listed, literal_url,
+    literal_value, looks_secret, push_once, url_has_credential, variable_candidates,
 };
 use escadre_provider::kit::walk::{skills, unreadable};
 use escadre_provider::{
@@ -307,10 +307,10 @@ impl<'a> Profile<'a> {
         a: &mut ImportedAgent,
         rows: &mut Vec<Unsupported>,
     ) {
-        if !is_tool_name(server) {
-            rows.push(server_name_row(IN_SETTINGS, server, |name| {
-                serde_json::Value::from(name).to_string()
-            }));
+        if let Some(row) = bad_server_name(IN_SETTINGS, server, |name| {
+            serde_json::Value::from(name).to_string()
+        }) {
+            rows.push(row);
             return;
         }
         let at = format!("mcp_servers.{server}");
@@ -726,25 +726,6 @@ fn take(a: &mut ImportedAgent, slot: &SecretSlot, value: &str, from: String) -> 
         });
     }
     name
-}
-
-/// `: a, b`, the keys a row lists from the file, leaving out any that looks like a secret, each
-/// part of a nested key checked apart (DECISIONS 80), with [`NOT_SHOWN`] after them when one was
-/// left out.
-fn listed(keys: &[String]) -> String {
-    let shown: Vec<&str> = keys
-        .iter()
-        .map(String::as_str)
-        .filter(|k| !looks_secret(&k.replace('.', " ")))
-        .collect();
-    let mut out = match shown.is_empty() {
-        true => String::new(),
-        false => format!(": {}", shown.join(", ")),
-    };
-    if shown.len() < keys.len() {
-        out.push_str(&format!(" {NOT_SHOWN}"));
-    }
-    out
 }
 
 /// `hermes/duplicate-block`'s wording as a row: `file` opens Escadre's block `block` twice.

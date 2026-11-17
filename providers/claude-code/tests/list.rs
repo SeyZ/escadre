@@ -352,6 +352,25 @@ fn says_why_each_workspace_cant_be_imported_as_it_is() {
                 "rename it with lowercase letters, digits and dashes (not shell, files or web)",
             )],
         ),
+        // A valid tool name that looks like a secret goes through the same gate (DECISIONS 94).
+        (
+            vec![
+                ROLE,
+                (
+                    S,
+                    "{\"permissions\": {\"defaultMode\": \"default\"}, \"enabledMcpjsonServers\": [\"sk-testtoken1234567890\"]}",
+                ),
+                (
+                    ".mcp.json",
+                    "{\"mcpServers\": {\"sk-testtoken1234567890\": {\"command\": \"x\"}}}",
+                ),
+            ],
+            vec![row(
+                ".mcp.json",
+                "has a server name Escadre can't use (it looks like it holds a secret, so it isn't shown)",
+                "rename it with lowercase letters, digits and dashes (not shell, files or web)",
+            )],
+        ),
         (
             vec![
                 ROLE,
@@ -970,4 +989,33 @@ fn keeps_role_text_after_front_matter_and_warns_about_literal_values() {
 #[test]
 fn passes_rule_13_listing_its_own_render() {
     conformance(&ClaudeCode, &[Case::new("reviewer", reviewer())]);
+}
+
+/// DECISIONS 94: an env key or header name that looks like a secret blocks the workspace and
+/// never reaches the tool import would write, whatever its value.
+#[test]
+fn keeps_a_secret_looking_env_key_or_header_out_of_the_tool() {
+    let token = "ghp_testtoken0123456789abcdef";
+    let mcp = format!(
+        "{{\"mcpServers\": {{\"github\": {{\"command\": \"npx\", \"env\": {{\"{token}\": \"${{GITHUB_TOKEN}}\", \"LOG_LEVEL\": \"info\"}}}}, \"docs\": {{\"type\": \"http\", \"url\": \"https://mcp.example.com/mcp\", \"headers\": {{\"{token}\": \"${{DOCS_TOKEN}}\"}}}}}}}}"
+    );
+    let settings = "{\"permissions\": {\"defaultMode\": \"default\"}, \"enabledMcpjsonServers\": [\"github\", \"docs\"]}";
+    let agents = list(
+        &workspace(&[
+            ("CLAUDE.md", "Review.\n"),
+            (".claude/settings.json", settings),
+            (".mcp.json", &mcp),
+        ]),
+        &[],
+        &[],
+    );
+    let agent = &agents[0];
+    assert_eq!(agent.unsupported.len(), 2, "{:?}", agent.unsupported);
+    assert_eq!(agent.tools.len(), 2);
+    assert!(
+        !format!("{:?}", agent.tools).contains(token),
+        "{:?}",
+        agent.tools
+    );
+    assert!(format!("{:?}", agent.tools).contains("LOG_LEVEL"));
 }

@@ -192,7 +192,7 @@ pub fn tool_defined_twice(provider: &str, agent: &str, file: &str, tool: &str) -
     let (message, fix) = if looks_secret(tool) {
         (
             format!(
-                "{file} also defines a server {agent} restricts, and Escadre can't tell how {provider} combines it with {agent}'s, so its rules on it may not hold {NOT_SHOWN}"
+                "{file} also defines a server {agent} restricts, and Escadre can't tell how {provider} combines it with {agent}'s, so {agent}'s rules on that server may not hold {NOT_SHOWN}"
             ),
             format!("remove or rename that server in {file}"),
         )
@@ -316,8 +316,10 @@ pub fn no_skill_md(label: &str) -> Unsupported {
 
 /// M7 §7.4's literal secret: `<label> <holder> keeps a secret in the file: <field>`
 /// (`server github`, `env GITHUB_PERSONAL_ACCESS_TOKEN`). No fix: add [`export_fix`] where the
-/// tool expands a reference there. When `holder` or `field` looks like a secret, the field is
-/// named by its kind only (`env`), a hidden holder is left out, and [`NOT_SHOWN`] ends the row.
+/// tool expands a reference there. When `holder` or `field` looks like a secret (DECISIONS 94),
+/// the field is named by its kind only (`env`, and nothing when that looks secret too), a hidden
+/// holder reads `has a server that`, and [`NOT_SHOWN`] ends the row; never give such a row an
+/// [`export_fix`] built from the hidden text.
 pub fn literal_secret(label: &str, holder: &str, field: &str) -> Unsupported {
     let hidden_holder = looks_secret(holder);
     if !hidden_holder && !looks_secret(field) {
@@ -326,21 +328,19 @@ pub fn literal_secret(label: &str, holder: &str, field: &str) -> Unsupported {
             format!("{holder} keeps a secret in the file: {field}"),
         );
     }
-    let kind = field.split_once(' ').map_or("", |(kind, _)| kind);
-    let holder = if hidden_holder {
-        String::new()
-    } else {
-        format!("{holder} ")
+    let subject = match hidden_holder {
+        true => "has a server that".to_string(),
+        false => holder.to_string(),
     };
-    let kind = if kind.is_empty() {
-        String::new()
-    } else {
-        format!(" {kind}")
+    let kind = field
+        .split_once(' ')
+        .map(|(kind, _)| kind)
+        .filter(|kind| !kind.is_empty() && !looks_secret(kind));
+    let message = match kind {
+        Some(kind) => format!("{subject} keeps a secret in the file: {kind} {NOT_SHOWN}"),
+        None => format!("{subject} keeps a secret in the file {NOT_SHOWN}"),
     };
-    Unsupported::new(
-        label,
-        format!("{holder}keeps a secret in the file:{kind} {NOT_SHOWN}"),
-    )
+    Unsupported::new(label, message)
 }
 
 /// `replace it with <reference>, then export that variable where you run <binary>`.

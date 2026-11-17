@@ -285,7 +285,7 @@ fn says_another_file_defines_a_server_the_agent_restricts() {
         ),
         error(
             "pi/tool-defined-twice",
-            "~/.pi/agent/mcp.json also defines a server reviewer restricts, and Escadre can't tell how pi combines it with reviewer's, so its rules on it may not hold (it looks like it holds a secret, so it isn't shown)",
+            "~/.pi/agent/mcp.json also defines a server reviewer restricts, and Escadre can't tell how pi combines it with reviewer's, so reviewer's rules on that server may not hold (it looks like it holds a secret, so it isn't shown)",
             "remove or rename that server in ~/.pi/agent/mcp.json",
             &[]
         )
@@ -415,6 +415,11 @@ fn blocks_import_of_settings_escadre_doesn_t_manage() {
         unmanaged("opencode.json", &["ghp_abcdefghijklmnop"]).message,
         "holds settings Escadre doesn't manage (it looks like it holds a secret, so it isn't shown)"
     );
+    // A nested key counts as hidden when any of its parts looks like a secret (DECISIONS 94).
+    assert_eq!(
+        unmanaged("opencode.json", &["mcp.ghp_abcdefghijklmnop"]).message,
+        "holds settings Escadre doesn't manage (it looks like it holds a secret, so it isn't shown)"
+    );
 }
 
 #[test]
@@ -486,6 +491,13 @@ fn blocks_import_of_a_secret_kept_in_the_file_and_says_where_to_export_it() {
             "env TOKEN"
         )
         .message,
-        "keeps a secret in the file: env (it looks like it holds a secret, so it isn't shown)"
+        "has a server that keeps a secret in the file: env (it looks like it holds a secret, so it isn't shown)"
     );
+    // A kind that looks like a secret isn't printed either, and with no kind there's no colon.
+    for field in ["ghp_abcdefghijklmnop K", "ghp_abcdefghijklmnop"] {
+        assert_eq!(
+            literal_secret(".gemini/settings.json", "server github", field).message,
+            "server github keeps a secret in the file (it looks like it holds a secret, so it isn't shown)"
+        );
+    }
 }

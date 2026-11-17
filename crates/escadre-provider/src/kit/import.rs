@@ -3,6 +3,7 @@
 //!
 //! Nothing here returns or prints a value it judges: messages name keys, flags and places only.
 
+use crate::kit::grammar::is_tool_name;
 use crate::kit::walk;
 use crate::{Diagnostic, EntryKind, FileSystem, Unsupported};
 
@@ -211,12 +212,13 @@ pub fn quoted(text: &str) -> Option<&str> {
 }
 
 /// The texts a row may quote from a file, joined with `, ` (empty when none can be), and
-/// ` (it looks like ...)` when it left out one that [`looks_secret`] (DECISIONS 80).
+/// ` (it looks like ...)` when it left out one that [`looks_secret`] (DECISIONS 80). A nested
+/// key (`mcp.<name>`) is also judged part by part (DECISIONS 94).
 pub fn quotable<S: AsRef<str>>(texts: &[S]) -> (String, String) {
     let shown: Vec<&str> = texts
         .iter()
         .map(AsRef::as_ref)
-        .filter(|text| quoted(text).is_some())
+        .filter(|text| quoted(text).is_some() && !looks_secret(&text.replace('.', " ")))
         .collect();
     let hidden = match shown.len() < texts.len() {
         true => format!(" {NOT_SHOWN}"),
@@ -254,6 +256,17 @@ pub fn server_name_row(label: &str, name: &str, quote: impl Fn(&str) -> String) 
     };
     Unsupported::new(label, format!("has a server name Escadre can't use{shown}"))
         .with_fix(RENAME_SERVER)
+}
+
+/// The one gate on server names (DECISIONS 87 R2, 94): [`server_name_row`] for a name that isn't
+/// an M1 tool name or that looks like a secret, so neither reaches a row, a tool or
+/// `escadre.yaml`.
+pub fn bad_server_name(
+    label: &str,
+    name: &str,
+    quote: impl Fn(&str) -> String,
+) -> Option<Unsupported> {
+    (!is_tool_name(name) || looks_secret(name)).then(|| server_name_row(label, name, quote))
 }
 
 /// The fix of a rule that looks like it holds a secret (DECISIONS 82).

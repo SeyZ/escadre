@@ -146,9 +146,10 @@ pub fn skill_md(agent: &AgentSpec, index: usize) -> String {
     format!("{written}/SKILL.md")
 }
 
-/// §2.7's `<p>/skill-front-matter` rows for every skill of `agent`, in skills order; for each
-/// skill in the table's order: no front matter, no `name`, no `description`, a `name` that isn't
-/// the folder's (with `NameRule::Folder`), front matter that doesn't parse.
+/// §2.7's `<p>/skill-front-matter` rows for every skill of `agent`, in skills order. No front
+/// matter, or front matter that doesn't parse, is the skill's only row; otherwise, in the table's
+/// order: no `name`, no `description`, then a `name` that isn't the folder's (with
+/// `NameRule::Folder`), written as a JSON string.
 pub fn check(provider: &str, agent: &AgentSpec, rule: NameRule) -> Vec<Diagnostic> {
     let mut found = Vec::new();
     for (i, skill) in agent.skills.iter().enumerate() {
@@ -194,7 +195,8 @@ pub fn check(provider: &str, agent: &AgentSpec, rule: NameRule) -> Vec<Diagnosti
                 match front.name {
                     Some(name) if rule == NameRule::Folder && name != *folder => row(
                         format!(
-                            "{md} is named \"{name}\", but {provider} needs the folder's name, \"{folder}\""
+                            "{md} is named {}, but {provider} needs the folder's name, \"{folder}\"",
+                            serde_json::Value::from(name)
                         ),
                         format!("set name: {folder}"),
                     ),
