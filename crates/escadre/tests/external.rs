@@ -25,7 +25,7 @@ fn example_plugin() -> PathBuf {
 
 /// A project with agents `a` and `b` on the `example` provider, and a `PATH` holding only the plugin.
 fn plugin_project() -> (Project, TempDir) {
-    let dir = TempDir::new().unwrap();
+    let dir = common::temp_dir();
     std::fs::write(dir.path().join("role.md"), "Be helpful.\n").unwrap();
     let agent = |name: &str| {
         format!("  {name}:\n    provider: example\n    workspace: ./{name}\n    role: ./role.md\n")

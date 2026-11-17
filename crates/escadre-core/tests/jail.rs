@@ -41,7 +41,7 @@ impl Tree {
     }
 
     fn jail(&self) -> JailedFs {
-        JailedFs::new(&[self.path("root")])
+        JailedFs::new(&[self.path("root")], None)
     }
 }
 
@@ -151,9 +151,12 @@ fn counts_a_root_both_as_given_and_with_its_symlinks_resolved() {
     let links = TempDir::new().unwrap();
     let link = links.path().join("ws");
     std::os::unix::fs::symlink(t.path("root"), &link).unwrap();
-    let fs = JailedFs::new(&[link.to_string_lossy()]);
+    let fs = JailedFs::new(&[link.to_string_lossy()], None);
     let real = std::fs::canonicalize(t.path("root")).unwrap();
-    for path in [link.join("AGENTS.md"), real.join("AGENTS.md")] {
+    // The link, the real path, and the real directory as the temp dir spells it (on macOS,
+    // `/var/...` for `/private/var/...`): a path counts by where it really leads.
+    let spelled = Path::new(&t.path("root")).join("AGENTS.md");
+    for path in [link.join("AGENTS.md"), real.join("AGENTS.md"), spelled] {
         assert_eq!(
             fs.read(&path.to_string_lossy()),
             Ok(Some("mine\n".into())),
@@ -162,7 +165,7 @@ fn counts_a_root_both_as_given_and_with_its_symlinks_resolved() {
         );
     }
     // An empty or relative entry is no root.
-    let fs = JailedFs::new(&["", "root"]);
+    let fs = JailedFs::new(&["", "root"], None);
     let agents = real.join("AGENTS.md").to_string_lossy().into_owned();
     assert_eq!(fs.read(&agents), Err(outside("read", &agents)));
 }
@@ -183,4 +186,136 @@ fn fails_a_path_whose_symlinks_lead_out_of_the_roots() {
     assert!(!Path::new(&t.path("other/new.md")).exists());
     // A link that stays under the root is followed.
     assert_eq!(fs.read(&t.path("root/mine.md")), Ok(Some("mine\n".into())));
+}
+
+#[test]
+fn follows_a_symlink_before_the_dot_dot_after_it() {
+    let t = Tree::new();
+    let fs = t.jail();
+    // `root/link/..` is `other`, not `root`: the kernel resolves `..` after the link.
+    std::fs::create_dir_all(t.path("other/deep/inner")).unwrap();
+    std::fs::write(t.path("other/deep/secret.md"), "theirs\n").unwrap();
+    std::os::unix::fs::symlink(t.path("other/deep/inner"), t.path("root/link")).unwrap();
+    let secret = t.path("root/link/../secret.md");
+    assert_eq!(fs.read(&secret), Err(outside("read", &secret)));
+    assert_eq!(fs.exists(&secret), Err(outside("check", &secret)));
+    let planted = t.path("root/link/../planted.md");
+    assert_eq!(fs.write(&planted, "x\n"), Err(outside("write", &planted)));
+    assert_eq!(
+        fs.write_private(&planted, "x\n"),
+        Err(outside("write", &planted))
+    );
+    assert!(!Path::new(&t.path("other/deep/planted.md")).exists());
+    // A `..` that stays under the root still works.
+    std::fs::create_dir(t.path("root/sub")).unwrap();
+    assert_eq!(
+        fs.read(&t.path("root/sub/../AGENTS.md")),
+        Ok(Some("mine\n".into()))
+    );
+}
+
+#[test]
+fn follows_a_dangling_symlink_to_where_it_would_write() {
+    let t = Tree::new();
+    let fs = t.jail();
+    std::os::unix::fs::symlink(t.path("other/created.md"), t.path("root/dangling")).unwrap();
+    std::os::unix::fs::symlink("../other/missing/x.md", t.path("root/relative")).unwrap();
+    for path in [t.path("root/dangling"), t.path("root/relative")] {
+        assert_eq!(fs.write(&path, "x\n"), Err(outside("write", &path)));
+        assert_eq!(fs.read(&path), Err(outside("read", &path)));
+    }
+    assert!(!Path::new(&t.path("other/created.md")).exists());
+    assert!(!Path::new(&t.path("other/missing")).exists());
+    // A dangling link that points under the root is written through.
+    std::os::unix::fs::symlink(t.path("root/later.md"), t.path("root/inside")).unwrap();
+    fs.write(&t.path("root/inside"), "x\n").unwrap();
+    assert_eq!(
+        std::fs::read_to_string(t.path("root/later.md")).unwrap(),
+        "x\n"
+    );
+    // A relative link counts from where it stands.
+    std::os::unix::fs::symlink("sub/new.md", t.path("root/relative-inside")).unwrap();
+    std::fs::create_dir(t.path("root/sub")).unwrap();
+    fs.write(&t.path("root/relative-inside"), "y\n").unwrap();
+    assert_eq!(
+        std::fs::read_to_string(t.path("root/sub/new.md")).unwrap(),
+        "y\n"
+    );
+}
+
+#[test]
+fn refuses_a_loop_of_symlinks_at_once() {
+    let t = Tree::new();
+    std::os::unix::fs::symlink(t.path("root/b"), t.path("root/a")).unwrap();
+    std::os::unix::fs::symlink("a", t.path("root/b")).unwrap();
+    let looped = t.path("root/a");
+    let deeper = t.path("root/b/x.md");
+    // On another thread, so a jail that follows the loop forever fails here instead of hanging.
+    let (sent, got) = std::sync::mpsc::channel();
+    let (path, inner) = (looped.clone(), deeper.clone());
+    std::thread::spawn(move || {
+        let fs = JailedFs::new(&[t.path("root")], None);
+        let _ = sent.send((fs.read(&path), fs.write(&inner, "x\n"), t));
+    });
+    let (read, write, _t) = got
+        .recv_timeout(std::time::Duration::from_secs(10))
+        .expect("the jail answers a loop of symlinks within 10 seconds");
+    assert_eq!(read, Err(outside("read", &looped)));
+    assert_eq!(write, Err(outside("write", &deeper)));
+}
+
+#[test]
+fn refuses_everything_when_a_root_is_inside_the_home() {
+    // A fake layout: a checkout under a user's home, its example given as a root.
+    let t = Tree::new();
+    let home = t.path("fakeuser");
+    let example = t.path("fakeuser/workspace/escadre/examples/basic");
+    std::fs::create_dir_all(&example).unwrap();
+    std::fs::create_dir_all(t.path("fakeuser/.codex")).unwrap();
+    std::fs::write(t.path("fakeuser/.codex/config.toml"), "model = \"o3\"\n").unwrap();
+    std::fs::write(Path::new(&example).join("AGENTS.md"), "example\n").unwrap();
+    let fs = JailedFs::new(&[example.as_str(), &t.path("root")], Some(&home));
+    let refused = |verb: &str, path: &str| {
+        Error::Message(format!(
+            "can't {verb} {path}: ESCADRE_TEST_FS_ROOTS holds {example}, inside HOME {home}"
+        ))
+    };
+    let config = t.path("fakeuser/.codex/config.toml");
+    assert_eq!(fs.read(&config), Err(refused("read", &config)));
+    // Fails closed: even what's under a root is refused.
+    let agents = t.path("root/AGENTS.md");
+    assert_eq!(fs.read(&agents), Err(refused("read", &agents)));
+    assert_eq!(fs.write(&agents, "x\n"), Err(refused("write", &agents)));
+    assert_eq!(std::fs::read_to_string(&agents).unwrap(), "mine\n");
+    // The home itself, and a root beside it, are fine.
+    let fs = JailedFs::new(&[home.as_str(), &t.path("root")], Some(&home));
+    assert_eq!(fs.read(&agents), Ok(Some("mine\n".into())));
+}
+
+#[test]
+fn resolves_a_relative_symlink_from_the_directory_it_stands_in() {
+    let t = Tree::new();
+    let fs = t.jail();
+    std::fs::create_dir_all(t.path("root/dir")).unwrap();
+    std::fs::create_dir_all(t.path("root/kept")).unwrap();
+    std::fs::create_dir_all(t.path("outside")).unwrap();
+    std::fs::write(t.path("outside/x.md"), "theirs\n").unwrap();
+    // `root/dir/out` leads to `outside/x.md`: `../..` counts from `root/dir`.
+    std::os::unix::fs::symlink("../../outside/x.md", t.path("root/dir/out")).unwrap();
+    let out = t.path("root/dir/out");
+    assert_eq!(fs.read(&out), Err(outside("read", &out)));
+    assert_eq!(fs.write(&out, "x\n"), Err(outside("write", &out)));
+    assert_eq!(
+        std::fs::read_to_string(t.path("outside/x.md")).unwrap(),
+        "theirs\n"
+    );
+    // `root/dir/in` leads to `root/kept/notes.md`, which stays under the root.
+    std::os::unix::fs::symlink("../kept/notes.md", t.path("root/dir/in")).unwrap();
+    let inside = t.path("root/dir/in");
+    fs.write(&inside, "kept\n").unwrap();
+    assert_eq!(fs.read(&inside), Ok(Some("kept\n".into())));
+    assert_eq!(
+        std::fs::read_to_string(t.path("root/kept/notes.md")).unwrap(),
+        "kept\n"
+    );
 }

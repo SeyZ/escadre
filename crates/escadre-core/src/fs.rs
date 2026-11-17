@@ -184,45 +184,66 @@ fn prune(path: &Path, boundary: &Path) {
 /// `write`, `write_private` and `remove` (its `prune_up_to` included) must stay under a root.
 /// `read`, `exists`, `list_dir` and `entries` may also reach where `inspect` walks up from `W`
 /// (M8 spec §2.5): an ancestor of a root, an entry directly in one (`A/GEMINI.md`, `A/.git`), or
-/// an entry directly in a dot directory of one (`A/.opencode/opencode.json`). Paths are compared
-/// with `.` and `..` resolved, and a root counts both as given and with its symlinks resolved. A
-/// path must pass both as given and with the symlinks of the part that exists resolved, so a
-/// link under a root can't lead out of it. Every check is made before the access.
+/// an entry directly in a dot directory of one (`A/.opencode/opencode.json`).
 ///
-/// It covers what providers read and write through [`FileSystem`]. The core's own files
-/// (`escadre.yaml`, roles, skills, `.escadre/` state and locks) go through `std::fs` and aren't
-/// jailed: they are the project's, which a test makes in a temp dir.
+/// A path counts by where it really leads, as the kernel resolves it: each symlink is followed
+/// where it stands, a `..` after one goes up from its target, and a dangling link counts as its
+/// target (so a write through it can't create a file outside). Roots are resolved the same way,
+/// so a root given through a symlink, or a path spelled through one (`/var` for `/private/var`
+/// on macOS), compares by its real path. More than 40 links, or a path that isn't absolute, is
+/// refused. Each check is made before the access, which gets the path as given.
+///
+/// A root inside `HOME` (the home itself is fine) makes the jail refuse everything: the walk
+/// rules would open that home's own files (DECISIONS 96).
+///
+/// It covers what providers read and write on this machine through [`FileSystem`]. Not jailed:
+/// the core's own files (`escadre.yaml`, roles, skills, `.escadre/` state and locks), which go
+/// through `std::fs` to the project, a temp dir in every test; and what hosts read and write
+/// through the tests' fake `ssh`, which runs `sh` on this machine under the fake hosts' root.
 #[cfg(debug_assertions)]
 pub struct JailedFs {
     roots: Vec<PathBuf>,
+    /// Why every access fails, when a root is inside `HOME`.
+    refused: Option<String>,
 }
 
 #[cfg(debug_assertions)]
 impl JailedFs {
-    /// Jails [`LocalFs`] to `roots`, skipping any that isn't absolute.
-    pub fn new<S: AsRef<str>>(roots: &[S]) -> JailedFs {
+    /// Jails [`LocalFs`] to `roots`, skipping any that isn't absolute; `home` is `HOME`.
+    pub fn new<S: AsRef<str>>(roots: &[S], home: Option<&str>) -> JailedFs {
+        let home = home.and_then(|given| Some((given, physical(Path::new(given))?)));
         let mut kept: Vec<PathBuf> = Vec::new();
-        for root in roots.iter().map(|r| Path::new(r.as_ref())) {
-            if !root.is_absolute() {
+        let mut refused = None;
+        for given in roots.iter().map(AsRef::as_ref) {
+            let Some(root) = physical(Path::new(given)) else {
                 continue;
+            };
+            if let Some((home, real_home)) = &home
+                && root != *real_home
+                && root.starts_with(real_home)
+            {
+                refused.get_or_insert_with(|| {
+                    format!("ESCADRE_TEST_FS_ROOTS holds {given}, inside HOME {home}")
+                });
             }
-            let given = lexical(root);
-            let real = resolved(&given);
-            for root in [given, real] {
-                if !kept.contains(&root) {
-                    kept.push(root);
-                }
+            if !kept.contains(&root) {
+                kept.push(root);
             }
         }
-        JailedFs { roots: kept }
+        JailedFs {
+            roots: kept,
+            refused,
+        }
     }
 
-    /// `Ok` when `path` is under a root, or, unless `write`, where `inspect` walks up to.
+    /// `Ok` when `path` really leads under a root, or, unless `write`, where `inspect` walks up to.
     fn check(&self, verb: &str, path: &str, write: bool) -> Result<()> {
-        let allowed = Path::new(path).is_absolute() && {
-            let given = lexical(Path::new(path));
-            self.allows(&given, write) && self.allows(&resolved(&given), write)
-        };
+        if let Some(refused) = &self.refused {
+            return Err(Error::Message(format!("can't {verb} {path}: {refused}")));
+        }
+        let allowed = physical(Path::new(path)).is_some_and(|real| {
+            self.roots.iter().any(|root| real.starts_with(root)) || (!write && self.walked(&real))
+        });
         if allowed {
             Ok(())
         } else {
@@ -230,12 +251,6 @@ impl JailedFs {
                 "can't {verb} {path}: it's outside ESCADRE_TEST_FS_ROOTS"
             )))
         }
-    }
-
-    /// `path` (absolute, `.` and `..` resolved) is under a root, or, unless `write`, where
-    /// `inspect` walks up to.
-    fn allows(&self, path: &Path, write: bool) -> bool {
-        self.roots.iter().any(|root| path.starts_with(root)) || (!write && self.walked(path))
     }
 
     /// `path` is an ancestor of a root, or directly in one, or directly in a dot directory of one.
@@ -256,40 +271,55 @@ impl JailedFs {
     }
 }
 
-/// `path` (absolute, `.` and `..` resolved) with the symlinks of its longest part that exists
-/// resolved, the rest as given.
+/// Where an absolute `path` really leads, resolved one component at a time as the kernel does: a
+/// symlink is replaced by its target (relative to where it stands), dangling or not, and `..`
+/// goes up from what came before it, so `link/..` is the parent of the link's target. A part
+/// that doesn't exist is taken as written. `None` for a relative path or more than 40 links.
 #[cfg(debug_assertions)]
-fn resolved(path: &Path) -> PathBuf {
-    let mut rest = Vec::new();
-    let mut existing = path;
-    loop {
-        if let Ok(real) = std::fs::canonicalize(existing) {
-            return rest.iter().rev().fold(real, |out, name| out.join(name));
+fn physical(path: &Path) -> Option<PathBuf> {
+    if !path.is_absolute() {
+        return None;
+    }
+    // What's left to walk, last component first.
+    let mut todo: Vec<PathBuf> = steps(path);
+    let mut out = PathBuf::from("/");
+    let mut links = 0;
+    while let Some(step) = todo.pop() {
+        if step.as_os_str() == ".." {
+            out.pop();
+            continue;
         }
-        match (existing.parent(), existing.file_name()) {
-            (Some(parent), Some(name)) => {
-                rest.push(name);
-                existing = parent;
+        let next = out.join(&step);
+        match std::fs::read_link(&next) {
+            Ok(target) => {
+                links += 1;
+                if links > 40 {
+                    return None;
+                }
+                if target.is_absolute() {
+                    out = PathBuf::from("/");
+                }
+                todo.extend(steps(&target));
             }
-            _ => return path.to_path_buf(),
+            Err(_) => out = next,
         }
     }
+    Some(out)
 }
 
-/// `path` with `.` and `..` resolved without touching the file system.
+/// `path`'s names and `..`s, last first, without the root and `.`.
 #[cfg(debug_assertions)]
-fn lexical(path: &Path) -> PathBuf {
-    let mut out = PathBuf::new();
-    for component in path.components() {
-        match component {
-            Component::CurDir => {}
-            Component::ParentDir => {
-                out.pop();
-            }
-            other => out.push(other),
-        }
-    }
-    out
+fn steps(path: &Path) -> Vec<PathBuf> {
+    let mut steps: Vec<PathBuf> = path
+        .components()
+        .filter_map(|component| match component {
+            Component::ParentDir => Some(PathBuf::from("..")),
+            Component::Normal(name) => Some(PathBuf::from(name)),
+            Component::RootDir | Component::CurDir | Component::Prefix(_) => None,
+        })
+        .collect();
+    steps.reverse();
+    steps
 }
 
 #[cfg(debug_assertions)]
@@ -340,7 +370,7 @@ mod jail_tests {
     /// A jail as the CLI tests set it, on paths no test creates: the checks read nothing (they
     /// only resolve symlinks, `/tmp` itself being one on macOS).
     fn jail() -> JailedFs {
-        JailedFs::new(&["/tmp/project", "/tmp/home", "/tmp/system-root"])
+        JailedFs::new(&["/tmp/project", "/tmp/home", "/tmp/system-root"], None)
     }
 
     #[test]

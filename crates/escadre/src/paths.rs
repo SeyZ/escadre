@@ -36,6 +36,7 @@ pub fn local_fs(env: &BTreeMap<String, String>) -> Box<dyn FileSystem> {
     {
         Some(roots) => Box::new(escadre_core::JailedFs::new(
             &roots.split(':').collect::<Vec<_>>(),
+            env.get("HOME").map(String::as_str),
         )),
         None => Box::new(LocalFs),
     }
@@ -124,6 +125,24 @@ mod tests {
             );
         } else {
             assert_eq!(jailed, Ok(Some("mine\n".into())));
+        }
+        // A root inside `HOME` closes the jail (DECISIONS 96).
+        let home = outside.path().to_string_lossy().into_owned();
+        let inner = format!("{home}/drafts");
+        let env = BTreeMap::from([
+            ("ESCADRE_TEST_FS_ROOTS".to_string(), inner.clone()),
+            ("HOME".to_string(), home.clone()),
+        ]);
+        let closed = local_fs(&env).read(&notes);
+        if cfg!(debug_assertions) {
+            assert_eq!(
+                closed,
+                Err(escadre_provider::Error::Message(format!(
+                    "can't read {notes}: ESCADRE_TEST_FS_ROOTS holds {inner}, inside HOME {home}"
+                )))
+            );
+        } else {
+            assert_eq!(closed, Ok(Some("mine\n".into())));
         }
         for env in [
             BTreeMap::new(),

@@ -44,6 +44,37 @@ fn no_ssh() -> &'static Path {
 const NO_SSH: &str =
     "#!/bin/sh\necho 'ssh: tests reach hosts only through the fake ssh' >&2\nexit 255\n";
 
+/// A temp dir named `escadre-…`, never `.tmp…`: every dir the harness makes is one, so the read
+/// jail's walk rules, which let a read reach an entry directly in a dot directory of an ancestor
+/// of a root (M8 spec §2.5), never reach into another test's dirs, all siblings under the
+/// system's temp dir.
+pub fn temp_dir() -> TempDir {
+    tempfile::Builder::new()
+        .prefix("escadre-")
+        .tempdir()
+        .unwrap()
+}
+
+/// Copies `from`'s tree into a fresh `temp_dir()`: a test plans a checkout's example there, so
+/// no root of the jail is inside the checkout (DECISIONS 96).
+pub fn copy_to_temp(from: &Path) -> TempDir {
+    fn copy(from: &Path, to: &Path) {
+        std::fs::create_dir_all(to).unwrap();
+        for entry in std::fs::read_dir(from).unwrap() {
+            let entry = entry.unwrap();
+            let target = to.join(entry.file_name());
+            if entry.file_type().unwrap().is_dir() {
+                copy(&entry.path(), &target);
+            } else {
+                std::fs::copy(entry.path(), target).unwrap();
+            }
+        }
+    }
+    let dir = temp_dir();
+    copy(from, dir.path());
+    dir
+}
+
 /// A project dir, a separate, empty home and an empty system root (M8 spec §13).
 pub struct Project {
     pub dir: TempDir,
@@ -59,7 +90,7 @@ pub fn project(agent: &str) -> Project {
 
 /// A project whose `escadre.yaml` is `config`, plus `reviewer.md`.
 pub fn project_with(config: &str) -> Project {
-    let dir = TempDir::new().unwrap();
+    let dir = temp_dir();
     std::fs::write(dir.path().join("reviewer.md"), "Review pull requests.\n").unwrap();
     std::fs::write(dir.path().join("escadre.yaml"), config).unwrap();
     Project::in_dir(dir)
@@ -70,8 +101,8 @@ impl Project {
     pub fn in_dir(dir: TempDir) -> Project {
         Project {
             dir,
-            home: TempDir::new().unwrap(),
-            system: TempDir::new().unwrap(),
+            home: temp_dir(),
+            system: temp_dir(),
         }
     }
 
@@ -113,8 +144,21 @@ impl Project {
         cmd
     }
 
-    /// `ESCADRE_TEST_FS_ROOTS`: the project dir, its home, its system root, then `extra`.
+    /// `ESCADRE_TEST_FS_ROOTS`: the project dir, its home, its system root, then `extra`. Panics
+    /// when an extra root is inside the checkout or the home this test runs with: the walk rules
+    /// would then open that home's own files (DECISIONS 96).
     pub fn fs_roots(&self, extra: &[&Path]) -> OsString {
+        let real = |path: &Path| std::fs::canonicalize(path).unwrap_or_else(|_| path.into());
+        let checkout = real(&Path::new(env!("CARGO_MANIFEST_DIR")).join("../.."));
+        let home = std::env::var_os("HOME").map(|home| real(Path::new(&home)));
+        for root in extra {
+            let root = real(root);
+            assert!(
+                !root.starts_with(&checkout) && home.as_ref().is_none_or(|h| !root.starts_with(h)),
+                "{} can't be a root of the jail: it's inside the checkout or your home",
+                root.display()
+            );
+        }
         let own = [self.dir.path(), self.home.path(), self.system.path()];
         std::env::join_paths(own.iter().chain(extra)).unwrap()
     }
@@ -261,8 +305,8 @@ impl Fleet {
     pub fn new(config: &str) -> Fleet {
         let fleet = Fleet {
             project: project_with(config),
-            root: TempDir::new().unwrap(),
-            bin: TempDir::new().unwrap(),
+            root: temp_dir(),
+            bin: temp_dir(),
         };
         fleet.install("ssh", FAKE_SSH);
         fleet
@@ -392,7 +436,7 @@ impl Fleet {
 
 /// A project dir with nothing in it, and a separate, empty home and system root.
 pub fn empty_project() -> Project {
-    Project::in_dir(TempDir::new().unwrap())
+    Project::in_dir(temp_dir())
 }
 
 /// Copies of the fake tool (M7 spec §13, M8 §13) in a temp `bin`, and the log every copy appends
@@ -433,8 +477,8 @@ impl Tools {
 
     pub fn new(names: &[&str]) -> Tools {
         let tools = Tools {
-            bin: TempDir::new().unwrap(),
-            log_dir: TempDir::new().unwrap(),
+            bin: temp_dir(),
+            log_dir: temp_dir(),
         };
         let log = tools.log_dir.path().join("tools.log");
         std::fs::write(

@@ -4,11 +4,10 @@ use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use common::{Project, Tools, empty_project};
+use common::{Project, Tools, copy_to_temp, empty_project, temp_dir};
 use escadre_claude_managed_agents::testing::{FakeAccount, serve, serve_workspaces};
 use predicates::str::contains;
 use serde_json::{Value, json};
-use tempfile::TempDir;
 
 fn repo() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("../..")
@@ -16,9 +15,10 @@ fn repo() -> PathBuf {
 
 #[test]
 fn keeps_the_example_valid() {
-    // Run from an empty directory with a fresh home and a cleared environment.
-    let p = Project::in_dir(TempDir::new().unwrap());
-    let config = repo().join("examples/basic/escadre.yaml");
+    // Run in a copy of the example, with a fresh home and a cleared environment, so the jail's
+    // roots stay out of the checkout.
+    let p = Project::in_dir(copy_to_temp(&repo().join("examples/basic")));
+    let config = p.path("escadre.yaml");
     p.escadre()
         .arg("validate")
         .arg("--config")
@@ -26,8 +26,7 @@ fn keeps_the_example_valid() {
         .assert()
         .code(0)
         .stdout("\n  ✓ escadre.yaml is valid (1 agent)\n");
-    // The example's workspace is under `examples/basic`, so `plan` reads there.
-    p.escadre_with_roots(&[&repo().join("examples/basic")])
+    p.escadre()
         .arg("plan")
         .arg("--config")
         .arg(&config)
@@ -41,7 +40,7 @@ fn keeps_the_readme_getting_started_config_valid() {
     let readme = std::fs::read_to_string(repo().join("README.md")).unwrap();
     let start = readme.find("```yaml\n").expect("README has a yaml block") + "```yaml\n".len();
     let yaml = &readme[start..start + readme[start..].find("```").unwrap()];
-    let dir = TempDir::new().unwrap();
+    let dir = temp_dir();
     let path = dir.path().join("escadre.yaml");
     std::fs::write(&path, yaml).unwrap();
     assert_eq!(
@@ -73,7 +72,7 @@ fn readme_yaml(readme: &str, heading: &str) -> String {
 #[test]
 fn keeps_the_readme_fleet_example_valid() {
     let readme = std::fs::read_to_string(repo().join("README.md")).unwrap();
-    let dir = TempDir::new().unwrap();
+    let dir = temp_dir();
     let path = dir.path().join("escadre.yaml");
     std::fs::write(&path, readme_yaml(&readme, "## Deploying to Machines")).unwrap();
     let loaded = escadre_core::load_config(&path, "escadre.yaml");
@@ -116,7 +115,7 @@ fn readme_output(readme: &str, marker: &str) -> String {
 #[test]
 fn keeps_the_readme_provider_switch_true() {
     let readme = std::fs::read_to_string(repo().join("README.md")).unwrap();
-    let p = Project::in_dir(TempDir::new().unwrap());
+    let p = Project::in_dir(temp_dir());
     let dir = &p.dir;
     let config = dir.path().join("escadre.yaml");
     std::fs::create_dir_all(dir.path().join("roles")).unwrap();
@@ -170,7 +169,7 @@ fn keeps_the_readme_provider_switch_true() {
 #[test]
 fn keeps_the_readme_channels_example_valid() {
     let readme = std::fs::read_to_string(repo().join("README.md")).unwrap();
-    let p = Project::in_dir(TempDir::new().unwrap());
+    let p = Project::in_dir(temp_dir());
     std::fs::create_dir_all(p.path("roles")).unwrap();
     std::fs::write(p.path("roles/support.md"), "Answer.\n").unwrap();
     let config = p.path("escadre.yaml");
@@ -220,7 +219,7 @@ fn mode(path: &Path) -> u32 {
 #[test]
 fn keeps_the_readme_channel_switch_true() {
     let readme = std::fs::read_to_string(repo().join("README.md")).unwrap();
-    let p = Project::in_dir(TempDir::new().unwrap());
+    let p = Project::in_dir(temp_dir());
     std::fs::create_dir_all(p.path("roles")).unwrap();
     std::fs::write(p.path("roles/support.md"), "Answer.\n").unwrap();
     std::fs::create_dir_all(p.home.path().join(".openclaw")).unwrap();
@@ -308,7 +307,7 @@ fn keeps_the_readme_channel_switch_true() {
 fn keeps_the_readme_budget_example_true() {
     // The README's channels example with a budget, which openclaw can't keep.
     let readme = std::fs::read_to_string(repo().join("README.md")).unwrap();
-    let p = Project::in_dir(TempDir::new().unwrap());
+    let p = Project::in_dir(temp_dir());
     std::fs::create_dir_all(p.path("roles")).unwrap();
     std::fs::write(p.path("roles/support.md"), "Answer.\n").unwrap();
     let yaml = readme_yaml(&readme, "## Channels") + "    budget: 50usd/month\n";
@@ -349,7 +348,7 @@ fn keeps_the_readme_managed_agents_examples_true() {
         "Claude Managed Agents run in your Anthropic account",
     );
     let target = readme_yaml(&readme, "To manage another account, give it a target");
-    let p = Project::in_dir(TempDir::new().unwrap());
+    let p = Project::in_dir(temp_dir());
     std::fs::create_dir_all(p.path("roles")).unwrap();
     std::fs::write(p.path("roles/researcher.md"), "Research questions.\n").unwrap();
     std::fs::write(p.path("escadre.yaml"), &agent).unwrap();

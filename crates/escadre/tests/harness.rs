@@ -6,7 +6,7 @@ mod common;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-use common::{Fleet, Project, Snapshot, Tools, empty_project, project_with, system_path};
+use common::{Fleet, Project, Snapshot, Tools, empty_project, project_with, system_path, temp_dir};
 use escadre_core::LocalProbe;
 use escadre_provider::{Probe, VersionOutput};
 use tempfile::TempDir;
@@ -73,7 +73,7 @@ done
 
 /// The `reader` plugin reading `paths`, in a temp `bin`, and the log of its `inspect` requests.
 fn reader(paths: &[&Path]) -> (TempDir, PathBuf) {
-    let bin = TempDir::new().unwrap();
+    let bin = temp_dir();
     let log = bin.path().join("inspect.log");
     let paths: Vec<String> = paths.iter().map(|p| p.display().to_string()).collect();
     let script = READER
@@ -85,21 +85,80 @@ fn reader(paths: &[&Path]) -> (TempDir, PathBuf) {
 
 const READER_AGENT: &str = "agents:\n  a:\n    provider: reader\n    role: ./reviewer.md\n";
 
-#[test]
-fn fails_a_provider_read_of_a_real_system_path_under_the_jail() {
-    let p = project_with(READER_AGENT);
-    let (bin, log) = reader(&[Path::new("/etc/hosts")]);
-    p.escadre()
+/// `plan` with the `reader` plugin reading `paths`: its exit code and stderr, and how many
+/// `inspect` requests it got.
+fn plan_reading(p: &Project, paths: &[&Path]) -> (Option<i32>, String, usize) {
+    let (bin, log) = reader(paths);
+    let out = p
+        .escadre()
         .env(
             "PATH",
             format!("{}:{}", bin.path().display(), system_path()),
         )
         .arg("plan")
-        .assert()
-        .code(1)
-        .stdout("")
-        .stderr("  ✕ a: can't read /etc/hosts: it's outside ESCADRE_TEST_FS_ROOTS\n");
-    assert_eq!(std::fs::read_to_string(log).unwrap().lines().count(), 1);
+        .output()
+        .unwrap();
+    let requests = std::fs::read_to_string(log).unwrap_or_default();
+    (
+        out.status.code(),
+        String::from_utf8(out.stderr).unwrap(),
+        requests.lines().count(),
+    )
+}
+
+fn refused(path: &Path) -> String {
+    format!(
+        "  ✕ a: can't read {}: it's outside ESCADRE_TEST_FS_ROOTS\n",
+        path.display()
+    )
+}
+
+#[test]
+fn fails_a_provider_read_outside_the_project_its_home_and_system_root() {
+    // A temp file outside the roots stands in for a real system path, so a broken jail reads
+    // nothing of this machine's.
+    let p = project_with(READER_AGENT);
+    let elsewhere = temp_dir();
+    let notes = elsewhere.path().join("notes.md");
+    std::fs::write(&notes, "not yours\n").unwrap();
+    assert_eq!(plan_reading(&p, &[&notes]), (Some(1), refused(&notes), 1));
+}
+
+#[test]
+fn fails_a_provider_read_of_another_test_s_dot_file() {
+    // Every harness dir is `escadre-…`, so a sibling's files sit below a non-dot entry of the
+    // temp dir, out of the walk rules' reach.
+    let p = project_with(READER_AGENT);
+    let sibling = empty_project();
+    let gitconfig = sibling.home.path().join(".gitconfig");
+    std::fs::write(&gitconfig, "[user]\n").unwrap();
+    assert_eq!(
+        plan_reading(&p, &[&gitconfig]),
+        (Some(1), refused(&gitconfig), 1)
+    );
+}
+
+#[test]
+fn fails_a_provider_read_through_a_symlink_then_dot_dot() {
+    // `~/link` leads to `<elsewhere>/deep/inner`, so `~/link/..` is `<elsewhere>/deep`.
+    let p = project_with(READER_AGENT);
+    let elsewhere = temp_dir();
+    std::fs::create_dir_all(elsewhere.path().join("deep/inner")).unwrap();
+    std::fs::write(elsewhere.path().join("deep/secret.md"), "not yours\n").unwrap();
+    std::os::unix::fs::symlink(
+        elsewhere.path().join("deep/inner"),
+        p.home.path().join("link"),
+    )
+    .unwrap();
+    let secret = p.home.path().join("link/../secret.md");
+    assert_eq!(plan_reading(&p, &[&secret]), (Some(1), refused(&secret), 1));
+}
+
+#[test]
+#[should_panic(expected = "can't be a root of the jail: it's inside the checkout or your home")]
+fn refuses_a_root_inside_the_checkout() {
+    let examples = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../examples/basic");
+    empty_project().escadre_with_roots(&[&examples]);
 }
 
 #[test]
@@ -262,7 +321,7 @@ fn fails_when_a_fake_tool_ran_with_anything_but_version() {
 
 /// A home holding settings of its own, and `W` at `~/agents/reviewer`, not there yet.
 fn home_tree() -> (TempDir, PathBuf) {
-    let home = TempDir::new().unwrap();
+    let home = temp_dir();
     std::fs::write(home.path().join(".gitconfig"), "[user]\n").unwrap();
     std::fs::create_dir_all(home.path().join(".codex")).unwrap();
     std::fs::write(home.path().join(".codex/config.toml"), "model = \"o3\"\n").unwrap();
