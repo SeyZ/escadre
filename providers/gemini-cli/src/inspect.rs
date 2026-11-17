@@ -30,9 +30,17 @@ const ADMIN_POLICIES: [&str; 2] = [
     "/Library/Application Support/GeminiCli/policies",
 ];
 
+/// The label of a system settings file whose path, from `GEMINI_CLI_SYSTEM_SETTINGS_PATH`,
+/// looks like a secret (DECISIONS 98 (f)).
+const HIDDEN_SETTINGS: &str = "the file GEMINI_CLI_SYSTEM_SETTINGS_PATH names";
+
 /// A user or system settings file that exists; `value` is `None` when it doesn't parse.
 struct Settings {
     path: String,
+    /// How messages name it: its path, or [`HIDDEN_SETTINGS`].
+    label: String,
+    /// `label` stands for a path that isn't shown.
+    hidden: bool,
     value: Option<Value>,
 }
 
@@ -55,11 +63,11 @@ impl Settings {
             == Some("auto_edit")
     }
 
-    /// Its `adminPolicyPaths` strings, in order.
-    fn admin_policy_paths(&self) -> Vec<&str> {
+    /// The strings of its `key` list (`adminPolicyPaths`, `policyPaths`), in order.
+    fn paths(&self, key: &str) -> Vec<&str> {
         self.value
             .as_ref()
-            .and_then(|value| value.get("adminPolicyPaths"))
+            .and_then(|value| value.get(key))
             .and_then(Value::as_array)
             .map(|paths| paths.iter().filter_map(Value::as_str).collect())
             .unwrap_or_default()
@@ -70,7 +78,7 @@ impl Settings {
 struct PolicyFile {
     path: String,
     /// How messages name it: its path, or the settings file that lists it when its
-    /// `adminPolicyPaths` entry looks like a secret.
+    /// `adminPolicyPaths` or `policyPaths` entry looks like a secret.
     label: String,
     /// `label` stands for a path that isn't shown.
     hidden: bool,
@@ -87,9 +95,17 @@ impl PolicyFile {
 
 /// `message`, ending with [`NOT_SHOWN`] when it left out text that looks like a secret.
 fn marked(message: String, hidden: bool) -> String {
-    match hidden {
+    match hidden && !message.ends_with(NOT_SHOWN) {
         true => format!("{message} {NOT_SHOWN}"),
         false => message,
+    }
+}
+
+/// `diagnostic` with its message [`marked`].
+fn marked_row(diagnostic: Diagnostic, hidden: bool) -> Diagnostic {
+    Diagnostic {
+        message: marked(diagnostic.message, hidden),
+        ..diagnostic
     }
 }
 
@@ -113,10 +129,22 @@ pub fn inspect(agent: &AgentSpec, ctx: &ProviderContext) -> Result<Vec<Diagnosti
             Vec::new()
         }
     };
-    let user = settings(ctx, name, &join(&user_dir, "settings.json"), &mut found)?;
+    let from_var = ctx
+        .env
+        .get(SETTINGS_VAR)
+        .is_some_and(|value| !value.is_empty());
+    let user = settings(
+        ctx,
+        name,
+        &join(&user_dir, "settings.json"),
+        false,
+        &mut found,
+    )?;
     let mut systems = Vec::new();
     for path in &system_paths {
-        systems.extend(settings(ctx, name, path, &mut found)?);
+        // The variable's value is a path from a setting (DECISIONS 98 (f)).
+        let hidden = from_var && looks_secret(path);
+        systems.extend(settings(ctx, name, path, hidden, &mut found)?);
     }
     let layers: Vec<&Settings> = user.iter().chain(&systems).collect();
 
@@ -141,11 +169,9 @@ pub fn inspect(agent: &AgentSpec, ctx: &ProviderContext) -> Result<Vec<Diagnosti
 
     for file in &layers {
         for server in file.servers().into_iter().filter(|s| restricts(s)) {
-            found.push(diagnostics::tool_defined_twice(
-                NAME,
-                name,
-                &shown(ctx, &file.path),
-                server,
+            found.push(marked_row(
+                diagnostics::tool_defined_twice(NAME, name, &file.label, server),
+                file.hidden,
             ));
         }
     }
@@ -156,9 +182,12 @@ pub fn inspect(agent: &AgentSpec, ctx: &ProviderContext) -> Result<Vec<Diagnosti
                 name,
                 Diagnostic::error(
                     "gemini-cli/user-approval-mode",
-                    format!(
-                        "{} approves edits without asking (general.defaultApprovalMode \"auto_edit\"), which applies wherever Gemini CLI doesn't load {name}'s workspace settings",
-                        shown(ctx, &file.path)
+                    marked(
+                        format!(
+                            "{} approves edits without asking (general.defaultApprovalMode \"auto_edit\"), which applies wherever Gemini CLI doesn't load {name}'s workspace settings",
+                            file.label
+                        ),
+                        file.hidden,
                     ),
                 )
                 .with_fix("remove it there; Escadre sets the mode for each agent"),
@@ -168,14 +197,13 @@ pub fn inspect(agent: &AgentSpec, ctx: &ProviderContext) -> Result<Vec<Diagnosti
 
     // The policy files that apply to every agent and hold nothing that can undo its rights.
     let mut other_policies = Vec::new();
-    for file in policy_files(ctx, w, &user_dir, &systems, reliance.any())? {
-        let Some(text) = fs.read(&file.path)? else {
-            continue;
-        };
-        let findings = if reliance.any() {
-            policies::check(&text, &reliance)
-        } else {
-            Vec::new()
+    for file in policy_files(ctx, w, &user_dir, user.as_ref(), &systems, reliance.any())? {
+        let findings = match fs.read(&file.path) {
+            Ok(None) => continue,
+            Ok(Some(text)) if reliance.any() => policies::check(&text, &reliance),
+            // A file that can't be read could hold any rule (DECISIONS 98 (d)).
+            Err(_) if reliance.any() => vec![Finding::Unopened],
+            _ => Vec::new(),
         };
         if findings.is_empty() {
             if !file.workspace {
@@ -237,7 +265,7 @@ pub fn inspect(agent: &AgentSpec, ctx: &ProviderContext) -> Result<Vec<Diagnosti
         }
     }
 
-    let system_files = systems.iter().map(|f| (shown(ctx, &f.path), false));
+    let system_files = systems.iter().map(|f| (f.label.clone(), f.hidden));
     let policy_files = other_policies.iter().map(|f| (f.label.clone(), f.hidden));
     for (label, hidden) in system_files.chain(policy_files) {
         found.push(on_agent(
@@ -320,7 +348,14 @@ pub fn inspect(agent: &AgentSpec, ctx: &ProviderContext) -> Result<Vec<Diagnosti
             agent_path(name, &[]),
         ));
     }
-    Ok(found)
+    // Hidden labels can make two rows the same; each shows once (DECISIONS 98 (e)).
+    let mut rows: Vec<Diagnostic> = Vec::new();
+    for row in found {
+        if !rows.contains(&row) {
+            rows.push(row);
+        }
+    }
+    Ok(rows)
 }
 
 fn on_agent(agent: &str, diagnostic: Diagnostic) -> Diagnostic {
@@ -336,6 +371,7 @@ fn settings(
     ctx: &ProviderContext,
     agent: &str,
     path: &str,
+    hidden: bool,
     found: &mut Vec<Diagnostic>,
 ) -> Result<Option<Settings>> {
     if is_recorded(ctx, path) {
@@ -344,21 +380,24 @@ fn settings(
     let Some(text) = ctx.fs.read(path)? else {
         return Ok(None);
     };
+    let label = match hidden {
+        true => HIDDEN_SETTINGS.to_string(),
+        false => shown(ctx, path),
+    };
     let value = match parse(&text) {
         Ok(value) => Some(value),
         Err((line, column)) => {
-            found.push(diagnostics::unreadable(
-                NAME,
-                agent,
-                &shown(ctx, path),
-                line,
-                column,
+            found.push(marked_row(
+                diagnostics::unreadable(NAME, agent, &label, line, column),
+                hidden,
             ));
             None
         }
     };
     Ok(Some(Settings {
         path: path.to_string(),
+        label,
+        hidden,
         value,
     }))
 }
@@ -381,14 +420,17 @@ fn parse(text: &str) -> std::result::Result<Value, (usize, usize)> {
 }
 
 /// The policy files Gemini CLI may load, each once: the `.toml` files of `U/policies/`, then of
-/// each admin directory, then each `adminPolicyPaths` entry of the system settings, then, when
-/// the agent relies on asking or a deny, `W/.gemini/policies/` (R18). Gemini CLI 0.67.0 ignores
+/// each admin directory, then each `adminPolicyPaths` entry of the system settings, then each
+/// `policyPaths` entry of the user and system settings (DECISIONS 98 (b): what it loads isn't
+/// verified, so it's read like `adminPolicyPaths`, which can only add errors), then, when the
+/// agent relies on asking or a deny, `W/.gemini/policies/` (R18). Gemini CLI 0.67.0 ignores
 /// workspace policies (issue #18186), so reading them can only add errors, and fails closed once
 /// it loads them again.
 fn policy_files(
     ctx: &ProviderContext,
     w: &str,
     user_dir: &str,
+    user: Option<&Settings>,
     systems: &[Settings],
     relies: bool,
 ) -> Result<Vec<PolicyFile>> {
@@ -396,19 +438,22 @@ fn policy_files(
     let mut sources: Vec<(String, Option<String>, bool)> =
         vec![(join(user_dir, "policies"), None, false)];
     sources.extend(ADMIN_POLICIES.iter().map(|p| (system(ctx, p), None, false)));
-    for file in systems {
-        for entry in file.admin_policy_paths() {
+    let listed = systems.iter().map(|file| ("adminPolicyPaths", file)).chain(
+        user.into_iter()
+            .chain(systems)
+            .map(|file| ("policyPaths", file)),
+    );
+    for (key, file) in listed {
+        for entry in file.paths(key) {
             if entry.is_empty() {
                 continue;
             }
             // The entry is text from that file (R13).
-            let hidden = looks_secret(entry).then(|| {
-                format!(
-                    "a policy file that {} lists in adminPolicyPaths",
-                    shown(ctx, &file.path)
-                )
-            });
-            sources.push((admin_path(ctx, w, entry), hidden, false));
+            let hidden = looks_secret(entry)
+                .then(|| format!("a policy file from the {key} of {}", file.label));
+            for path in entry_paths(ctx, w, entry) {
+                sources.push((path, hidden.clone(), false));
+            }
         }
     }
     if relies {
@@ -431,15 +476,20 @@ fn policy_files(
     Ok(files)
 }
 
-/// An `adminPolicyPaths` entry: `~` is your home, a relative path is relative to `W`, where
-/// `gemini` runs, and an absolute path is a system path, under the system root.
-fn admin_path(ctx: &ProviderContext, w: &str, entry: &str) -> String {
+/// The paths an `adminPolicyPaths` or `policyPaths` entry may stand for: a relative path is
+/// relative to `W`, where `gemini` runs, and an absolute path is a system path, under the system
+/// root. Whether Gemini CLI expands `~` there isn't verified, so `~` gives both your home and
+/// the literal path under `W` (DECISIONS 98 (c)).
+fn entry_paths(ctx: &ProviderContext, w: &str, entry: &str) -> Vec<String> {
     if entry == "~" || entry.starts_with("~/") {
-        format!("{}{}", ctx.home.trim_end_matches('/'), &entry[1..])
+        vec![
+            format!("{}{}", ctx.home.trim_end_matches('/'), &entry[1..]),
+            join(w, entry),
+        ]
     } else if entry.starts_with('/') {
-        system(ctx, entry)
+        vec![system(ctx, entry)]
     } else {
-        join(w, entry)
+        vec![join(w, entry)]
     }
 }
 
@@ -487,6 +537,12 @@ fn policy(agent: &str, file: &PolicyFile, finding: Finding) -> Diagnostic {
                 "can't read {label}: line {line}, column {column}, and a policy there could undo {agent}'s rules"
             )),
             "fix that line, then rerun",
+        ),
+        Finding::Unopened => (
+            file.says(format!(
+                "can't read {label}, and a policy there could undo {agent}'s rules"
+            )),
+            "make it readable, then rerun escadre plan",
         ),
     };
     on_agent(

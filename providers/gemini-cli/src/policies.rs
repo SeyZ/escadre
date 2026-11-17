@@ -54,6 +54,8 @@ pub enum Finding {
     Tools { target: Target, rights: String },
     /// Doesn't parse at this 1-based line and column.
     Unreadable { line: usize, column: usize },
+    /// Can't be read at all.
+    Unopened,
 }
 
 /// The policy files Gemini CLI loads from `path`: the `.toml` files directly in it when it's a
@@ -84,10 +86,10 @@ pub fn check(text: &str, reliance: &Reliance) -> Vec<Finding> {
     };
     let mut found = Vec::new();
     for rule in rules(&doc) {
-        if let Some(finding) = finding(rule, reliance)
-            && !found.contains(&finding)
-        {
-            found.push(finding);
+        for finding in findings(rule, reliance) {
+            if !found.contains(&finding) {
+                found.push(finding);
+            }
         }
     }
     found
@@ -108,48 +110,59 @@ fn rules(doc: &DocumentMut) -> Vec<&dyn TableLike> {
     }
 }
 
-/// An allowing rule's finding. A rule with an `mcpName` covers that server's tools only (`*`:
-/// every server's); one without covers the tools its `toolName` names, every tool when it's
-/// missing or holds `*`.
-fn finding(rule: &dyn TableLike, reliance: &Reliance) -> Option<Finding> {
+/// An allowing rule's findings. A rule with an `mcpName` covers that server's tools only (`*`:
+/// every server's). One without covers the tools its `toolName` names: every tool when it's
+/// missing or a name holds `*`, and every MCP server's tools for a name starting with `mcp_`, a
+/// qualified MCP tool name whose server part can't be split off, since server names can hold
+/// `_` (DECISIONS 98 (a)). Both fail closed.
+fn findings(rule: &dyn TableLike, reliance: &Reliance) -> Vec<Finding> {
     if rule.get("decision").and_then(Item::as_str) != Some("allow") {
-        return None;
+        return Vec::new();
     }
+    let tools = |target: Target, rights: String| {
+        (!rights.is_empty()).then_some(Finding::Tools { target, rights })
+    };
     if let Some(server) = rule.get("mcpName").and_then(Item::as_str) {
         let rights = reliance.denied(|tool| server == "*" || tool == server);
         let target = match server {
             "*" => Target::EveryServer,
             _ => Target::Server(server.to_string()),
         };
-        return (!rights.is_empty()).then_some(Finding::Tools { target, rights });
+        return tools(target, rights).into_iter().collect();
     }
     let names: Option<Vec<&str>> = rule.get("toolName").map(|item| match item.as_array() {
         Some(array) => array.iter().filter_map(|value| value.as_str()).collect(),
         None => item.as_str().into_iter().collect(),
     });
-    if names.as_ref().is_none_or(|names| names.contains(&"*")) {
+    let is_mcp = |name: &&str| name.starts_with("mcp_");
+    let every_tool = names
+        .as_ref()
+        .is_none_or(|names| names.iter().any(|name| !is_mcp(name) && name.contains('*')));
+    if every_tool {
         if reliance.asking {
-            return Some(Finding::Edits {
+            return vec![Finding::Edits {
                 tool: "every tool".into(),
                 also_denies: !reliance.denies.is_empty(),
-            });
+            }];
         }
-        let rights = reliance.denied(|_| true);
-        return (!rights.is_empty()).then_some(Finding::Tools {
-            target: Target::EveryTool,
-            rights,
-        });
+        return tools(Target::EveryTool, reliance.denied(|_| true))
+            .into_iter()
+            .collect();
     }
-    if !reliance.asking {
-        return None;
-    }
-    names?
-        .into_iter()
-        .find(|name| matches!(*name, "write_file" | "replace"))
+    let names = names.unwrap_or_default();
+    let edits = names
+        .iter()
+        .find(|name| reliance.asking && matches!(**name, "write_file" | "replace"))
         .map(|tool| Finding::Edits {
-            tool: tool.into(),
+            tool: tool.to_string(),
             also_denies: false,
-        })
+        });
+    let servers = names
+        .iter()
+        .any(is_mcp)
+        .then(|| tools(Target::EveryServer, reliance.denied(|_| true)))
+        .flatten();
+    edits.into_iter().chain(servers).collect()
 }
 
 /// The 1-based line and column of byte `at` in `text`.

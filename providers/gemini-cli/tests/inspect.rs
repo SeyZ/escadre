@@ -160,6 +160,16 @@ fn policy_unreadable(file: &str, line: usize, column: usize) -> Diagnostic {
     )
 }
 
+fn policy_cant_read(file: &str) -> Diagnostic {
+    on_agent(
+        Diagnostic::error(
+            "gemini-cli/policies",
+            format!("can't read {file}, and a policy there could undo reviewer's rules"),
+        )
+        .with_fix("make it readable, then rerun escadre plan"),
+    )
+}
+
 fn extensions(names: &str) -> Diagnostic {
     on_agent(
         Diagnostic::error(
@@ -1086,12 +1096,16 @@ fn reads_workspace_policies_in_case_gemini_cli_loads_them_again() {
             policy_unreadable(&file("edits.toml"), 3, 5),
         ]
     );
-    // An agent that relies on neither never reads them, so one it can't read doesn't stop it.
+    // One it can't read is a row for an agent that relies on it, and never read for one that
+    // relies on neither.
     fs.set_symlink(&format!("{dir}/loop.toml"), "loop.toml");
-    assert!(
-        GeminiCli
-            .inspect(&relies_on_asking(), &context(&fs, managed(&[]), &[]))
-            .is_err()
+    assert_eq!(
+        inspect(&relies_on_asking(), &fs),
+        vec![
+            policy_edits("~/.gemini/policies/all.toml", "every tool", EDIT_FIX),
+            policy_unreadable(&file("edits.toml"), 3, 5),
+            policy_cant_read(&file("loop.toml")),
+        ]
     );
     assert_eq!(
         inspect(&relies_on_nothing(), &fs),
@@ -1198,7 +1212,12 @@ fn never_names_an_admin_policy_path_that_looks_like_a_secret() {
         &format!("/sys-root/opt/policies/{SECRET_SERVER}.toml"),
         &allow_rule(Some("\"glob\""), None),
     );
-    let hidden = "a policy file that /etc/gemini-cli/settings.json lists in adminPolicyPaths";
+    // Identical rows show once.
+    fs.set(
+        &format!("/sys-root/opt/{SECRET_SERVER}/policies/b.toml"),
+        &allow_rule(Some("\"glob\""), None),
+    );
+    let hidden = "a policy file from the adminPolicyPaths of /etc/gemini-cli/settings.json";
     let found = inspect(&relies_on_asking(), &fs);
     assert_eq!(
         found,
@@ -1302,4 +1321,273 @@ fn inspects_through_a_file_system_that_refuses_writes() {
     );
     assert_eq!(fs.ops(), Vec::<String>::new());
     assert_eq!(fs.files(), before);
+}
+
+#[test]
+fn counts_a_partial_wildcard_tool_name_as_every_tool() {
+    let fs = MemoryFs::new();
+    fs.set(
+        &format!("{U}/policies/dev.toml"),
+        &allow_rule(Some("\"write_*\""), None),
+    );
+    let file = "~/.gemini/policies/dev.toml";
+    assert_eq!(
+        inspect(&relies_on_asking(), &fs),
+        vec![policy_edits(file, "every tool", EDIT_FIX)]
+    );
+    assert_eq!(
+        inspect(&relies_on_a_deny(), &fs),
+        vec![policy_tools(
+            file,
+            "every tool",
+            "github.merge_pull_request"
+        )]
+    );
+}
+
+#[test]
+fn counts_a_wildcard_in_a_tool_name_array_as_every_tool() {
+    let fs = MemoryFs::new();
+    fs.set(
+        &format!("{U}/policies/dev.toml"),
+        &allow_rule(Some("[\"read_file\", \"*_file\"]"), None),
+    );
+    assert_eq!(
+        inspect(&relies_on_asking(), &fs),
+        vec![policy_edits(
+            "~/.gemini/policies/dev.toml",
+            "every tool",
+            EDIT_FIX
+        )]
+    );
+}
+
+#[test]
+fn counts_an_mcp_tool_name_as_every_mcp_server_s_tools() {
+    let fs = MemoryFs::new();
+    let file = "~/.gemini/policies/dev.toml";
+    fs.set(
+        &format!("{U}/policies/dev.toml"),
+        &allow_rule(Some("\"mcp_github_merge_pull_request\""), None),
+    );
+    assert_eq!(
+        inspect(&relies_on_a_deny(), &fs),
+        vec![policy_tools(
+            file,
+            "every MCP server's tools",
+            "github.merge_pull_request"
+        )]
+    );
+    // Without a deny it can't undo anything Escadre wrote.
+    assert_eq!(
+        inspect(&relies_on_asking(), &fs),
+        vec![system_settings(file)]
+    );
+    // Next to an edit tool, the rule undoes both.
+    fs.set(
+        &format!("{U}/policies/dev.toml"),
+        &allow_rule(
+            Some("[\"write_file\", \"mcp_github_merge_pull_request\"]"),
+            None,
+        ),
+    );
+    assert_eq!(
+        inspect(&example(), &fs),
+        vec![
+            policy_edits(file, "write_file", EDIT_FIX),
+            policy_tools(
+                file,
+                "every MCP server's tools",
+                "github.merge_pull_request"
+            ),
+        ]
+    );
+}
+
+#[test]
+fn counts_an_mcp_tool_name_wildcard_as_every_mcp_server_s_tools() {
+    let fs = MemoryFs::new();
+    fs.set(
+        &format!("{U}/policies/dev.toml"),
+        &allow_rule(Some("\"mcp_github_*\""), None),
+    );
+    // Not every tool: it names MCP tools only.
+    assert_eq!(
+        inspect(&example(), &fs),
+        vec![policy_tools(
+            "~/.gemini/policies/dev.toml",
+            "every MCP server's tools",
+            "github.merge_pull_request"
+        )]
+    );
+}
+
+#[test]
+fn reads_the_policy_paths_of_user_and_system_settings() {
+    let fs = MemoryFs::new();
+    fs.set(
+        &format!("{U}/settings.json"),
+        r#"{"policyPaths": ["~/team/policies", "local"], "adminPolicyPaths": ["/opt/ignored"]}"#,
+    );
+    fs.set(
+        &format!("{ETC}/settings.json"),
+        r#"{"policyPaths": ["/opt/p"], "adminPolicyPaths": ["/opt/a"]}"#,
+    );
+    let edits = allow_rule(Some("\"write_file\""), None);
+    fs.set("/home/me/team/policies/t.toml", &edits);
+    fs.set(&format!("{W}/local/l.toml"), &edits);
+    fs.set("/sys-root/opt/p/p.toml", &edits);
+    fs.set("/sys-root/opt/a/a.toml", &edits);
+    // adminPolicyPaths counts in system settings only.
+    fs.set("/sys-root/opt/ignored/i.toml", &edits);
+    fs.set(&format!("{W}/.gemini/policies/w.toml"), &edits);
+    assert_eq!(
+        inspect(&relies_on_asking(), &fs),
+        vec![
+            policy_edits("/opt/a/a.toml", "write_file", EDIT_FIX),
+            policy_edits("~/team/policies/t.toml", "write_file", EDIT_FIX),
+            policy_edits("~/agents/reviewer/local/l.toml", "write_file", EDIT_FIX),
+            policy_edits("/opt/p/p.toml", "write_file", EDIT_FIX),
+            policy_edits(
+                "~/agents/reviewer/.gemini/policies/w.toml",
+                "write_file",
+                EDIT_FIX
+            ),
+            system_settings("/etc/gemini-cli/settings.json"),
+        ]
+    );
+    // An entry that looks like a secret is named by the settings file that lists it.
+    fs.set(
+        &format!("{U}/settings.json"),
+        &format!(r#"{{"policyPaths": ["/opt/{SECRET_SERVER}"]}}"#),
+    );
+    fs.set(&format!("/sys-root/opt/{SECRET_SERVER}/s.toml"), &edits);
+    let found = inspect(&relies_on_asking(), &fs);
+    assert_eq!(
+        found[1],
+        on_agent(
+            Diagnostic::error(
+                "gemini-cli/policies",
+                "a policy file from the policyPaths of ~/.gemini/settings.json allows write_file, and policies rank above what Escadre writes, so reviewer may edit without asking (it looks like it holds a secret, so it isn't shown)",
+            )
+            .with_fix(EDIT_FIX),
+        )
+    );
+    shows_no_token(&found);
+}
+
+#[test]
+fn reads_a_tilde_in_policy_paths_against_your_home_and_the_workspace() {
+    // Gemini CLI may not expand ~ there, so the entry is read both ways.
+    let fs = MemoryFs::new();
+    fs.set(
+        &format!("{ETC}/settings.json"),
+        r#"{"adminPolicyPaths": ["~/team"]}"#,
+    );
+    let edits = allow_rule(Some("\"write_file\""), None);
+    fs.set("/home/me/team/a.toml", &edits);
+    fs.set(&format!("{W}/~/team/b.toml"), &edits);
+    assert_eq!(
+        inspect(&relies_on_asking(), &fs),
+        vec![
+            policy_edits("~/team/a.toml", "write_file", EDIT_FIX),
+            policy_edits("~/agents/reviewer/~/team/b.toml", "write_file", EDIT_FIX),
+            system_settings("/etc/gemini-cli/settings.json"),
+        ]
+    );
+}
+
+#[test]
+fn refuses_a_policy_file_it_cannot_read_when_the_agent_relies_on_it() {
+    let fs = MemoryFs::new();
+    fs.set_symlink(&format!("{U}/policies/loop.toml"), "loop.toml");
+    assert_eq!(
+        inspect(&relies_on_asking(), &fs),
+        vec![on_agent(
+            Diagnostic::error(
+                "gemini-cli/policies",
+                "can't read ~/.gemini/policies/loop.toml, and a policy there could undo reviewer's rules",
+            )
+            .with_fix("make it readable, then rerun escadre plan"),
+        )]
+    );
+    // An agent that relies on neither only hears that it applies to every agent.
+    assert_eq!(
+        inspect(&relies_on_nothing(), &fs),
+        vec![system_settings("~/.gemini/policies/loop.toml")]
+    );
+}
+
+#[test]
+fn never_names_a_system_settings_path_that_looks_like_a_secret() {
+    let fs = MemoryFs::new();
+    let path = format!("/opt/{SECRET_SERVER}/settings.json");
+    fs.set(
+        &path,
+        &format!(
+            r#"{{"general": {{"defaultApprovalMode": "auto_edit"}}, "mcpServers": {{"github": {GITHUB_SERVER}}}}}"#
+        ),
+    );
+    let env = [("GEMINI_CLI_SYSTEM_SETTINGS_PATH", path.as_str())];
+    let label = "the file GEMINI_CLI_SYSTEM_SETTINGS_PATH names";
+    let found = inspect_in(&example(), &fs, managed(&[]), &env);
+    assert_eq!(
+        found,
+        vec![
+            on_agent(
+                Diagnostic::error(
+                    "gemini-cli/tool-defined-twice",
+                    format!("{label} also defines github, and Escadre can't tell how gemini-cli combines it with reviewer's, so its rules on github may not hold (it looks like it holds a secret, so it isn't shown)"),
+                )
+                .with_fix(format!("remove or rename github in {label}")),
+            ),
+            on_agent(
+                Diagnostic::error(
+                    "gemini-cli/user-approval-mode",
+                    format!("{label} approves edits without asking (general.defaultApprovalMode \"auto_edit\"), which applies wherever Gemini CLI doesn't load reviewer's workspace settings (it looks like it holds a secret, so it isn't shown)"),
+                )
+                .with_fix("remove it there; Escadre sets the mode for each agent"),
+            ),
+            on_agent(
+                Diagnostic::warning(
+                    "gemini-cli/system-settings",
+                    format!("{label} applies to every agent on this machine (it looks like it holds a secret, so it isn't shown)"),
+                )
+                .with_fix("review it with whoever manages this machine"),
+            ),
+        ]
+    );
+    shows_no_token(&found);
+    // A row that hides a server name too says so once.
+    fs.set(
+        &path,
+        &format!(r#"{{"mcpServers": {{"{SECRET_TOOL}": {{"command": "x"}}}}}}"#),
+    );
+    let denies = with_rights(
+        reviewer(),
+        &[files_write()],
+        &[],
+        &[mcp(SECRET_TOOL, "merge_pull_request")],
+    );
+    let found = inspect_in(&denies, &fs, managed(&[]), &env);
+    assert_eq!(
+        found[0].message,
+        format!(
+            "{label} also defines a server reviewer restricts, and Escadre can't tell how gemini-cli combines it with reviewer's, so reviewer's rules on that server may not hold (it looks like it holds a secret, so it isn't shown)"
+        )
+    );
+    shows_no_token(&found);
+    fs.set(&path, "{\"mcpServers\": }");
+    let found = inspect_in(&example(), &fs, managed(&[]), &env);
+    assert_eq!(
+        found[0],
+        on_agent(
+            Diagnostic::warning(
+                "gemini-cli/unreadable",
+                format!("can't read {label}: line 1, column 16, so Escadre skipped its checks (it looks like it holds a secret, so it isn't shown)"),
+            )
+            .with_fix("fix that line, then rerun"),
+        )
+    );
+    shows_no_token(&found);
 }
