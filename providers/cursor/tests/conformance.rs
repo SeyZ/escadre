@@ -1,0 +1,272 @@
+//! `cursor` through the conformance suite and rules 14 and 15 (M8 spec §11): the §5.3 example, a
+//! minimal agent, each cell of §5.4 that isn't an error, every per-tool and `<tool>.*`
+//! combination §5.4 allows, and tools with variables in every field.
+
+use std::collections::BTreeMap;
+
+use escadre_cursor::Cursor;
+use escadre_provider::testing::{Case, conformance_workspace};
+use escadre_provider::{
+    AgentSpec, BuiltinRight, HostInfo, Right, Rights, SkillFile, SkillSpec, Sources, ToolSpec,
+};
+use indexmap::IndexMap;
+
+const W: &str = "/home/me/agents/reviewer";
+
+/// `shell`, `files.read`, or `tool.name`.
+fn right(text: &str) -> Right {
+    BuiltinRight::from_name(text)
+        .map(Right::Builtin)
+        .unwrap_or_else(|| {
+            let (tool, name) = text.split_once('.').unwrap();
+            Right::Mcp {
+                tool: tool.into(),
+                name: name.into(),
+            }
+        })
+}
+
+fn map(pairs: &[(&str, &str)]) -> IndexMap<String, String> {
+    pairs
+        .iter()
+        .map(|(k, v)| (k.to_string(), v.to_string()))
+        .collect()
+}
+
+fn github() -> ToolSpec {
+    ToolSpec::Stdio {
+        name: "github".into(),
+        command: "npx".into(),
+        args: vec!["-y".into(), "@modelcontextprotocol/server-github".into()],
+        env: map(&[("GITHUB_PERSONAL_ACCESS_TOKEN", "${GITHUB_TOKEN}")]),
+    }
+}
+
+fn docs() -> ToolSpec {
+    ToolSpec::Http {
+        name: "docs".into(),
+        url: "https://mcp.example.com/mcp".into(),
+        headers: map(&[("Authorization", "Bearer ${DOCS_TOKEN}")]),
+    }
+}
+
+/// `reviewer` with only a workspace and a role.
+fn minimal() -> AgentSpec {
+    AgentSpec {
+        name: "reviewer".into(),
+        provider: "cursor".into(),
+        workspace: Some(W.into()),
+        role: "You review pull requests.\n".into(),
+        ..AgentSpec::default()
+    }
+}
+
+/// `reviewer` with the tools `github` and `docs` and these rights.
+fn with_rights(allow: &[&str], ask: &[&str], deny: &[&str]) -> AgentSpec {
+    let list = |texts: &[&str]| texts.iter().map(|t| right(t)).collect();
+    AgentSpec {
+        tools: vec![github(), docs()],
+        rights: Rights {
+            allow: list(allow),
+            ask: list(ask),
+            deny: list(deny),
+        },
+        ..minimal()
+    }
+}
+
+/// §2.8's `reviewer` with §5.3's tools and rights.
+fn example() -> AgentSpec {
+    AgentSpec {
+        skills: vec![SkillSpec {
+            name: "code-review".into(),
+            files: vec![SkillFile {
+                path: "SKILL.md".into(),
+                content: "---\nname: code-review\ndescription: Review a pull request for bugs and missing tests.\n---\n\nRead the diff.\n".into(),
+            }],
+        }],
+        sources: Sources {
+            workspace: Some("~/agents/reviewer".into()),
+            role: "./roles/reviewer.md".into(),
+            role_line: 1,
+            skills: vec!["./skills/code-review".into()],
+        },
+        ..with_rights(
+            &["web.fetch", "github.get_pull_request"],
+            &["github.add_issue_comment"],
+            &["github.merge_pull_request"],
+        )
+    }
+}
+
+#[test]
+fn passes_the_conformance_suite_and_keeps_every_file_in_the_workspace() {
+    let mut cases = vec![
+        Case::new("the §5.3 example", example()),
+        Case::new("a minimal agent", minimal()),
+    ];
+    // Each cell of §5.4 that isn't an error, on its own.
+    for (name, allow, ask, deny) in [
+        ("shell allowed", &["shell"][..], &[][..], &[][..]),
+        ("shell asked", &[], &["shell"], &[]),
+        ("files.read allowed", &["files.read"], &[], &[]),
+        ("files.write allowed", &["files.write"], &[], &[]),
+        ("web.fetch allowed", &["web.fetch"], &[], &[]),
+        ("web.fetch asked", &[], &["web.fetch"], &[]),
+        ("web.fetch denied", &[], &[], &["web.fetch"]),
+        (
+            "github.get_pull_request allowed",
+            &["github.get_pull_request"],
+            &[],
+            &[],
+        ),
+        (
+            "github.get_pull_request asked",
+            &[],
+            &["github.get_pull_request"],
+            &[],
+        ),
+        (
+            "github.get_pull_request denied",
+            &[],
+            &[],
+            &["github.get_pull_request"],
+        ),
+        ("github.* allowed", &["github.*"], &[], &[]),
+        ("github.* asked", &[], &["github.*"], &[]),
+        (
+            "github.* denied, its server left out",
+            &[],
+            &[],
+            &["github.*"],
+        ),
+        // The unlisted column: the other built-ins listed where they can be.
+        (
+            "shell unlisted",
+            &["files.read", "files.write", "web.fetch"],
+            &[],
+            &[],
+        ),
+        (
+            "files.read unlisted",
+            &["shell", "files.write", "web.fetch"],
+            &[],
+            &[],
+        ),
+        (
+            "files.write unlisted",
+            &["shell", "files.read", "web.fetch"],
+            &[],
+            &[],
+        ),
+        (
+            "web.fetch unlisted",
+            &["shell", "files.read", "files.write"],
+            &[],
+            &[],
+        ),
+        (
+            "web.search unlisted",
+            &["shell", "files.read", "files.write", "web.fetch"],
+            &[],
+            &[],
+        ),
+        ("github.* unlisted", &["docs.*"], &[], &[]),
+        (
+            "github.get_pull_request unlisted under github.* denied",
+            &[],
+            &[],
+            &["github.*"],
+        ),
+        // The per-tool and `<tool>.*` combinations §5.4 allows.
+        (
+            "a tool allowed under github.* allowed",
+            &["github.*", "github.get_pull_request"],
+            &[],
+            &[],
+        ),
+        (
+            "a tool denied under github.* allowed",
+            &["github.*"],
+            &[],
+            &["github.merge_pull_request"],
+        ),
+        (
+            "a tool allowed under github.* asked",
+            &["github.get_pull_request"],
+            &["github.*"],
+            &[],
+        ),
+        (
+            "a tool asked under github.* asked",
+            &[],
+            &["github.*", "github.add_issue_comment"],
+            &[],
+        ),
+        (
+            "a tool denied under github.* asked",
+            &[],
+            &["github.*"],
+            &["github.merge_pull_request"],
+        ),
+        (
+            "a tool denied under github.* denied",
+            &[],
+            &[],
+            &["github.*", "github.merge_pull_request"],
+        ),
+    ] {
+        cases.push(Case::new(name, with_rights(allow, ask, deny)));
+    }
+    cases.push(Case::new(
+        "tools with variables in every field",
+        AgentSpec {
+            tools: vec![
+                ToolSpec::Stdio {
+                    name: "github".into(),
+                    command: "${NODE_BIN}/npx".into(),
+                    args: vec!["--token=${GITHUB_TOKEN}".into()],
+                    env: map(&[("GITHUB_TOKEN", "${GITHUB_TOKEN}")]),
+                },
+                ToolSpec::Http {
+                    name: "docs".into(),
+                    url: "https://${DOCS_HOST}/mcp".into(),
+                    headers: map(&[("Authorization", "Bearer ${DOCS_TOKEN}")]),
+                },
+            ],
+            ..minimal()
+        },
+    ));
+    cases.push(Case::new(
+        "skills with nested files",
+        AgentSpec {
+            skills: vec![SkillSpec {
+                name: "code-review".into(),
+                files: vec![
+                    SkillFile {
+                        path: "SKILL.md".into(),
+                        content: "---\nname: code-review\ndescription: Review.\n---\n".into(),
+                    },
+                    SkillFile {
+                        path: "scripts/run.sh".into(),
+                        content: "echo hi\n".into(),
+                    },
+                ],
+            }],
+            ..minimal()
+        },
+    ));
+    cases.push(
+        Case::new("cursor's config directories set on the host", example()).on(HostInfo {
+            home: "/home/me".into(),
+            env: BTreeMap::from([
+                ("CURSOR_CONFIG_DIR".to_string(), "/opt/cursor".to_string()),
+                (
+                    "XDG_CONFIG_HOME".to_string(),
+                    "/home/me/.config".to_string(),
+                ),
+            ]),
+        }),
+    );
+    conformance_workspace(&Cursor, &cases);
+}
