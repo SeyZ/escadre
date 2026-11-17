@@ -2,6 +2,7 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;
 
+use escadre_provider::kit::import::{NOT_SHOWN, looks_secret};
 use escadre_provider::{
     AgentSpec, Budget, ChannelSpec, Diagnostic, HostInfo, PathSegment, Provider, Resource, Result,
     Rights, Secret, SkillFile, SkillSpec, Sources, ToolSpec,
@@ -535,12 +536,15 @@ impl<'a> Resolver<'a> {
     fn check_tool_variables(&mut self, name: &str, tool: &RawTool) -> bool {
         let mut check = |value: &str, path: Vec<PathSegment>| -> bool {
             if let Some(bad) = malformed_variable(value) {
+                // DECISIONS 95 (b): import copies tool text here, so a secret is never quoted; the
+                // reference is judged without its `${` and `}`.
+                let message = match looks_secret(&bad.replace(['$', '{', '}'], " ")) {
+                    true => format!("malformed variable in {} {NOT_SHOWN}", dotted(&path, "")),
+                    false => format!("malformed variable \"{}\" in {}", bad, dotted(&path, "")),
+                };
                 self.push(
-                    Diagnostic::error(
-                        "tool/bad-variable",
-                        format!("malformed variable \"{}\" in {}", bad, dotted(&path, "")),
-                    )
-                    .with_fix("use ${NAME} with uppercase letters, digits and underscores"),
+                    Diagnostic::error("tool/bad-variable", message)
+                        .with_fix("use ${NAME} with uppercase letters, digits and underscores"),
                     path,
                 );
                 return false;

@@ -669,3 +669,29 @@ fn lists_nothing_from_an_empty_account() {
         ]
     );
 }
+
+/// DECISIONS 95 (d): a server name that is a valid tool name but looks like a secret goes through
+/// the same check as one that isn't, and never reaches a tool or a row.
+#[test]
+fn hides_a_server_name_that_is_a_tool_name_but_looks_like_a_secret() {
+    let name = "sk-abcdefghijklmnopqrstu";
+    let (agent, id) = listed(json!({
+        "name": "reviewer",
+        "model": "claude-opus-5-5",
+        "mcp_servers": [{ "type": "url", "name": name, "url": "https://a.example.com/mcp" }],
+        "tools": [toolset(json!([])), { "type": "mcp_toolset", "mcp_server_name": name }],
+        "metadata": { "escadre_agent": "reviewer" }
+    }));
+    let rows: Vec<&str> = agent
+        .unsupported
+        .iter()
+        .map(|r| r.message.as_str())
+        .collect();
+    assert!(
+        rows.contains(&"has an mcp server name Escadre can't use (it looks like it holds a secret, so it isn't shown)"),
+        "{rows:?}"
+    );
+    assert!(agent.tools.is_empty());
+    let shown = format!("{agent:?}").replace(&id, "");
+    assert!(!shown.contains("abcdefghijklmnop"), "{shown}");
+}

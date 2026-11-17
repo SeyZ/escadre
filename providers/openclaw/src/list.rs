@@ -153,9 +153,9 @@ impl File<'_> {
     /// The `n`th entry, `id`, as a candidate with every reason it can't be imported as it is.
     fn agent(&self, n: usize, id: &str, entry: &Value) -> Result<ImportedAgent> {
         let fs = self.ctx.host.fs;
-        let named = is_name(id);
-        // An id that isn't a name and looks like a secret is never shown, not even as a name.
-        let hidden = !named && looks_secret(id);
+        // An id that looks like a secret is never shown, not even as a name (DECISIONS 95).
+        let hidden = looks_secret(id);
+        let named = is_name(id) && !hidden;
         let label = match hidden {
             true => "agents.entries".to_string(),
             false => format!("agents.entries.{id}"),

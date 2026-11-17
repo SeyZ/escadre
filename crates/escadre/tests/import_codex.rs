@@ -118,3 +118,42 @@ fn imports_a_reformatted_codex_agent_with_its_formatting_updates() {
     );
     tools.assert_only_version();
 }
+
+/// DECISIONS 95 (b): a malformed reference in a codex server's env that looks like a secret is
+/// named by its place only, in the preview, in `--json` and after `--yes`.
+#[test]
+fn hides_a_malformed_variable_that_looks_like_a_secret() {
+    let token = "ghp_abcdefghijklmnopqrstuvwxyz0123456789";
+    let tools = Tools::new(&["codex"]);
+    let p = written_elsewhere(&tools);
+    let config = p.home.path().join("agents/helper/.codex/config.toml");
+    let text = std::fs::read_to_string(&config).unwrap();
+    std::fs::write(
+        &config,
+        format!(
+            "{text}\n[mcp_servers.github]\ncommand = \"npx\"\nenv = {{ LOG = \"${{{token}}}\" }}\ndefault_tools_approval_mode = \"prompt\"\n"
+        ),
+    )
+    .unwrap();
+    let mut all = String::new();
+    for args in [
+        &["import", "helper"][..],
+        &["import", "--json"],
+        &["import", "--yes"],
+    ] {
+        let out = p.escadre_with(&tools).args(args).output().unwrap();
+        all += &String::from_utf8(out.stdout).unwrap();
+        all += &String::from_utf8(out.stderr).unwrap();
+    }
+    all += &std::fs::read_to_string(p.path("escadre.yaml")).unwrap_or_default();
+    assert!(
+        all.contains(
+            "malformed variable in tools.github.env.LOG (it looks like it holds a secret, so it isn't shown)"
+        ),
+        "{all}"
+    );
+    for part in [token, "abcdefghijklmnop"] {
+        assert!(!all.contains(part), "{all}");
+    }
+    tools.assert_only_version();
+}

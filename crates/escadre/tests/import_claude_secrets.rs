@@ -13,13 +13,22 @@ const TOKEN: &str = "ghp_abcdefghijklmnopqrstuvwxyz0123456789";
 const HIDDEN: &str = "(it looks like it holds a secret, so it isn't shown)";
 const KEEP_OUT: &str = "leave this agent out of Escadre for now if they restrict it; otherwise remove them, then rerun escadre import";
 
-/// `~/agents/reviewer`, trusted in `~/.claude.json`, with `CLAUDE.md`, `.mcp.json` and
+/// `~/agents/<name>`, trusted in `~/.claude.json`, with `CLAUDE.md`, `.mcp.json` and
 /// `.claude/settings.json` (enabling `enabled`, plus `extra` at its top level).
 fn workspace(p: &Project, mcp: Value, enabled: &[&str], extra: Value) {
+    workspace_named(p, "reviewer", mcp, enabled, extra);
+}
+
+fn workspace_named(p: &Project, name: &str, mcp: Value, enabled: &[&str], extra: Value) {
     let home = p.home.path();
-    let dir = home.join("agents").join("reviewer");
-    let projects = json!({ "projects": { dir.to_string_lossy(): {} } });
-    std::fs::write(home.join(".claude.json"), projects.to_string()).unwrap();
+    let dir = home.join("agents").join(name);
+    let claude = home.join(".claude.json");
+    let mut projects: Value = std::fs::read_to_string(&claude)
+        .ok()
+        .and_then(|t| serde_json::from_str(&t).ok())
+        .unwrap_or_else(|| json!({ "projects": {} }));
+    projects["projects"][dir.to_string_lossy().as_ref()] = json!({});
+    std::fs::write(&claude, projects.to_string()).unwrap();
     let mut settings = json!({
         "permissions": { "defaultMode": "default", "allow": ["Read"], "deny": ["Bash"] },
         "enabledMcpjsonServers": enabled,
@@ -51,20 +60,24 @@ fn run(p: &Project, tools: &Tools, args: &[&str]) -> String {
 /// `--yes` shows the token, as written or upper-cased, or writes it into `escadre.yaml`.
 fn hides(mcp: Value, enabled: &[&str], extra: Value, row: &str, fix: &str) {
     let p = empty_project();
+    hides_in(&p, mcp, enabled, extra, row, fix);
+}
+
+fn hides_in(p: &Project, mcp: Value, enabled: &[&str], extra: Value, row: &str, fix: &str) {
     let tools = Tools::new(&["claude"]);
-    workspace(&p, mcp, enabled, extra);
+    workspace(p, mcp, enabled, extra);
     // Named, the preview shows every row of the agent.
-    let preview = run(&p, &tools, &["reviewer"]);
+    let preview = run(p, &tools, &["reviewer"]);
     assert!(
         preview.contains(&format!("      {row}\n        → {fix}\n")),
         "{preview}"
     );
     let all = [
         preview,
-        run(&p, &tools, &["--json"]),
-        run(&p, &tools, &[]),
-        run(&p, &tools, &["reviewer", "--json"]),
-        run(&p, &tools, &["--yes"]),
+        run(p, &tools, &["--json"]),
+        run(p, &tools, &[]),
+        run(p, &tools, &["reviewer", "--json"]),
+        run(p, &tools, &["--yes"]),
         std::fs::read_to_string(p.path("escadre.yaml")).unwrap_or_default(),
     ]
     .concat();
@@ -178,4 +191,71 @@ fn hides_a_settings_key_that_looks_like_a_secret() {
         &format!(".claude/settings.json holds settings Escadre doesn't manage {HIDDEN}"),
         KEEP_OUT,
     );
+}
+
+/// DECISIONS 95 (a): the name in `${NAME:-default}` is shown only when it doesn't look secret.
+#[test]
+fn hides_the_name_of_a_default_that_looks_like_a_secret() {
+    hides(
+        json!({ "mcpServers": { "github": { "command": "npx", "env": { "LOG": format!("${{{TOKEN}:-x}}") } } } }),
+        &["github"],
+        json!({}),
+        ".mcp.json server github uses a default Escadre can't express: ${…:-…}",
+        "drop the :- part",
+    );
+}
+
+/// DECISIONS 95 (b): the core's `tool/bad-variable` never quotes a malformed reference that
+/// looks like a secret.
+#[test]
+fn hides_a_malformed_variable_that_looks_like_a_secret() {
+    let p = empty_project();
+    let tools = Tools::new(&["claude"]);
+    workspace(
+        &p,
+        json!({ "mcpServers": { "github": { "command": "npx", "env": { "LOG": format!("${{{TOKEN}}}") } } } }),
+        &["github"],
+        json!({}),
+    );
+    let all = [
+        run(&p, &tools, &["reviewer"]),
+        run(&p, &tools, &["--json"]),
+        run(&p, &tools, &["--yes"]),
+        std::fs::read_to_string(p.path("escadre.yaml")).unwrap_or_default(),
+    ]
+    .concat();
+    assert!(
+        all.contains(&format!(
+            "malformed variable in tools.github.env.LOG {HIDDEN}"
+        )),
+        "{all}"
+    );
+    for token in [TOKEN.to_string(), TOKEN.to_uppercase()] {
+        assert!(!all.contains(&token), "{all}");
+    }
+}
+
+/// A candidate that imports next to the blocked one: `--yes` writes `escadre.yaml`, which holds
+/// the agent it imported and nothing of the token.
+#[test]
+fn writes_the_agents_it_can_import_and_nothing_of_the_one_it_hides() {
+    let p = empty_project();
+    workspace_named(
+        &p,
+        "helper",
+        json!({ "mcpServers": { "github": stdio() } }),
+        &["github"],
+        json!({}),
+    );
+    hides_in(
+        &p,
+        json!({ "mcpServers": { "github": { "command": "npx", "env": { TOKEN: "${GITHUB_TOKEN}" } } } }),
+        &["github"],
+        json!({}),
+        &format!(".mcp.json server github keeps a secret in the file: env {HIDDEN}"),
+        "rename that env key, then rerun escadre import",
+    );
+    let yaml = std::fs::read_to_string(p.path("escadre.yaml")).unwrap();
+    assert!(yaml.contains("  helper:\n"), "{yaml}");
+    assert!(!yaml.contains("reviewer"), "{yaml}");
 }

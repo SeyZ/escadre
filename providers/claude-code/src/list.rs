@@ -398,8 +398,9 @@ fn with_default(value: &str) -> Option<String> {
         let inner = &rest[start + 2..];
         let end = inner.find('}')?;
         if let Some((name, _)) = inner[..end].split_once(":-") {
-            let plain =
-                !name.is_empty() && name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_');
+            let plain = !name.is_empty()
+                && name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
+                && !looks_secret(name);
             return Some(format!("${{{}:-…}}", if plain { name } else { "…" }));
         }
         rest = &inner[end + 1..];

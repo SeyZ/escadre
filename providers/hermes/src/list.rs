@@ -514,7 +514,10 @@ impl<'a> Profile<'a> {
             }
         }
         for block in blocks {
-            let Some(c) = block.strip_prefix("channels.").filter(|c| is_name(c)) else {
+            let Some(c) = block
+                .strip_prefix("channels.")
+                .filter(|c| is_name(c) && !looks_secret(c))
+            else {
                 let message = match looks_secret(&block.replace('.', " ")) {
                     true => {
                         format!("has an Escadre block whose name isn't channels.<name> {NOT_SHOWN}")

@@ -241,7 +241,10 @@ fn agent(
     let mut server_rows = Vec::new();
     let mut servers: Vec<(&str, &str)> = Vec::new();
     for server in document["mcp_servers"].as_array().into_iter().flatten() {
-        let Some(name) = server["name"].as_str().filter(|n| is_tool_name(n)) else {
+        let Some(name) = server["name"]
+            .as_str()
+            .filter(|n| is_tool_name(n) && !looks_secret(n))
+        else {
             let shown = match server["name"].as_str() {
                 Some(n) if !looks_secret(n) => format!(": {}", Value::from(n)),
                 _ => format!(" {NOT_SHOWN}"),
