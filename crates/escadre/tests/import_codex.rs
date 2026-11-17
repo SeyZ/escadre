@@ -157,3 +157,46 @@ fn hides_a_malformed_variable_that_looks_like_a_secret() {
     }
     tools.assert_only_version();
 }
+
+/// DECISIONS 99: an env key or header name with a token after a dot is named by its place only,
+/// in the preview, in `--json` and after `--yes`, and never reaches `escadre.yaml`.
+#[test]
+fn hides_a_dotted_env_key_or_header_name_that_looks_like_a_secret() {
+    let token = "ghp_abcdefghijklmnopqrstuvwxyz0123456789";
+    for (server, row) in [
+        (
+            format!(
+                "[mcp_servers.github]\ncommand = \"npx\"\nenv = {{ \"X.{token}\" = \"v\" }}\ndefault_tools_approval_mode = \"prompt\"\n"
+            ),
+            "mcp_servers.github keeps a secret in the file: env (it looks like it holds a secret, so it isn't shown)",
+        ),
+        (
+            format!(
+                "[mcp_servers.docs]\nurl = \"https://mcp.example.com/mcp\"\nhttp_headers = {{ \"X.{token}\" = \"reviewers\" }}\ndefault_tools_approval_mode = \"prompt\"\n"
+            ),
+            "mcp_servers.docs keeps a secret in the file: http_headers (it looks like it holds a secret, so it isn't shown)",
+        ),
+    ] {
+        let tools = Tools::new(&["codex"]);
+        let p = written_elsewhere(&tools);
+        let config = p.home.path().join("agents/helper/.codex/config.toml");
+        let text = std::fs::read_to_string(&config).unwrap();
+        std::fs::write(&config, format!("{text}\n{server}")).unwrap();
+        let mut all = String::new();
+        for args in [
+            &["import", "helper"][..],
+            &["import", "--json"],
+            &["import", "--yes"],
+        ] {
+            let out = p.escadre_with(&tools).args(args).output().unwrap();
+            all += &String::from_utf8(out.stdout).unwrap();
+            all += &String::from_utf8(out.stderr).unwrap();
+        }
+        all += &std::fs::read_to_string(p.path("escadre.yaml")).unwrap_or_default();
+        assert!(all.contains(row), "{all}");
+        for part in [token.to_string(), token.to_uppercase()] {
+            assert!(!all.contains(&part), "{all}");
+        }
+        tools.assert_only_version();
+    }
+}

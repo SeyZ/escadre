@@ -177,4 +177,17 @@ fn leaves_skill_files_and_other_files_as_they_are() {
     ] {
         assert_eq!(normalized(&id(label), text), text, "{label}");
     }
+    // A workspace named like a skills folder is still a workspace: its own files take the rules.
+    let w = "file:/home/me/.agents/skills";
+    assert_eq!(
+        normalized(&format!("{w}/GEMINI.md"), "You review pull requests."),
+        GEMINI_MD
+    );
+    assert_eq!(
+        normalized(
+            &format!("{w}/.gemini/settings.json"),
+            r#"{"general": {"defaultApprovalMode": "default"}}"#
+        ),
+        settings("default")
+    );
 }

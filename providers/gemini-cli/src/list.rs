@@ -160,6 +160,22 @@ fn server(
         return;
     }
     let holder = format!("server {t}");
+    // Which transport Gemini CLI picks from two isn't verified (DECISIONS 99).
+    let has = |key: &str| entry.beyond.iter().any(|k| k == key);
+    let command = matches!(entry.transport, Some(Transport::Stdio { .. })) || has("command");
+    let http_url = matches!(entry.transport, Some(Transport::Http { .. })) || has("httpUrl");
+    let both = [
+        (command && http_url, "command and httpUrl"),
+        (command && has("url"), "command and url"),
+        (http_url && has("url"), "httpUrl and url"),
+    ];
+    if let Some((_, both)) = both.into_iter().find(|(set, _)| *set) {
+        rows.push(
+            Unsupported::new(LABEL, format!("{holder} sets both {both}"))
+                .with_fix("keep the one the server uses, then rerun escadre import"),
+        );
+        return;
+    }
     let Some(transport) = &entry.transport else {
         rows.push(
             Unsupported::new(LABEL, format!("{holder} has no command or httpUrl"))
@@ -276,11 +292,11 @@ fn server(
     }
 }
 
-/// The rows and warnings of one `env` value of server `t`, in this order: a key that looks like a
-/// secret (never quoted, never in `escadre.yaml`, DECISIONS 94), a `$` Gemini CLI would expand
-/// that isn't a whole `${NAME}` (as `gemini-cli/dollar` finds it), a literal secret (a secret
-/// key's literal value, or one beside or inside a reference, DECISIONS 85), then text that stays
-/// text (`import/literal-value`).
+/// The rows and warnings of one `env` value of server `t`: a key that looks like a secret alone
+/// (never quoted, never in `escadre.yaml`, DECISIONS 94); otherwise a literal secret (a secret
+/// key's literal value, or one beside or inside a reference, DECISIONS 85), then a `$` Gemini CLI
+/// would expand that isn't a whole `${NAME}` (as `gemini-cli/dollar` finds it), and text that
+/// stays text (`import/literal-value`) when neither applies.
 fn env_value(
     t: &str,
     holder: &str,
@@ -293,9 +309,13 @@ fn env_value(
     if key_looks_secret(key) {
         let fix = "rename that env key, then rerun escadre import";
         push_once(rows, literal_secret(LABEL, holder, &field).with_fix(fix));
-    } else if let Some((shown, name)) = literal_dollar(value) {
-        rows.push(dollar(holder, key, &shown, name));
-    } else if (is_literal(value) && is_secret_name(key)) || secret_beside_references(value) {
+        return;
+    }
+    // A secret holding a `$` is named as a secret first (DECISIONS 99); a `$NAME` Gemini CLI
+    // expands is a reference, not text.
+    let secret = secret_beside_references(value)
+        || (is_secret_name(key) && is_literal(&as_references(value)));
+    if secret {
         let var = variable(SecretSlot::Env {
             tool: t.into(),
             key: key.into(),
@@ -304,10 +324,37 @@ fn env_value(
             literal_secret(LABEL, holder, &field)
                 .with_fix(export_fix(&format!("${{{var}}}"), "gemini")),
         );
-    } else if is_literal(value) {
+    }
+    if let Some((shown, name)) = literal_dollar(value) {
+        rows.push(dollar(holder, key, &shown, name));
+    } else if !secret && is_literal(value) {
         a.warnings
             .push(literal_value(&format!("tools.{t}.env.{key}")));
     }
+}
+
+/// `value` with each `$NAME` Gemini CLI expands written `${NAME}`, so [`is_literal`] reads it as
+/// the reference it is.
+fn as_references(value: &str) -> String {
+    let mut out = String::new();
+    let mut rest = value;
+    while let Some(at) = rest.find('$') {
+        out.push_str(&rest[..at]);
+        let after = &rest[at + 1..];
+        let end = after
+            .find(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
+            .unwrap_or(after.len());
+        let name = &after[..end];
+        if is_variable_name(name) {
+            out.push_str(&format!("${{{name}}}"));
+            rest = &after[end..];
+        } else {
+            out.push('$');
+            rest = after;
+        }
+    }
+    out.push_str(rest);
+    out
 }
 
 /// The row for a literal `$` in `env` (DECISIONS 97's three cases): `$NAME` is quoted only when
@@ -319,7 +366,7 @@ fn dollar(holder: &str, key: &str, shown: &str, name: &str) -> Unsupported {
             LABEL,
             format!("{holder} uses a $ that gemini-cli expands in env {key} {NOT_SHOWN}"),
         )
-        .with_fix("use ${NAME} here and set its value in your environment or .env")
+        .with_fix("use ${NAME} here, then export that variable where you run gemini")
     } else if !shown.starts_with("${") && is_variable_name(name) {
         Unsupported::new(
             LABEL,

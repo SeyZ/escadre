@@ -650,16 +650,34 @@ fn never_quotes_settings_text_that_looks_like_a_secret() {
         ),
         (
             with_servers(&format!(
-                r#"{{"github": {{"command": "npx", "env": {{"CACHE": "${TOKEN}"}}}}}}"#
+                r#"{{"docs": {{"httpUrl": "https://mcp.example.com/mcp", "headers": {{"X.{TOKEN}": "reviewers"}}}}}}"#
             )),
-            format!("server github uses a $ that gemini-cli expands in env CACHE {NOT_SHOWN}"),
-            "use ${NAME} here and set its value in your environment or .env",
+            format!("server docs keeps a secret in the file: header {NOT_SHOWN}"),
+            "rename that header, then rerun escadre import",
         ),
     ] {
         let agent = listed(&workspace(&text));
         assert_eq!(agent.unsupported, [row(&message, Some(fix))], "{text}");
         shows_no_token(&agent);
     }
+    // A `$` before a token: the secret first, then the `$` row, which hides the token too.
+    let agent = listed(&workspace(&with_servers(&format!(
+        r#"{{"github": {{"command": "npx", "env": {{"CACHE": "${TOKEN}"}}}}}}"#
+    ))));
+    assert_eq!(
+        agent.unsupported,
+        [
+            row(
+                "server github keeps a secret in the file: env CACHE",
+                Some("replace it with ${CACHE}, then export that variable where you run gemini"),
+            ),
+            row(
+                &format!("server github uses a $ that gemini-cli expands in env CACHE {NOT_SHOWN}"),
+                Some("use ${NAME} here, then export that variable where you run gemini"),
+            ),
+        ]
+    );
+    shows_no_token(&agent);
     // A command by absolute path is quoted only when it doesn't look like a secret.
     let agent = listed(&workspace(&with_servers(&format!(
         r#"{{"github": {{"command": "/opt/{TOKEN}/github-mcp"}}}}"#
@@ -681,15 +699,10 @@ fn says_how_to_write_a_dollar_that_isnt_a_variable_name() {
     // Lowercase, a password with a $ in it, or a ${ Escadre doesn't read as a whole ${NAME}.
     for env in [
         r#"{"CACHE": "$cache"}"#,
-        r#"{"DB_PASSWORD": "p$Wd9xKq2LmZ7vB4"}"#,
         r#"{"CACHE": "${CACHE:-/tmp}"}"#,
         r#"{"CACHE": "${CACHE"}"#,
     ] {
-        let key = if env.contains("DB_PASSWORD") {
-            "DB_PASSWORD"
-        } else {
-            "CACHE"
-        };
+        let key = "CACHE";
         let agent = listed(&workspace(&with_servers(&format!(
             r#"{{"github": {{"command": "npx", "env": {env}}}}}"#
         ))));
@@ -806,6 +819,11 @@ fn refuses_secrets_in_args_and_next_to_references_and_warns_of_a_query_string() 
         assert_eq!(agent.unsupported[0], row(message, fix), "{servers}");
         shows_no_token(&agent);
     }
+    // A secret is a row, never also text that stays in escadre.yaml.
+    let agent = listed(&workspace(&with_servers(
+        r#"{"github": {"command": "npx", "env": {"GITHUB_TOKEN": "correct-horse"}}}"#,
+    )));
+    assert_eq!(agent.warnings, []);
     // Text next to a reference stays as text, and so does a query string.
     let agent = listed(&workspace(&with_servers(
         r#"{"github": {"command": "npx", "env": {"GITHUB_API_URL": "https://${GITHUB_HOST}/api/v3"}}, "docs": {"httpUrl": "https://mcp.example.com/mcp?team=reviewers"}}"#,
@@ -856,4 +874,114 @@ fn blocks_only_the_workspace_whose_files_it_cant_read() {
     );
     assert_eq!(agents[1].name, "triage");
     assert_eq!(agents[1].unsupported, []);
+}
+
+#[test]
+fn names_a_secret_that_holds_a_dollar_as_a_secret_first() {
+    let grammar = "use ${NAME} with uppercase letters, digits and underscores if it's a variable, or remove the $";
+    for (env, key, dollar, fix) in [
+        // A secret's name: any literal value, a `$` in it or not.
+        (
+            r#"{"DB_PASSWORD": "p$Wd9xKq2LmZ7vB4"}"#,
+            "DB_PASSWORD",
+            "server github uses a $ that gemini-cli expands in env DB_PASSWORD".to_string(),
+            grammar.to_string(),
+        ),
+        (
+            r#"{"GITHUB_TOKEN": "abc123$HOME"}"#,
+            "GITHUB_TOKEN",
+            "server github uses $HOME, which Escadre writes as ${HOME}".to_string(),
+            "write it as ${HOME}".to_string(),
+        ),
+        // A token beside a `$`, or inside a default.
+        (
+            r#"{"CACHE": "ghp_testtoken0123456789$HOME"}"#,
+            "CACHE",
+            "server github uses $HOME, which Escadre writes as ${HOME}".to_string(),
+            "write it as ${HOME}".to_string(),
+        ),
+        (
+            r#"{"CACHE": "${HOST:-ghp_testtoken0123456789}"}"#,
+            "CACHE",
+            "server github uses a $ that gemini-cli expands in env CACHE".to_string(),
+            grammar.to_string(),
+        ),
+    ] {
+        let agent = listed(&workspace(&with_servers(&format!(
+            r#"{{"github": {{"command": "npx", "env": {env}}}}}"#
+        ))));
+        assert_eq!(
+            agent.unsupported,
+            [
+                row(
+                    &format!("server github keeps a secret in the file: env {key}"),
+                    Some(&format!(
+                        "replace it with ${{{key}}}, then export that variable where you run gemini"
+                    )),
+                ),
+                row(&dollar, Some(&fix)),
+            ],
+            "{env}"
+        );
+        let said = format!("{:?}", agent.unsupported);
+        for part in ["Wd9x", "abc123", "testtoken"] {
+            assert!(!said.contains(part), "{said}");
+        }
+    }
+    // A secret's name reading a variable Gemini CLI expands is a variable, not a secret.
+    let agent = listed(&workspace(&with_servers(
+        r#"{"github": {"command": "npx", "env": {"GITHUB_TOKEN": "$GITHUB_PAT"}}}"#,
+    )));
+    assert_eq!(
+        agent.unsupported,
+        [row(
+            "server github uses $GITHUB_PAT, which Escadre writes as ${GITHUB_PAT}",
+            Some("write it as ${GITHUB_PAT}"),
+        )]
+    );
+}
+
+#[test]
+fn refuses_a_server_that_sets_two_transports() {
+    for (server, both) in [
+        (
+            r#"{"command": "npx", "httpUrl": "https://mcp.example.com/mcp"}"#,
+            "command and httpUrl",
+        ),
+        (
+            r#"{"command": "npx", "url": "https://mcp.example.com/sse"}"#,
+            "command and url",
+        ),
+        (
+            r#"{"httpUrl": "https://mcp.example.com/mcp", "url": "https://mcp.example.com/sse"}"#,
+            "httpUrl and url",
+        ),
+    ] {
+        let agent = listed(&workspace(&with_servers(&format!(
+            r#"{{"github": {server}}}"#
+        ))));
+        assert_eq!(
+            agent.unsupported,
+            [row(
+                &format!("server github sets both {both}"),
+                Some("keep the one the server uses, then rerun escadre import"),
+            )],
+            "{server}"
+        );
+        assert_eq!(agent.tools, [], "{server}");
+    }
+}
+
+#[test]
+fn reads_a_blank_settings_file_as_holding_nothing() {
+    for text in ["", "  \n"] {
+        assert_eq!(
+            rows(text),
+            [row(
+                "has no general.defaultApprovalMode, and Escadre always writes it",
+                Some(r#"set general.defaultApprovalMode to "default""#)
+            )],
+            "{text:?}"
+        );
+    }
 }

@@ -138,6 +138,32 @@ fn hides_a_header_name_that_looks_like_a_secret() {
     );
 }
 
+/// DECISIONS 99: a token after a dot in an env key is a secret-looking key too.
+#[test]
+fn hides_a_dotted_env_key_that_looks_like_a_secret() {
+    let key = format!("X.{TOKEN}");
+    hides(
+        json!({ "mcpServers": { "github": { "command": "npx", "env": { key: "v" } } } }),
+        &["github"],
+        json!({}),
+        &format!(".mcp.json server github keeps a secret in the file: env {HIDDEN}"),
+        "rename that env key, then rerun escadre import",
+    );
+}
+
+/// DECISIONS 99: the same for a header name.
+#[test]
+fn hides_a_dotted_header_name_that_looks_like_a_secret() {
+    let header = format!("X.{TOKEN}");
+    hides(
+        json!({ "mcpServers": { "docs": { "type": "http", "url": "https://mcp.example.com/mcp", "headers": { header: "reviewers" } } } }),
+        &["docs"],
+        json!({}),
+        &format!(".mcp.json server docs keeps a secret in the file: header {HIDDEN}"),
+        "rename that header, then rerun escadre import",
+    );
+}
+
 #[test]
 fn never_writes_a_secret_env_key_with_a_short_literal_value_into_escadre_yaml() {
     hides(

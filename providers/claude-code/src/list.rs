@@ -8,8 +8,9 @@ use escadre_provider::kit::diagnostics::{invalid_json, literal_secret, missing_r
 use escadre_provider::kit::grammar::{is_mcp_tool_name, is_tool_name};
 use escadre_provider::kit::import::{
     NOT_SHOWN, SecretSlot, agent_name, args_secret, bad_server_name, command_warnings,
-    credential_in_url, instruction_body, is_literal, is_secret_name, listed, literal_url,
-    literal_value, looks_secret, push_once, read_or_row, secret_rule, variable_candidates,
+    credential_in_url, instruction_body, is_literal, is_secret_name, key_looks_secret, listed,
+    literal_url, literal_value, looks_secret, push_once, read_or_row, secret_rule,
+    variable_candidates,
 };
 use escadre_provider::kit::walk::skills;
 use escadre_provider::{
@@ -311,7 +312,7 @@ fn tool(name: &str, server: Server, a: &mut ImportedAgent, rows: &mut Vec<Unsupp
             rows.extend(args_secret(MCP, &format!("server {name}"), &command, &args));
             for (key, value) in &env {
                 // DECISIONS 94: never quoted, never a variable name, never in escadre.yaml.
-                if looks_secret(key) {
+                if key_looks_secret(key) {
                     push_once(rows, hidden_key(name, "env", key, "env key"));
                     continue;
                 }
@@ -338,7 +339,10 @@ fn tool(name: &str, server: Server, a: &mut ImportedAgent, rows: &mut Vec<Unsupp
                 name: name.into(),
                 command,
                 args,
-                env: env.into_iter().filter(|(k, _)| !looks_secret(k)).collect(),
+                env: env
+                    .into_iter()
+                    .filter(|(k, _)| !key_looks_secret(k))
+                    .collect(),
             });
         }
         Server::Http { url, headers } => {
@@ -352,7 +356,7 @@ fn tool(name: &str, server: Server, a: &mut ImportedAgent, rows: &mut Vec<Unsupp
                 None => a.warnings.extend(literal_url(name, &url)),
             }
             for (header, value) in &headers {
-                if looks_secret(header) {
+                if key_looks_secret(header) {
                     push_once(rows, hidden_key(name, "header", header, "header"));
                     continue;
                 }
@@ -377,7 +381,7 @@ fn tool(name: &str, server: Server, a: &mut ImportedAgent, rows: &mut Vec<Unsupp
                 url,
                 headers: headers
                     .into_iter()
-                    .filter(|(h, _)| !looks_secret(h))
+                    .filter(|(h, _)| !key_looks_secret(h))
                     .collect(),
             });
         }

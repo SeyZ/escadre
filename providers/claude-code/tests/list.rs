@@ -995,9 +995,10 @@ fn passes_rule_13_listing_its_own_render() {
 /// never reaches the tool import would write, whatever its value.
 #[test]
 fn keeps_a_secret_looking_env_key_or_header_out_of_the_tool() {
+    // A token after a dot counts too (DECISIONS 99).
     let token = "ghp_testtoken0123456789abcdef";
     let mcp = format!(
-        "{{\"mcpServers\": {{\"github\": {{\"command\": \"npx\", \"env\": {{\"{token}\": \"${{GITHUB_TOKEN}}\", \"LOG_LEVEL\": \"info\"}}}}, \"docs\": {{\"type\": \"http\", \"url\": \"https://mcp.example.com/mcp\", \"headers\": {{\"{token}\": \"${{DOCS_TOKEN}}\"}}}}}}}}"
+        "{{\"mcpServers\": {{\"github\": {{\"command\": \"npx\", \"env\": {{\"{token}\": \"${{GITHUB_TOKEN}}\", \"X.{token}\": \"v\", \"LOG_LEVEL\": \"info\"}}}}, \"docs\": {{\"type\": \"http\", \"url\": \"https://mcp.example.com/mcp\", \"headers\": {{\"{token}\": \"${{DOCS_TOKEN}}\", \"X.{token}\": \"v\"}}}}}}}}"
     );
     let settings = "{\"permissions\": {\"defaultMode\": \"default\"}, \"enabledMcpjsonServers\": [\"github\", \"docs\"]}";
     let agents = list(

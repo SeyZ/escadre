@@ -69,7 +69,7 @@ impl Provider for GeminiCli {
     /// files, whatever their names, as they are (M8 spec §4.9). Never an error: text the model
     /// can't read is its own normal form.
     fn normalize(&self, id: &str, text: &str) -> Result<String> {
-        Ok(if id.contains("/.agents/skills/") {
+        Ok(if is_skill_file(id) {
             text.to_string()
         } else if id.ends_with("/GEMINI.md") {
             instruction_normal_form(text)
@@ -129,4 +129,18 @@ impl Provider for GeminiCli {
     fn remove(&self, id: &str, ctx: &ProviderContext) -> Result<()> {
         LAYOUT.remove(id, ctx)
     }
+}
+
+/// Whether `id` is a file of a skill: `/.agents/skills/` after some workspace, then a skill
+/// folder (never a hidden one, DECISIONS 81) and a path in it. A workspace that is itself a
+/// `.agents/skills` folder keeps its own `GEMINI.md` and `.gemini/settings.json`.
+fn is_skill_file(id: &str) -> bool {
+    const MARKER: &str = "/.agents/skills/";
+    id.match_indices(MARKER).any(|(at, _)| {
+        let rest = &id[at + MARKER.len()..];
+        at > "file:".len()
+            && rest.split_once('/').is_some_and(|(skill, path)| {
+                !skill.is_empty() && !skill.starts_with('.') && !path.is_empty()
+            })
+    })
 }

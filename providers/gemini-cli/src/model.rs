@@ -135,8 +135,12 @@ pub struct Invalid {
 }
 
 /// Reads `text` as strict JSON, so a comment or a trailing comma is an error and import never
-/// drops one silently.
+/// drops one silently. Blank text is an empty file.
 pub fn parse(text: &str) -> Result<File, Invalid> {
+    // A blank file holds nothing, as `json_keys::parse` reads one.
+    if text.trim().is_empty() {
+        return Ok(File::default());
+    }
     let value = value_at(text, Syntax::Json).map_err(|(line, column)| Invalid { line, column })?;
     let mut file = File::default();
     let Value::Object(top) = value else {
@@ -240,6 +244,10 @@ fn take<T>(found: Option<T>, into: &mut T) -> bool {
 /// The model rule for `.gemini/settings.json`: Escadre's bytes for the values `text` holds, an
 /// absent value staying absent; `text` itself when it isn't JSON or holds anything else.
 pub fn normalize(text: &str) -> String {
+    // Escadre never writes a blank file, so a blank one stays itself.
+    if text.trim().is_empty() {
+        return text.to_string();
+    }
     let Ok(file) = parse(text) else {
         return text.to_string();
     };
