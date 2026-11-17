@@ -5,7 +5,7 @@
 
 use escadre_provider::kit::detect::tilde;
 use escadre_provider::kit::diagnostics::{invalid_json, literal_secret, missing_role, unmanaged};
-use escadre_provider::kit::grammar::is_tool_name;
+use escadre_provider::kit::grammar::{is_mcp_tool_name, is_tool_name};
 use escadre_provider::kit::import::{
     NOT_SHOWN, SecretSlot, agent_name, args_secret, bad_server_name, command_warnings,
     credential_in_url, instruction_body, is_literal, is_secret_name, listed, literal_url,
@@ -121,13 +121,7 @@ fn right_of(rule: &str) -> Option<String> {
     let rest = rule.strip_prefix("mcp__")?;
     match rest.split_once("__") {
         None if is_tool_name(rest) => Some(format!("{rest}.*")),
-        Some((server, tool))
-            if is_tool_name(server)
-                && !tool.is_empty()
-                && tool
-                    .bytes()
-                    .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-') =>
-        {
+        Some((server, tool)) if is_tool_name(server) && is_mcp_tool_name(tool) => {
             Some(format!("{server}.{tool}"))
         }
         _ => None,

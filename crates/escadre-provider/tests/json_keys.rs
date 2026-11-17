@@ -3,7 +3,7 @@ use std::path::PathBuf;
 use escadre_provider::Error;
 use escadre_provider::kit::json_keys::{
     Pointer, Segment, Syntax, canonical, is_plain_json, key_id, parse, read_key, remove_key,
-    split_key_id, write_key,
+    split_key_id, value_at, write_key,
 };
 use serde_json::{Value, json};
 
@@ -157,6 +157,23 @@ fn counts_error_columns_in_characters() {
             "line 1, column 8"
         );
     }
+}
+
+#[test]
+fn gives_any_value_or_where_it_goes_wrong_in_characters() {
+    assert_eq!(
+        value_at("[1, {\"a\": 2.5}]", Syntax::Json),
+        Ok(json!([1, {"a": 2.5}]))
+    );
+    assert_eq!(value_at("\"x\"", Syntax::Json), Ok(json!("x")));
+    // Strict JSON: comments, trailing commas and blank text are errors, counted in characters
+    // and from 1, never as the parser's message.
+    assert_eq!(value_at("{\"\u{e9}\u{e9}\": x}", Syntax::Json), Err((1, 8)));
+    assert_eq!(value_at("{\"a\": 1,}", Syntax::Json), Err((1, 9)));
+    assert_eq!(value_at("// mine\n{}", Syntax::Json), Err((1, 1)));
+    assert_eq!(value_at("", Syntax::Json), Err((1, 1)));
+    assert_eq!(value_at("{ a: 1, }", Syntax::Json5), Ok(json!({"a": 1})));
+    assert_eq!(value_at("{ a: NaN }", Syntax::Json5), Err((1, 6)));
 }
 
 #[test]

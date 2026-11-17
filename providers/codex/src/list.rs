@@ -9,7 +9,8 @@ use escadre_provider::kit::diagnostics::{LEAVE_OUT, invalid_toml, missing_role, 
 use escadre_provider::kit::import::{
     NOT_SHOWN, SECRET_RULE_FIX, SecretSlot, agent_name, args_secret, bad_server_name,
     command_warnings, credential_in_url, instruction_body, is_literal, is_secret_name, listed,
-    literal_url, literal_value, looks_secret, push_once, read_or_row, variable_candidates,
+    literal_url, literal_value, looks_secret, push_once, read_or_row, secret_beside_references,
+    variable_candidates,
 };
 use escadre_provider::kit::walk::{self, skills, walk};
 use escadre_provider::{
@@ -364,32 +365,6 @@ fn reference(value: &str) -> Option<&str> {
         rest = &inner[end + 1..];
     }
     None
-}
-
-/// Whether `value` holds a literal secret beside its references (DECISIONS 80, 85): the text
-/// around every `${…}`, each reference's name, and each `:-` default are checked apart, since
-/// [`looks_secret`] splits at `:` and would see `-ghp_…` in a `${X:-ghp_…}`. A default and the
-/// text around are checked with `$`, `{` and `}` read as blanks, so a token after a `${` that
-/// a nested default or an open reference leaves (`${X:-${ghp_…}}`, `${ghp_…`) starts a part.
-fn secret_beside_references(value: &str) -> bool {
-    let bare = |text: &str| looks_secret(&text.replace(['$', '{', '}'], " "));
-    let mut around = String::new();
-    let mut rest = value;
-    while let Some(start) = rest.find("${") {
-        let inner = &rest[start + 2..];
-        let Some(end) = inner.find('}') else {
-            break;
-        };
-        around.push_str(&rest[..start]);
-        around.push(' ');
-        let (name, default) = inner[..end].split_once(":-").unwrap_or((&inner[..end], ""));
-        if looks_secret(name) || bare(default) {
-            return true;
-        }
-        rest = &inner[end + 1..];
-    }
-    around.push_str(rest);
-    bare(&around)
 }
 
 /// [`secret_name`] for a key that names the variables codex reads (`env_vars`,

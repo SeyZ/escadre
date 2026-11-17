@@ -162,24 +162,28 @@ pub fn parse(text: Option<&str>, syntax: Syntax) -> Result<Map<String, Value>> {
         Some(text) if !text.trim().is_empty() => text,
         _ => return Ok(Map::new()),
     };
-    let value = match syntax {
-        Syntax::Json => {
-            // serde_json checks the text is strict JSON; its own numbers can be off by one digit,
-            // so the value comes from the JSON5 parser, which reads floats exactly.
-            serde_json::from_str::<de::IgnoredAny>(text)
-                .map_err(|e| json_position(text, e.line(), e.column()))?;
-            json5_value(text)?
-        }
-        Syntax::Json5 => json5_value(text)?,
-    };
-    match value {
+    match value_at(text, syntax).map_err(|(line, column)| at(line, column))? {
         Value::Object(map) => Ok(map),
         _ => Err(Error::Message("should hold a JSON object".into())),
     }
 }
 
+/// The value `text` holds, whatever it is, or where it goes wrong: a 1-based line and column
+/// counted in characters (M4 spec §5), never the parser's message, which quotes the file. Blank
+/// text is an error here; `NaN` and `Infinity` are too, since JSON can't hold them. Members keep
+/// their file order.
+pub fn value_at(text: &str, syntax: Syntax) -> std::result::Result<Value, (usize, usize)> {
+    if syntax == Syntax::Json {
+        // serde_json checks the text is strict JSON; its own numbers can be off by one digit,
+        // so the value comes from the JSON5 parser, which reads floats exactly.
+        serde_json::from_str::<de::IgnoredAny>(text)
+            .map_err(|e| json_position(text, e.line(), e.column()))?;
+    }
+    json5_value(text)
+}
+
 /// serde_json counts bytes in a line; messages count characters, as json5 does.
-fn json_position(text: &str, line: usize, column: usize) -> Error {
+fn json_position(text: &str, line: usize, column: usize) -> (usize, usize) {
     let column = column.max(1);
     let chars = text
         .split('\n')
@@ -187,7 +191,7 @@ fn json_position(text: &str, line: usize, column: usize) -> Error {
         .map_or(column, |l| {
             l.char_indices().filter(|(i, _)| *i < column).count()
         });
-    at(line, chars.max(1))
+    (line.max(1), chars.max(1))
 }
 
 fn at(line: usize, column: usize) -> Error {
@@ -195,16 +199,16 @@ fn at(line: usize, column: usize) -> Error {
 }
 
 /// JSON5 through a visitor that refuses `NaN` and `Infinity`, which JSON can't hold.
-fn json5_value(text: &str) -> Result<Value> {
+fn json5_value(text: &str) -> std::result::Result<Value, (usize, usize)> {
     json5::from_str::<Json5Value>(text)
         .map(|v| v.0)
         .map_err(|e| match e.position() {
-            Some(p) => at(p.line + 1, p.column + 1),
+            Some(p) => (p.line + 1, p.column + 1),
             // Every json5 error carries a position; fall back to the end of the text.
             None => {
                 let lines: Vec<&str> = text.split('\n').collect();
                 let last = lines.last().map_or(0, |l| l.chars().count());
-                at(lines.len(), last + 1)
+                (lines.len(), last + 1)
             }
         })
 }

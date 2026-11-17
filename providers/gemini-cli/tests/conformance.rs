@@ -1,6 +1,8 @@
-//! The conformance suite for `gemini-cli` (M8 spec §11): rules 1 to 6, 14 and 15 on §2.8's
+//! The conformance suite for `gemini-cli` (M8 spec §11): rules 1 to 6 and 12 to 15 on §2.8's
 //! agent, a minimal agent, each non-error cell of §4.4 on its own, every allowed per-tool and
-//! `<tool>.*` combination, and variables in every field that accepts them.
+//! `<tool>.*` combination, and variables in every field that accepts them, with variants of
+//! `GEMINI.md` and `.gemini/settings.json` for rule 12 (reordered keys, other indentation, no
+//! trailing newline, header removed). Rule 13 lists each case back with `--path W`.
 
 mod common;
 
@@ -33,19 +35,39 @@ fn minimal() -> AgentSpec {
     }
 }
 
+fn id(label: &str) -> String {
+    format!("file:{W}/{label}")
+}
+
 #[test]
 fn passes_conformance_in_its_workspace() {
     let read = builtin(BuiltinRight::FilesRead);
     let write = builtin(BuiltinRight::FilesWrite);
     let cases = [
-        case("section 2.8's agent with section 4.3's rights", example()),
-        case("a minimal agent", minimal()),
+        case("section 2.8's agent with section 4.3's rights", example())
+            .with_variant(id("GEMINI.md"), "You review pull requests.")
+            .with_variant(
+                id("GEMINI.md"),
+                "<!-- Managed by Escadre. Edit escadre.yaml instead. -->\n\nYou review pull requests.\n\n\n",
+            )
+            .with_variant(
+                id(".gemini/settings.json"),
+                "{\n    \"mcpServers\": {\n        \"github\": {\n            \"excludeTools\": [\"merge_pull_request\"],\n            \"env\": {\"GITHUB_PERSONAL_ACCESS_TOKEN\": \"${GITHUB_TOKEN}\"},\n            \"command\": \"npx\",\n            \"args\": [\"-y\", \"@modelcontextprotocol/server-github\"]\n        }\n    },\n    \"general\": {\"defaultApprovalMode\": \"default\"}\n}",
+            ),
+        case("a minimal agent", minimal()).with_variant(
+            id(".gemini/settings.json"),
+            r#"{"general":{"defaultApprovalMode":"default"}}"#,
+        ),
         case(
             "a model written to model.name",
             AgentSpec {
                 model: Some("gemini-2.5-pro".into()),
                 ..reviewer()
             },
+        )
+        .with_variant(
+            id(".gemini/settings.json"),
+            "{\n\t\"mcpServers\": {\"github\": {\"args\": [\"-y\", \"@modelcontextprotocol/server-github\"], \"command\": \"npx\", \"env\": {\"GITHUB_PERSONAL_ACCESS_TOKEN\": \"${GITHUB_TOKEN}\"}}},\n\t\"general\": {\"defaultApprovalMode\": \"default\"},\n\t\"model\": {\"name\": \"gemini-2.5-pro\"}\n}\n",
         ),
         case(
             "files.read allowed, with nothing written",
@@ -54,6 +76,10 @@ fn passes_conformance_in_its_workspace() {
         case(
             "files.write allowed, in auto_edit mode",
             rights(no_tools(), std::slice::from_ref(&write), &[], &[]),
+        )
+        .with_variant(
+            id(".gemini/settings.json"),
+            "{ \"general\" : { \"defaultApprovalMode\" : \"auto_edit\" } }",
         ),
         case(
             "files.write asked, in default mode",
@@ -83,7 +109,13 @@ fn passes_conformance_in_its_workspace() {
                 tools: vec![github(), http("docs", "https://mcp.example.com/mcp", &[])],
                 ..reviewer()
             },
+        )
+        .with_variant(
+            id(".gemini/settings.json"),
+            r#"{"mcpServers": {"github": {"command": "npx", "env": {"GITHUB_PERSONAL_ACCESS_TOKEN": "${GITHUB_TOKEN}"}, "args": ["-y", "@modelcontextprotocol/server-github"]}, "docs": {"httpUrl": "https://mcp.example.com/mcp"}}, "general": {"defaultApprovalMode": "default"}}"#,
         ),
+        // Gemini CLI expands variables in env only, and import counts every literal header as a
+        // secret (M7 spec §7.4), so the http server here has none.
         case(
             "variables in env values, whole and inside text",
             AgentSpec {
@@ -97,11 +129,7 @@ fn passes_conformance_in_its_workspace() {
                             ("GITHUB_API_URL", "https://${GITHUB_HOST}/api/v3"),
                         ],
                     ),
-                    http(
-                        "docs",
-                        "https://mcp.example.com/mcp",
-                        &[("X-Team", "reviewers")],
-                    ),
+                    http("docs", "https://mcp.example.com/mcp", &[]),
                 ],
                 ..rights(
                     reviewer(),

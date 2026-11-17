@@ -211,14 +211,19 @@ pub fn quoted(text: &str) -> Option<&str> {
     (!looks_secret(text)).then_some(text)
 }
 
+/// [`looks_secret`] for a key or a name, also judged with each `.` read as a blank, so a token
+/// after a dot (`mcp.<token>`, `x.ghp_…`) stands alone (DECISIONS 94).
+pub fn key_looks_secret(key: &str) -> bool {
+    looks_secret(key) || looks_secret(&key.replace('.', " "))
+}
+
 /// The texts a row may quote from a file, joined with `, ` (empty when none can be), and
-/// ` (it looks like ...)` when it left out one that [`looks_secret`] (DECISIONS 80). A nested
-/// key (`mcp.<name>`) is also judged part by part (DECISIONS 94).
+/// ` (it looks like ...)` when it left out one that [`key_looks_secret`] (DECISIONS 80, 94).
 pub fn quotable<S: AsRef<str>>(texts: &[S]) -> (String, String) {
     let shown: Vec<&str> = texts
         .iter()
         .map(AsRef::as_ref)
-        .filter(|text| quoted(text).is_some() && !looks_secret(&text.replace('.', " ")))
+        .filter(|text| !key_looks_secret(text))
         .collect();
     let hidden = match shown.len() < texts.len() {
         true => format!(" {NOT_SHOWN}"),
@@ -234,6 +239,32 @@ pub fn listed<S: AsRef<str>>(texts: &[S]) -> String {
         (shown, hidden) if shown.is_empty() => hidden,
         (shown, hidden) => format!(": {shown}{hidden}"),
     }
+}
+
+/// Whether `value` holds a literal secret beside its references (DECISIONS 80, 85): the text
+/// around every `${…}`, each reference's name, and each `:-` default are checked apart, since
+/// [`looks_secret`] splits at `:` and would see `-ghp_…` in a `${X:-ghp_…}`. A default and the
+/// text around are checked with `$`, `{` and `}` read as blanks, so a token after a `${` that
+/// a nested default or an open reference leaves (`${X:-${ghp_…}}`, `${ghp_…`) starts a part.
+pub fn secret_beside_references(value: &str) -> bool {
+    let bare = |text: &str| looks_secret(&text.replace(['$', '{', '}'], " "));
+    let mut around = String::new();
+    let mut rest = value;
+    while let Some(start) = rest.find("${") {
+        let inner = &rest[start + 2..];
+        let Some(end) = inner.find('}') else {
+            break;
+        };
+        around.push_str(&rest[..start]);
+        around.push(' ');
+        let (name, default) = inner[..end].split_once(":-").unwrap_or((&inner[..end], ""));
+        if looks_secret(name) || bare(default) {
+            return true;
+        }
+        rest = &inner[end + 1..];
+    }
+    around.push_str(rest);
+    bare(&around)
 }
 
 /// Adds `row` to `rows` unless it's there already.

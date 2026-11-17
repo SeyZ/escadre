@@ -173,12 +173,13 @@ pub fn files_read_experimental() -> Diagnostic {
 }
 
 /// `gemini-cli/shell-bypass` for an asked `files.write`. Neither level of `shell` works on
-/// `gemini-cli`, so it has no fix.
+/// `gemini-cli`, so the fix moves the agent instead, as on `pi`.
 pub fn files_write_bypass() -> Diagnostic {
     Diagnostic::warning(
         "gemini-cli/shell-bypass",
         "reviewer can get around its files.write rules through shell commands, which run without asking",
     )
+    .with_fix("move reviewer to a provider that can deny shell or ask before it")
     .with_agent("reviewer")
     .with_path(path(&["rights"]))
 }

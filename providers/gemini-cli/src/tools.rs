@@ -5,61 +5,36 @@
 use escadre_provider::kit::diagnostics::dotted;
 use escadre_provider::kit::grammar::{first_variable, is_variable_name};
 use escadre_provider::kit::import::{NOT_SHOWN, looks_secret};
-use escadre_provider::{AgentSpec, Diagnostic, PathSegment, Rights, ToolSpec};
-use serde_json::{Map, Value};
+use escadre_provider::{AgentSpec, Diagnostic, PathSegment, ToolSpec};
 
 use crate::NAME;
+use crate::model::{Server, Transport};
 use crate::rights::{excluded, kept};
 
-/// `mcpServers`: one entry per kept tool, in agent order. `None` when no tool is kept.
-pub fn servers(agent: &AgentSpec) -> Option<Value> {
-    let servers: Map<String, Value> = agent
+/// `mcpServers`: one entry per kept tool, in agent order, with the tool names it denies.
+pub fn servers(agent: &AgentSpec) -> Vec<Server> {
+    agent
         .tools
         .iter()
         .filter(|tool| kept(&agent.rights, tool.name()))
-        .map(|tool| (tool.name().to_string(), server(tool, &agent.rights)))
-        .collect();
-    (!servers.is_empty()).then_some(Value::Object(servers))
-}
-
-/// stdio: `command`, `args`, `env`; http: `httpUrl`, `headers`; then `excludeTools`. Each only
-/// when it isn't empty.
-fn server(tool: &ToolSpec, rights: &Rights) -> Value {
-    let mut entry = Map::new();
-    match tool {
-        ToolSpec::Stdio {
-            command, args, env, ..
-        } => {
-            entry.insert("command".into(), command.as_str().into());
-            if !args.is_empty() {
-                entry.insert("args".into(), args.clone().into());
-            }
-            if !env.is_empty() {
-                entry.insert("env".into(), object(env));
-            }
-        }
-        ToolSpec::Http { url, headers, .. } => {
-            entry.insert("httpUrl".into(), url.as_str().into());
-            if !headers.is_empty() {
-                entry.insert("headers".into(), object(headers));
-            }
-        }
-    }
-    let denied = excluded(rights, tool.name());
-    if !denied.is_empty() {
-        entry.insert("excludeTools".into(), denied.into());
-    }
-    Value::Object(entry)
-}
-
-/// A JSON object of strings, in the map's order.
-fn object<'a>(entries: impl IntoIterator<Item = (&'a String, &'a String)>) -> Value {
-    Value::Object(
-        entries
-            .into_iter()
-            .map(|(key, value)| (key.clone(), value.as_str().into()))
-            .collect(),
-    )
+        .map(|tool| Server {
+            name: tool.name().to_string(),
+            transport: match tool {
+                ToolSpec::Stdio {
+                    command, args, env, ..
+                } => Transport::Stdio {
+                    command: command.clone(),
+                    args: args.clone(),
+                    env: env.clone().into_iter().collect(),
+                },
+                ToolSpec::Http { url, headers, .. } => Transport::Http {
+                    url: url.clone(),
+                    headers: headers.clone().into_iter().collect(),
+                },
+            },
+            exclude: excluded(&agent.rights, tool.name()),
+        })
+        .collect()
 }
 
 /// `gemini-cli/variable` and `gemini-cli/dollar` for every tool of `agent`, a server left out
@@ -160,7 +135,7 @@ fn dollar(path: Vec<PathSegment>, value: &str) -> Option<Diagnostic> {
 
 /// The first literal `$` Gemini CLI would expand in `value`, as it's written (`$HOME`,
 /// `${HOME` without its `}`), and the name that follows it.
-fn literal_dollar(value: &str) -> Option<(String, &str)> {
+pub fn literal_dollar(value: &str) -> Option<(String, &str)> {
     let mut from = 0;
     while let Some(found) = value[from..].find('$') {
         let at = from + found;

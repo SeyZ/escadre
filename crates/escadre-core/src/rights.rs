@@ -1,4 +1,4 @@
-use escadre_provider::kit::grammar::is_tool_name;
+use escadre_provider::kit::grammar::{is_mcp_tool_name, is_tool_name};
 use escadre_provider::{BuiltinRight, Right};
 
 /// Built-ins first, then `<tool>.<name>`: `<tool>` a valid, non-reserved tool name, `<name>`
@@ -8,11 +8,7 @@ pub fn parse_right(s: &str) -> Option<Right> {
         return Some(Right::Builtin(builtin));
     }
     let (tool, name) = s.split_once('.')?;
-    let name_ok = name == "*"
-        || (!name.is_empty()
-            && name
-                .bytes()
-                .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-'));
+    let name_ok = name == "*" || is_mcp_tool_name(name);
     (is_tool_name(tool) && name_ok).then(|| Right::Mcp {
         tool: tool.to_string(),
         name: name.to_string(),

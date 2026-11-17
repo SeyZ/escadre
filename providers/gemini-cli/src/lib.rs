@@ -4,7 +4,10 @@
 //! outside it.
 #![forbid(unsafe_code)]
 
+mod detect;
 mod inspect;
+mod list;
+mod model;
 mod policies;
 mod rights;
 mod role;
@@ -12,11 +15,12 @@ mod settings;
 mod tools;
 
 use escadre_provider::kit::diagnostics;
+use escadre_provider::kit::import::instruction_normal_form;
 use escadre_provider::kit::skills::{self, NameRule};
 use escadre_provider::kit::workspace::{self, Layout, Shape};
 use escadre_provider::{
-    AgentSpec, Capabilities, Diagnostic, Error, HostInfo, ListPaths, Provider, ProviderContext,
-    Resource, Result,
+    AgentSpec, Capabilities, DetectContext, Detection, Diagnostic, Error, HostInfo, ImportedAgent,
+    ListContext, ListPaths, Provider, ProviderContext, Resource, Result,
 };
 
 pub struct GeminiCli;
@@ -48,6 +52,32 @@ impl Provider for GeminiCli {
             list_paths: ListPaths::Required,
             ..Capabilities::default()
         }
+    }
+
+    // No starter (M8 spec §3.5): every agent gets `gemini-cli/unlisted-unverified`, so `starter`
+    // keeps its default.
+    fn detect(&self, ctx: &DetectContext) -> Detection {
+        detect::detect(ctx)
+    }
+
+    /// The `--path` directories that hold an agent's files (M8 spec §4.9).
+    fn list(&self, ctx: &ListContext) -> Result<Vec<ImportedAgent>> {
+        Ok(list::list(ctx))
+    }
+
+    /// The instruction rule for `GEMINI.md`, the model rule for `.gemini/settings.json`; skill
+    /// files, whatever their names, as they are (M8 spec §4.9). Never an error: text the model
+    /// can't read is its own normal form.
+    fn normalize(&self, id: &str, text: &str) -> Result<String> {
+        Ok(if id.contains("/.agents/skills/") {
+            text.to_string()
+        } else if id.ends_with("/GEMINI.md") {
+            instruction_normal_form(text)
+        } else if id.ends_with("/.gemini/settings.json") {
+            model::normalize(text)
+        } else {
+            text.to_string()
+        })
     }
 
     fn check(&self, agent: &AgentSpec) -> Vec<Diagnostic> {

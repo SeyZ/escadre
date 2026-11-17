@@ -3,7 +3,8 @@
 
 use escadre_provider::kit::import::{
     NOT_SHOWN, RENAME_SERVER, SECRET_RULE_FIX, args_secret, bad_server_name, command_warnings,
-    credential_in_url, listed, push_once, quotable, quoted, secret_rule, server_name_row,
+    credential_in_url, listed, push_once, quotable, quoted, secret_beside_references, secret_rule,
+    server_name_row,
 };
 use escadre_provider::{Diagnostic, Unsupported};
 
@@ -192,4 +193,27 @@ fn refuses_a_credential_in_a_url() {
         ),
         None
     );
+}
+
+#[test]
+fn finds_a_literal_secret_beside_references_and_in_their_names() {
+    for value in [
+        "${GITHUB_TOKEN}",
+        "Bearer ${GITHUB_TOKEN}",
+        "https://${GITHUB_HOST}/api/v3",
+        "${LOG_LEVEL:-debug}",
+        "debug",
+    ] {
+        assert!(!secret_beside_references(value), "{value}");
+    }
+    for value in [
+        format!("${{GITHUB_HOST}}{TOKEN}"),
+        format!("{TOKEN} ${{X}}"),
+        format!("${{X:-{TOKEN}}}"),
+        format!("${{X:-${{{TOKEN}}}}}"),
+        format!("${{{TOOL_SHAPED}}}"),
+        TOKEN.to_string(),
+    ] {
+        assert!(secret_beside_references(&value), "{value}");
+    }
 }

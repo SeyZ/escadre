@@ -472,7 +472,17 @@ fn blocks_import_of_a_secret_kept_in_the_file_and_says_where_to_export_it() {
             "replace it with \"${GITHUB_PERSONAL_ACCESS_TOKEN}\", then export that variable where you run grok"
         )
     );
-    // DECISIONS 80: a field or holder that looks like a secret is named by its kind only.
+    // DECISIONS 80: a field or holder that looks like a secret is named by its kind only, a
+    // token after a dot included (DECISIONS 94).
+    assert_eq!(
+        literal_secret(
+            ".gemini/settings.json",
+            "server github",
+            "env X.ghp_abcdefghijklmnop"
+        )
+        .message,
+        "server github keeps a secret in the file: env (it looks like it holds a secret, so it isn't shown)"
+    );
     assert_eq!(
         literal_secret(
             ".gemini/settings.json",

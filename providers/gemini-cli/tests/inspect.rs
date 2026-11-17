@@ -170,6 +170,19 @@ fn policy_cant_read(file: &str) -> Diagnostic {
     )
 }
 
+/// `gemini-cli/policies` for a settings file that sets `policyPaths` (plan Decision 69).
+fn sets_policy_paths(file: &str) -> Diagnostic {
+    on_agent(
+        Diagnostic::error(
+            "gemini-cli/policies",
+            format!(
+                "{file} sets policyPaths, and Escadre can't tell which policies Gemini CLI loads from there, so they could undo reviewer's rules"
+            ),
+        )
+        .with_fix("remove policyPaths there, or move reviewer to a provider without it"),
+    )
+}
+
 fn extensions(names: &str) -> Diagnostic {
     on_agent(
         Diagnostic::error(
@@ -733,6 +746,62 @@ fn refuses_a_policy_file_that_does_not_parse_when_the_agent_relies_on_it() {
         inspect(&relies_on_nothing(), &fs),
         vec![system_settings("~/.gemini/policies/dev.toml")]
     );
+}
+
+#[test]
+fn refuses_policy_paths_in_user_or_system_settings_when_the_agent_relies_on_asking_or_a_deny() {
+    let fs = MemoryFs::new();
+    fs.set(
+        &format!("{U}/settings.json"),
+        r#"{"policyPaths": ["~/team-policies"]}"#,
+    );
+    fs.set(&format!("{ETC}/settings.json"), r#"{"policyPaths": []}"#);
+    fs.set(
+        &format!("{U}/policies/dev.toml"),
+        &allow_rule(Some("\"write_file\""), None),
+    );
+    // Settings come before the policy files in the policies row, user settings first.
+    assert_eq!(
+        inspect(&relies_on_asking(), &fs),
+        vec![
+            sets_policy_paths("~/.gemini/settings.json"),
+            sets_policy_paths("/etc/gemini-cli/settings.json"),
+            policy_edits("~/.gemini/policies/dev.toml", "write_file", EDIT_FIX),
+            system_settings("/etc/gemini-cli/settings.json"),
+        ]
+    );
+    assert_eq!(
+        inspect(&relies_on_a_deny(), &fs),
+        vec![
+            sets_policy_paths("~/.gemini/settings.json"),
+            sets_policy_paths("/etc/gemini-cli/settings.json"),
+            system_settings("/etc/gemini-cli/settings.json"),
+            system_settings("~/.gemini/policies/dev.toml"),
+        ]
+    );
+    assert_eq!(
+        inspect(&relies_on_nothing(), &fs),
+        vec![
+            system_settings("/etc/gemini-cli/settings.json"),
+            system_settings("~/.gemini/policies/dev.toml"),
+        ]
+    );
+    // A system settings path that looks like a secret is named by its variable (DECISIONS 98 (f)).
+    let hidden = format!("/opt/{SECRET_SERVER}/settings.json");
+    fs.set(&hidden, r#"{"policyPaths": []}"#);
+    let env = [("GEMINI_CLI_SYSTEM_SETTINGS_PATH", hidden.as_str())];
+    let found = inspect_in(&relies_on_asking(), &fs, managed(&[]), &env);
+    assert_eq!(
+        found[1],
+        on_agent(
+            Diagnostic::error(
+                "gemini-cli/policies",
+                "the file GEMINI_CLI_SYSTEM_SETTINGS_PATH names sets policyPaths, and Escadre can't tell which policies Gemini CLI loads from there, so they could undo reviewer's rules (it looks like it holds a secret, so it isn't shown)",
+            )
+            .with_fix("remove policyPaths there, or move reviewer to a provider without it"),
+        )
+    );
+    shows_no_token(&found);
 }
 
 #[test]
@@ -1441,13 +1510,14 @@ fn reads_the_policy_paths_of_user_and_system_settings() {
     // adminPolicyPaths counts in system settings only.
     fs.set("/sys-root/opt/ignored/i.toml", &edits);
     fs.set(&format!("{W}/.gemini/policies/w.toml"), &edits);
+    // An agent that relies on asking gets one row per settings file that sets policyPaths,
+    // never a second one for each file it lists (DECISIONS 98 (b) with plan Decision 69).
     assert_eq!(
         inspect(&relies_on_asking(), &fs),
         vec![
+            sets_policy_paths("~/.gemini/settings.json"),
+            sets_policy_paths("/etc/gemini-cli/settings.json"),
             policy_edits("/opt/a/a.toml", "write_file", EDIT_FIX),
-            policy_edits("~/team/policies/t.toml", "write_file", EDIT_FIX),
-            policy_edits("~/agents/reviewer/local/l.toml", "write_file", EDIT_FIX),
-            policy_edits("/opt/p/p.toml", "write_file", EDIT_FIX),
             policy_edits(
                 "~/agents/reviewer/.gemini/policies/w.toml",
                 "write_file",
@@ -1456,23 +1526,37 @@ fn reads_the_policy_paths_of_user_and_system_settings() {
             system_settings("/etc/gemini-cli/settings.json"),
         ]
     );
+    // One that relies on neither still hears of each file they list, in order.
+    assert_eq!(
+        inspect(&relies_on_nothing(), &fs),
+        vec![
+            system_settings("/etc/gemini-cli/settings.json"),
+            system_settings("/opt/a/a.toml"),
+            system_settings("~/team/policies/t.toml"),
+            system_settings("~/agents/reviewer/local/l.toml"),
+            system_settings("/opt/p/p.toml"),
+        ]
+    );
     // An entry that looks like a secret is named by the settings file that lists it.
     fs.set(
         &format!("{U}/settings.json"),
         &format!(r#"{{"policyPaths": ["/opt/{SECRET_SERVER}"]}}"#),
     );
     fs.set(&format!("/sys-root/opt/{SECRET_SERVER}/s.toml"), &edits);
-    let found = inspect(&relies_on_asking(), &fs);
+    let found = inspect(&relies_on_nothing(), &fs);
     assert_eq!(
-        found[1],
+        found[2],
         on_agent(
-            Diagnostic::error(
-                "gemini-cli/policies",
-                "a policy file from the policyPaths of ~/.gemini/settings.json allows write_file, and policies rank above what Escadre writes, so reviewer may edit without asking (it looks like it holds a secret, so it isn't shown)",
+            Diagnostic::warning(
+                "gemini-cli/system-settings",
+                "a policy file from the policyPaths of ~/.gemini/settings.json applies to every agent on this machine (it looks like it holds a secret, so it isn't shown)",
             )
-            .with_fix(EDIT_FIX),
+            .with_fix("review it with whoever manages this machine"),
         )
     );
+    shows_no_token(&found);
+    let found = inspect(&relies_on_asking(), &fs);
+    assert_eq!(found[0], sets_policy_paths("~/.gemini/settings.json"));
     shows_no_token(&found);
 }
 

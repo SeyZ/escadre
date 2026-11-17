@@ -5,7 +5,7 @@
 //! only when it fits a grammar (agent and server names, policy words) or, for a tool name that
 //! doesn't, when it doesn't look like a secret (DECISIONS 80, 82); values are never quoted.
 
-use escadre_provider::kit::grammar::is_tool_name;
+use escadre_provider::kit::grammar::{is_mcp_tool_name, is_tool_name};
 use escadre_provider::kit::import::{
     NOT_SHOWN, agent_name, literal_url, looks_secret, url_has_credential,
 };
@@ -46,13 +46,6 @@ fn is_word(s: &str) -> bool {
         && s.starts_with(|c: char| c.is_ascii_lowercase())
         && s.bytes()
             .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_')
-}
-
-/// `[A-Za-z0-9_-]+`: what a right `<tool>.<name>` can name (M1's grammar).
-fn is_tool(s: &str) -> bool {
-    !s.is_empty()
-        && s.bytes()
-            .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
 }
 
 fn push(rights: &mut ImportedRights, level: Level, right: String) {
@@ -360,7 +353,7 @@ fn agent(
                 );
                 continue;
             }
-            if !is_tool(tool) {
+            if !is_mcp_tool_name(tool) {
                 tool_rows.push(
                     row(&format!(
                         "sets the tool {} of mcp server {server}, and a right can't name it",

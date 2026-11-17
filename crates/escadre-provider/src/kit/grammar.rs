@@ -18,6 +18,14 @@ pub fn is_tool_name(name: &str) -> bool {
     is_name(name) && !RESERVED_TOOL_NAMES.contains(&name)
 }
 
+/// `^[A-Za-z0-9_-]+$`: the `<name>` of a right `<tool>.<name>` that names one MCP tool.
+pub fn is_mcp_tool_name(name: &str) -> bool {
+    !name.is_empty()
+        && name
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+}
+
 /// `^[A-Z_][A-Z0-9_]*$`: the `NAME` in `${NAME}`.
 pub fn is_variable_name(s: &str) -> bool {
     let bytes = s.as_bytes();

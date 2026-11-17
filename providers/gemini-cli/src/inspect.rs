@@ -63,6 +63,13 @@ impl Settings {
             == Some("auto_edit")
     }
 
+    /// Whether it sets `policyPaths`, to any value.
+    fn sets_policy_paths(&self) -> bool {
+        self.value
+            .as_ref()
+            .is_some_and(|value| value.get("policyPaths").is_some())
+    }
+
     /// The strings of its `key` list (`adminPolicyPaths`, `policyPaths`), in order.
     fn paths(&self, key: &str) -> Vec<&str> {
         self.value
@@ -191,6 +198,31 @@ pub fn inspect(agent: &AgentSpec, ctx: &ProviderContext) -> Result<Vec<Diagnosti
                     ),
                 )
                 .with_fix("remove it there; Escadre sets the mode for each agent"),
+            ));
+        }
+    }
+
+    // What Gemini CLI loads through `policyPaths` isn't verified, so any value of it could undo
+    // the agent's rights (plan Decision 69). This row stands for the files it lists, which are
+    // then read only for an agent that relies on neither (DECISIONS 98 (b)), so no file gets a
+    // second row.
+    if reliance.any() {
+        for file in layers.iter().filter(|f| f.sets_policy_paths()) {
+            found.push(on_agent(
+                name,
+                Diagnostic::error(
+                    "gemini-cli/policies",
+                    marked(
+                        format!(
+                            "{} sets policyPaths, and Escadre can't tell which policies Gemini CLI loads from there, so they could undo {name}'s rules",
+                            file.label
+                        ),
+                        file.hidden,
+                    ),
+                )
+                .with_fix(format!(
+                    "remove policyPaths there, or move {name} to a provider without it"
+                )),
             ));
         }
     }
@@ -420,10 +452,11 @@ fn parse(text: &str) -> std::result::Result<Value, (usize, usize)> {
 }
 
 /// The policy files Gemini CLI may load, each once: the `.toml` files of `U/policies/`, then of
-/// each admin directory, then each `adminPolicyPaths` entry of the system settings, then each
-/// `policyPaths` entry of the user and system settings (DECISIONS 98 (b): what it loads isn't
-/// verified, so it's read like `adminPolicyPaths`, which can only add errors), then, when the
-/// agent relies on asking or a deny, `W/.gemini/policies/` (R18). Gemini CLI 0.67.0 ignores
+/// each admin directory, then each `adminPolicyPaths` entry of the system settings, then, when
+/// the agent relies on neither asking nor a deny, each `policyPaths` entry of the user and system
+/// settings (DECISIONS 98 (b): what it loads isn't verified, so it's read like
+/// `adminPolicyPaths`; an agent that relies on either already has the `policyPaths` row), then,
+/// when it relies on one, `W/.gemini/policies/` (R18). Gemini CLI 0.67.0 ignores
 /// workspace policies (issue #18186), so reading them can only add errors, and fails closed once
 /// it loads them again.
 fn policy_files(
@@ -438,11 +471,11 @@ fn policy_files(
     let mut sources: Vec<(String, Option<String>, bool)> =
         vec![(join(user_dir, "policies"), None, false)];
     sources.extend(ADMIN_POLICIES.iter().map(|p| (system(ctx, p), None, false)));
-    let listed = systems.iter().map(|file| ("adminPolicyPaths", file)).chain(
-        user.into_iter()
-            .chain(systems)
-            .map(|file| ("policyPaths", file)),
-    );
+    let policy_paths = user.into_iter().chain(systems).filter(|_| !relies);
+    let listed = systems
+        .iter()
+        .map(|file| ("adminPolicyPaths", file))
+        .chain(policy_paths.map(|file| ("policyPaths", file)));
     for (key, file) in listed {
         for entry in file.paths(key) {
             if entry.is_empty() {

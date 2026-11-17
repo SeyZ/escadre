@@ -105,11 +105,14 @@ pub fn check(agent: &AgentSpec) -> Vec<Diagnostic> {
         .collect();
     let shell = level(rights, &Right::Builtin(BuiltinRight::Shell));
     if !enforced.is_empty() && !matches!(shell, Level::Ask | Level::Deny) {
-        // Neither denying shell nor asking before it works on gemini-cli, so no fix names them.
-        found.push(Diagnostic {
-            fix: None,
-            ..diagnostics::shell_bypass(NAME, name, &enforced, "")
-        });
+        // Neither denying shell nor asking before it works on gemini-cli, so the fix moves the
+        // agent, as on pi.
+        found.push(diagnostics::shell_bypass(
+            NAME,
+            name,
+            &enforced,
+            &format!("move {name} to a provider that can deny shell or ask before it"),
+        ));
     }
     found
 }
