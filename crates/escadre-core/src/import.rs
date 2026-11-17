@@ -1939,7 +1939,7 @@ fn channel_fix(agent: &ImportedAgent, c: &str, home: &str) -> String {
             "rename the block to channels.<other name> in {}",
             tilde(path, home)
         ),
-        None => format!("rename the account and its bindings in {}", agent.native),
+        None => "rename the account and its bindings in openclaw.json".to_string(),
     }
 }
 
