@@ -8,13 +8,16 @@ license.workspace = true
 repository.workspace = true
 
 [features]
-testing = []
+# The conformance suite parses rendered TOML (rule 15).
+testing = ["dep:toml_edit"]
 
 [dependencies]
 indexmap.workspace = true
 json5.workspace = true
+saphyr-parser.workspace = true
 serde.workspace = true
 serde_json.workspace = true
+toml_edit = { workspace = true, optional = true }
 
 [dev-dependencies]
 escadre-provider = { path = ".", features = ["testing"] }

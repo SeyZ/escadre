@@ -6,8 +6,8 @@
 
 use escadre_provider::kit::grammar::{is_name, is_slack_channel, is_telegram_chat};
 use escadre_provider::kit::import::{
-    NOT_SHOWN, SecretSlot, agent_name, instruction_body, is_variable, looks_secret,
-    variable_candidates,
+    NOT_SHOWN, SecretSlot, agent_name, instruction_body, is_variable, listed, looks_secret,
+    quotable, variable_candidates,
 };
 use escadre_provider::kit::json_keys::{Pointer, Segment, Syntax, key_id, parse};
 use escadre_provider::kit::walk::{skills, unreadable};
@@ -22,29 +22,9 @@ use crate::paths::{config_file, tilde};
 
 const KEEP_OUT: &str = "out of Escadre for now if they restrict it (sandbox and skills do); otherwise remove them, then rerun escadre import";
 
-/// The keys a row may quote from the file, joined with `, ` (empty when none can be), and
-/// ` (it looks like ...)` when it left out one that looks like a secret (DECISIONS 80).
-fn quotable(keys: &[String]) -> (String, String) {
-    let shown: Vec<&str> = keys
-        .iter()
-        .map(String::as_str)
-        .filter(|k| !looks_secret(k))
-        .collect();
-    let hidden = match shown.len() < keys.len() {
-        true => format!(" {NOT_SHOWN}"),
-        false => String::new(),
-    };
-    (shown.join(", "), hidden)
-}
-
 /// `holds settings Escadre doesn't manage: a, b`, with only the keys [`quotable`] shows.
 fn beyond(keys: &[String]) -> String {
-    match quotable(keys) {
-        (shown, hidden) if shown.is_empty() => {
-            format!("holds settings Escadre doesn't manage{hidden}")
-        }
-        (shown, hidden) => format!("holds settings Escadre doesn't manage: {shown}{hidden}"),
-    }
+    format!("holds settings Escadre doesn't manage{}", listed(keys))
 }
 
 /// A token value that reads a variable, `${NAME}` or anything else holding `${`: whether it may

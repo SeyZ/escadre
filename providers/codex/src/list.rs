@@ -5,15 +5,16 @@
 //! (DECISIONS 80).
 
 use escadre_provider::kit::detect::tilde;
+use escadre_provider::kit::diagnostics::{LEAVE_OUT, invalid_toml, missing_role, unmanaged};
 use escadre_provider::kit::grammar::is_tool_name;
 use escadre_provider::kit::import::{
-    NOT_SHOWN, SecretSlot, agent_name, instruction_body, is_literal, is_secret_name, literal_url,
-    literal_value, looks_secret, secret_flag, url_has_credential, variable_candidates,
+    NOT_SHOWN, SECRET_RULE_FIX, SecretSlot, agent_name, args_secret, command_warnings,
+    credential_in_url, instruction_body, is_literal, is_secret_name, listed, literal_url,
+    literal_value, looks_secret, push_once, read_or_row, server_name_row, variable_candidates,
 };
 use escadre_provider::kit::walk::{self, skills, walk};
 use escadre_provider::{
-    Diagnostic, EntryKind, FileSystem, ImportedAgent, ImportedRights, ListContext, ToolSpec,
-    Unsupported,
+    Diagnostic, ImportedAgent, ImportedRights, ListContext, ToolSpec, Unsupported,
 };
 use toml_edit::{DocumentMut, Item};
 
@@ -22,7 +23,6 @@ use crate::{codex_home, line_and_column, percent_encode, relative_home, toml, tr
 
 const KEEP_OUT: &str = "leave this agent out of Escadre for now if they restrict it; otherwise remove them, then rerun escadre import";
 const SERVER_OUT: &str = "leave this agent out of Escadre for now if they restrict the server (enabled_tools does); otherwise remove them, then rerun escadre import";
-const LEAVE_OUT: &str = "leave this agent out of Escadre for now";
 const LABEL: &str = ".codex/config.toml";
 
 /// The keys M3 writes in a stdio and in an http server table.
@@ -142,30 +142,6 @@ pub fn list(ctx: &ListContext) -> Vec<ImportedAgent> {
     agents
 }
 
-/// The text of `label` in the workspace, its id added to `a.files` when it may exist; a read
-/// that fails is a row.
-fn read(
-    fs: &dyn FileSystem,
-    dir: &str,
-    label: &str,
-    a: &mut ImportedAgent,
-    rows: &mut Vec<Unsupported>,
-) -> Option<Option<String>> {
-    match fs.read(&format!("{dir}/{label}")) {
-        Ok(text) => {
-            if text.is_some() {
-                a.files.push(format!("file:{dir}/{label}"));
-            }
-            Some(text)
-        }
-        Err(_) => {
-            a.files.push(format!("file:{dir}/{label}"));
-            rows.push(walk::unreadable(label, EntryKind::File));
-            None
-        }
-    }
-}
-
 fn agent(ctx: &ListContext, dir: &str, trust: Option<String>) -> ImportedAgent {
     let fs = ctx.host.fs;
     let base = dir.rsplit('/').next().unwrap_or(dir);
@@ -178,15 +154,12 @@ fn agent(ctx: &ListContext, dir: &str, trust: Option<String>) -> ImportedAgent {
         ..ImportedAgent::default()
     };
     let mut rows: Vec<Unsupported> = Vec::new();
-    match read(fs, dir, "AGENTS.md", &mut a, &mut rows) {
+    match read_or_row(fs, dir, "AGENTS.md", &mut a.files, &mut rows) {
         Some(Some(text)) => a.role = instruction_body(&text).to_string(),
-        Some(None) => rows.push(
-            Unsupported::new("AGENTS.md", "is missing, and Escadre writes the role there")
-                .with_fix("create it with the agent's instructions"),
-        ),
+        Some(None) => rows.push(missing_role("AGENTS.md")),
         None => {}
     }
-    match read(fs, dir, LABEL, &mut a, &mut rows) {
+    match read_or_row(fs, dir, LABEL, &mut a.files, &mut rows) {
         Some(None) => rows.push(
             Unsupported::new(
                 LABEL,
@@ -195,13 +168,7 @@ fn agent(ctx: &ListContext, dir: &str, trust: Option<String>) -> ImportedAgent {
             .with_fix("create it with approval_policy = \"on-request\", approvals_reviewer = \"user\", sandbox_mode = \"read-only\" and web_search = \"disabled\", one per line"),
         ),
         Some(Some(text)) => match model::parse(&text) {
-            Err(at) => rows.push(
-                Unsupported::new(
-                    LABEL,
-                    format!("isn't valid TOML (line {}, column {})", at.line, at.column),
-                )
-                .with_fix("fix it, then rerun escadre import"),
-            ),
+            Err(at) => rows.push(invalid_toml(LABEL, at.line, at.column)),
             Ok(config) => settings(&config, &mut a, &mut rows),
         },
         None => {}
@@ -283,13 +250,7 @@ fn settings(config: &Config, a: &mut ImportedAgent, rows: &mut Vec<Unsupported>)
         other.push("features".into());
     }
     if !other.is_empty() {
-        rows.push(
-            Unsupported::new(
-                LABEL,
-                format!("holds settings Escadre doesn't manage{}", listed(&other)),
-            )
-            .with_fix(KEEP_OUT),
-        );
+        rows.push(unmanaged(LABEL, &other).with_fix(KEEP_OUT));
     }
     let never = text(config.get("approval_policy")) == Some("never");
     for (key, allowed) in TOP {
@@ -455,30 +416,6 @@ fn secret_name(at: &str, place: &str, replacement: &str) -> Unsupported {
     ))
 }
 
-/// `: a, b`, the keys a row lists from the file, leaving out any that looks like a secret
-/// (DECISIONS 80), with [`NOT_SHOWN`] after them when one was left out.
-fn listed<S: AsRef<str>>(keys: &[S]) -> String {
-    let shown: Vec<&str> = keys
-        .iter()
-        .map(AsRef::as_ref)
-        .filter(|k| !looks_secret(k))
-        .collect();
-    let mut out = match shown.is_empty() {
-        true => String::new(),
-        false => format!(": {}", shown.join(", ")),
-    };
-    if shown.len() < keys.len() {
-        out.push_str(&format!(" {NOT_SHOWN}"));
-    }
-    out
-}
-
-fn push_once(rows: &mut Vec<Unsupported>, row: Unsupported) {
-    if !rows.contains(&row) {
-        rows.push(row);
-    }
-}
-
 /// DECISIONS 85: `mcp_servers.<t> reads ${NAME} as text, since codex doesn't expand it`.
 fn as_text(at: &str, name: &str, fix: String) -> Unsupported {
     Unsupported::new(
@@ -505,16 +442,7 @@ fn server_rights(
 ) {
     let t = server.name.as_str();
     if !is_tool_name(t) {
-        let shown = match looks_secret(t) {
-            true => format!(" {NOT_SHOWN}"),
-            false => format!(": {}", toml::string(t)),
-        };
-        rows.push(
-            Unsupported::new(LABEL, format!("has a server name Escadre can't use{shown}"))
-                .with_fix(
-                    "rename it with lowercase letters, digits and dashes (not shell, files or web)",
-                ),
-        );
+        rows.push(server_name_row(LABEL, t, toml::string));
         return;
     }
     let at = format!("mcp_servers.{t}");
@@ -566,16 +494,8 @@ fn server_rights(
     };
     if let Some(command) = command {
         let args = list("args");
-        let line: Vec<String> = std::iter::once(command.to_string())
-            .chain(args.iter().cloned())
-            .collect();
         // R9: a secret in the args is refused, naming only what `secret_flag` names.
-        if let Some(flag) = secret_flag(&line) {
-            rows.push(
-                Unsupported::new(LABEL, format!("{at} keeps a secret in its args: {flag}"))
-                    .with_fix("pass it through an environment variable, then rerun escadre import"),
-            );
-        }
+        rows.extend(args_secret(LABEL, &at, command, &args));
         let mut env: Vec<(String, String)> = Vec::new();
         let env_name = secret_name(&at, "env", "env_vars");
         for (key, value) in map("env") {
@@ -629,22 +549,7 @@ fn server_rights(
             let reference = format!("${{{key}}}");
             env.push((key, reference));
         }
-        if args.iter().any(|arg| is_literal(arg)) {
-            a.warnings.push(literal_value(&format!("tools.{t}.args")));
-        }
-        if command.starts_with('/') {
-            let message = if looks_secret(command) {
-                format!("tools.{t}.command runs a command by absolute path {NOT_SHOWN}")
-            } else {
-                format!(
-                    "tools.{t}.command is an absolute path ({command}), so it only works where that file exists"
-                )
-            };
-            a.warnings.push(
-                Diagnostic::warning("import/absolute-command", message)
-                    .with_fix("use the command's name if it's on PATH"),
-            );
-        }
+        a.warnings.extend(command_warnings(t, command, &args));
         a.tools.push(ToolSpec::Stdio {
             name: t.to_string(),
             command: command.to_string(),
@@ -652,14 +557,10 @@ fn server_rights(
             env: env.into_iter().collect(),
         });
     } else if let Some(url) = url {
-        if url_has_credential(url) {
-            rows.push(
-                Unsupported::new(LABEL, format!("{at} has a credential in its url")).with_fix(
-                    "move it to a header read from a variable, then rerun escadre import",
-                ),
-            );
-        } else {
-            a.warnings.extend(literal_url(t, url));
+        let fix = "move it to a header read from a variable, then rerun escadre import";
+        match credential_in_url(LABEL, &at, url, fix) {
+            Some(row) => rows.push(row),
+            None => a.warnings.extend(literal_url(t, url)),
         }
         let header_name = secret_name(&at, "http_headers", "env_http_headers");
         let mut headers: Vec<(String, String)> = Vec::new();
@@ -758,7 +659,7 @@ fn server_rights(
         LABEL,
         format!("{at} lists a tool that looks like it holds a secret, so it isn't shown"),
     )
-    .with_fix("remove it from the tool's settings, then add it to escadre.yaml as a variable");
+    .with_fix(SECRET_RULE_FIX);
     let secret = |rows: &mut Vec<Unsupported>| {
         if !rows.contains(&secret_rule) {
             rows.push(secret_rule.clone());

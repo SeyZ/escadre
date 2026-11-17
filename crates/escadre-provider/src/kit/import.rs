@@ -3,10 +3,11 @@
 //!
 //! Nothing here returns or prints a value it judges: messages name keys, flags and places only.
 
-use crate::Diagnostic;
+use crate::kit::walk;
+use crate::{Diagnostic, EntryKind, FileSystem, Unsupported};
 
-/// The first line of every instruction file Escadre writes (M1 §6).
-pub const HEADER: &str = "<!-- Managed by Escadre. Edit escadre.yaml instead. -->";
+/// The first line of every instruction file Escadre writes (M1 §6), next to the writer.
+pub use crate::kit::workspace::HEADER;
 
 /// The name rule (§7.2): lowercase, each run of characters outside `[a-z0-9]` becomes `-`, `-`
 /// trimmed, `agent-` in front when it doesn't start with a letter, cut to 63 characters and a
@@ -202,6 +203,150 @@ pub fn looks_secret(text: &str) -> bool {
     secret_flag(&[text.to_string()]).is_some()
         || secret_flag(&parts(text, WORDS)).is_some()
         || secret_flag(&parts(&text.replace("__", " "), SEGMENTS)).is_some()
+}
+
+/// DECISIONS 80: `text` when a row may quote it, `None` when it [`looks_secret`].
+pub fn quoted(text: &str) -> Option<&str> {
+    (!looks_secret(text)).then_some(text)
+}
+
+/// The texts a row may quote from a file, joined with `, ` (empty when none can be), and
+/// ` (it looks like ...)` when it left out one that [`looks_secret`] (DECISIONS 80).
+pub fn quotable<S: AsRef<str>>(texts: &[S]) -> (String, String) {
+    let shown: Vec<&str> = texts
+        .iter()
+        .map(AsRef::as_ref)
+        .filter(|text| quoted(text).is_some())
+        .collect();
+    let hidden = match shown.len() < texts.len() {
+        true => format!(" {NOT_SHOWN}"),
+        false => String::new(),
+    };
+    (shown.join(", "), hidden)
+}
+
+/// `: a, b`, the texts a row lists from a file (keys, mostly), with [`NOT_SHOWN`] after them
+/// when [`quotable`] left one out: `holds settings Escadre doesn't manage: a, b`.
+pub fn listed<S: AsRef<str>>(texts: &[S]) -> String {
+    match quotable(texts) {
+        (shown, hidden) if shown.is_empty() => hidden,
+        (shown, hidden) => format!(": {shown}{hidden}"),
+    }
+}
+
+/// Adds `row` to `rows` unless it's there already.
+pub fn push_once(rows: &mut Vec<Unsupported>, row: Unsupported) {
+    if !rows.contains(&row) {
+        rows.push(row);
+    }
+}
+
+/// The fix of every row about a server name that isn't an M1 tool name (DECISIONS 87 R2).
+pub const RENAME_SERVER: &str =
+    "rename it with lowercase letters, digits and dashes (not shell, files or web)";
+
+/// `<label> has a server name Escadre can't use: <name>`, the name written by `quote` (the file's
+/// own string syntax), or [`NOT_SHOWN`] instead when it looks like a secret (DECISIONS 80).
+pub fn server_name_row(label: &str, name: &str, quote: impl Fn(&str) -> String) -> Unsupported {
+    let shown = match quoted(name) {
+        Some(name) => format!(": {}", quote(name)),
+        None => format!(" {NOT_SHOWN}"),
+    };
+    Unsupported::new(label, format!("has a server name Escadre can't use{shown}"))
+        .with_fix(RENAME_SERVER)
+}
+
+/// The fix of a rule that looks like it holds a secret (DECISIONS 82).
+pub const SECRET_RULE_FIX: &str =
+    "remove it from the tool's settings, then add it to escadre.yaml as a variable";
+
+/// DECISIONS 82: `<label> has a rule that looks like it holds a secret, so it isn't shown`. Such
+/// a rule is never quoted and never becomes a right; push it with [`push_once`].
+pub fn secret_rule(label: &str) -> Unsupported {
+    Unsupported::new(
+        label,
+        "has a rule that looks like it holds a secret, so it isn't shown",
+    )
+    .with_fix(SECRET_RULE_FIX)
+}
+
+/// R9 (DECISIONS 73, 74): `<label> <holder> keeps a secret in its args: <what>` when the command
+/// line passes a literal secret, naming only what [`secret_flag`] names.
+pub fn args_secret(
+    label: &str,
+    holder: &str,
+    command: &str,
+    args: &[String],
+) -> Option<Unsupported> {
+    let line: Vec<String> = std::iter::once(command.to_string())
+        .chain(args.iter().cloned())
+        .collect();
+    let what = secret_flag(&line)?;
+    Some(
+        Unsupported::new(
+            label,
+            format!("{holder} keeps a secret in its args: {what}"),
+        )
+        .with_fix("pass it through an environment variable, then rerun escadre import"),
+    )
+}
+
+/// The warnings import gives a stdio tool `tool`'s command line, in this order: its args stay as
+/// text when one is literal ([`literal_value`]), and a command by absolute path only works where
+/// that file exists (`import/absolute-command`, the path quoted only when it doesn't look like a
+/// secret, DECISIONS 80). Values are in Escadre's `${NAME}` syntax: a provider translates its
+/// tool's own references first.
+pub fn command_warnings(tool: &str, command: &str, args: &[String]) -> Vec<Diagnostic> {
+    let mut found = Vec::new();
+    if args.iter().any(|arg| is_literal(arg)) {
+        found.push(literal_value(&format!("tools.{tool}.args")));
+    }
+    if command.starts_with('/') {
+        let message = match quoted(command) {
+            None => format!("tools.{tool}.command runs a command by absolute path {NOT_SHOWN}"),
+            Some(command) => format!(
+                "tools.{tool}.command is an absolute path ({command}), so it only works where that file exists"
+            ),
+        };
+        found.push(
+            Diagnostic::warning("import/absolute-command", message)
+                .with_fix("use the command's name if it's on PATH"),
+        );
+    }
+    found
+}
+
+/// `<label> <holder> has a credential in its url`, with `fix`, when [`url_has_credential`]
+/// flags `url`. Without one, [`literal_url`] says whether the url stays as text.
+pub fn credential_in_url(label: &str, holder: &str, url: &str, fix: &str) -> Option<Unsupported> {
+    url_has_credential(url).then(|| {
+        Unsupported::new(label, format!("{holder} has a credential in its url")).with_fix(fix)
+    })
+}
+
+/// The text of `<dir>/<label>`, its id added to `files` when the file may exist. A read that
+/// fails is [`walk::unreadable`]'s row and `None`, so it blocks this candidate only, never the
+/// listing (DECISIONS 73 R17).
+pub fn read_or_row(
+    fs: &dyn FileSystem,
+    dir: &str,
+    label: &str,
+    files: &mut Vec<String>,
+    rows: &mut Vec<Unsupported>,
+) -> Option<Option<String>> {
+    match fs.read(&format!("{dir}/{label}")) {
+        Ok(text) => {
+            if text.is_some() {
+                files.push(format!("file:{dir}/{label}"));
+            }
+            Some(text)
+        }
+        Err(_) => {
+            files.push(format!("file:{dir}/{label}"));
+            rows.push(walk::unreadable(label, EntryKind::File));
+            None
+        }
+    }
 }
 
 /// The label for a secret no name can be shown for.

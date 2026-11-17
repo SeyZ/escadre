@@ -4,15 +4,17 @@
 //! beyond the names, rules and paths §7.3 shows.
 
 use escadre_provider::kit::detect::tilde;
+use escadre_provider::kit::diagnostics::{invalid_json, missing_role};
 use escadre_provider::kit::grammar::is_tool_name;
 use escadre_provider::kit::import::{
-    NOT_SHOWN, SecretSlot, agent_name, instruction_body, is_literal, is_secret_name, literal_url,
-    literal_value, looks_secret, secret_flag, url_has_credential, variable_candidates,
+    NOT_SHOWN, SecretSlot, agent_name, args_secret, command_warnings, credential_in_url,
+    instruction_body, is_literal, is_secret_name, literal_url, literal_value, looks_secret,
+    push_once, read_or_row, secret_rule, variable_candidates,
 };
-use escadre_provider::kit::walk::{self, skills};
+use escadre_provider::kit::walk::skills;
 use escadre_provider::{
-    BuiltinRight, Diagnostic, EntryKind, ImportedAgent, ImportedRights, ListContext, Result, Right,
-    ToolSpec, Unsupported,
+    BuiltinRight, Diagnostic, ImportedAgent, ImportedRights, ListContext, Result, Right, ToolSpec,
+    Unsupported,
 };
 use serde_json::Value;
 
@@ -21,7 +23,6 @@ use crate::model::{self, Beyond, Server};
 use crate::render::to_permission_rule;
 
 const KEEP_OUT: &str = "leave this agent out of Escadre for now if they restrict it; otherwise remove them, then rerun escadre import";
-const FIX_IT: &str = "fix it, then rerun escadre import";
 const SETTINGS: &str = ".claude/settings.json";
 const MCP: &str = ".mcp.json";
 
@@ -140,38 +141,6 @@ fn server_of(rule: &str) -> Option<&str> {
     (!server.is_empty()).then_some(server)
 }
 
-/// The text of `label` in the workspace, its id added to `a.files` when it may exist; a read
-/// that fails is a row.
-fn read(
-    ctx: &ListContext,
-    dir: &str,
-    label: &str,
-    a: &mut ImportedAgent,
-    rows: &mut Vec<Unsupported>,
-) -> Option<Option<String>> {
-    match ctx.host.fs.read(&format!("{dir}/{label}")) {
-        Ok(text) => {
-            if text.is_some() {
-                a.files.push(format!("file:{dir}/{label}"));
-            }
-            Some(text)
-        }
-        Err(_) => {
-            a.files.push(format!("file:{dir}/{label}"));
-            rows.push(walk::unreadable(label, EntryKind::File));
-            None
-        }
-    }
-}
-
-fn invalid_json(label: &str, at: model::Invalid) -> Unsupported {
-    Unsupported::new(
-        label,
-        format!("isn't valid JSON (line {}, column {})", at.line, at.column),
-    )
-    .with_fix(FIX_IT)
-}
-
 fn agent(ctx: &ListContext, dir: &str) -> ImportedAgent {
     let base = dir.rsplit('/').next().unwrap_or(dir);
     let shown = tilde(dir, &ctx.host.home);
@@ -184,28 +153,26 @@ fn agent(ctx: &ListContext, dir: &str) -> ImportedAgent {
         ..ImportedAgent::default()
     };
     let mut rows: Vec<Unsupported> = Vec::new();
-    match read(ctx, dir, "CLAUDE.md", &mut a, &mut rows) {
+    match read_or_row(ctx.host.fs, dir, "CLAUDE.md", &mut a.files, &mut rows) {
         Some(Some(text)) => a.role = instruction_body(&text).to_string(),
-        Some(None) => rows.push(
-            Unsupported::new("CLAUDE.md", "is missing, and Escadre writes the role there")
-                .with_fix("create it with the agent's instructions"),
-        ),
+        Some(None) => rows.push(missing_role("CLAUDE.md")),
         None => {}
     }
     // `.mcp.json` first: the rules check the servers it defines. `None` when it exists but can't
     // be modeled, so no row guesses them.
-    let servers: Option<Vec<String>> = match read(ctx, dir, MCP, &mut a, &mut rows) {
-        Some(None) => Some(Vec::new()),
-        Some(Some(text)) => match model::parse_json(&text) {
-            Err(at) => {
-                rows.push(invalid_json(MCP, at));
-                None
-            }
-            Ok(value) => tools(&value, &mut a, &mut rows),
-        },
-        None => None,
-    };
-    match read(ctx, dir, SETTINGS, &mut a, &mut rows) {
+    let servers: Option<Vec<String>> =
+        match read_or_row(ctx.host.fs, dir, MCP, &mut a.files, &mut rows) {
+            Some(None) => Some(Vec::new()),
+            Some(Some(text)) => match model::parse_json(&text) {
+                Err(at) => {
+                    rows.push(invalid_json(MCP, at.line, at.column));
+                    None
+                }
+                Ok(value) => tools(&value, &mut a, &mut rows),
+            },
+            None => None,
+        };
+    match read_or_row(ctx.host.fs, dir, SETTINGS, &mut a.files, &mut rows) {
         Some(None) => rows.push(
             Unsupported::new(
                 SETTINGS,
@@ -214,7 +181,7 @@ fn agent(ctx: &ListContext, dir: &str) -> ImportedAgent {
             .with_fix("create it with {\"permissions\": {\"defaultMode\": \"default\"}}"),
         ),
         Some(Some(text)) => match model::parse_json(&text) {
-            Err(at) => rows.push(invalid_json(SETTINGS, at)),
+            Err(at) => rows.push(invalid_json(SETTINGS, at.line, at.column)),
             Ok(value) => settings(&value, servers.as_deref(), &mut a, &mut rows),
         },
         None => {}
@@ -360,18 +327,7 @@ fn tool(name: &str, server: Server, a: &mut ImportedAgent, rows: &mut Vec<Unsupp
     }
     match server {
         Server::Stdio { command, args, env } => {
-            let line: Vec<String> = std::iter::once(command.clone())
-                .chain(args.iter().cloned())
-                .collect();
-            if let Some(flag) = secret_flag(&line) {
-                rows.push(
-                    Unsupported::new(
-                        MCP,
-                        format!("server {name} keeps a secret in its args: {flag}"),
-                    )
-                    .with_fix("pass it through an environment variable, then rerun escadre import"),
-                );
-            }
+            rows.extend(args_secret(MCP, &format!("server {name}"), &command, &args));
             for (key, value) in &env {
                 if !is_literal(value) {
                     continue;
@@ -391,23 +347,7 @@ fn tool(name: &str, server: Server, a: &mut ImportedAgent, rows: &mut Vec<Unsupp
                         .push(literal_value(&format!("tools.{name}.env.{key}")));
                 }
             }
-            if args.iter().any(|arg| is_literal(arg)) {
-                a.warnings
-                    .push(literal_value(&format!("tools.{name}.args")));
-            }
-            if command.starts_with('/') {
-                let message = if looks_secret(&command) {
-                    format!("tools.{name}.command runs a command by absolute path {NOT_SHOWN}")
-                } else {
-                    format!(
-                        "tools.{name}.command is an absolute path ({command}), so it only works where that file exists"
-                    )
-                };
-                a.warnings.push(
-                    Diagnostic::warning("import/absolute-command", message)
-                        .with_fix("use the command's name if it's on PATH"),
-                );
-            }
+            a.warnings.extend(command_warnings(name, &command, &args));
             a.tools.push(ToolSpec::Stdio {
                 name: name.into(),
                 command,
@@ -417,16 +357,13 @@ fn tool(name: &str, server: Server, a: &mut ImportedAgent, rows: &mut Vec<Unsupp
         }
         Server::Http { url, headers } => {
             let bearer = || variable(SecretSlot::Bearer { tool: name.into() });
-            if url_has_credential(&url) {
-                rows.push(
-                    Unsupported::new(MCP, format!("server {name} has a credential in its url"))
-                        .with_fix(format!(
-                            "move it to a header that reads ${{{}}}, then rerun escadre import",
-                            bearer()
-                        )),
-                );
-            } else {
-                a.warnings.extend(literal_url(name, &url));
+            let fix = format!(
+                "move it to a header that reads ${{{}}}, then rerun escadre import",
+                bearer()
+            );
+            match credential_in_url(MCP, &format!("server {name}"), &url, &fix) {
+                Some(row) => rows.push(row),
+                None => a.warnings.extend(literal_url(name, &url)),
             }
             for (header, value) in &headers {
                 if !is_literal(value) {
@@ -541,16 +478,7 @@ fn settings(
         for rule in list {
             // DECISIONS 82: never a right, never quoted, whatever list it's in.
             if looks_secret(rule) {
-                let row = Unsupported::new(
-                    SETTINGS,
-                    "has a rule that looks like it holds a secret, so it isn't shown",
-                )
-                .with_fix(
-                    "remove it from the tool's settings, then add it to escadre.yaml as a variable",
-                );
-                if !rows.contains(&row) {
-                    rows.push(row);
-                }
+                push_once(rows, secret_rule(SETTINGS));
                 continue;
             }
             let undefined = server_of(rule)

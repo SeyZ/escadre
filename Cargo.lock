@@ -343,8 +343,10 @@ dependencies = [
  "escadre-provider",
  "indexmap",
  "json5",
+ "saphyr-parser",
  "serde",
  "serde_json",
+ "toml_edit",
 ]
 
 [[package]]

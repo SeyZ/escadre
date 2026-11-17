@@ -8,9 +8,9 @@
 use escadre_provider::kit::dotenv::{self, EnvLine};
 use escadre_provider::kit::grammar::{is_slack_user, is_telegram_user, is_tool_name};
 use escadre_provider::kit::import::{
-    NOT_SHOWN, SecretSlot, agent_name, follows_value_rules, instruction_body, is_literal,
-    is_secret_name, is_variable, literal_url, literal_value, looks_secret, secret_flag,
-    url_has_credential, variable_candidates,
+    NOT_SHOWN, SecretSlot, agent_name, args_secret, command_warnings, follows_value_rules,
+    instruction_body, is_secret_name, is_variable, literal_url, literal_value, looks_secret,
+    push_once, server_name_row, url_has_credential, variable_candidates,
 };
 use escadre_provider::kit::walk::{skills, unreadable};
 use escadre_provider::{
@@ -308,19 +308,9 @@ impl<'a> Profile<'a> {
         rows: &mut Vec<Unsupported>,
     ) {
         if !is_tool_name(server) {
-            let shown = match looks_secret(server) {
-                true => format!(" {NOT_SHOWN}"),
-                false => format!(": {}", serde_json::Value::from(server)),
-            };
-            rows.push(
-                Unsupported::new(
-                    IN_SETTINGS,
-                    format!("has a server name Escadre can't use{shown}"),
-                )
-                .with_fix(
-                    "rename it with lowercase letters, digits and dashes (not shell, files or web)",
-                ),
-            );
+            rows.push(server_name_row(IN_SETTINGS, server, |name| {
+                serde_json::Value::from(name).to_string()
+            }));
             return;
         }
         let at = format!("mcp_servers.{server}");
@@ -380,21 +370,8 @@ impl<'a> Profile<'a> {
         };
         match entry {
             Server::Stdio { command, args, env } => {
-                let line: Vec<String> = std::iter::once(command.clone())
-                    .chain(args.iter().cloned())
-                    .collect();
                 // R9: a secret in the args is refused, naming only what `secret_flag` names.
-                if let Some(flag) = secret_flag(&line) {
-                    rows.push(
-                        Unsupported::new(
-                            IN_SETTINGS,
-                            format!("{at} keeps a secret in its args: {flag}"),
-                        )
-                        .with_fix(
-                            "pass it through an environment variable, then rerun escadre import",
-                        ),
-                    );
-                }
+                rows.extend(args_secret(IN_SETTINGS, &at, command, args));
                 let mut kept = indexmap::IndexMap::new();
                 let mut literals = Vec::new();
                 for (key, value) in env {
@@ -421,24 +398,7 @@ impl<'a> Profile<'a> {
                     return;
                 }
                 a.warnings.extend(literals);
-                if args.iter().any(|arg| is_literal(arg)) {
-                    a.warnings
-                        .push(literal_value(&format!("tools.{server}.args")));
-                }
-                if command.starts_with('/') {
-                    let message = match looks_secret(command) {
-                        true => format!(
-                            "tools.{server}.command runs a command by absolute path {NOT_SHOWN}"
-                        ),
-                        false => format!(
-                            "tools.{server}.command is an absolute path ({command}), so it only works where that file exists"
-                        ),
-                    };
-                    a.warnings.push(
-                        Diagnostic::warning("import/absolute-command", message)
-                            .with_fix("use the command's name if it's on PATH"),
-                    );
-                }
+                a.warnings.extend(command_warnings(server, command, args));
                 a.tools.push(ToolSpec::Stdio {
                     name: server.to_string(),
                     command: command.clone(),
@@ -785,12 +745,6 @@ fn listed(keys: &[String]) -> String {
         out.push_str(&format!(" {NOT_SHOWN}"));
     }
     out
-}
-
-fn push_once(rows: &mut Vec<Unsupported>, row: Unsupported) {
-    if !rows.contains(&row) {
-        rows.push(row);
-    }
 }
 
 /// `hermes/duplicate-block`'s wording as a row: `file` opens Escadre's block `block` twice.

@@ -1,8 +1,10 @@
 //! Helpers for provider tests: an in-memory file system, a fake probe and the conformance suite.
 
 mod conformance;
+mod workspace;
 
 pub use conformance::{Case, conformance, conformance_api};
+pub use workspace::conformance_workspace;
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Mutex, MutexGuard};
@@ -25,7 +27,8 @@ impl FileSystem for NoFiles {
     }
 }
 
-/// An in-memory [`FileSystem`] that records every write and remove.
+/// An in-memory [`FileSystem`] that records every write and remove. Paths are compared exactly,
+/// unless it's [`MemoryFs::case_insensitive`].
 #[derive(Debug, Default)]
 pub struct MemoryFs {
     inner: Mutex<Inner>,
@@ -48,12 +51,15 @@ struct Inner {
     symlinks: BTreeMap<String, String>,
     failures: Vec<(String, String)>,
     ops: Vec<String>,
+    /// Lookups ignore ASCII case, as on macOS.
+    fold: bool,
 }
 
 impl Inner {
     /// `Err` when `fail_on(path, op)` was called.
     fn check(&self, path: &str, op: &str) -> Result<()> {
-        if self.failures.iter().any(|(p, o)| p == path && o == op) {
+        let same = |p: &str| p == path || (self.fold && p.eq_ignore_ascii_case(path));
+        if self.failures.iter().any(|(p, o)| same(p) && o == op) {
             return Err(Error::Message(format!("can't {op} {path}")));
         }
         Ok(())
@@ -75,20 +81,61 @@ impl Inner {
             let Some(target) = self.symlinks.get(&current) else {
                 return Some(current);
             };
-            current = if target.starts_with('/') {
+            let next = if target.starts_with('/') {
                 target.clone()
             } else {
                 let parent = current.rsplit_once('/').map_or("", |(dir, _)| dir);
                 format!("{parent}/{target}")
             };
+            current = self.canonical(&next);
         }
         None
+    }
+
+    /// `path` as stored: on a case-insensitive file system, each leading part that matches a
+    /// stored path but for ASCII case is spelled as stored, so `/w/agents.md` finds
+    /// `/w/AGENTS.md`. Every lookup goes through it.
+    fn canonical(&self, path: &str) -> String {
+        if !self.fold {
+            return path.to_string();
+        }
+        let mut out = String::new();
+        for (i, part) in path.split('/').enumerate() {
+            if i > 0 {
+                out.push('/');
+            }
+            out.push_str(part);
+            let n = out.len();
+            let stored = self
+                .files
+                .keys()
+                .chain(&self.dirs)
+                .chain(self.symlinks.keys())
+                .find(|k| {
+                    k.get(..n)
+                        .is_some_and(|head| head.eq_ignore_ascii_case(&out))
+                        && (k.len() == n || k.as_bytes()[n] == b'/')
+                });
+            if let Some(stored) = stored {
+                out = stored[..n].to_string();
+            }
+        }
+        out
     }
 }
 
 impl MemoryFs {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// One whose lookups ignore ASCII case, as macOS file systems do: `exists("/w/Agents.md")`
+    /// finds `/w/AGENTS.md`, and writing there rewrites it. `list_dir`, `entries` and `files`
+    /// give names as stored, and `ops` the paths as given.
+    pub fn case_insensitive() -> Self {
+        let fs = Self::default();
+        fs.lock().fold = true;
+        fs
     }
 
     /// A snapshot of every file.
@@ -102,27 +149,35 @@ impl MemoryFs {
 
     /// Sets a file without recording an operation, like an edit made outside Escadre.
     pub fn set(&self, path: &str, content: &str) {
-        self.lock()
+        let mut inner = self.lock();
+        let path = inner.canonical(path);
+        inner
             .files
-            .insert(path.to_string(), (content.to_string(), Mode::Default));
+            .insert(path, (content.to_string(), Mode::Default));
     }
 
     /// How the file at `path` was last written; `None` if there's no file.
     pub fn mode(&self, path: &str) -> Option<Mode> {
-        self.lock().files.get(path).map(|(_, mode)| *mode)
+        let inner = self.lock();
+        inner
+            .files
+            .get(&inner.canonical(path))
+            .map(|(_, mode)| *mode)
     }
 
     /// Makes `path` a directory for `exists` and `list_dir`, even without files in it.
     pub fn set_dir(&self, path: &str) {
-        self.lock().dirs.insert(path.to_string());
+        let mut inner = self.lock();
+        let path = inner.canonical(path);
+        inner.dirs.insert(path);
     }
 
     /// Makes `path` a symlink to `target` (absolute, or relative to its directory). `read`
     /// follows it; `exists`, `list_dir` and `entries` see the link itself.
     pub fn set_symlink(&self, path: &str, target: &str) {
-        self.lock()
-            .symlinks
-            .insert(path.to_string(), target.to_string());
+        let mut inner = self.lock();
+        let path = inner.canonical(path);
+        inner.symlinks.insert(path, target.to_string());
     }
 
     /// Makes every later `op` on `path` fail: `"write"` (both kinds) or `"remove"`. Panics on any
@@ -139,7 +194,9 @@ impl MemoryFs {
 
     /// Deletes a file without recording an operation, like a deletion made outside Escadre.
     pub fn delete(&self, path: &str) {
-        self.lock().files.remove(path);
+        let mut inner = self.lock();
+        let path = inner.canonical(path);
+        inner.files.remove(&path);
     }
 
     /// `"write <path>"` and `"remove <path>"`, in call order.
@@ -163,9 +220,8 @@ impl MemoryFs {
     fn store(&self, path: &str, content: &str, mode: Mode) -> Result<()> {
         let mut inner = self.lock();
         inner.check(path, "write")?;
-        inner
-            .files
-            .insert(path.to_string(), (content.to_string(), mode));
+        let stored = inner.canonical(path);
+        inner.files.insert(stored, (content.to_string(), mode));
         inner.ops.push(format!("write {path}"));
         Ok(())
     }
@@ -176,7 +232,7 @@ impl MemoryFs {
 impl FileSystem for MemoryFs {
     fn read(&self, path: &str) -> Result<Option<String>> {
         let inner = self.lock();
-        let Some(path) = inner.resolve(path) else {
+        let Some(path) = inner.resolve(&inner.canonical(path)) else {
             return Err(Error::Message(format!(
                 "can't read {path}: too many levels of symbolic links"
             )));
@@ -191,7 +247,8 @@ impl FileSystem for MemoryFs {
     fn remove(&self, path: &str, _prune_up_to: Option<&str>) -> Result<()> {
         let mut inner = self.lock();
         inner.check(path, "remove")?;
-        inner.files.remove(path);
+        let stored = inner.canonical(path);
+        inner.files.remove(&stored);
         inner.ops.push(format!("remove {path}"));
         Ok(())
     }
@@ -202,13 +259,16 @@ impl FileSystem for MemoryFs {
 
     fn exists(&self, path: &str) -> Result<bool> {
         let inner = self.lock();
-        Ok(inner.files.contains_key(path)
-            || inner.symlinks.contains_key(path)
-            || inner.is_dir(path))
+        let path = inner.canonical(path);
+        Ok(inner.files.contains_key(&path)
+            || inner.symlinks.contains_key(&path)
+            || inner.is_dir(&path))
     }
 
     fn list_dir(&self, path: &str) -> Result<Option<Vec<String>>> {
         let inner = self.lock();
+        let path = inner.canonical(path);
+        let path = path.as_str();
         if !inner.is_dir(path) {
             return Ok(None);
         }
@@ -231,7 +291,7 @@ impl FileSystem for MemoryFs {
             return Ok(None);
         };
         let inner = self.lock();
-        let dir = path.trim_end_matches('/');
+        let dir = inner.canonical(path.trim_end_matches('/'));
         Ok(Some(
             names
                 .into_iter()

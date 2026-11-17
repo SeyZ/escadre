@@ -9,8 +9,10 @@ mod inspect;
 mod list;
 pub mod model;
 mod rights;
-mod toml;
 mod tools;
+
+/// M3's TOML writer, now in the kit (M8 spec §3.3), under the name the modules here use.
+use escadre_provider::kit::toml_write as toml;
 
 use std::collections::BTreeMap;
 
