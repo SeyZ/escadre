@@ -146,5 +146,7 @@ pub fn ctx(fs: &dyn FileSystem) -> ProviderContext<'_> {
         env_present: BTreeSet::new(),
         http: None,
         account: None,
+        system_root: "/".into(),
+        state: None,
     }
 }

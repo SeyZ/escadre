@@ -13,7 +13,8 @@ use crate::ssh::{SshFs, SshProbe, SshRunner, ssh_context};
 use crate::state::State;
 use crate::targets::{Host, ResolvedTarget, parse_host};
 
-/// Gives each placement its `ProviderContext`.
+/// Gives each placement its `ProviderContext`, without a `state`: the core adds one for
+/// `inspect` (M8 spec §3.2).
 pub trait Hosts {
     /// The context of `host` (a host key; `None` is this machine). `env` holds only the
     /// `env_keys` that are set there, and `env_present` the `presence_keys` that are set.
@@ -65,7 +66,7 @@ pub(crate) fn provider_context<'h>(
 
 /// A bare context is this machine only, as in M1. Its `env` holds this machine's variables and
 /// its `env_present` the names of any others that are set (values that aren't UTF-8); both are
-/// filtered to the keys a provider declares.
+/// filtered to the keys a provider declares. It keeps its `system_root`.
 impl Hosts for ProviderContext<'_> {
     fn context(
         &self,
@@ -90,6 +91,8 @@ impl Hosts for ProviderContext<'_> {
                     .collect(),
                 http: None,
                 account: None,
+                system_root: self.system_root.clone(),
+                state: None,
             }),
             Some(key) => Err(Error::Message(format!("{key} isn't a known host"))),
         }
@@ -103,7 +106,8 @@ type Contexts = HashMap<(String, Vec<String>, Vec<String>), Result<Found>>;
 
 /// This machine, every host and every account a command may reach. Each remote context is
 /// created once (one `ssh` invocation per host, set of environment keys and set of presence keys)
-/// and reused, and so is each account's transport.
+/// and reused, and so is each account's transport. Every context it gives has this machine's
+/// `system_root` (M8 spec §3.2).
 pub struct HostPool<'a> {
     local: ProviderContext<'a>,
     remotes: Vec<SshFs>,
@@ -212,6 +216,8 @@ impl Hosts for HostPool<'_> {
             env_present,
             http: None,
             account: None,
+            system_root: self.local.system_root.clone(),
+            state: None,
         })
     }
 
@@ -220,7 +226,9 @@ impl Hosts for HostPool<'_> {
     }
 
     fn account(&self, provider: &str, key_var: &str) -> Result<ProviderContext<'_>> {
-        self.accounts.context(provider, key_var)
+        let mut ctx = self.accounts.context(provider, key_var)?;
+        ctx.system_root = self.local.system_root.clone();
+        Ok(ctx)
     }
 
     fn probe(&self, host: Option<&str>) -> Result<Box<dyn Probe + '_>> {

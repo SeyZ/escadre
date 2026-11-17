@@ -742,6 +742,7 @@ fn inspects_one_placement_read_only() {
         &escadre_core::Placement::Local,
         &std::collections::BTreeMap::new(),
         &ctx_for(&fs),
+        &escadre_core::State::empty(),
         None,
     );
     let refused = Diagnostic::warning(

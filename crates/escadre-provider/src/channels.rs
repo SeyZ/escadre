@@ -157,10 +157,32 @@ impl ChannelSupport {
     }
 }
 
+/// M8 spec §3.1: what `import --path` means to a provider's `list`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ListPaths {
+    /// `--path` means nothing to this provider.
+    #[default]
+    No,
+    /// `list` finds agents on its own, and `--path` adds workspaces.
+    Optional,
+    /// `list` finds nothing without `--path`: the tool keeps no list of its workspaces.
+    Required,
+}
+
+impl ListPaths {
+    pub fn is_no(&self) -> bool {
+        *self == ListPaths::No
+    }
+}
+
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Capabilities {
     /// `None`: the provider has no channels.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub channels: Option<ChannelSupport>,
+    /// M8: whether `list` takes `--path` workspaces. Omitted when `No`.
+    #[serde(default, skip_serializing_if = "ListPaths::is_no")]
+    pub list_paths: ListPaths,
 }

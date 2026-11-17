@@ -512,6 +512,8 @@ impl Provider for ExternalProvider {
                 home,
                 env,
                 env_present,
+                system_root: ctx.system_root.clone(),
+                state: ctx.state.clone(),
             },
             Some(ctx.fs),
         )
@@ -663,6 +665,7 @@ impl Provider for ExternalProvider {
             home,
             env,
             env_present,
+            system_root: ctx.host.system_root.clone(),
         };
         let peer = Peer {
             fs: Some(ctx.host.fs),
@@ -699,6 +702,7 @@ impl Provider for ExternalProvider {
             home,
             env,
             env_present,
+            system_root: ctx.host.system_root.clone(),
             paths: ctx.paths.clone(),
         };
         let peer = Peer {

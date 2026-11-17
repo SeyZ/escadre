@@ -197,6 +197,7 @@ fn says_what_a_provider_cant_do_with_channels() {
                     Support::No,
                 )],
             }),
+            ..Capabilities::default()
         })
         .arc();
     let strict = fake()
@@ -218,6 +219,7 @@ fn says_what_a_provider_cant_do_with_channels() {
                     ),
                 ],
             }),
+            ..Capabilities::default()
         })
         .arc();
     let yaml = format!(
@@ -263,6 +265,7 @@ fn needs_users_on_telegram_when_the_provider_needs_them() {
                     Support::No,
                 )],
             }),
+            ..Capabilities::default()
         })
         .arc();
     let out = resolve(
@@ -314,6 +317,7 @@ fn refuses_a_type_a_provider_says_it_listens_to_with_another_level() {
                     },
                 ],
             }),
+            ..Capabilities::default()
         })
         .arc();
     // `Required` on places or `dm_only` is `Yes`.
@@ -328,6 +332,7 @@ fn refuses_a_type_a_provider_says_it_listens_to_with_another_level() {
                     Support::Required,
                 )],
             }),
+            ..Capabilities::default()
         })
         .arc();
     let out = resolve(
@@ -399,6 +404,7 @@ fn warns_once_per_agent_and_key_about_experimental_support() {
                     dm_only: Support::Yes,
                 }],
             }),
+            ..Capabilities::default()
         })
         .arc();
     let out = resolve(
@@ -434,6 +440,7 @@ fn uses_a_channel_listed_twice_once_and_reports_capability_diagnostics_once() {
                     Support::Yes,
                 )],
             }),
+            ..Capabilities::default()
         })
         .arc();
     let out = resolve(

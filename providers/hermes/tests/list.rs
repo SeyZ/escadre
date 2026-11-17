@@ -31,6 +31,8 @@ fn list_in(fs: &MemoryFs, env: &[(&str, &str)]) -> Vec<ImportedAgent> {
                 env_present: BTreeSet::new(),
                 http: None,
                 account: None,
+                system_root: "/".into(),
+                state: None,
             },
             paths: Vec::new(),
         })
@@ -486,6 +488,8 @@ fn round_trip(agent: AgentSpec) -> ImportedAgent {
         env_present: BTreeSet::new(),
         http: None,
         account: None,
+        system_root: "/".into(),
+        state: None,
     };
     let host = HostInfo {
         home: HOME.into(),
@@ -769,6 +773,8 @@ fn lists_the_profiles_of_the_root_hermes_home_names() {
                 env_present: BTreeSet::new(),
                 http: None,
                 account: None,
+                system_root: "/".into(),
+                state: None,
             },
             paths: Vec::new(),
         })
@@ -823,6 +829,8 @@ fn lists_what_it_cant_check_and_says_what_it_leaves_out() {
                 env_present: BTreeSet::new(),
                 http: None,
                 account: None,
+                system_root: "/".into(),
+                state: None,
             },
             paths: Vec::new(),
         })

@@ -52,6 +52,7 @@ fn declares_its_name_environment_channels_and_gateway() {
             channels: Some(ChannelSupport {
                 types: vec![kind(ChannelKind::Slack), kind(ChannelKind::Telegram)],
             }),
+            ..Capabilities::default()
         }
     );
     assert_eq!(

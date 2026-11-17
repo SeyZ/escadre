@@ -141,6 +141,7 @@ impl Provider for OpenClaw {
                     kind(ChannelKind::Telegram, "Telegram chat limits"),
                 ],
             }),
+            ..Capabilities::default()
         }
     }
 

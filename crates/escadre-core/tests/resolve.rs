@@ -6,7 +6,7 @@ use common::{FakeProvider, config_path, fake, resolver, test_host, write_config,
 use escadre_core::{Resolution, load_config, resolve_config};
 use escadre_provider::{
     AgentSpec, Budget, BuiltinRight, Diagnostic, HostInfo, Location, Resource, Right, Rights,
-    SkillFile, SkillSpec, ToolSpec,
+    SkillFile, SkillSpec, Sources, ToolSpec,
 };
 use indexmap::IndexMap;
 
@@ -129,6 +129,12 @@ agents:
                 currency: "usd".into(),
                 period: "month".into()
             }),
+            sources: Sources {
+                workspace: Some("./agents/reviewer".into()),
+                role: "./roles/reviewer.md".into(),
+                role_line: 1,
+                skills: vec!["./skills/code-review".into()],
+            },
             ..Default::default()
         }
     );
@@ -150,6 +156,39 @@ fn strips_front_matter_from_role_files() {
         )],
     );
     assert_eq!(out.agents[0].spec.role, "Review pull requests.\n");
+}
+
+#[test]
+fn remembers_the_paths_as_written_and_the_line_the_role_starts_at() {
+    let (_dir, out) = resolve(
+        &agents(&format!(
+            "{REVIEWER}    workspace: ~/agents/x\n    skills: [skills/code-review]\n"
+        )),
+        &[(
+            "roles/reviewer.md",
+            "---\ntitle: Reviewer\n---\nReview pull requests.\n",
+        )],
+    );
+    assert_eq!(out.diagnostics, vec![]);
+    assert_eq!(
+        out.agents[0].spec.sources,
+        Sources {
+            workspace: Some("~/agents/x".into()),
+            role: "./roles/reviewer.md".into(),
+            role_line: 4,
+            skills: vec!["skills/code-review".into()],
+        }
+    );
+    let (_dir, out) = resolve(&agents(REVIEWER), &[]);
+    assert_eq!(
+        out.agents[0].spec.sources,
+        Sources {
+            workspace: None,
+            role: "./roles/reviewer.md".into(),
+            role_line: 1,
+            skills: vec![],
+        }
+    );
 }
 
 #[test]

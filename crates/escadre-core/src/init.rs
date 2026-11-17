@@ -4,7 +4,9 @@
 use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 
-use escadre_provider::{AgentSpec, Diagnostic, Provider, ReadOnlyFs, Rights, Starter};
+use escadre_provider::{
+    AgentSpec, Diagnostic, InspectState, Provider, ReadOnlyFs, Rights, Starter,
+};
 
 use crate::ansi::green;
 use crate::create::{create_new, create_parents, remove_created};
@@ -173,7 +175,10 @@ fn first_error(
     };
     // Read-only like `detect`: `inspect` only looks, and here nothing has been asked to change.
     let fs = ReadOnlyFs::new(ctx.fs, provider.name(), "inspecting");
-    match provider.inspect(&spec, &ctx.with_fs(&fs)) {
+    let mut ctx = ctx.with_fs(&fs);
+    // Nothing has applied a starter yet (M8 spec §2.5's first apply).
+    ctx.state = Some(InspectState::default());
+    match provider.inspect(&spec, &ctx) {
         Ok(found) => found.into_iter().find(Diagnostic::is_error),
         Err(error) => Some(error.into_diagnostic("provider/failed")),
     }

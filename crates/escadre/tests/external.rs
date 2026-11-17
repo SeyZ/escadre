@@ -772,6 +772,99 @@ fn renders_values_only_to_apply_them() {
     );
 }
 
+/// A community provider in `sh` rendering `mem:/a/role`, taking `--path` and asking whether
+/// `ROOTED_TOKEN` is set, which appends every `inspect`, `write` and `list` request it gets to
+/// `@LOG@`.
+const ROOTED: &str = r#"#!/bin/sh
+while IFS= read -r line; do
+  id=$(printf '%s' "$line" | sed -n 's/^{"jsonrpc":"2.0","id":\([0-9]*\),.*/\1/p')
+  case "$line" in
+    *'"method":"initialize"'*) r='{"name":"rooted","protocol":1,"capabilities":{"listPaths":"optional"},"envPresence":["ROOTED_TOKEN"]}' ;;
+    *'"method":"inspect"'*) printf '%s\n' "$line" >> '@LOG@'; r='{"diagnostics":[]}' ;;
+    *'"method":"write"'*) printf '%s\n' "$line" >> '@LOG@'; r='{}' ;;
+    *'"method":"check"'*) r='{"diagnostics":[]}' ;;
+    *'"method":"render"'*) r='{"resources":[{"id":"mem:/a/role","label":"role","content":"Be helpful.\n"}]}' ;;
+    *'"method":"read"'*) r='{"content":null}' ;;
+    *'"method":"list"'*) printf '%s\n' "$line" >> '@LOG@'; r='{"agents":[]}' ;;
+    *) printf '{"jsonrpc":"2.0","id":%s,"error":{"code":-32601,"message":"unknown method"}}\n' "$id"; continue ;;
+  esac
+  printf '{"jsonrpc":"2.0","id":%s,"result":%s}\n' "$id" "$r"
+done
+"#;
+
+#[cfg(unix)]
+#[test]
+fn gives_community_providers_the_system_root_and_what_state_knows() {
+    use std::os::unix::fs::PermissionsExt;
+    let p = common::project_with("agents:\n  a:\n    provider: rooted\n    role: ./reviewer.md\n");
+    let (bin, root) = (TempDir::new().unwrap(), TempDir::new().unwrap());
+    let log = bin.path().join("requests.log");
+    let plugin = bin.path().join("escadre-provider-rooted");
+    std::fs::write(&plugin, ROOTED.replace("@LOG@", &log.display().to_string())).unwrap();
+    std::fs::set_permissions(&plugin, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let import = ["import", "--provider", "rooted", "--path", "./ws"];
+    for args in [&["plan"][..], &["apply", "--yes"], &["plan"], &import] {
+        p.escadre()
+            .env(
+                "PATH",
+                format!("{}:{}", bin.path().display(), common::system_path()),
+            )
+            .env("ESCADRE_SYSTEM_ROOT", format!("{}/", root.path().display()))
+            .env("ROOTED_TOKEN", "rooted-test-value")
+            .args(args)
+            .assert()
+            .code(0);
+    }
+    let requests = std::fs::read_to_string(&log).unwrap();
+    let of = |method: &str| -> Vec<&str> {
+        let tag = format!(r#""method":"{method}""#);
+        requests.lines().filter(|l| l.contains(&tag)).collect()
+    };
+    let root = format!(r#""systemRoot":"{}""#, root.path().display());
+    // `plan`, `apply`, then `plan` again; `import` finds nothing to preview.
+    let inspects = of("inspect");
+    assert_eq!(inspects.len(), 3, "{requests}");
+    let before = r#""state":{"managed":false,"recorded":[]}"#;
+    let after = r#""state":{"managed":true,"recorded":["mem:/a/role"]}"#;
+    for (line, state) in inspects.iter().zip([before, before, after]) {
+        // M4's `envPresent` reaches the plugin too: the name, never the value.
+        let present = r#""envPresent":["ROOTED_TOKEN"],"#;
+        assert!(
+            line.ends_with(&format!("{present}{root},{state}}}}}")),
+            "{line}"
+        );
+    }
+    assert!(!requests.contains("rooted-test-value"), "{requests}");
+    let writes = of("write");
+    assert_eq!(writes.len(), 1, "{requests}");
+    assert!(!writes[0].contains("systemRoot") && !writes[0].contains(r#""state""#));
+    // Its `list` takes `--path`, and gets the root too.
+    let lists = of("list");
+    assert_eq!(lists.len(), 1, "{requests}");
+    assert!(
+        lists[0].contains(&format!("{root},\"paths\":[")),
+        "{requests}"
+    );
+    assert!(lists[0].ends_with("/ws\"]}}"), "{requests}");
+    // A plugin whose `list` doesn't take paths is refused, as a built-in is, once it started.
+    let plain = bin.path().join("escadre-provider-plain");
+    let script = ROOTED
+        .replace(r#""name":"rooted""#, r#""name":"plain""#)
+        .replace(r#""capabilities":{"listPaths":"optional"},"#, "");
+    std::fs::write(&plain, script.replace("@LOG@", &log.display().to_string())).unwrap();
+    std::fs::set_permissions(&plain, std::fs::Permissions::from_mode(0o755)).unwrap();
+    p.escadre()
+        .env(
+            "PATH",
+            format!("{}:{}", bin.path().display(), common::system_path()),
+        )
+        .args(["import", "--provider", "plain", "--path", "./ws"])
+        .assert()
+        .code(1)
+        .stdout("")
+        .stderr("  ✕ --path needs --provider set to claude-code or codex\n");
+}
+
 #[cfg(unix)]
 #[test]
 fn masks_what_plugins_print_with_every_value_and_the_rest_with_resolved_ones() {

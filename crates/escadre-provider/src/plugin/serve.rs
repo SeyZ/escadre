@@ -106,6 +106,7 @@ fn dispatch(
     params: Value,
 ) -> std::result::Result<Value, RpcError> {
     let fs = RemoteFs { link };
+    // M8: `inspect`, `detect` and `list` set the system root, and `inspect` the state.
     let ctx = |home: String, env, env_present: Vec<String>| ProviderContext {
         fs: &fs,
         home,
@@ -113,6 +114,8 @@ fn dispatch(
         env_present: env_present.into_iter().collect(),
         http: None,
         account: None,
+        system_root: "/".into(),
+        state: None,
     };
     match method {
         "initialize" => {
@@ -143,8 +146,13 @@ fn dispatch(
         }
         "inspect" => {
             let p: InspectParams = parse(params)?;
+            let ctx = ProviderContext {
+                system_root: p.system_root,
+                state: p.state,
+                ..ctx(p.home, p.env, p.env_present)
+            };
             to_value(DiagnosticsResult {
-                diagnostics: provider.inspect(&p.agent, &ctx(p.home, p.env, p.env_present))?,
+                diagnostics: provider.inspect(&p.agent, &ctx)?,
             })
         }
         "read" => {
@@ -203,7 +211,10 @@ fn dispatch(
         "detect" => {
             let p: HostParams = parse(params)?;
             let probe = RemoteProbe { link };
-            let host = ctx(p.home, p.env, p.env_present);
+            let host = ProviderContext {
+                system_root: p.system_root,
+                ..ctx(p.home, p.env, p.env_present)
+            };
             to_value(DetectionResult {
                 detection: provider.detect(&DetectContext::new(host, &probe)),
             })
@@ -214,7 +225,10 @@ fn dispatch(
         "list" => {
             let p: ListParams = parse(params)?;
             let listing = ListContext {
-                host: ctx(p.home, p.env, p.env_present),
+                host: ProviderContext {
+                    system_root: p.system_root,
+                    ..ctx(p.home, p.env, p.env_present)
+                },
                 paths: p.paths,
             };
             to_value(AgentsResult {

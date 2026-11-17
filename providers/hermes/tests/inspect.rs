@@ -41,6 +41,8 @@ fn inspect_on(
         env_present: present.iter().map(|n| n.to_string()).collect(),
         http: None,
         account: None,
+        system_root: "/".into(),
+        state: None,
     };
     let found = Hermes.inspect(agent, &ctx).unwrap();
     for d in &found {

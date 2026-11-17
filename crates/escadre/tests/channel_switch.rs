@@ -922,6 +922,8 @@ fn apply_switch(config: &str, state: &State, fs: &Recorder, dir: &Path) -> (Stat
         env_present: BTreeSet::new(),
         http: None,
         account: None,
+        system_root: "/".into(),
+        state: None,
     };
     let values: BTreeMap<String, String> = VALUES
         .iter()

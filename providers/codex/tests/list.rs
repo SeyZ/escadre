@@ -28,6 +28,8 @@ fn context<'a>(fs: &'a dyn FileSystem, paths: &[&str]) -> ListContext<'a> {
             env_present: BTreeSet::new(),
             http: None,
             account: None,
+            system_root: "/".into(),
+            state: None,
         },
         paths: paths.iter().map(|p| p.to_string()).collect(),
     }
@@ -675,6 +677,8 @@ fn adopts_the_trust_table_codex_wrote_and_leaves_other_forms_to_inspect() {
         env_present: BTreeSet::new(),
         http: None,
         account: None,
+        system_root: "/".into(),
+        state: None,
     };
     assert_eq!(
         Codex.read(&trust_id(), &host).unwrap().as_deref(),

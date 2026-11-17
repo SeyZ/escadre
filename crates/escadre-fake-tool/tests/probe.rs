@@ -457,6 +457,8 @@ fn gives_each_detect_a_fresh_probe() {
         env_present: BTreeSet::new(),
         http: None,
         account: None,
+        system_root: "/".into(),
+        state: None,
     };
     let pool = HostPool::new(
         local,

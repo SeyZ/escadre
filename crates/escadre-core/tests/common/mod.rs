@@ -30,19 +30,22 @@ use std::sync::Arc;
 use escadre_core::ProviderResolver;
 use escadre_provider::{
     AgentSpec, Capabilities, ChangeAction, ChannelKind, ChannelSupport, ChannelTypeSupport,
-    Diagnostic, Error, FileSystem, HostInfo, Provider, ProviderContext, Resource, Result, Support,
+    Diagnostic, Error, FileSystem, HostInfo, Provider, ProviderContext, Resource, Result, Starter,
+    Support,
 };
 
 pub use escadre_provider::testing::MemoryFs;
 
 type Hook<T> = Box<dyn Fn(&AgentSpec) -> T + Send + Sync>;
+type InspectHook = Box<dyn Fn(&AgentSpec, &ProviderContext) -> Vec<Diagnostic> + Send + Sync>;
 type RenderHook = Box<dyn Fn(&AgentSpec, &HostInfo) -> Vec<Resource> + Send + Sync>;
 
-/// A provider that keeps each resource in `ctx.fs` at its id.
+/// A provider that keeps each resource in `ctx.fs` at its id. Only `inspect` may see a state (M8
+/// spec §3.2): `read`, `write` and `remove` panic when their context has one.
 pub struct FakeProvider {
     name: String,
     check: Option<Hook<Vec<Diagnostic>>>,
-    inspect: Option<Hook<Vec<Diagnostic>>>,
+    inspect: Option<InspectHook>,
     render: Option<RenderHook>,
     fail_write_for: Option<String>,
     fail_remove_for: Option<String>,
@@ -57,6 +60,7 @@ pub struct FakeProvider {
     /// Whether each write leaves a warning, for `take_warnings`.
     warns: bool,
     warnings: std::sync::Mutex<Vec<Diagnostic>>,
+    starter: Option<Starter>,
 }
 
 /// Named `fake`. Renders `mem:/<agent>/role` (the role) and one `mem:/<agent>/skills/<skill>` per skill
@@ -79,6 +83,7 @@ pub fn fake() -> FakeProvider {
         failing: None,
         warns: false,
         warnings: Default::default(),
+        starter: None,
     }
 }
 
@@ -95,6 +100,7 @@ pub fn every_channel_feature() -> Capabilities {
         channels: Some(ChannelSupport {
             types: vec![all(ChannelKind::Slack), all(ChannelKind::Telegram)],
         }),
+        ..Capabilities::default()
     }
 }
 
@@ -166,10 +172,22 @@ impl FakeProvider {
         self
     }
     pub fn with_inspect(
-        mut self,
+        self,
         f: impl Fn(&AgentSpec) -> Vec<Diagnostic> + Send + Sync + 'static,
     ) -> Self {
+        self.with_context_inspect(move |agent, _| f(agent))
+    }
+    /// Inspects with the context too.
+    pub fn with_context_inspect(
+        mut self,
+        f: impl Fn(&AgentSpec, &ProviderContext) -> Vec<Diagnostic> + Send + Sync + 'static,
+    ) -> Self {
         self.inspect = Some(Box::new(f));
+        self
+    }
+    /// The agent `init` writes for it.
+    pub fn with_starter(mut self, starter: Starter) -> Self {
+        self.starter = Some(starter);
         self
     }
     pub fn with_render(
@@ -213,6 +231,9 @@ impl Provider for FakeProvider {
     }
     fn unmanaged_fix(&self, _agent: &AgentSpec, _resource: &Resource) -> Result<Option<String>> {
         Ok(self.unmanaged_fix.clone())
+    }
+    fn starter(&self) -> Option<Starter> {
+        self.starter.clone()
     }
     fn gateway_name(&self, _agent: &str) -> Result<Option<String>> {
         if self.failing.as_deref() == Some("gateway_name") {
@@ -282,13 +303,18 @@ impl Provider for FakeProvider {
         }
         Ok(resources)
     }
-    fn inspect(&self, agent: &AgentSpec, _ctx: &ProviderContext) -> Result<Vec<Diagnostic>> {
-        Ok(self.inspect.as_ref().map_or_else(Vec::new, |f| f(agent)))
+    fn inspect(&self, agent: &AgentSpec, ctx: &ProviderContext) -> Result<Vec<Diagnostic>> {
+        Ok(self
+            .inspect
+            .as_ref()
+            .map_or_else(Vec::new, |f| f(agent, ctx)))
     }
     fn read(&self, id: &str, ctx: &ProviderContext) -> Result<Option<String>> {
+        assert!(ctx.state.is_none(), "read of {id} got a state");
         ctx.fs.read(id)
     }
     fn write(&self, resource: &Resource, ctx: &ProviderContext) -> Result<()> {
+        assert!(ctx.state.is_none(), "write of {} got a state", resource.id);
         if let Some(agent) = &self.fail_write_for
             && resource.id.starts_with(&format!("mem:/{agent}/"))
         {
@@ -307,6 +333,7 @@ impl Provider for FakeProvider {
         std::mem::take(&mut *self.warnings.lock().unwrap())
     }
     fn remove(&self, id: &str, ctx: &ProviderContext) -> Result<()> {
+        assert!(ctx.state.is_none(), "remove of {id} got a state");
         if let Some(agent) = &self.fail_remove_for
             && id.starts_with(&format!("mem:/{agent}/"))
         {
@@ -388,6 +415,8 @@ pub fn ctx_for(fs: &dyn FileSystem) -> ProviderContext<'_> {
         env: BTreeMap::new(),
         http: None,
         account: None,
+        system_root: "/".into(),
+        state: None,
     }
 }
 
@@ -570,6 +599,8 @@ impl Hosts for MemoryHosts {
                 .collect(),
             http: None,
             account: None,
+            system_root: "/".into(),
+            state: None,
         })
     }
 }

@@ -9,8 +9,8 @@ use crate::testing::{FakeProbe, MemoryFs, Mode};
 use crate::{
     AgentSpec, Capabilities, ChangeAction, ChannelKind, ChannelSpec, ChannelSupport,
     ChannelTypeSupport, DetectContext, Detection, Diagnostic, Error, FileSystem, HostInfo,
-    ImportedAgent, ListContext, Provider, ProviderContext, Resource, Result, Rights, Starter,
-    Support, VersionOutput,
+    ImportedAgent, InspectState, ListContext, ListPaths, Provider, ProviderContext, Resource,
+    Result, Rights, Starter, Support, VersionOutput,
 };
 
 /// Renders `<workspace>/AGENT.md` (`<home>/AGENT.md` without a workspace) with the role and keeps
@@ -83,6 +83,8 @@ fn ctx(fs: &MemoryFs) -> ProviderContext<'_> {
         env: BTreeMap::new(),
         http: None,
         account: None,
+        system_root: "/".into(),
+        state: None,
     }
 }
 
@@ -386,6 +388,7 @@ impl Provider for Gateway {
                     dm_only: Support::No,
                 }],
             }),
+            ..Capabilities::default()
         }
     }
     fn materializes(&self, agent: &AgentSpec) -> Vec<String> {
@@ -1436,6 +1439,213 @@ fn turns_a_failed_detect_into_a_warning() {
             diagnostics: vec![Diagnostic::warning("echo/odd", "odd")],
         }
     );
+}
+
+/// M8: says which system root and state each request gave it, and takes `--path` workspaces.
+struct Rooted;
+
+/// `root <system root>, managed <bool>, recorded <ids>`, or `, no state`.
+fn seen(ctx: &ProviderContext) -> String {
+    match &ctx.state {
+        Some(state) => format!(
+            "root {}, managed {}, recorded {:?}",
+            ctx.system_root, state.managed, state.recorded
+        ),
+        None => format!("root {}, no state", ctx.system_root),
+    }
+}
+
+impl Provider for Rooted {
+    fn name(&self) -> &str {
+        "rooted"
+    }
+    fn capabilities(&self) -> Capabilities {
+        Capabilities {
+            list_paths: ListPaths::Required,
+            ..Capabilities::default()
+        }
+    }
+    fn check(&self, _agent: &AgentSpec) -> Vec<Diagnostic> {
+        Vec::new()
+    }
+    fn render(&self, _agent: &AgentSpec, _host: &HostInfo) -> Result<Vec<Resource>> {
+        Ok(Vec::new())
+    }
+    fn inspect(&self, _agent: &AgentSpec, ctx: &ProviderContext) -> Result<Vec<Diagnostic>> {
+        Ok(vec![Diagnostic::warning("rooted/seen", seen(ctx))])
+    }
+    fn read(&self, _id: &str, ctx: &ProviderContext) -> Result<Option<String>> {
+        Ok(Some(seen(ctx)))
+    }
+    fn write(&self, _resource: &Resource, _ctx: &ProviderContext) -> Result<()> {
+        Ok(())
+    }
+    fn remove(&self, _id: &str, _ctx: &ProviderContext) -> Result<()> {
+        Ok(())
+    }
+    fn detect(&self, ctx: &DetectContext) -> Detection {
+        Detection {
+            installed: true,
+            version: Some(seen(&ctx.host)),
+            diagnostics: Vec::new(),
+        }
+    }
+    fn list(&self, ctx: &ListContext) -> Result<Vec<ImportedAgent>> {
+        Ok(vec![ImportedAgent {
+            name: "helper".into(),
+            identity: "helper".into(),
+            native: seen(&ctx.host),
+            ..ImportedAgent::default()
+        }])
+    }
+}
+
+/// A context on `fs` with the system root `/sys-root` and a state that records `AGENTS.md`.
+fn rooted(fs: &MemoryFs) -> ProviderContext<'_> {
+    ProviderContext {
+        system_root: "/sys-root".into(),
+        state: Some(InspectState {
+            managed: true,
+            recorded: ["file:/w/AGENTS.md".to_string()].into(),
+        }),
+        ..ctx(fs)
+    }
+}
+
+const ROOTED_STATE: &str =
+    r#""systemRoot":"/sys-root","state":{"managed":true,"recorded":["file:/w/AGENTS.md"]}"#;
+
+#[test]
+fn serves_the_system_root_and_state_m8_adds_and_defaults_them_for_older_requests() {
+    let output = Shared::default();
+    let requests = [
+        r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocol":1}}"#.to_string(),
+        format!(
+            r#"{{"jsonrpc":"2.0","id":2,"method":"inspect","params":{{"agent":{AGENT_JSON},"home":"/home/test","env":{{}},{ROOTED_STATE}}}}}"#
+        ),
+        format!(
+            r#"{{"jsonrpc":"2.0","id":3,"method":"inspect","params":{{"agent":{AGENT_JSON},"home":"/home/test","env":{{}}}}}}"#
+        ),
+        r#"{"jsonrpc":"2.0","id":4,"method":"detect","params":{"home":"/home/test","env":{},"systemRoot":"/sys-root"}}"#.to_string(),
+        r#"{"jsonrpc":"2.0","id":5,"method":"detect","params":{"home":"/home/test","env":{}}}"#.to_string(),
+        r#"{"jsonrpc":"2.0","id":6,"method":"list","params":{"home":"/home/test","env":{},"systemRoot":"/sys-root","paths":[]}}"#.to_string(),
+        r#"{"jsonrpc":"2.0","id":7,"method":"read","params":{"id":"/w/AGENT.md","home":"/home/test","env":{}}}"#.to_string(),
+    ];
+    let lines: Vec<&str> = requests.iter().map(String::as_str).collect();
+    serve_io(&Rooted, script(&lines), output.clone()).unwrap();
+    assert_eq!(
+        output.lines(),
+        [
+            r#"{"jsonrpc":"2.0","id":1,"result":{"name":"rooted","protocol":1,"capabilities":{"listPaths":"required"}}}"#,
+            r#"{"jsonrpc":"2.0","id":2,"result":{"diagnostics":[{"severity":"warning","code":"rooted/seen","message":"root /sys-root, managed true, recorded {\"file:/w/AGENTS.md\"}"}]}}"#,
+            r#"{"jsonrpc":"2.0","id":3,"result":{"diagnostics":[{"severity":"warning","code":"rooted/seen","message":"root /, no state"}]}}"#,
+            r#"{"jsonrpc":"2.0","id":4,"result":{"detection":{"installed":true,"version":"root /sys-root, no state"}}}"#,
+            r#"{"jsonrpc":"2.0","id":5,"result":{"detection":{"installed":true,"version":"root /, no state"}}}"#,
+            r#"{"jsonrpc":"2.0","id":6,"result":{"agents":[{"name":"helper","identity":"helper","native":"root /sys-root, no state","nameIsNative":false,"role":"","rights":{"allow":[],"ask":[],"deny":[]},"files":[]}]}}"#,
+            r#"{"jsonrpc":"2.0","id":7,"result":{"content":"root /, no state"}}"#,
+        ]
+    );
+}
+
+#[test]
+fn sends_the_system_root_with_inspect_detect_and_list_and_state_with_inspect_only() {
+    let output = Shared::default();
+    let input = script(&[
+        r#"{"jsonrpc":"2.0","id":1,"result":{"name":"echo","protocol":1,"capabilities":{"listPaths":"optional"}}}"#,
+        r#"{"jsonrpc":"2.0","id":2,"result":{"diagnostics":[]}}"#,
+        r#"{"jsonrpc":"2.0","id":3,"result":{"detection":{"installed":false}}}"#,
+        r#"{"jsonrpc":"2.0","id":4,"result":{"agents":[]}}"#,
+        r#"{"jsonrpc":"2.0","id":5,"result":{"content":null}}"#,
+        r#"{"jsonrpc":"2.0","id":6,"result":{"diagnostics":[]}}"#,
+        r#"{"jsonrpc":"2.0","id":7,"result":{"detection":{"installed":false}}}"#,
+        r#"{"jsonrpc":"2.0","id":8,"result":{"agents":[]}}"#,
+    ]);
+    let provider = ExternalProvider::connect("echo", input, Box::new(output.clone())).unwrap();
+    assert_eq!(provider.capabilities().list_paths, ListPaths::Optional);
+    let fs = MemoryFs::new();
+    let probe = FakeProbe::new();
+    for ctx in [rooted(&fs), ctx(&fs)] {
+        assert_eq!(provider.inspect(&agent("x"), &ctx), Ok(vec![]));
+        let detection = provider.detect(&DetectContext {
+            host: ctx.with_fs(&fs),
+            probe: &probe,
+        });
+        assert!(!detection.installed);
+        let listed = provider.list(&ListContext {
+            host: ctx.with_fs(&fs),
+            paths: vec!["/srv/w".into()],
+        });
+        assert_eq!(listed, Ok(vec![]));
+        if ctx.state.is_some() {
+            assert_eq!(provider.read("/w/AGENT.md", &ctx), Ok(None));
+        }
+    }
+    assert_eq!(
+        output.lines()[1..],
+        [
+            format!(
+                r#"{{"jsonrpc":"2.0","id":2,"method":"inspect","params":{{"agent":{AGENT_JSON},"home":"/home/test","env":{{}},{ROOTED_STATE}}}}}"#
+            ),
+            r#"{"jsonrpc":"2.0","id":3,"method":"detect","params":{"home":"/home/test","env":{},"systemRoot":"/sys-root"}}"#.to_string(),
+            r#"{"jsonrpc":"2.0","id":4,"method":"list","params":{"home":"/home/test","env":{},"systemRoot":"/sys-root","paths":["/srv/w"]}}"#.to_string(),
+            r#"{"jsonrpc":"2.0","id":5,"method":"read","params":{"id":"/w/AGENT.md","home":"/home/test","env":{}}}"#.to_string(),
+            // The default root and no state: M7's requests, byte for byte.
+            format!(
+                r#"{{"jsonrpc":"2.0","id":6,"method":"inspect","params":{{"agent":{AGENT_JSON},"home":"/home/test","env":{{}}}}}}"#
+            ),
+            r#"{"jsonrpc":"2.0","id":7,"method":"detect","params":{"home":"/home/test","env":{}}}"#.to_string(),
+            r#"{"jsonrpc":"2.0","id":8,"method":"list","params":{"home":"/home/test","env":{},"paths":["/srv/w"]}}"#.to_string(),
+        ]
+    );
+    let older = ExternalProvider::connect("echo", script(&[HELLO]), Box::new(Shared::default()));
+    assert_eq!(older.unwrap().capabilities().list_paths, ListPaths::No);
+}
+
+#[test]
+fn round_trips_m8_requests_through_serve_and_external_provider() {
+    let (plugin_reads, core_writes) = pipe();
+    let (core_reads, plugin_writes) = pipe();
+    let plugin =
+        std::thread::spawn(move || serve_io(&Rooted, BufReader::new(plugin_reads), plugin_writes));
+    let provider = ExternalProvider::connect(
+        "rooted",
+        Box::new(BufReader::new(core_reads)),
+        Box::new(core_writes),
+    )
+    .unwrap();
+    assert_eq!(provider.capabilities(), Rooted.capabilities());
+    let fs = MemoryFs::new();
+    let ctx = rooted(&fs);
+    assert_eq!(
+        provider.inspect(&agent("x"), &ctx),
+        Ok(vec![Diagnostic::warning(
+            "rooted/seen",
+            r#"root /sys-root, managed true, recorded {"file:/w/AGENTS.md"}"#
+        )])
+    );
+    let probe = FakeProbe::new();
+    let detection = provider.detect(&DetectContext {
+        host: ctx.with_fs(&fs),
+        probe: &probe,
+    });
+    assert_eq!(
+        detection.version.as_deref(),
+        Some("root /sys-root, no state")
+    );
+    let listed = provider
+        .list(&ListContext {
+            host: ctx.with_fs(&fs),
+            paths: Vec::new(),
+        })
+        .unwrap();
+    assert_eq!(listed[0].native, "root /sys-root, no state");
+    // `read`, `write` and `remove` carry neither: a plugin sees the default root there.
+    assert_eq!(
+        provider.read("/w/AGENT.md", &ctx),
+        Ok(Some("root /, no state".into()))
+    );
+    drop(provider);
+    assert_eq!(plugin.join().unwrap(), Ok(()));
 }
 
 #[test]

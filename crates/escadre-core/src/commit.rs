@@ -1006,6 +1006,8 @@ mod tests {
             env_present: Default::default(),
             http: None,
             account: None,
+            system_root: "/".into(),
+            state: None,
         };
         let found = |_: &[(String, String)]| {};
         let inputs = ImportInputs {

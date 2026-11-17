@@ -401,7 +401,7 @@ pub fn run(cli: &Cli, env: BTreeMap<String, String>, report: &Report, masker: &M
         }
         inspected += 1;
         for place in &places {
-            for d in inspect_on(agent, place, &values.values, &hosts, Some(&config)) {
+            for d in inspect_on(agent, place, &values.values, &hosts, state, Some(&config)) {
                 reported = true;
                 checks.found("agents", d, Some(provider));
             }

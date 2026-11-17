@@ -563,7 +563,7 @@ impl FileSystem for SshFs {
 /// The context of `fs`'s host, from one invocation: `$HOME`, then `K=<value>` for each key of
 /// `env_keys` that is set there, then `?K` for each key of `presence_keys` that is set, so those
 /// values never cross the connection. NUL-separated. Keys that aren't `^[A-Z_][A-Z0-9_]*$` are
-/// never sent.
+/// never sent. Its `system_root` is `/`: `HostPool` sets this machine's.
 pub fn ssh_context<'a>(
     fs: &'a SshFs,
     env_keys: &[String],
@@ -610,6 +610,8 @@ pub fn ssh_context<'a>(
         env_present,
         http: None,
         account: None,
+        system_root: "/".into(),
+        state: None,
     })
 }
 

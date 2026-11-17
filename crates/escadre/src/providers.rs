@@ -39,6 +39,17 @@ pub fn registry() -> Registry {
     registry
 }
 
+/// The built-in providers, in built-in order. Building them starts nothing.
+pub fn builtins() -> Vec<Arc<dyn Provider>> {
+    vec![
+        Arc::new(ClaudeCode),
+        Arc::new(Codex),
+        Arc::new(OpenClaw),
+        Arc::new(Hermes),
+        Arc::new(ClaudeManagedAgents::default()),
+    ]
+}
+
 /// Built-in providers first, then `escadre-provider-<name>` executables on `PATH`, each started at most once.
 pub struct Providers<'a> {
     builtins: Vec<Arc<dyn Provider>>,
@@ -64,13 +75,7 @@ impl<'a> Providers<'a> {
         known: Box<dyn Fn() -> Vec<(String, String)> + 'a>,
     ) -> Self {
         Providers {
-            builtins: vec![
-                Arc::new(ClaudeCode),
-                Arc::new(Codex),
-                Arc::new(OpenClaw),
-                Arc::new(Hermes),
-                Arc::new(ClaudeManagedAgents::default()),
-            ],
+            builtins: builtins(),
             registry: registry(),
             path,
             started: Mutex::new(HashMap::new()),
@@ -475,6 +480,8 @@ mod tests {
             env_present: Default::default(),
             http: None,
             account: None,
+            system_root: "/".into(),
+            state: None,
         };
         assert_eq!(
             masked.apply_note("a", ChangeAction::Create, &ctx),
@@ -530,6 +537,8 @@ mod tests {
             env_present: Default::default(),
             http: None,
             account: None,
+            system_root: "/".into(),
+            state: None,
         };
         let probe = FakeProbe::new();
         assert_eq!(

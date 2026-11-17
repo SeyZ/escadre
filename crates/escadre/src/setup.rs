@@ -16,6 +16,7 @@ use escadre_core::{
 use escadre_provider::{Diagnostic, ProviderContext};
 
 use crate::mask::Masker;
+use crate::paths::system_root;
 use crate::providers::{Providers, registry};
 use crate::report::Report;
 
@@ -42,12 +43,14 @@ pub(crate) fn home_dir() -> Result<PathBuf, Box<Diagnostic>> {
     })
 }
 
-/// This machine as providers see it: `home`, `env`, and the name of every variable set here
-/// (`env_present` reports names only, values ignored).
+/// This machine as providers see it: `home`, `env`, the name of every variable set here
+/// (`env_present` reports names only, values ignored), and the system root `env` gives, which
+/// `HostPool` hands every placement (M8 spec §3.2).
 pub(crate) fn local_context(
     home: String,
     env: BTreeMap<String, String>,
 ) -> ProviderContext<'static> {
+    let system_root = system_root(&env);
     ProviderContext {
         fs: &LocalFs,
         home,
@@ -57,6 +60,8 @@ pub(crate) fn local_context(
             .collect(),
         http: None,
         account: None,
+        system_root,
+        state: None,
     }
 }
 

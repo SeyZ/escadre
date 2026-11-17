@@ -137,6 +137,16 @@ pub struct Account {
     pub base_url: String,
 }
 
+/// M8 spec §3.2: what state knows about the agent `inspect` looks at, on this placement.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct InspectState {
+    /// State records this agent on this provider at this placement.
+    pub managed: bool,
+    /// The provider ids of the resources the agent's record and its retiring record hold here.
+    pub recorded: BTreeSet<String>,
+}
+
 pub struct ProviderContext<'a> {
     pub fs: &'a dyn FileSystem,
     /// Home directory of the user the agent runs as.
@@ -149,6 +159,11 @@ pub struct ProviderContext<'a> {
     pub http: Option<&'a dyn HttpTransport>,
     /// M6: the account, for API placements only.
     pub account: Option<Account>,
+    /// M8: the prefix of absolute system paths (`/etc/...`), `/` unless `ESCADRE_SYSTEM_ROOT`
+    /// sets one. The same on every placement.
+    pub system_root: String,
+    /// M8: what state knows about the agent here. `Some` for `inspect` only.
+    pub state: Option<InspectState>,
 }
 
 impl ProviderContext<'_> {
@@ -161,7 +176,7 @@ impl ProviderContext<'_> {
     }
 
     /// The same placement seen through `fs`, such as a [`ReadOnlyFs`] over this one's. Keeps
-    /// `http` and `account`; [`DetectContext::new`] drops `http`, so detecting sends nothing.
+    /// `http`, `account`, `system_root` and `state`; [`DetectContext::new`] drops `http`, so detecting sends nothing.
     pub fn with_fs<'b>(&'b self, fs: &'b dyn FileSystem) -> ProviderContext<'b> {
         ProviderContext {
             fs,
@@ -170,6 +185,8 @@ impl ProviderContext<'_> {
             env_present: self.env_present.clone(),
             http: self.http,
             account: self.account.clone(),
+            system_root: self.system_root.clone(),
+            state: self.state.clone(),
         }
     }
 }

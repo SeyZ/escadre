@@ -77,6 +77,8 @@ fn check_case(provider: &dyn Provider, case: &Case) -> Result<(), String> {
         env_present: BTreeSet::new(),
         http: None,
         account: None,
+        system_root: "/".into(),
+        state: None,
     };
     let mut bare = case.agent.clone();
     bare.vars.clear();
@@ -169,6 +171,8 @@ fn check_listing(
         env_present: BTreeSet::new(),
         http: None,
         account: None,
+        system_root: "/".into(),
+        state: None,
     };
     for resource in rendered {
         provider
@@ -341,6 +345,8 @@ fn check_api_case(
             key_var: "CONFORMANCE_API_KEY".into(),
             base_url: format!("https://conformance.invalid/{index}"),
         }),
+        system_root: "/".into(),
+        state: None,
     };
     let mut bare = case.agent.clone();
     bare.vars.clear();

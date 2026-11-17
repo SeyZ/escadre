@@ -30,6 +30,8 @@ fn list_on(fs: &dyn FileSystem, env: &[(&str, &str)], paths: &[&str]) -> Vec<Imp
                 env_present: BTreeSet::new(),
                 http: None,
                 account: None,
+                system_root: "/".into(),
+                state: None,
             },
             paths: paths.iter().map(|p| p.to_string()).collect(),
         })

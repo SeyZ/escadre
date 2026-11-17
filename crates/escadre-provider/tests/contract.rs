@@ -69,6 +69,8 @@ fn a_provider_only_implements_the_required_methods() {
         env: Default::default(),
         http: None,
         account: None,
+        system_root: "/".into(),
+        state: None,
     };
     assert_eq!(provider.name(), "minimal");
     assert_eq!(provider.inspect(&agent(), &ctx), Ok(vec![]));
@@ -210,6 +212,8 @@ fn renders_for_the_host_a_context_describes() {
         env: env.clone(),
         http: None,
         account: None,
+        system_root: "/".into(),
+        state: None,
     };
     let host = ctx.host();
     assert_eq!(
@@ -362,6 +366,7 @@ fn declares_capabilities_with_the_spec_field_names() {
                 dm_only: Support::No,
             }],
         }),
+        ..Capabilities::default()
     };
     let wire = json!({ "channels": { "types": [{
         "kind": "slack",

@@ -244,6 +244,8 @@ fn providers_have_no_note_and_no_warnings_unless_they_say_so() {
         env_present: Default::default(),
         http: None,
         account: None,
+        system_root: "/".into(),
+        state: None,
     };
     let provider: Box<dyn Provider> = Box::new(Minimal);
     for action in [

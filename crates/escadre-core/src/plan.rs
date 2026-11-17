@@ -4,8 +4,8 @@ use std::fmt;
 use std::path::Path;
 
 use escadre_provider::{
-    AgentSpec, ChangeAction, Diagnostic, Error, HostInfo, PathSegment, Provider, ProviderContext,
-    ReadOnlyFs, Resource, Rights, Secret, Upload, mask,
+    AgentSpec, ChangeAction, Diagnostic, Error, HostInfo, InspectState, PathSegment, Provider,
+    ProviderContext, ReadOnlyFs, Resource, Rights, Secret, Upload, mask,
 };
 use serde::Serialize;
 
@@ -598,7 +598,10 @@ pub fn compute_plan_with(
                 Some(with) => placed(with, key, &ctx.home),
                 None => Cow::Borrowed(spec.as_ref()),
             };
-            match inspect_placed(agent, &valued, &ctx, key, account.is_some(), inputs.config) {
+            // Only `inspect` sees what state knows (M8 spec §3.2).
+            let known = inspect_state(state.agents.get(name), provider, key, account);
+            let config = inputs.config;
+            match inspect_placed(agent, &valued, &ctx, known, key, account.is_some(), config) {
                 Ok(found) => agent_diags.extend(found),
                 // An account that can't be listed isn't read either.
                 Err(error) if account.is_some() => {
@@ -1474,13 +1477,15 @@ pub(crate) fn read_only(
     provider.read(id, &ctx.with_fs(&fs))
 }
 
-/// `inspect` of `agent` as `spec` (placed on `key`, values written in) in `ctx`, the way `plan`
-/// runs it: each diagnostic naming the agent and the host, and located for agents that listen to
-/// channels or live in an account (`in_account`); M1 to M3's stay unlocated.
+/// `inspect` of `agent` as `spec` (placed on `key`, values written in) in `ctx`, knowing `known`
+/// from state, the way `plan` runs it: each diagnostic naming the agent and the host, and located
+/// for agents that listen to channels or live in an account (`in_account`); M1 to M3's stay
+/// unlocated.
 fn inspect_placed(
     agent: &ResolvedAgent,
     spec: &AgentSpec,
     ctx: &ProviderContext,
+    known: InspectState,
     key: Option<&str>,
     in_account: bool,
     config: Option<&LoadedConfig>,
@@ -1490,9 +1495,11 @@ fn inspect_placed(
     // `inspect` never writes or removes, a plugin's `fs/*` calls included, whatever the command
     // (DECISIONS 78).
     let fs = ReadOnlyFs::new(ctx.fs, agent.provider.name(), "inspecting");
+    let mut ctx = ctx.with_fs(&fs);
+    ctx.state = Some(known);
     Ok(agent
         .provider
-        .inspect(spec, &ctx.with_fs(&fs))?
+        .inspect(spec, &ctx)?
         .into_iter()
         .map(|mut d| {
             d.agent.get_or_insert_with(|| name.to_string());
@@ -1509,6 +1516,33 @@ fn inspect_placed(
             d
         })
         .collect())
+}
+
+/// What state knows about an agent on `provider` at one placement (`host`, `account` or this
+/// machine), for `inspect` (M8 spec §3.2): whether the record of `provider`, the agent's own or
+/// the one it's retiring, has a resource there, and the provider ids of every resource either
+/// record has there.
+fn inspect_state(
+    previous: Option<&AgentState>,
+    provider: &str,
+    host: Option<&str>,
+    account: Option<&str>,
+) -> InspectState {
+    let mut known = InspectState::default();
+    for record in previous.into_iter().flat_map(AgentState::records) {
+        for (id, resource) in record.resources {
+            if resource.host.as_deref() != host || resource.account.as_deref() != account {
+                continue;
+            }
+            known.managed |= record.provider == provider;
+            let id = match account {
+                Some(var) => id_in_account(var, id),
+                None => provider_id(host, id),
+            };
+            known.recorded.insert(id.to_string());
+        }
+    }
+    known
 }
 
 /// Where an agent runs (M7): this machine, one host of its target, or its account.
@@ -1535,14 +1569,15 @@ pub fn agent_placements(agent: &ResolvedAgent, providers: &dyn ProviderResolver)
 
 /// `inspect` of `agent` on `placement` exactly as `plan` runs it (M7 `doctor` check 6, `import`
 /// step 4): the resolved ones of `values` written in, the workspace expanded against a host's
-/// home, each diagnostic naming the agent and the host, and located like `plan` locates them,
-/// through a file system that refuses every write. A failure to reach the placement or to
-/// inspect is one `provider/failed` error.
+/// home, what `state` knows about the agent there (M8), each diagnostic naming the agent and the
+/// host, and located like `plan` locates them, through a file system that refuses every write. A
+/// failure to reach the placement or to inspect is one `provider/failed` error.
 pub fn inspect_on(
     agent: &ResolvedAgent,
     placement: &Placement,
     values: &BTreeMap<String, String>,
     hosts: &dyn Hosts,
+    state: &State,
     config: Option<&LoadedConfig>,
 ) -> Vec<Diagnostic> {
     let name = agent.spec.name.as_str();
@@ -1557,7 +1592,8 @@ pub fn inspect_on(
     };
     let with_values = (!agent.materialized.is_empty()).then(|| agent.spec_with(values));
     let spec = placed(with_values.as_ref().unwrap_or(&agent.spec), key, &ctx.home);
-    inspect_placed(agent, &spec, &ctx, key, account.is_some(), config)
+    let known = inspect_state(state.agents.get(name), &agent.spec.provider, key, account);
+    inspect_placed(agent, &spec, &ctx, known, key, account.is_some(), config)
         .unwrap_or_else(|error| vec![failed(error, name, key)])
 }
 

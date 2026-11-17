@@ -1670,7 +1670,8 @@ impl<'a> Engine<'a> {
                 Placement::Account(var) => (None, Some(var.as_str())),
             };
             // Located in the config that holds the new entry, as `plan` will locate them.
-            for d in inspect_on(resolved, place, vars, inputs.hosts, Some(merged)) {
+            let state = inputs.state;
+            for d in inspect_on(resolved, place, vars, inputs.hosts, state, Some(merged)) {
                 if d.is_error() {
                     let row = Unsupported::new("", d.message.clone());
                     reasons.push(match &d.fix {
@@ -2335,6 +2336,8 @@ mod tests {
             env_present: Default::default(),
             http: None,
             account: None,
+            system_root: "/".into(),
+            state: None,
         };
         let found = |values: &[(String, String)]| {
             seen.found.lock().unwrap().extend_from_slice(values);

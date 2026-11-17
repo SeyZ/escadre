@@ -4,7 +4,7 @@ use std::sync::Arc;
 
 use escadre_provider::{
     AgentSpec, Budget, ChannelSpec, Diagnostic, HostInfo, PathSegment, Provider, Resource, Result,
-    Rights, Secret, SkillFile, SkillSpec, ToolSpec,
+    Rights, Secret, SkillFile, SkillSpec, Sources, ToolSpec,
 };
 use indexmap::IndexMap;
 
@@ -806,17 +806,25 @@ impl<'a> Resolver<'a> {
             })
         };
 
+        let body = strip_front_matter(&role);
         let mut spec = AgentSpec {
             name: name.to_string(),
             provider: name_of_provider.to_string(),
             model: raw.model.clone(),
             workspace,
-            role: strip_front_matter(&role).to_string(),
+            role: body.to_string(),
             skills,
             tools,
             rights,
             budget,
             channels: listens.into_iter().map(|(_, c)| c).collect(),
+            sources: Sources {
+                workspace: raw.workspace.clone(),
+                role: raw.role.clone(),
+                // The lines the front matter took, plus one.
+                role_line: role[..role.len() - body.len()].matches('\n').count() + 1,
+                skills: raw.skills.clone(),
+            },
             ..AgentSpec::default()
         };
         let checks = provider.check(&spec);
