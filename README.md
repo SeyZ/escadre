@@ -227,6 +227,9 @@ $ npx escadre status
 | OpenClaw | `@escadre/openclaw` | Available |
 | Hermes Agent | `@escadre/hermes` | Available |
 | Claude Managed Agents | `@escadre/claude-managed-agents` | Available |
+| Gemini CLI | `@escadre/gemini-cli` | Experimental |
+
+Experimental providers can't enforce every right yet. `plan` fails for each right a provider can't enforce, including the ones you leave out of `rights`, and tells you which levels work there. When something Escadre writes relies on behavior we haven't confirmed, `plan` warns you.
 
 OpenClaw agents live in your existing `openclaw.json`. Escadre adds each agent's entry, its channel accounts and their bindings, keeps the rest of the file (rewritten as plain JSON, as OpenClaw does), and tells you when to restart the gateway. Agents that listen to channels need every channel routed through a binding:
 

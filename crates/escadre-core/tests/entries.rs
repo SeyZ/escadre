@@ -394,3 +394,33 @@ fn kills_ssh_once_its_time_is_up() {
         (3, "hi\n", "oops\n")
     );
 }
+
+/// Ancestor walks list shared directories such as `$TMPDIR`, where other processes create and
+/// delete entries all the time: an entry gone between `read_dir` and its kind is skipped, never
+/// an error.
+#[test]
+fn lists_a_directory_whose_entries_come_and_go() {
+    let dir = TempDir::new().unwrap();
+    let path = dir.path().to_path_buf();
+    let stop = Arc::new(Mutex::new(false));
+    let churn = {
+        let (path, stop) = (path.clone(), stop.clone());
+        std::thread::spawn(move || {
+            let mut i = 0u64;
+            while !*stop.lock().unwrap() {
+                let file = path.join(format!("f{}", i % 64));
+                let _ = std::fs::write(&file, "x");
+                let _ = std::fs::remove_file(&file);
+                i += 1;
+            }
+        })
+    };
+    let deadline = Instant::now() + Duration::from_millis(300);
+    let mut failure = None;
+    while failure.is_none() && Instant::now() < deadline {
+        failure = LocalFs.entries(path.to_str().unwrap()).err();
+    }
+    *stop.lock().unwrap() = true;
+    churn.join().unwrap();
+    assert_eq!(failure.map(|e| e.to_string()), None);
+}

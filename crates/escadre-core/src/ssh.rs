@@ -422,6 +422,15 @@ impl SshFs {
     }
 }
 
+/// `absolute`, or `/` itself, where every ancestor walk ends (M8 spec §2.5): for reads only, so
+/// nothing ever writes or removes the root.
+fn readable(path: &str) -> Result<&str> {
+    if path == "/" {
+        return Ok(path);
+    }
+    absolute(path)
+}
+
 fn absolute(path: &str) -> Result<&str> {
     if !path.starts_with('/') {
         return Err(Error::Message(format!("{path} isn't an absolute path")));
@@ -452,7 +461,7 @@ fn parents_inside<'a>(path: &'a str, boundary: &str) -> Vec<&'a str> {
 
 impl FileSystem for SshFs {
     fn read(&self, path: &str) -> Result<Option<String>> {
-        let p = shell_quote(absolute(path)?);
+        let p = shell_quote(readable(path)?);
         let out = self.exec(
             &format!("if [ -f {p} ]; then cat {p}; else exit 44; fi"),
             None,
@@ -472,7 +481,7 @@ impl FileSystem for SshFs {
     }
 
     fn exists(&self, path: &str) -> Result<bool> {
-        let p = shell_quote(absolute(path)?);
+        let p = shell_quote(readable(path)?);
         let out = self.exec(
             &format!("if [ -e {p} ] || [ -L {p} ]; then exit 0; else exit 44; fi"),
             None,
@@ -483,7 +492,7 @@ impl FileSystem for SshFs {
 
     /// Names come back NUL-separated, hidden ones included, and are sorted here.
     fn list_dir(&self, path: &str) -> Result<Option<Vec<String>>> {
-        let p = shell_quote(absolute(path)?);
+        let p = shell_quote(readable(path)?);
         let command = format!(
             r#"if [ -d {p} ] && [ -r {p} ]; then for f in {p}/* {p}/.[!.]* {p}/..?*; do [ -e "$f" ] || [ -L "$f" ] && printf '%s\0' "${{f##*/}}"; done; exit 0; else exit 44; fi"#
         );
@@ -506,7 +515,7 @@ impl FileSystem for SshFs {
     /// that can't be read or searched is an error (exit 45), never an empty listing, and so is
     /// output that isn't a listing (a login shell's banner, a name holding `/`).
     fn entries(&self, path: &str) -> Result<Option<Vec<DirEntry>>> {
-        let path = absolute(path)?;
+        let path = readable(path)?;
         let p = shell_quote(path);
         let command = format!(
             r#"if [ -d {p} ]; then {{ [ -r {p} ] && [ -x {p} ]; }} || exit 45; for f in {p}/* {p}/.[!.]* {p}/..?*; do n="${{f##*/}}"; if [ -L "$f" ]; then printf 'l/%s\0' "$n"; elif [ -d "$f" ]; then printf 'd/%s\0' "$n"; elif [ -f "$f" ]; then printf 'f/%s\0' "$n"; elif [ -e "$f" ]; then printf 'o/%s\0' "$n"; fi; done; exit 0; else exit 44; fi"#

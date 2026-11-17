@@ -448,6 +448,160 @@ pub fn empty_project() -> Project {
     Project::in_dir(temp_dir())
 }
 
+/// M8 spec §2.8's tools, which every M8 provider's end-to-end test starts from.
+pub const EXAMPLE_TOOLS: &str = "tools:\n  github:\n    command: npx\n    args: [\"-y\", \"@modelcontextprotocol/server-github\"]\n    env:\n      GITHUB_PERSONAL_ACCESS_TOKEN: ${GITHUB_TOKEN}\n  docs:\n    url: https://mcp.example.com/mcp\n    headers:\n      Authorization: Bearer ${DOCS_TOKEN}\n";
+/// §2.8's `roles/reviewer.md`.
+pub const EXAMPLE_ROLE: &str = "You review pull requests.\n";
+/// §2.8's `skills/code-review/SKILL.md`, front matter first.
+pub const EXAMPLE_SKILL: &str = "---\nname: code-review\ndescription: Review a pull request for bugs and missing tests.\n---\n\nRead the diff, then list each bug and each missing test.\n";
+/// The instruction file every M8 section writes from §2.8's role (§2.2).
+pub const EXAMPLE_INSTRUCTIONS: &str =
+    "<!-- Managed by Escadre. Edit escadre.yaml instead. -->\n\nYou review pull requests.\n";
+
+/// §2.8's `escadre.yaml`: its tools, then `reviewer` on `provider` in `~/agents/reviewer`, with
+/// `model` after `provider` when set, the agent's `tools`, and `rights` as `(level, "a, b")`
+/// pairs (`rights: {}` when empty). `reviewer` is last, so `on_one_host` moves no line.
+pub fn example_config(
+    provider: &str,
+    model: Option<&str>,
+    tools: &[&str],
+    rights: &[(&str, &str)],
+) -> String {
+    let model = model
+        .map(|m| format!("    model: {m}\n"))
+        .unwrap_or_default();
+    let rights = match rights {
+        [] => "    rights: {}\n".to_string(),
+        levels => {
+            let lines: String = levels
+                .iter()
+                .map(|(level, list)| format!("      {level}: [{list}]\n"))
+                .collect();
+            format!("    rights:\n{lines}")
+        }
+    };
+    format!(
+        "{EXAMPLE_TOOLS}\nagents:\n  reviewer:\n    provider: {provider}\n{model}    workspace: ~/agents/reviewer\n    role: ./roles/reviewer.md\n    skills: [./skills/code-review]\n    tools: [{}]\n{rights}",
+        tools.join(", ")
+    )
+}
+
+/// `config` with its last agent on target `ci`, whose one host is `ci-1.internal`. Both come
+/// after that agent, so every line of `config`, and every location a diagnostic names, stays.
+pub fn on_one_host(config: &str) -> String {
+    format!("{config}    on: ci\ntargets:\n  ci:\n    hosts: [ci-1.internal]\n")
+}
+
+/// Writes §2.8's role and skill into the project in `dir`.
+pub fn example_sources(dir: &Path) {
+    std::fs::create_dir_all(dir.join("roles")).unwrap();
+    std::fs::write(dir.join("roles/reviewer.md"), EXAMPLE_ROLE).unwrap();
+    std::fs::create_dir_all(dir.join("skills/code-review")).unwrap();
+    std::fs::write(dir.join("skills/code-review/SKILL.md"), EXAMPLE_SKILL).unwrap();
+}
+
+/// A project holding only `config` as `escadre.yaml` and §2.8's role and skill.
+pub fn example_project(config: &str) -> Project {
+    let p = empty_project();
+    std::fs::write(p.path("escadre.yaml"), config).unwrap();
+    example_sources(p.dir.path());
+    p
+}
+
+/// Every file under `dir`, by its path relative to `dir`, with its content.
+pub fn files_under(dir: &Path) -> BTreeMap<String, String> {
+    let mut found = BTreeMap::new();
+    let mut stack = vec![dir.to_path_buf()];
+    while let Some(current) = stack.pop() {
+        for entry in std::fs::read_dir(&current).into_iter().flatten() {
+            let path = entry.unwrap().path();
+            if path.is_dir() {
+                stack.push(path);
+            } else {
+                let relative = path.strip_prefix(dir).unwrap().display().to_string();
+                found.insert(relative, std::fs::read_to_string(&path).unwrap());
+            }
+        }
+    }
+    found
+}
+
+/// `entries` as `files_under` gives them, to compare with what a command wrote.
+pub fn files(entries: &[(&str, &str)]) -> BTreeMap<String, String> {
+    entries
+        .iter()
+        .map(|(path, content)| (path.to_string(), content.to_string()))
+        .collect()
+}
+
+/// Where §2.8's `reviewer` runs in an end-to-end test, and how the output names it there.
+pub struct Place<'a> {
+    /// `escadre <args>` in the project.
+    pub escadre: &'a dyn Fn(&[&str]) -> Command,
+    /// The home `~/agents/reviewer` is in: this machine's, or the host's.
+    pub home: &'a Path,
+    /// After the agent's line in a plan: empty, or `  on <target>`.
+    pub on: &'a str,
+    /// After the agent in an `inspect` diagnostic: empty, or ` on <host>`.
+    pub host: &'a str,
+    /// Before a file's label in `drift` and in a plan: empty, or `<host>:`.
+    pub label: &'a str,
+}
+
+impl<'a> Place<'a> {
+    /// This machine, whose home is `home`.
+    pub fn here(escadre: &'a dyn Fn(&[&str]) -> Command, home: &'a Path) -> Place<'a> {
+        Place {
+            escadre,
+            home,
+            on: "",
+            host: "",
+            label: "",
+        }
+    }
+
+    /// `ci-1.internal` behind the fake `ssh`, as `on_one_host` places the agent, whose home is
+    /// `home` (`Fleet::home("ci-1.internal")`).
+    pub fn on_one_host(escadre: &'a dyn Fn(&[&str]) -> Command, home: &'a Path) -> Place<'a> {
+        Place {
+            escadre,
+            home,
+            on: "  on ci",
+            host: " on ci-1.internal",
+            label: "ci-1.internal:",
+        }
+    }
+
+    /// `W`: `~/agents/reviewer` there.
+    pub fn workspace(&self) -> PathBuf {
+        self.home.join("agents/reviewer")
+    }
+}
+
+/// A project left with no `escadre.yaml`, state or sources after its `apply` of `config` wrote
+/// `~/agents/reviewer`: a workspace Escadre wrote, for `import --path` to find.
+pub fn written_elsewhere(config: &str, tools: &Tools) -> Project {
+    let p = example_project(config);
+    p.escadre_with(tools)
+        .args(["apply", "--yes"])
+        .assert()
+        .code(0);
+    std::fs::remove_file(p.path("escadre.yaml")).unwrap();
+    for dir in [".escadre", "roles", "skills"] {
+        std::fs::remove_dir_all(p.path(dir)).unwrap();
+    }
+    p
+}
+
+/// `escadre import --provider <provider> --path ~/agents/reviewer <args>`, `tools` on `PATH`.
+pub fn import_path(p: &Project, tools: &Tools, provider: &str, args: &[&str]) -> Command {
+    let mut cmd = p.escadre_with(tools);
+    cmd.args(["import", "--provider", provider, "--path"])
+        .arg(p.home.path().join("agents/reviewer"))
+        .args(args);
+    cmd
+}
+
 /// Copies of the fake tool (M7 spec §13, M8 §13) in a temp `bin`, and the log every copy appends
 /// to. `PATH` for a command is that `bin`, then `system_path()`, so a real tool installed
 /// elsewhere is never found and `ssh` still refuses to run. Each name answers `--version` as its

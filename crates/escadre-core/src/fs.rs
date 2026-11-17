@@ -149,6 +149,9 @@ impl FileSystem for LocalFs {
                 Ok(m) if m.is_dir() => EntryKind::Dir,
                 Ok(m) if m.is_file() => EntryKind::File,
                 Ok(_) => EntryKind::Other,
+                // Gone since `read_dir` saw it (a shared directory such as `$TMPDIR`): it isn't
+                // there any more.
+                Err(e) if e.kind() == ErrorKind::NotFound => continue,
                 Err(e) => return Err(failed(e)),
             };
             entries.push(DirEntry::new(

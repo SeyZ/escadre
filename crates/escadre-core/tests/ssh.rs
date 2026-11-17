@@ -324,6 +324,26 @@ fn leaves_no_temp_file_when_write_fails() {
     assert!(!home.join("file/nested.md.escadre-tmp").exists());
 }
 
+/// M8 spec §2.5: an ancestor walk ends at `/`, so a host reads it as any directory, while a
+/// write or a remove there is still refused before anything runs.
+#[test]
+fn reads_the_root_an_ancestor_walk_ends_at() {
+    let (_root, _home, fs) = remote();
+    assert_eq!(
+        fs.write("/", "x"),
+        Err(Error::Message("/ isn't a normalized path".into()))
+    );
+    assert_eq!(
+        fs.remove("/", None),
+        Err(Error::Message("/ isn't a normalized path".into()))
+    );
+    assert!(!fs.contacted());
+    assert_eq!(fs.read("/"), Ok(None));
+    assert_eq!(fs.exists("/"), Ok(true));
+    assert!(fs.list_dir("/").unwrap().is_some());
+    assert!(fs.entries("/").unwrap().is_some());
+}
+
 #[test]
 fn refuses_non_normalized_paths() {
     let (_root, _home, fs) = remote();

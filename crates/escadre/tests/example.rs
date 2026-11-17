@@ -613,3 +613,26 @@ fn keeps_the_readme_init_import_and_status_examples_true() {
         "the README never uses em dashes"
     );
 }
+
+/// The README lists Gemini CLI as experimental under the package name the binary takes, and says
+/// what experimental means.
+#[test]
+fn lists_gemini_cli_as_an_experimental_provider() {
+    let readme = std::fs::read_to_string(repo().join("README.md")).unwrap();
+    assert!(readme.contains(
+        "| Claude Managed Agents | `@escadre/claude-managed-agents` | Available |\n| Gemini CLI | `@escadre/gemini-cli` | Experimental |\n"
+    ));
+    assert!(readme.contains("\n\nExperimental providers can't enforce every right yet. `plan` fails for each right a provider can't enforce, including the ones you leave out of `rights`, and tells you which levels work there. When something Escadre writes relies on behavior we haven't confirmed, `plan` warns you.\n\n"));
+    let p = empty_project();
+    std::fs::write(p.path("reviewer.md"), "Review pull requests.\n").unwrap();
+    std::fs::write(
+        p.path("escadre.yaml"),
+        "agents:\n  reviewer:\n    provider: \"@escadre/gemini-cli\"\n    workspace: ./ws\n    role: ./reviewer.md\n    rights:\n      ask: [files.write]\n",
+    )
+    .unwrap();
+    p.escadre()
+        .arg("validate")
+        .assert()
+        .code(0)
+        .stdout("\n  ✓ escadre.yaml is valid (1 agent)\n");
+}

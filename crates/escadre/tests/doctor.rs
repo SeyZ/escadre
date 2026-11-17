@@ -427,6 +427,25 @@ fn warns_about_variables_a_tool_reads_when_it_runs() {
 }
 
 #[test]
+fn warns_about_variables_gemini_cli_reads_from_env_values_when_it_runs() {
+    // M8 spec §3.5, §2.4: `jira.*` is denied, so its server isn't written and reads nothing.
+    let p = project_with(
+        "tools:\n  github:\n    command: npx\n    env:\n      GITHUB_PERSONAL_ACCESS_TOKEN: ${MY_GITHUB_TOKEN}\n  jira:\n    command: npx\n    env:\n      JIRA_API_TOKEN: ${MY_JIRA_TOKEN}\nagents:\n  reviewer:\n    provider: gemini-cli\n    workspace: ~/agents/reviewer\n    role: ./reviewer.md\n    tools: [github, jira]\n    rights:\n      deny: [jira.*]\n",
+    );
+    let tools = Tools::new(&["gemini"]);
+    assert_eq!(
+        doctor(&p, &tools),
+        (
+            Some(0),
+            "\n  ✓ escadre.yaml is valid (1 agent)\n  ! reviewer: gemini-cli may not ask before shell, web.fetch, web.search, github.* when escadre.yaml doesn't list them  escadre.yaml:16:5\n    → list them where gemini-cli can enforce them, or check its behavior after apply\n  ✓ no state yet, nothing applied\n  ! MY_GITHUB_TOKEN isn't set here, and reviewer's tool github reads it when it runs  escadre.yaml:5:7\n    → export it where you run gemini\n  ✓ gemini-cli 0.67.0 on this machine\n  ! reviewer: gemini-cli support for workspace settings in folders it hasn't trusted is experimental\n    → after apply, run gemini in ~/agents/reviewer, trust the folder if it asks, and check /settings\n\n  All checks passed, 3 warnings.\n".to_string(),
+            String::new()
+        )
+    );
+    assert_eq!(tools.runs().len(), 1);
+    tools.assert_only_version();
+}
+
+#[test]
 fn prints_every_check_in_json() {
     let p = project_with(REVIEWER);
     let tools = Tools::new(&[]);

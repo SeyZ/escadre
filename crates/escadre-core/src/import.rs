@@ -12,8 +12,8 @@ use escadre_provider::kit::import::{
     SecretSlot, follows_value_rules, looks_secret, role_file, variable_candidates,
 };
 use escadre_provider::{
-    ChannelSpec, Diagnostic, HostInfo, ImportedAgent, ImportedSecret, ListContext, Provider,
-    ReadOnlyFs, Resource, Secret, ToolSpec, Unsupported, values_of,
+    ChannelSpec, Diagnostic, HostInfo, ImportedAgent, ImportedSecret, ListContext, ListPaths,
+    Provider, ReadOnlyFs, Resource, Secret, ToolSpec, Unsupported, values_of,
 };
 
 use crate::ansi::{cyan, dim, green, red, yellow};
@@ -629,6 +629,19 @@ pub fn preview_import(inputs: &ImportInputs, request: &ImportRequest) -> Preview
                 continue;
             }
         };
+        // M8 spec §3.5: a provider that keeps no list of its workspaces finds none without them.
+        if request.paths.is_empty() && provider.capabilities().list_paths == ListPaths::Required {
+            let warning = Diagnostic::warning(
+                "import/needs-path",
+                format!(
+                    "{name} keeps no list of its workspaces, so import can't find them on its own"
+                ),
+            )
+            .with_fix(format!(
+                "run escadre import --provider {name} --path <workspace>"
+            ));
+            preview.diagnostics.push(on_host(warning, host_key));
+        }
         let ctx = match &placement {
             Placement::Account(var) => inputs.hosts.account(name, var),
             _ => inputs

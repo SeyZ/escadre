@@ -7,6 +7,7 @@ use escadre_claude_code::ClaudeCode;
 use escadre_claude_managed_agents::ClaudeManagedAgents;
 use escadre_codex::Codex;
 use escadre_core::{ApiAuth, ApiService, ProviderResolver, Registry, is_name};
+use escadre_gemini_cli::GeminiCli;
 use escadre_hermes::Hermes;
 use escadre_openclaw::OpenClaw;
 use escadre_provider::plugin::{ExternalProvider, SpawnError, StderrSink};
@@ -47,6 +48,7 @@ pub fn builtins() -> Vec<Arc<dyn Provider>> {
         Arc::new(OpenClaw),
         Arc::new(Hermes),
         Arc::new(ClaudeManagedAgents::default()),
+        Arc::new(GeminiCli),
     ]
 }
 
