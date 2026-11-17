@@ -240,11 +240,12 @@ fn hides_a_malformed_variable_that_looks_like_a_secret() {
 #[test]
 fn writes_the_agents_it_can_import_and_nothing_of_the_one_it_hides() {
     let p = empty_project();
+    // Another server name, so `reviewer`'s `github` would import too if its row went.
     workspace_named(
         &p,
         "helper",
-        json!({ "mcpServers": { "github": stdio() } }),
-        &["github"],
+        json!({ "mcpServers": { "docs": stdio() } }),
+        &["docs"],
         json!({}),
     );
     hides_in(
