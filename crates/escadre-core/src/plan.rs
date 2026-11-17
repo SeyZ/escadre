@@ -7,6 +7,7 @@ use escadre_provider::{
     AgentSpec, ChangeAction, Diagnostic, Error, HostInfo, InspectState, PathSegment, Provider,
     ProviderContext, ReadOnlyFs, Resource, Rights, Secret, Upload, mask,
 };
+use indexmap::IndexMap;
 use serde::Serialize;
 
 use crate::api::{account_id, agent_account, id_in_account};
@@ -232,6 +233,12 @@ pub struct AgentChange {
     /// machine's `env_present` leaves out. Never serialized.
     #[serde(skip)]
     pub materialized: Vec<String>,
+    /// M8: the resources a switch takes over from the record it leaves, changed or not, in
+    /// render order, with their placeholder render: recorded under the new provider first, then
+    /// dropped from that record once written. The changed ones are in `resources` too. Never
+    /// serialized.
+    #[serde(skip)]
+    pub taken_over: Vec<ResourceChange>,
 }
 
 /// A resource that already holds the desired content but was recorded otherwise: with another
@@ -470,8 +477,10 @@ struct Held<'a> {
 
 /// Diffs the configured agents against state and what providers read back (M1 spec §8), on every
 /// placement: one agent on one host (M2 spec §5). A switch that stopped halfway resumes: its
-/// `retiring` record becomes the `destroy (after create)`. Destroying everything is
-/// `compute_plan(&[], ..)`. Without secret values: `compute_plan_with` and default inputs.
+/// `retiring` record becomes the `destroy (after create)`. A switch takes over the files the
+/// record it leaves holds at a rendered id, channel resources and accounts aside (M8 spec §3.4).
+/// Destroying everything is `compute_plan(&[], ..)`. Without secret values: `compute_plan_with`
+/// and default inputs.
 pub fn compute_plan(
     agents: &[ResolvedAgent],
     state: &State,
@@ -720,9 +729,12 @@ pub fn compute_plan_with(
         // The record of the configured provider: the agent's own, or the retiring one when you
         // switch back halfway through a switch.
         let same_provider = records.iter().find(|r| r.provider == provider).copied();
+        // The record a switch leaves: the agent's own, or the one still retiring (M8 spec §3.4).
+        let old = records.iter().find(|r| r.provider != provider).copied();
         let swapped = same_provider.is_some() && previous.is_some_and(|p| p.provider != provider);
         let next_rights = RightsState::from_rights(&agent.spec.rights);
         let mut resources = Vec::new();
+        let mut taken_over = Vec::new();
         let mut replaces = Vec::new();
         // Channel resources whose channel has another bot now: released, then created again.
         let mut rebound: HashSet<String> = HashSet::new();
@@ -807,6 +819,14 @@ pub fn compute_plan_with(
                 };
                 let replaced = superseded.get(&place);
                 let recorded = same_provider.and_then(|r| r.resources.get(&id));
+                // A file the record a switch leaves holds at this id is taken over, so it
+                // compares with that record's hash. A channel resource is released and bound
+                // again instead (M4 spec §6.4), and an account holds no shared file.
+                let taken = old
+                    .filter(|_| {
+                        recorded.is_none() && resource.channel.is_none() && account.is_none()
+                    })
+                    .and_then(|r| r.resources.get(&id));
                 // The materialized variables it holds, and those of them that aren't set.
                 let vars: Vec<String> = agent
                     .materialized
@@ -828,7 +848,8 @@ pub fn compute_plan_with(
                         .map(|spec| spec.bot().to_string())
                 });
                 // The record of a resource that holds `hash`, as this render describes it, when
-                // `recorded` says something else.
+                // `recorded` says something else. A file taken over unchanged has none: the
+                // change records it (`taken_over`), and it's listed nowhere.
                 let refreshed = |hash: String, recorded: &ResourceState| {
                     let stale = StaleHash {
                         agent: name.clone(),
@@ -838,13 +859,24 @@ pub fn compute_plan_with(
                         bot: bot.clone(),
                         vars: vars.clone(),
                     };
-                    (!stale.is_recorded(recorded)).then_some(stale)
+                    (taken.is_none() && !stale.is_recorded(recorded)).then_some(stale)
                 };
                 let mut not_checked = Vec::new();
                 // Set for a channel resource the host already holds as the config wants it: the
                 // refreshed record, if it differs. It waits on the rest of its channel (`Held`).
                 let mut holds = None;
-                let (action, outside) = match (recorded, actual) {
+                if taken.is_some() {
+                    taken_over.push(ResourceChange {
+                        id: id.clone(),
+                        host: key.map(str::to_string),
+                        account: account.map(str::to_string),
+                        label: resource.label.clone(),
+                        content: Some(resource.content.clone()),
+                        vars: vars.clone(),
+                        ..ResourceChange::default()
+                    });
+                }
+                let (action, outside) = match (recorded.or(taken), actual) {
                     // Without one of its values, only the placeholder render's hash is known.
                     (Some(recorded), Some(_)) if !unset.is_empty() => {
                         if hash_content(&resource.content) == recorded.hash {
@@ -1000,9 +1032,11 @@ pub fn compute_plan_with(
         }
 
         // The other record (the one being switched from, or still retiring) goes once this
-        // agent's files are written.
-        if let Some(old) = records.iter().find(|r| r.provider != provider) {
-            match destroy(name, *old, true, &desired, providers) {
+        // agent's files are written. What it takes over is rendered, so kept; an id the agent's
+        // record holds too (an apply stopped in between) is that record's (M8 spec §3.4).
+        if let Some(old) = old {
+            let outlives = same_provider.map(|r| r.resources);
+            match destroy(name, old, true, &desired, outlives, providers) {
                 Ok(change) => after_create.push(change),
                 Err(d) => {
                     diagnostics.push(*d);
@@ -1045,13 +1079,15 @@ pub fn compute_plan_with(
             .collect();
         // Reordering `listens` alone is no change.
         let relistened = previous.is_some_and(|p| !same_members(&p.listens, &listens));
-        // Switching back always shows, so apply swaps the records.
+        // Switching back always shows, so apply swaps the records, and so does taking a file
+        // over, whose record would otherwise go with `retiring`.
         if action == AgentAction::Update
             && resources.is_empty()
             && rights.is_empty()
             && !moved
             && !swapped
             && !relistened
+            && taken_over.is_empty()
         {
             continue;
         }
@@ -1069,6 +1105,7 @@ pub fn compute_plan_with(
             next_listens: listens,
             replaces,
             materialized: agent.materialized.clone(),
+            taken_over,
         });
     }
 
@@ -1077,9 +1114,11 @@ pub fn compute_plan_with(
         if agents.iter().any(|a| &a.spec.name == name) {
             continue;
         }
-        // A pending switch's old record goes first, so the agent's own record outlives it.
+        // A pending switch's old record goes first, so the agent's own record outlives it, and
+        // removes what both hold (M8 spec §3.4).
         for record in previous.records().rev() {
-            match destroy(name, record, false, &desired, providers) {
+            let outlives = record.retiring.then_some(&previous.resources);
+            match destroy(name, record, false, &desired, outlives, providers) {
                 Ok(change) => changes.push(change),
                 Err(d) => {
                     diagnostics.push(*d);
@@ -1800,13 +1839,15 @@ fn matches_pieces(actual: &[u8], pieces: &[&str]) -> bool {
     starts.last() == Some(&actual.len())
 }
 
-/// Deletes every resource `record` holds except the files `keep` still renders, through its
-/// provider, which must still be available.
+/// Deletes every resource `record` holds except the files `keep` still renders and the ids
+/// `outlives` (the record that outlives it) holds, through its provider, which must still be
+/// available.
 fn destroy(
     name: &str,
     record: Record,
     after_create: bool,
     keep: &Desired<'_>,
+    outlives: Option<&IndexMap<String, ResourceState>>,
     providers: &dyn ProviderResolver,
 ) -> Result<AgentChange, Box<Diagnostic>> {
     let provider = match providers.resolve(record.provider) {
@@ -1825,6 +1866,7 @@ fn destroy(
         .resources
         .iter()
         .filter(|(id, r)| !keep.kept_by(name, record.provider, id, r))
+        .filter(|(id, _)| !outlives.is_some_and(|o| o.contains_key(*id)))
         .map(|(id, r)| deleted(id, r))
         .collect();
     refuse_foreign(provider.as_ref(), name, &resources)?;
@@ -1842,6 +1884,7 @@ fn destroy(
         next_listens: Vec::new(),
         replaces: Vec::new(),
         materialized: recorded_vars(record.resources),
+        taken_over: Vec::new(),
     })
 }
 

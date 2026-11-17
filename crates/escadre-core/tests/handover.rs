@@ -976,7 +976,7 @@ fn releases_every_bot_it_hands_over_even_into_the_same_file() {
         Some("      + listens  alerts  (handover from support on bots)")
     );
     // To another provider writing the same files: the destroy after create releases the bot, and
-    // keeps the role relay writes there too (M1's rename rule holds for files without channels).
+    // relay takes over the role it writes there too, unchanged (M8 spec §3.4).
     fleet.providers[1] = bots_writing("relay", "bots").arc();
     let out = fleet.plan(
         &format!(
@@ -997,7 +997,7 @@ fn releases_every_bot_it_hands_over_even_into_the_same_file() {
         deletes(&out, "support", "bots"),
         ["mem:/home/test/bots#/alerts"]
     );
-    // Applied, the binding goes before relay writes it again.
+    // Applied, the binding goes before relay writes it again; the role isn't rewritten.
     let before = fleet.hosts.fs.ops().len();
     fleet.apply(&format!(
         "{CHANNELS}agents:\n{}{}",
@@ -1007,7 +1007,6 @@ fn releases_every_bot_it_hands_over_even_into_the_same_file() {
     assert_eq!(
         fleet.hosts.fs.ops()[before..],
         [
-            "write mem:/home/test/support/bots.md",
             "remove mem:/home/test/bots#/alerts",
             "write mem:/home/test/bots#/alerts"
         ]

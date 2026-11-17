@@ -1251,3 +1251,91 @@ fn says_which_account_a_client_cant_be_built_for() {
     );
     assert_eq!(refusing(proxy.clone()), Some(proxy));
 }
+
+#[test]
+fn takes_nothing_over_switching_between_an_account_and_this_machine() {
+    let (fs, dir) = (MemoryFs::new(), write_fixture(&[]));
+    let world = World::new(&[("sk-one", "acme")]);
+    let hosts = pool(&fs, &world);
+    let values = keys(&[("CLOUD_API_KEY", "sk-one")]);
+    let cloud: Arc<dyn Provider> = Arc::new(Cloud::default());
+    let local: Arc<dyn Provider> = Arc::new(fake());
+    // A file provider whose one file sits at the id the account's document is recorded under.
+    let mimic: Arc<dyn Provider> = Arc::new(fake().named("mimic").with_render(|a| {
+        vec![Resource {
+            id: ID.into(),
+            label: "mimic".into(),
+            content: a.role.clone(),
+            channel: None,
+            uploads: Vec::new(),
+        }]
+    }));
+    let all = [cloud.clone(), local.clone(), mimic.clone()];
+    let on = |provider: &Arc<dyn Provider>| [named("researcher", "Research.\n", None, provider)];
+    // Each change as (provider, action, after create, its resources).
+    type Planned = Vec<(String, AgentAction, bool, Vec<(String, ResourceAction)>)>;
+    let plan = |provider: &Arc<dyn Provider>, dir: &std::path::Path| -> Planned {
+        hosts.accounts().add_keys(&values);
+        let inputs = PlanInputs {
+            values: values.clone(),
+            ..PlanInputs::default()
+        };
+        let state = read_state(dir).unwrap();
+        let providers = resolver(all.iter().cloned()).with_api(CLOUD);
+        let out = compute_plan_with(&on(provider), &state, &providers, &hosts, &inputs);
+        assert_eq!(out.diagnostics, vec![]);
+        out.plan
+            .changes
+            .iter()
+            .map(|c| {
+                let resources = c.resources.iter().map(|r| (r.id.clone(), r.action));
+                (
+                    c.provider.clone(),
+                    c.action,
+                    c.after_create,
+                    resources.collect(),
+                )
+            })
+            .collect()
+    };
+    let switch = |from: &str, from_id: &str, to: &str, to_id: &str| -> Planned {
+        vec![
+            (
+                to.into(),
+                AgentAction::Create,
+                false,
+                vec![(to_id.into(), ResourceAction::Create)],
+            ),
+            (
+                from.into(),
+                AgentAction::Destroy,
+                true,
+                vec![(from_id.into(), ResourceAction::Delete)],
+            ),
+        ]
+    };
+    const ROLE: &str = "mem:/researcher/role";
+    apply_with(&on(&cloud), &all, &hosts, dir.path(), &values);
+
+    // There and back, M6's plan: a create, then the old record's destroy.
+    assert_eq!(plan(&local, dir.path()), switch("cloud", ID, "fake", ROLE));
+    apply_with(&on(&local), &all, &hosts, dir.path(), &values);
+    assert_eq!(world.doc("acme", "researcher"), None);
+    assert_eq!(plan(&cloud, dir.path()), switch("fake", ROLE, "cloud", ID));
+    apply_with(&on(&cloud), &all, &hosts, dir.path(), &values);
+    assert_eq!(fs.files().keys().collect::<Vec<_>>(), Vec::<&String>::new());
+
+    // Even a file recorded at the document's id isn't taken over by the account.
+    let elsewhere = write_fixture(&[]);
+    apply_with(&on(&mimic), &all, &hosts, elsewhere.path(), &values);
+    assert_eq!(fs.files().keys().collect::<Vec<_>>(), [ID]);
+    assert_eq!(
+        plan(&cloud, elsewhere.path())[0],
+        (
+            "cloud".into(),
+            AgentAction::Create,
+            false,
+            vec![(ID.into(), ResourceAction::Create)]
+        )
+    );
+}

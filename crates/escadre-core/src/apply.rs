@@ -46,7 +46,8 @@ pub fn apply_plan(
 /// Runs `plan` in four phases (M4 spec §6.4), so a bot is never bound to two holders on disk:
 ///
 /// 1. each create and update, in plan order: record the agent (a switch moves the old record
-///    under `retiring`) with its non-channel hashes and save, write its non-channel resources,
+///    under `retiring`) with its non-channel hashes, what it takes over first, and save, write
+///    its non-channel resources, drop what it took over from `retiring` and save (M8 spec §3.4),
 ///    then remove its deleted non-channel ones, dropping each and saving, unless it also releases
 ///    channel resources;
 /// 2. every channel resource the plan drops, in plan order, each record's in reverse state order
@@ -435,7 +436,7 @@ impl Run<'_> {
     /// unmanaged file. A switch keeps the old record under `retiring` until its destroy has
     /// run; switching back to the retiring provider swaps the two.
     fn setup(&mut self, change: &AgentChange, provider: &dyn Provider) -> Result<()> {
-        let (resources, retiring) = match self.state.agents.get(&change.agent) {
+        let (mut resources, retiring) = match self.state.agents.get(&change.agent) {
             None => (IndexMap::new(), None),
             Some(previous) if previous.provider == change.provider => {
                 (previous.resources.clone(), previous.retiring.clone())
@@ -456,6 +457,10 @@ impl Run<'_> {
                 )
             }
         };
+        // What a switch takes over, ahead of what it writes (M8 spec §3.4).
+        for resource in &change.taken_over {
+            resources.insert(resource.id.clone(), recorded(resource, self.hosts));
+        }
         self.state.agents.insert(
             change.agent.clone(),
             AgentState {
@@ -470,10 +475,26 @@ impl Run<'_> {
         self.record_writes(change, false);
         self.save()?;
         self.write_all(change, false, provider)?;
+        self.drop_taken_over(change)?;
         if removed(change, true).next().is_none() {
             self.remove_rest(change, provider)?;
         }
         Ok(())
+    }
+
+    /// Once written, what `change` took over is no longer its `retiring` record's: dropped from
+    /// it, its file kept, and saved.
+    fn drop_taken_over(&mut self, change: &AgentChange) -> Result<()> {
+        if change.taken_over.is_empty() {
+            return Ok(());
+        }
+        let agent = self.state.agents.get_mut(&change.agent);
+        if let Some(retiring) = agent.and_then(|a| a.retiring.as_mut()) {
+            for resource in &change.taken_over {
+                retiring.resources.shift_remove(&resource.id);
+            }
+        }
+        self.save()
     }
 
     /// The non-channel resources a create or update removes, in state order, dropping each and

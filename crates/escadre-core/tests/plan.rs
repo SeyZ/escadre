@@ -320,10 +320,8 @@ fn keeps_resources_both_providers_write_when_switching() {
         &ctx_for(&fs),
     );
     assert_eq!(out.diagnostics, vec![]);
-    assert_eq!(
-        out.plan.changes[0].resources[0].action,
-        ResourceAction::Create
-    );
+    // Unchanged, the file both write is taken over and listed nowhere (M8 spec §3.4).
+    assert_eq!(out.plan.changes[0].resources, vec![]);
     assert_eq!(out.plan.changes[1].resources, vec![]);
 }
 
