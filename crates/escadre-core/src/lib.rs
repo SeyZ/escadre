@@ -43,6 +43,8 @@ pub use detect::{detect_account, detect_on};
 pub use diagnostics::{format_diagnostic, has_errors};
 pub use drift::{DriftItem, DriftKind, DriftOutput, detect_drift, detect_drift_with, render_drift};
 pub use edit::{Field, NewEntry, Section, add_entries, scalar};
+#[cfg(debug_assertions)]
+pub use fs::JailedFs;
 pub use fs::LocalFs;
 pub use grammar::{is_name, variables_in};
 pub use handover::Handover;

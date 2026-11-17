@@ -41,13 +41,7 @@ fn plugin_project() -> (Project, TempDir) {
         bin.path().join("escadre-provider-example"),
     )
     .unwrap();
-    (
-        Project {
-            dir,
-            home: TempDir::new().unwrap(),
-        },
-        bin,
-    )
+    (Project::in_dir(dir), bin)
 }
 
 #[test]

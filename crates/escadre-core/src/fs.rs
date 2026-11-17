@@ -2,6 +2,8 @@ use std::fs::{DirBuilder, OpenOptions};
 use std::io::{ErrorKind, Write};
 use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
 use std::path::Path;
+#[cfg(debug_assertions)]
+use std::path::{Component, PathBuf};
 
 use escadre_provider::{DirEntry, EntryKind, Error, FileSystem, Result};
 
@@ -173,6 +175,229 @@ fn prune(path: &Path, boundary: &Path) {
             Err(_) => break,
         }
         dir = current.parent();
+    }
+}
+
+/// [`LocalFs`] failing every access outside a set of roots, for tests (M8 spec §13). Debug builds
+/// only: release builds have no such type, so `ESCADRE_TEST_FS_ROOTS` can't change what they do.
+///
+/// `write`, `write_private` and `remove` (its `prune_up_to` included) must stay under a root.
+/// `read`, `exists`, `list_dir` and `entries` may also reach where `inspect` walks up from `W`
+/// (M8 spec §2.5): an ancestor of a root, an entry directly in one (`A/GEMINI.md`, `A/.git`), or
+/// an entry directly in a dot directory of one (`A/.opencode/opencode.json`). Paths are compared
+/// with `.` and `..` resolved, and a root counts both as given and with its symlinks resolved. A
+/// path must pass both as given and with the symlinks of the part that exists resolved, so a
+/// link under a root can't lead out of it. Every check is made before the access.
+///
+/// It covers what providers read and write through [`FileSystem`]. The core's own files
+/// (`escadre.yaml`, roles, skills, `.escadre/` state and locks) go through `std::fs` and aren't
+/// jailed: they are the project's, which a test makes in a temp dir.
+#[cfg(debug_assertions)]
+pub struct JailedFs {
+    roots: Vec<PathBuf>,
+}
+
+#[cfg(debug_assertions)]
+impl JailedFs {
+    /// Jails [`LocalFs`] to `roots`, skipping any that isn't absolute.
+    pub fn new<S: AsRef<str>>(roots: &[S]) -> JailedFs {
+        let mut kept: Vec<PathBuf> = Vec::new();
+        for root in roots.iter().map(|r| Path::new(r.as_ref())) {
+            if !root.is_absolute() {
+                continue;
+            }
+            let given = lexical(root);
+            let real = resolved(&given);
+            for root in [given, real] {
+                if !kept.contains(&root) {
+                    kept.push(root);
+                }
+            }
+        }
+        JailedFs { roots: kept }
+    }
+
+    /// `Ok` when `path` is under a root, or, unless `write`, where `inspect` walks up to.
+    fn check(&self, verb: &str, path: &str, write: bool) -> Result<()> {
+        let allowed = Path::new(path).is_absolute() && {
+            let given = lexical(Path::new(path));
+            self.allows(&given, write) && self.allows(&resolved(&given), write)
+        };
+        if allowed {
+            Ok(())
+        } else {
+            Err(Error::Message(format!(
+                "can't {verb} {path}: it's outside ESCADRE_TEST_FS_ROOTS"
+            )))
+        }
+    }
+
+    /// `path` (absolute, `.` and `..` resolved) is under a root, or, unless `write`, where
+    /// `inspect` walks up to.
+    fn allows(&self, path: &Path, write: bool) -> bool {
+        self.roots.iter().any(|root| path.starts_with(root)) || (!write && self.walked(path))
+    }
+
+    /// `path` is an ancestor of a root, or directly in one, or directly in a dot directory of one.
+    fn walked(&self, path: &Path) -> bool {
+        let parent = path.parent();
+        let in_dot_dir = parent
+            .and_then(Path::file_name)
+            .is_some_and(|name| name.as_encoded_bytes().starts_with(b"."));
+        let grandparent = parent.and_then(Path::parent).filter(|_| in_dot_dir);
+        // Allowed when one of these is a root or an ancestor of one.
+        let candidates = [Some(path), parent, grandparent];
+        self.roots.iter().any(|root| {
+            candidates
+                .iter()
+                .flatten()
+                .any(|candidate| root.starts_with(candidate))
+        })
+    }
+}
+
+/// `path` (absolute, `.` and `..` resolved) with the symlinks of its longest part that exists
+/// resolved, the rest as given.
+#[cfg(debug_assertions)]
+fn resolved(path: &Path) -> PathBuf {
+    let mut rest = Vec::new();
+    let mut existing = path;
+    loop {
+        if let Ok(real) = std::fs::canonicalize(existing) {
+            return rest.iter().rev().fold(real, |out, name| out.join(name));
+        }
+        match (existing.parent(), existing.file_name()) {
+            (Some(parent), Some(name)) => {
+                rest.push(name);
+                existing = parent;
+            }
+            _ => return path.to_path_buf(),
+        }
+    }
+}
+
+/// `path` with `.` and `..` resolved without touching the file system.
+#[cfg(debug_assertions)]
+fn lexical(path: &Path) -> PathBuf {
+    let mut out = PathBuf::new();
+    for component in path.components() {
+        match component {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                out.pop();
+            }
+            other => out.push(other),
+        }
+    }
+    out
+}
+
+#[cfg(debug_assertions)]
+impl FileSystem for JailedFs {
+    fn read(&self, path: &str) -> Result<Option<String>> {
+        self.check("read", path, false)?;
+        LocalFs.read(path)
+    }
+
+    fn write(&self, path: &str, content: &str) -> Result<()> {
+        self.check("write", path, true)?;
+        LocalFs.write(path, content)
+    }
+
+    fn remove(&self, path: &str, prune_up_to: Option<&str>) -> Result<()> {
+        self.check("remove", path, true)?;
+        if let Some(boundary) = prune_up_to {
+            self.check("remove", boundary, true)?;
+        }
+        LocalFs.remove(path, prune_up_to)
+    }
+
+    fn write_private(&self, path: &str, content: &str) -> Result<()> {
+        self.check("write", path, true)?;
+        LocalFs.write_private(path, content)
+    }
+
+    fn exists(&self, path: &str) -> Result<bool> {
+        self.check("check", path, false)?;
+        LocalFs.exists(path)
+    }
+
+    fn list_dir(&self, path: &str) -> Result<Option<Vec<String>>> {
+        self.check("list", path, false)?;
+        LocalFs.list_dir(path)
+    }
+
+    fn entries(&self, path: &str) -> Result<Option<Vec<DirEntry>>> {
+        self.check("list", path, false)?;
+        LocalFs.entries(path)
+    }
+}
+
+#[cfg(all(test, debug_assertions))]
+mod jail_tests {
+    use super::*;
+
+    /// A jail as the CLI tests set it, on paths no test creates: the checks read nothing (they
+    /// only resolve symlinks, `/tmp` itself being one on macOS).
+    fn jail() -> JailedFs {
+        JailedFs::new(&["/tmp/project", "/tmp/home", "/tmp/system-root"])
+    }
+
+    #[test]
+    fn allows_the_ancestor_walks_of_inspect_and_nothing_else_outside_the_roots() {
+        let jail = jail();
+        for path in [
+            "/tmp/home/agents/reviewer/AGENTS.md",
+            "/tmp/system-root/etc/opencode/opencode.json",
+            "/tmp/home/agents/../.codex/config.toml",
+            "/tmp",
+            "/",
+            "/tmp/GEMINI.md",
+            "/tmp/.git",
+            "/opencode.json",
+            "/.opencode/opencode.json",
+            "/tmp/.opencode/opencode.json",
+            "/etc",
+        ] {
+            assert_eq!(jail.check("read", path, false), Ok(()), "{path}");
+        }
+        for path in [
+            "/etc/opencode",
+            "/etc/opencode/opencode.json",
+            "/etc/hosts",
+            "/Library/Application Support/Cursor/hooks.json",
+            "/tmp/.opencode/agent/review.md",
+            "/tmp/elsewhere/notes.md",
+            "/tmp/home/../../etc/hosts",
+            "/tmp/homework/notes.md",
+            "home/AGENTS.md",
+            "",
+        ] {
+            assert_eq!(
+                jail.check("read", path, false),
+                Err(Error::Message(format!(
+                    "can't read {path}: it's outside ESCADRE_TEST_FS_ROOTS"
+                ))),
+                "{path}"
+            );
+        }
+    }
+
+    #[test]
+    fn allows_writes_under_the_roots_only() {
+        let jail = jail();
+        for path in ["/tmp/home/agents/reviewer/AGENTS.md", "/tmp/project"] {
+            assert_eq!(jail.check("write", path, true), Ok(()), "{path}");
+        }
+        for path in ["/tmp/GEMINI.md", "/opencode.json", "/tmp", "/tmp/.git"] {
+            assert_eq!(
+                jail.check("write", path, true),
+                Err(Error::Message(format!(
+                    "can't write {path}: it's outside ESCADRE_TEST_FS_ROOTS"
+                ))),
+                "{path}"
+            );
+        }
     }
 }
 

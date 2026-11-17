@@ -93,7 +93,8 @@ fn validates_and_plans_every_example_as_recorded() {
         }
         let config = dir.join("escadre.yaml");
         let p = empty_project();
-        p.escadre()
+        // The example's workspaces are under `dir`, so `plan` reads there.
+        p.escadre_with_roots(&[&dir])
             .args(["validate", "--config"])
             .arg(&config)
             .assert()
@@ -103,7 +104,7 @@ fn validates_and_plans_every_example_as_recorded() {
             Path::new(env!("CARGO_MANIFEST_DIR")).join(format!("tests/examples/{name}.plan")),
         )
         .unwrap();
-        p.escadre()
+        p.escadre_with_roots(&[&dir])
             .args(["plan", "--config"])
             .arg(&config)
             .assert()
