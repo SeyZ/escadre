@@ -650,6 +650,11 @@ fn tells_tool_text_that_looks_like_a_secret_from_text_it_can_quote() {
         "Bash(a,ghp_abcdef123)",
         "/home/me/.local/sk-proj-test123/bin/server",
         "sk-test-abc123",
+        // DECISIONS 100: a dot separates parts too, in names, rules and values alike.
+        "x.ghp_abcdef123",
+        "mcp__github__x.ghp_abcdef123",
+        "${X.ghp_abcdef123}",
+        "notes.npm_debug",
     ];
     let shown = [
         "Bash(npm run test *)",
@@ -667,6 +672,10 @@ fn tells_tool_text_that_looks_like_a_secret_from_text_it_can_quote() {
         "Bash(git push --force:*)",
         "Bash(curl https://api.github.com)",
         "Bash(npm run build, npm test)",
+        "foo.bar",
+        "LOG.LEVEL",
+        "X.Team",
+        "github.com",
     ];
     assert_eq!(
         failing(&hidden, |t| !looks_secret(t)),

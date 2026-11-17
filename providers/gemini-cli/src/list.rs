@@ -11,9 +11,9 @@ use escadre_provider::kit::diagnostics::{
 use escadre_provider::kit::grammar::{is_mcp_tool_name, is_variable_name};
 use escadre_provider::kit::import::{
     NOT_SHOWN, SECRET_RULE_FIX, SecretSlot, agent_name, args_secret, bad_server_name,
-    command_warnings, credential_in_url, instruction_body, is_literal, is_secret_name,
-    key_looks_secret, listed, literal_url, literal_value, looks_secret, push_once, read_or_row,
-    secret_beside_references, variable_candidates,
+    command_warnings, credential_in_url, instruction_body, is_literal, is_secret_name, listed,
+    literal_url, literal_value, looks_secret, push_once, read_or_row, secret_beside_references,
+    variable_candidates,
 };
 use escadre_provider::kit::paths::{join, tilde};
 use escadre_provider::kit::walk::skills;
@@ -132,7 +132,7 @@ fn settings(file: &File, a: &mut ImportedAgent, rows: &mut Vec<Unsupported>) {
 fn mode_row(value: &Value) -> String {
     const KEY: &str = "general.defaultApprovalMode";
     match value {
-        Value::String(mode) if key_looks_secret(mode) => format!("sets {KEY} {NOT_SHOWN}"),
+        Value::String(mode) if looks_secret(mode) => format!("sets {KEY} {NOT_SHOWN}"),
         Value::String(_) => format!("sets {KEY} to {value}, which Escadre can't write"),
         _ => format!("sets {KEY} to a value, which Escadre can't write"),
     }
@@ -226,7 +226,7 @@ fn server(
                 args: args.clone(),
                 env: env
                     .iter()
-                    .filter(|(k, _)| !key_looks_secret(k))
+                    .filter(|(k, _)| !looks_secret(k))
                     .cloned()
                     .collect(),
             }
@@ -245,7 +245,7 @@ fn server(
             }
             for (header, value) in headers {
                 let field = format!("header {header}");
-                if key_looks_secret(header) {
+                if looks_secret(header) {
                     let fix = "rename that header, then rerun escadre import";
                     push_once(rows, literal_secret(LABEL, &holder, &field).with_fix(fix));
                 } else if is_literal(value) {
@@ -258,7 +258,7 @@ fn server(
                 url: url.clone(),
                 headers: headers
                     .iter()
-                    .filter(|(h, _)| !key_looks_secret(h))
+                    .filter(|(h, _)| !looks_secret(h))
                     .cloned()
                     .collect(),
             }
@@ -273,7 +273,7 @@ fn server(
     )
     .with_fix(SECRET_RULE_FIX);
     for name in &entry.exclude {
-        if key_looks_secret(name) {
+        if looks_secret(name) {
             push_once(rows, secret.clone());
         } else if !is_mcp_tool_name(name) {
             rows.push(
@@ -306,7 +306,7 @@ fn env_value(
     rows: &mut Vec<Unsupported>,
 ) {
     let field = format!("env {key}");
-    if key_looks_secret(key) {
+    if looks_secret(key) {
         let fix = "rename that env key, then rerun escadre import";
         push_once(rows, literal_secret(LABEL, holder, &field).with_fix(fix));
         return;

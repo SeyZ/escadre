@@ -8,9 +8,9 @@ use escadre_provider::kit::detect::tilde;
 use escadre_provider::kit::diagnostics::{LEAVE_OUT, invalid_toml, missing_role, unmanaged};
 use escadre_provider::kit::import::{
     NOT_SHOWN, SECRET_RULE_FIX, SecretSlot, agent_name, args_secret, bad_server_name,
-    command_warnings, credential_in_url, instruction_body, is_literal, is_secret_name,
-    key_looks_secret, listed, literal_url, literal_value, looks_secret, push_once, read_or_row,
-    secret_beside_references, variable_candidates,
+    command_warnings, credential_in_url, instruction_body, is_literal, is_secret_name, listed,
+    literal_url, literal_value, looks_secret, push_once, read_or_row, secret_beside_references,
+    variable_candidates,
 };
 use escadre_provider::kit::walk::{self, skills, walk};
 use escadre_provider::{
@@ -359,7 +359,7 @@ fn reference(value: &str) -> Option<&str> {
         let inner = &rest[start + 2..];
         let end = inner.find('}')?;
         let name = &inner[..end];
-        if is_plain(name) && !key_looks_secret(name) {
+        if is_plain(name) && !looks_secret(name) {
             return Some(name);
         }
         rest = &inner[end + 1..];
@@ -473,7 +473,7 @@ fn server_rights(
         let mut env: Vec<(String, String)> = Vec::new();
         let env_name = secret_name(&at, "env", "env_vars");
         for (key, value) in map("env") {
-            if key_looks_secret(&key) {
+            if looks_secret(&key) {
                 push_once(rows, env_name.clone());
                 continue;
             }
@@ -516,7 +516,7 @@ fn server_rights(
             "put the variable's name in env_vars, not its value, then rerun escadre import",
         );
         for key in list("env_vars") {
-            if key_looks_secret(&key) {
+            if looks_secret(&key) {
                 push_once(rows, env_vars.clone());
                 continue;
             }
@@ -554,14 +554,14 @@ fn server_rights(
             "map each header to the name of a variable in env_http_headers, not its value, then rerun escadre import",
         );
         for (header, var) in map("env_http_headers") {
-            match key_looks_secret(&header) || key_looks_secret(&var) {
+            match looks_secret(&header) || looks_secret(&var) {
                 true => push_once(rows, env_headers.clone()),
                 false => headers.push((header, format!("${{{var}}}"))),
             }
         }
         // Codex sends these as written: every literal one is a secret (§7.4).
         for (header, value) in map("http_headers") {
-            if key_looks_secret(&header) {
+            if looks_secret(&header) {
                 push_once(rows, header_name.clone());
                 continue;
             }
@@ -640,13 +640,13 @@ fn server_rights(
         }
     };
     for name in list("disabled_tools") {
-        match key_looks_secret(&name) {
+        match looks_secret(&name) {
             true => secret(rows),
             false => rights.deny.push(format!("{t}.{name}")),
         }
     }
     for (name, keys) in &server.tools {
-        if key_looks_secret(name) {
+        if looks_secret(name) {
             secret(rows);
             continue;
         }

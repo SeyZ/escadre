@@ -4,7 +4,7 @@
 //! it doesn't look like a secret (DECISIONS 80); file and folder paths are DECISIONS 74's
 //! documented limit.
 
-use crate::kit::import::{NOT_SHOWN, key_looks_secret, listed, looks_secret};
+use crate::kit::import::{NOT_SHOWN, listed, looks_secret};
 use crate::kit::rights::{Level, text};
 use crate::{Diagnostic, PathSegment, Right, Unsupported};
 
@@ -332,14 +332,13 @@ pub fn no_skill_md(label: &str) -> Unsupported {
 
 /// M7 §7.4's literal secret: `<label> <holder> keeps a secret in the file: <field>`
 /// (`server github`, `env GITHUB_PERSONAL_ACCESS_TOKEN`). No fix: add [`export_fix`] where the
-/// tool expands a reference there. When `holder` or `field` looks like a secret, also with its
-/// dots read as blanks ([`key_looks_secret`], DECISIONS 94),
+/// tool expands a reference there. When `holder` or `field` looks like a secret (DECISIONS 94),
 /// the field is named by its kind only (`env`, and nothing when that looks secret too), a hidden
 /// holder reads `has a server that`, and [`NOT_SHOWN`] ends the row; never give such a row an
 /// [`export_fix`] built from the hidden text.
 pub fn literal_secret(label: &str, holder: &str, field: &str) -> Unsupported {
-    let hidden_holder = key_looks_secret(holder);
-    if !hidden_holder && !key_looks_secret(field) {
+    let hidden_holder = looks_secret(holder);
+    if !hidden_holder && !looks_secret(field) {
         return Unsupported::new(
             label,
             format!("{holder} keeps a secret in the file: {field}"),
@@ -352,7 +351,7 @@ pub fn literal_secret(label: &str, holder: &str, field: &str) -> Unsupported {
     let kind = field
         .split_once(' ')
         .map(|(kind, _)| kind)
-        .filter(|kind| !kind.is_empty() && !key_looks_secret(kind));
+        .filter(|kind| !kind.is_empty() && !looks_secret(kind));
     let message = match kind {
         Some(kind) => format!("{subject} keeps a secret in the file: {kind} {NOT_SHOWN}"),
         None => format!("{subject} keeps a secret in the file {NOT_SHOWN}"),

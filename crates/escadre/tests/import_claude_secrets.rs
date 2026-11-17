@@ -138,6 +138,70 @@ fn hides_a_header_name_that_looks_like_a_secret() {
     );
 }
 
+/// DECISIONS 100: a token after a dot hides a server name...
+#[test]
+fn hides_a_dotted_server_name_that_looks_like_a_secret() {
+    let name = format!("x.{TOKEN}");
+    hides(
+        json!({ "mcpServers": { name.clone(): stdio() } }),
+        &[&name],
+        json!({}),
+        &format!(".mcp.json has a server name Escadre can't use {HIDDEN}"),
+        "rename it with lowercase letters, digits and dashes (not shell, files or web)",
+    );
+}
+
+/// ...the list enabledMcpjsonServers should hold...
+#[test]
+fn hides_the_servers_enabled_mcpjson_servers_should_list_when_one_has_a_dotted_token() {
+    let name = format!("x.{TOKEN}");
+    hides(
+        json!({ "mcpServers": { name: stdio(), "github": stdio() } }),
+        &["github"],
+        json!({}),
+        &format!(
+            ".claude/settings.json should set enabledMcpjsonServers to the servers of .mcp.json in order {HIDDEN}"
+        ),
+        "set it to the names of the servers in .mcp.json, in order",
+    );
+}
+
+/// ...a permission rule...
+#[test]
+fn hides_a_permission_rule_with_a_dotted_token() {
+    hides(
+        json!({ "mcpServers": { "github": stdio() } }),
+        &["github"],
+        json!({ "permissions": { "defaultMode": "default", "allow": ["Read"], "deny": ["Bash", format!("mcp__github__x.{TOKEN}")] } }),
+        ".claude/settings.json has a rule that looks like it holds a secret, so it isn't shown",
+        "remove it from the tool's settings, then add it to escadre.yaml as a variable",
+    );
+}
+
+/// ...a defaultMode...
+#[test]
+fn hides_a_default_mode_with_a_dotted_token() {
+    hides(
+        json!({ "mcpServers": { "github": stdio() } }),
+        &["github"],
+        json!({ "permissions": { "defaultMode": format!("x.{TOKEN}"), "allow": ["Read"], "deny": ["Bash"] } }),
+        &format!(".claude/settings.json sets permissions.defaultMode {HIDDEN}"),
+        "set permissions.defaultMode to \"default\"",
+    );
+}
+
+/// ...and a server type.
+#[test]
+fn hides_a_server_type_with_a_dotted_token() {
+    hides(
+        json!({ "mcpServers": { "docs": { "type": format!("x.{TOKEN}"), "url": "https://mcp.example.com/mcp" } } }),
+        &["docs"],
+        json!({}),
+        &format!(".mcp.json server docs uses settings Escadre doesn't manage: type {HIDDEN}"),
+        "remove them, then rerun escadre import",
+    );
+}
+
 /// DECISIONS 99: a token after a dot in an env key is a secret-looking key too.
 #[test]
 fn hides_a_dotted_env_key_that_looks_like_a_secret() {

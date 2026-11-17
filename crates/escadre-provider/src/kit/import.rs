@@ -189,9 +189,10 @@ pub const NOT_SHOWN: &str = "(it looks like it holds a secret, so it isn't shown
 /// could show a secret. [`secret_flag`]'s check (DECISIONS 74: shapes and token prefixes) runs on
 /// the whole text, whose header and assignment shapes may span blanks (`-HCookie: session=…`);
 /// on its parts between blanks and quotes (a url keeps its `://`, a header its `Name: value`);
-/// and on those parts split at `(`, `)`, `,`, `/`, `:` and `__` too, so the first word in
-/// `Bash(API_KEY=… cmd)`, a path segment, the text after `domain:` and each part of
-/// `mcp__<server>__<tool>` stand alone (DECISIONS 80, 82). Best effort, like DECISIONS 74.
+/// and on those parts split at `(`, `)`, `,`, `/`, `:`, `.` and `__` too, so the first word in
+/// `Bash(API_KEY=… cmd)`, a path segment, the text after `domain:`, each part of
+/// `mcp__<server>__<tool>` and a token after a dot (`x.ghp_…`) stand alone (DECISIONS 80, 82,
+/// 100). Best effort, like DECISIONS 74.
 pub fn looks_secret(text: &str) -> bool {
     let parts = |text: &str, separators: &[char]| -> Vec<String> {
         text.split(|c: char| c.is_whitespace() || separators.contains(&c))
@@ -200,7 +201,7 @@ pub fn looks_secret(text: &str) -> bool {
             .collect()
     };
     const WORDS: &[char] = &['"', '\'', '`'];
-    const SEGMENTS: &[char] = &['"', '\'', '`', '(', ')', ',', '/', ':'];
+    const SEGMENTS: &[char] = &['"', '\'', '`', '(', ')', ',', '/', ':', '.'];
     secret_flag(&[text.to_string()]).is_some()
         || secret_flag(&parts(text, WORDS)).is_some()
         || secret_flag(&parts(&text.replace("__", " "), SEGMENTS)).is_some()
@@ -211,19 +212,13 @@ pub fn quoted(text: &str) -> Option<&str> {
     (!looks_secret(text)).then_some(text)
 }
 
-/// [`looks_secret`] for a key or a name, also judged with each `.` read as a blank, so a token
-/// after a dot (`mcp.<token>`, `x.ghp_…`) stands alone (DECISIONS 94).
-pub fn key_looks_secret(key: &str) -> bool {
-    looks_secret(key) || looks_secret(&key.replace('.', " "))
-}
-
 /// The texts a row may quote from a file, joined with `, ` (empty when none can be), and
-/// ` (it looks like ...)` when it left out one that [`key_looks_secret`] (DECISIONS 80, 94).
+/// ` (it looks like ...)` when it left out one that [`looks_secret`] (DECISIONS 80, 94).
 pub fn quotable<S: AsRef<str>>(texts: &[S]) -> (String, String) {
     let shown: Vec<&str> = texts
         .iter()
         .map(AsRef::as_ref)
-        .filter(|text| !key_looks_secret(text))
+        .filter(|text| !looks_secret(text))
         .collect();
     let hidden = match shown.len() < texts.len() {
         true => format!(" {NOT_SHOWN}"),

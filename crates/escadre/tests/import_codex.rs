@@ -176,6 +176,26 @@ fn hides_a_dotted_env_key_or_header_name_that_looks_like_a_secret() {
             ),
             "mcp_servers.docs keeps a secret in the file: http_headers (it looks like it holds a secret, so it isn't shown)",
         ),
+        // DECISIONS 100: a server name, the variable bearer_token_env_var names, and a malformed
+        // reference in a value.
+        (
+            format!(
+                "[mcp_servers.\"x.{token}\"]\ncommand = \"npx\"\ndefault_tools_approval_mode = \"prompt\"\n"
+            ),
+            "has a server name Escadre can't use (it looks like it holds a secret, so it isn't shown)",
+        ),
+        (
+            format!(
+                "[mcp_servers.docs]\nurl = \"https://mcp.example.com/mcp\"\nbearer_token_env_var = \"X.{token}\"\ndefault_tools_approval_mode = \"prompt\"\n"
+            ),
+            "mcp_servers.docs keeps a secret in the file: bearer_token_env_var (it looks like it holds a secret, so it isn't shown)",
+        ),
+        (
+            format!(
+                "[mcp_servers.github]\ncommand = \"npx\"\nenv = {{ GITHUB_URL = \"${{X.{token}}}\" }}\ndefault_tools_approval_mode = \"prompt\"\n"
+            ),
+            "malformed variable in tools.github.env.GITHUB_URL (it looks like it holds a secret, so it isn't shown)",
+        ),
     ] {
         let tools = Tools::new(&["codex"]);
         let p = written_elsewhere(&tools);

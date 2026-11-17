@@ -726,7 +726,7 @@ fn says_how_to_write_a_dollar_that_isnt_a_variable_name() {
 #[test]
 fn refuses_a_server_name_escadre_cant_use_and_leaves_its_server_out() {
     let agent = listed(&workspace(&with_servers(&format!(
-        r#"{{"Git Hub": {{"command": "npx", "excludeTools": ["merge_pull_request"]}}, "shell": {{"command": "sh"}}, "{TOOL_SHAPED}": {{"httpUrl": "https://mcp.example.com/mcp"}}, "github": {{"command": "npx", "excludeTools": ["delete_branch"]}}}}"#
+        r#"{{"Git Hub": {{"command": "npx", "excludeTools": ["merge_pull_request"]}}, "shell": {{"command": "sh"}}, "{TOOL_SHAPED}": {{"httpUrl": "https://mcp.example.com/mcp"}}, "x.{TOKEN}": {{"command": "npx"}}, "github": {{"command": "npx", "excludeTools": ["delete_branch"]}}}}"#
     ))));
     let rename = "rename it with lowercase letters, digits and dashes (not shell, files or web)";
     assert_eq!(
@@ -740,6 +740,11 @@ fn refuses_a_server_name_escadre_cant_use_and_leaves_its_server_out() {
                 "has a server name Escadre can't use: \"shell\"",
                 Some(rename)
             ),
+            row(
+                &format!("has a server name Escadre can't use {NOT_SHOWN}"),
+                Some(rename)
+            ),
+            // DECISIONS 100: a token after a dot too.
             row(
                 &format!("has a server name Escadre can't use {NOT_SHOWN}"),
                 Some(rename)
