@@ -3,6 +3,7 @@
 
 use std::collections::BTreeMap;
 
+use escadre_provider::kit::workspace::instruction;
 use escadre_provider::{
     AgentSpec, ChannelSpec, Error, HostInfo, Resource, Result, Secret, ToolSpec, block_id,
 };
@@ -12,7 +13,6 @@ use crate::paths::{RESERVED, profile, tilde};
 use crate::rights::{kept_tools, platform_toolsets, toolsets_off};
 use crate::yaml::{self, Yaml};
 
-pub const MANAGED_HEADER: &str = "<!-- Managed by Escadre. Edit escadre.yaml instead. -->\n\n";
 /// The block of `config.yaml` Escadre owns.
 pub const SETTINGS: &str = "settings";
 
@@ -34,10 +34,7 @@ pub fn render(agent: &AgentSpec, host: &HostInfo) -> Result<Vec<Resource>> {
         uploads: Vec::new(),
     };
     let mut resources = vec![
-        file(
-            "SOUL.md".into(),
-            format!("{MANAGED_HEADER}{}\n", agent.role.trim_end_matches('\n')),
-        ),
+        file("SOUL.md".into(), instruction(&agent.role)),
         Resource {
             id: block_id(&format!("{dir}/config.yaml"), SETTINGS),
             label: format!("{shown}/config.yaml ({SETTINGS})"),

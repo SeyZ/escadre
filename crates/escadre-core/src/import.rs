@@ -7,6 +7,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use escadre_provider::kit::detect::tilde;
+use escadre_provider::kit::grammar::references;
 use escadre_provider::kit::import::{
     SecretSlot, follows_value_rules, looks_secret, role_file, variable_candidates,
 };
@@ -485,13 +486,7 @@ fn rename_var(agent: &mut ImportedAgent, from: &str, to: &str) {
 fn used_variables(raw: &RawConfig) -> BTreeSet<String> {
     let mut names = BTreeSet::new();
     let mut add = |value: &str| {
-        let mut rest = value;
-        while let Some(start) = rest.find("${") {
-            let after = &rest[start + 2..];
-            let Some(end) = after.find('}') else { break };
-            names.insert(after[..end].to_string());
-            rest = &after[end + 1..];
-        }
+        names.extend(references(value).into_iter().map(String::from));
     };
     for tool in raw.tools.values() {
         tool.command.iter().chain(&tool.url).for_each(|v| add(v));

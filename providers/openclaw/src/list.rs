@@ -4,6 +4,7 @@
 //! and text from `openclaw.json` only when it passes M1's name grammar or doesn't look like a
 //! secret (DECISIONS 80).
 
+use escadre_provider::kit::grammar::{is_name, is_slack_channel, is_telegram_chat};
 use escadre_provider::kit::import::{
     NOT_SHOWN, SecretSlot, agent_name, instruction_body, is_variable, looks_secret,
     variable_candidates,
@@ -20,31 +21,6 @@ use crate::is_marker;
 use crate::paths::{config_file, tilde};
 
 const KEEP_OUT: &str = "out of Escadre for now if they restrict it (sandbox and skills do); otherwise remove them, then rerun escadre import";
-
-/// `^[a-z][a-z0-9-]{0,62}$`: M1's agent and channel names.
-fn is_name(s: &str) -> bool {
-    (1..=63).contains(&s.len())
-        && s.starts_with(|c: char| c.is_ascii_lowercase())
-        && s.chars()
-            .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-')
-}
-
-/// A Slack channel ID as M4 checks it: `C` or `G`, then at least six uppercase letters or digits.
-fn is_slack_channel(id: &str) -> bool {
-    id.len() >= 7
-        && id.starts_with(['C', 'G'])
-        && id[1..]
-            .chars()
-            .all(|c| c.is_ascii_uppercase() || c.is_ascii_digit())
-}
-
-/// A Telegram chat ID as M4 checks it: `-?[1-9][0-9]{0,18}`.
-fn is_telegram_chat(id: &str) -> bool {
-    let digits = id.strip_prefix('-').unwrap_or(id);
-    (1..=19).contains(&digits.len())
-        && digits.starts_with(|c: char| ('1'..='9').contains(&c))
-        && digits.chars().all(|c| c.is_ascii_digit())
-}
 
 /// The keys a row may quote from the file, joined with `, ` (empty when none can be), and
 /// ` (it looks like ...)` when it left out one that looks like a secret (DECISIONS 80).

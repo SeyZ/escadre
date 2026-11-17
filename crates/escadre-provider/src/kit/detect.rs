@@ -1,6 +1,7 @@
 //! What every provider's `detect` shares (M7 spec §5): find the binary, run `--version` through
 //! the probe, and the warnings for a home without a binary or a binary without a version.
 
+pub use crate::kit::paths::tilde;
 use crate::{DetectContext, Detection, Diagnostic, Error, Severity, VersionOutput};
 
 /// How a provider's tool shows up on a placement.
@@ -147,14 +148,4 @@ pub fn dotted_version(line: &str) -> Option<String> {
         start = end;
     }
     None
-}
-
-/// `path` with a leading `home` written as `~`.
-pub fn tilde(path: &str, home: &str) -> String {
-    let home = home.trim_end_matches('/');
-    match path.strip_prefix(home) {
-        Some("") if !home.is_empty() => "~".into(),
-        Some(rest) if !home.is_empty() && rest.starts_with('/') => format!("~{rest}"),
-        _ => path.to_string(),
-    }
 }

@@ -590,10 +590,7 @@ pub fn instruction_body(text: &str) -> &str {
 /// The instruction rule's normal form: the header, an empty line, the body without trailing
 /// `\n`s, then one `\n`; M1's rendering of a role that is the body.
 pub fn instruction_normal_form(text: &str) -> String {
-    format!(
-        "{HEADER}\n\n{}\n",
-        instruction_body(text).trim_end_matches('\n')
-    )
+    crate::kit::workspace::instruction(instruction_body(text))
 }
 
 /// The role file import writes for role text `role` (§7.2): the text ending with one `\n`, after

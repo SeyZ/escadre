@@ -3,6 +3,7 @@
 //! compared only once they're resolved.
 
 use escadre_provider::kit::dotenv::{self, EnvLine};
+use escadre_provider::kit::import::HEADER;
 use escadre_provider::{
     AgentSpec, ChannelKind, ChannelSpec, Diagnostic, ProviderContext, Result, read_block,
     remove_block,
@@ -10,7 +11,7 @@ use escadre_provider::{
 
 use crate::check;
 use crate::paths::{Profile, is_name, profile, tilde};
-use crate::render::{MANAGED_HEADER, SETTINGS, settings};
+use crate::render::{SETTINGS, settings};
 use crate::rights::toolsets_off;
 use crate::{BLOCK, materialized};
 
@@ -685,7 +686,7 @@ impl Look<'_> {
         }
         if let Some(workspace) = &self.agent.workspace {
             let agents_md = fs.read(&format!("{workspace}/AGENTS.md"))?;
-            if agents_md.is_some_and(|text| !text.starts_with(MANAGED_HEADER.trim_end())) {
+            if agents_md.is_some_and(|text| !text.starts_with(HEADER)) {
                 found.push(
                     Diagnostic::warning(
                         "hermes/workspace-agents",

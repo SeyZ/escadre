@@ -2,6 +2,7 @@
 //! doesn't expand `${VAR}`, so variables become the keys Codex reads from its environment, and
 //! anything else holding a variable is an error.
 
+use escadre_provider::kit::grammar::first_variable;
 use escadre_provider::{AgentSpec, Diagnostic, PathSegment, Right, ToolSpec};
 
 use crate::rights::{Level, level};
@@ -39,13 +40,6 @@ fn whole_variable(value: &str) -> Option<&str> {
     } else {
         None
     }
-}
-
-/// The first variable name in `value`, if any.
-fn first_variable(value: &str) -> Option<&str> {
-    let start = value.find("${")? + 2;
-    let len = value[start..].find('}')?;
-    Some(&value[start..start + len])
 }
 
 fn at(tool: &str, segments: &[PathSegment]) -> Vec<PathSegment> {

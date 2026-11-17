@@ -3,6 +3,9 @@
 
 use std::collections::HashSet;
 
+use escadre_provider::kit::grammar::{
+    is_slack_channel, is_slack_user, is_telegram_chat, is_telegram_user,
+};
 use escadre_provider::{Capabilities, ChannelKind, ChannelSpec, Diagnostic, PathSegment, Support};
 
 use crate::grammar::{VariableForm, variable_form};
@@ -56,28 +59,6 @@ fn secret_variable(
     Err(Box::new(d.with_path(at(channel, &[key.into()]))))
 }
 
-/// `/^[CG][A-Z0-9]{6,}$/`, `/^[UW][A-Z0-9]{6,}$/` for Slack.
-fn slack_id(id: &str, first: &[u8]) -> bool {
-    let bytes = id.as_bytes();
-    bytes.len() >= 7
-        && first.contains(&bytes[0])
-        && bytes[1..]
-            .iter()
-            .all(|b| b.is_ascii_uppercase() || b.is_ascii_digit())
-}
-
-/// `/^-?[1-9][0-9]{0,18}$/` (chats), without the `-` for users.
-fn telegram_id(id: &str, negative: bool) -> bool {
-    let digits = match id.strip_prefix('-') {
-        Some(rest) if negative => rest,
-        _ => id,
-    };
-    let bytes = digits.as_bytes();
-    (1..=19).contains(&bytes.len())
-        && (b'1'..=b'9').contains(&bytes[0])
-        && bytes.iter().all(u8::is_ascii_digit)
-}
-
 /// Checks one channel's own keys. `None` when it has an error; its diagnostics carry no agent.
 pub(crate) fn check_channel(
     name: &str,
@@ -116,7 +97,7 @@ pub(crate) fn check_channel(
             .with_path(path)
     };
     if let Some(channel) = &raw.channel
-        && !slack_id(channel, b"CG")
+        && !is_slack_channel(channel)
     {
         out.push(bad_id(
             at(name, &["channel".into()]),
@@ -142,9 +123,9 @@ pub(crate) fn check_channel(
             let text = id.text();
             let path = at(name, &[key.into(), i.into()]);
             let valid = match (kind, key) {
-                (ChannelKind::Slack, _) => slack_id(&text, b"UW"),
-                (ChannelKind::Telegram, "chats") => telegram_id(&text, true),
-                (ChannelKind::Telegram, _) => telegram_id(&text, false),
+                (ChannelKind::Slack, _) => is_slack_user(&text),
+                (ChannelKind::Telegram, "chats") => is_telegram_chat(&text),
+                (ChannelKind::Telegram, _) => is_telegram_user(&text),
             };
             if !valid {
                 out.push(match (kind, key) {

@@ -1,6 +1,7 @@
 //! What Codex can enforce of an agent's rights (M3 spec §3, "Rights mapping"). Anything it can't
 //! is a `check` error, never a silent downgrade.
 
+use escadre_provider::kit::rights::text;
 use escadre_provider::{AgentSpec, BuiltinRight, Diagnostic, PathSegment, Right, Rights};
 
 /// Where an agent lists a right.
@@ -26,14 +27,6 @@ pub fn level(rights: &Rights, right: &Right) -> Level {
 
 fn builtin(rights: &Rights, right: BuiltinRight) -> Level {
     level(rights, &Right::Builtin(right))
-}
-
-/// The canonical text of a right, as written in `escadre.yaml`.
-pub fn text(right: &Right) -> String {
-    match right {
-        Right::Builtin(b) => b.as_str().to_string(),
-        Right::Mcp { tool, name } => format!("{tool}.{name}"),
-    }
 }
 
 /// The sandbox and approval settings the built-in rights turn into.

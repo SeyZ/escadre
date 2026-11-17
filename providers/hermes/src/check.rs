@@ -1,12 +1,15 @@
 //! `check` (M5 spec §8.1): what Hermes can't enforce fails `validate`.
 
+use escadre_provider::kit::grammar::references;
+use escadre_provider::kit::model::is_provider_model;
+use escadre_provider::kit::rights::text;
 use escadre_provider::{
     AgentSpec, BuiltinRight, ChannelKind, Diagnostic, PathSegment, Right, SkillFile, SkillSpec,
     ToolSpec,
 };
 
 use crate::paths::RESERVED;
-use crate::rights::{denied, kept_tools, tool_variables, toolsets_off, variables};
+use crate::rights::{denied, kept_tools, tool_variables, toolsets_off};
 
 pub fn check(agent: &AgentSpec) -> Vec<Diagnostic> {
     let name = agent.name.as_str();
@@ -33,7 +36,7 @@ pub fn check(agent: &AgentSpec) -> Vec<Diagnostic> {
         );
     }
     for right in &agent.rights.ask {
-        let right = show(right);
+        let right = text(right);
         push(
             Diagnostic::error(
                 "hermes/cant-ask",
@@ -261,7 +264,7 @@ fn exposed_variables(tool: &ToolSpec) -> Vec<(Diagnostic, Vec<PathSegment>)> {
     }
     let mut found = Vec::new();
     for (at, value, field) in values {
-        let Some(variable) = variables(value).first().copied() else {
+        let Some(variable) = references(value).first().copied() else {
             continue;
         };
         let d = match field {
@@ -283,23 +286,4 @@ fn exposed_variables(tool: &ToolSpec) -> Vec<(Diagnostic, Vec<PathSegment>)> {
         found.push((d, at));
     }
     found
-}
-
-/// A right as `escadre.yaml` writes it: `files.read`, `github.get_pull_request`, `github.*`.
-fn show(right: &Right) -> String {
-    match right {
-        Right::Builtin(builtin) => builtin.as_str().to_string(),
-        Right::Mcp { tool, name } => format!("{tool}.{name}"),
-    }
-}
-
-/// `^[^\s/]+/\S+$`: Hermes's documented `provider/model` form.
-fn is_provider_model(model: &str) -> bool {
-    let Some((provider, name)) = model.split_once('/') else {
-        return false;
-    };
-    !provider.is_empty()
-        && !name.is_empty()
-        && !provider.chars().any(char::is_whitespace)
-        && !name.chars().any(char::is_whitespace)
 }

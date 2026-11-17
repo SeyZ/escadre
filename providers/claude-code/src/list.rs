@@ -4,6 +4,7 @@
 //! beyond the names, rules and paths §7.3 shows.
 
 use escadre_provider::kit::detect::tilde;
+use escadre_provider::kit::grammar::is_tool_name;
 use escadre_provider::kit::import::{
     NOT_SHOWN, SecretSlot, agent_name, instruction_body, is_literal, is_secret_name, literal_url,
     literal_value, looks_secret, secret_flag, url_has_credential, variable_candidates,
@@ -137,16 +138,6 @@ fn server_of(rule: &str) -> Option<&str> {
     let rest = rule.strip_prefix("mcp__")?;
     let server = rest.split_once("__").map_or(rest, |(server, _)| server);
     (!server.is_empty()).then_some(server)
-}
-
-/// A tool name M1 accepts (`[a-z][a-z0-9-]{0,62}`, not a built-in right's prefix).
-fn is_tool_name(name: &str) -> bool {
-    (1..=63).contains(&name.len())
-        && name.starts_with(|c: char| c.is_ascii_lowercase())
-        && name
-            .chars()
-            .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-')
-        && !matches!(name, "shell" | "files" | "web")
 }
 
 /// The text of `label` in the workspace, its id added to `a.files` when it may exist; a read

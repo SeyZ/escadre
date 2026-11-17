@@ -15,6 +15,8 @@ mod tools;
 use std::collections::BTreeMap;
 
 use escadre_provider::kit::import::instruction_normal_form;
+use escadre_provider::kit::paths::tilde;
+use escadre_provider::kit::workspace::instruction;
 use escadre_provider::{
     AgentSpec, DetectContext, Detection, Diagnostic, Error, HostInfo, ImportedAgent, ListContext,
     Provider, ProviderContext, Resource, Result, Starter,
@@ -24,8 +26,6 @@ use toml_edit::{Decor, DocumentMut, Item, RawString, Table};
 pub use detect::version as codex_version;
 
 pub struct Codex;
-
-const AGENTS_MD_HEADER: &str = "<!-- Managed by Escadre. Edit escadre.yaml instead. -->\n\n";
 
 impl Provider for Codex {
     fn name(&self) -> &str {
@@ -155,10 +155,7 @@ impl Provider for Codex {
             uploads: Vec::new(),
         };
         let mut resources = vec![
-            file(
-                "AGENTS.md".into(),
-                format!("{AGENTS_MD_HEADER}{}\n", agent.role.trim_end_matches('\n')),
-            ),
+            file("AGENTS.md".into(), instruction(&agent.role)),
             file(".codex/config.toml".into(), config::render(agent)),
         ];
         for skill in &agent.skills {
@@ -589,16 +586,6 @@ pub(crate) fn codex_home(home: &str, env: &BTreeMap<String, String>) -> String {
     match env.get("CODEX_HOME").filter(|dir| !dir.is_empty()) {
         Some(dir) => normalize_path(dir.trim_end_matches('/')),
         None => format!("{}/.codex", home.trim_end_matches('/')),
-    }
-}
-
-/// `path` with a leading `home` written as `~`.
-fn tilde(path: &str, home: &str) -> String {
-    let home = home.trim_end_matches('/');
-    match path.strip_prefix(home) {
-        Some("") if !home.is_empty() => "~".into(),
-        Some(rest) if !home.is_empty() && rest.starts_with('/') => format!("~{rest}"),
-        _ => path.to_string(),
     }
 }
 

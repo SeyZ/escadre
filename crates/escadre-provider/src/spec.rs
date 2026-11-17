@@ -4,6 +4,7 @@ use std::fmt;
 use indexmap::IndexMap;
 use serde::{Deserialize, Serialize};
 
+use crate::kit::grammar::references;
 use crate::{ChannelSpec, Secret};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -191,13 +192,7 @@ impl AgentSpec {
                     .collect(),
             };
             for value in values {
-                let mut rest = value;
-                while let Some(start) = rest.find("${") {
-                    let after = &rest[start + 2..];
-                    let Some(end) = after.find('}') else { break };
-                    add(&after[..end]);
-                    rest = &after[end + 1..];
-                }
+                references(value).into_iter().for_each(&mut add);
             }
         }
         names

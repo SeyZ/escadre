@@ -4,6 +4,9 @@
 use std::collections::BTreeMap;
 
 use escadre_provider::Diagnostic;
+pub use escadre_provider::kit::grammar::is_name;
+use escadre_provider::kit::paths::expand;
+pub use escadre_provider::kit::paths::tilde;
 
 pub const HERMES_HOME: &str = "HERMES_HOME";
 
@@ -104,16 +107,6 @@ fn is_root(root: &str) -> bool {
             && (profiles_root(root).is_none() || root.ends_with("/.hermes")))
 }
 
-/// `^[a-z][a-z0-9-]{0,62}$`: agent and channel names in `escadre.yaml`.
-pub fn is_name(s: &str) -> bool {
-    let bytes = s.as_bytes();
-    (1..=63).contains(&bytes.len())
-        && bytes[0].is_ascii_lowercase()
-        && bytes
-            .iter()
-            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || *b == b'-')
-}
-
 /// Absolute `path` without its `.` segments and repeated or trailing `/`. `..` stays.
 fn normal(path: &str) -> String {
     let segments: Vec<&str> = path
@@ -128,23 +121,4 @@ fn profiles_root(path: &str) -> Option<&str> {
     let (rest, name) = path.rsplit_once('/')?;
     let (root, dir) = rest.rsplit_once('/')?;
     (dir == "profiles" && !name.is_empty()).then_some(if root.is_empty() { "/" } else { root })
-}
-
-/// `value` with a leading `~/` (or a bare `~`) expanded against `home`.
-fn expand(value: &str, home: &str) -> String {
-    match value.strip_prefix('~') {
-        Some("") => home.to_string(),
-        Some(rest) if rest.starts_with('/') => format!("{home}{rest}"),
-        _ => value.to_string(),
-    }
-}
-
-/// `path` with a leading `home` written as `~`, as labels and messages show it.
-pub fn tilde(path: &str, home: &str) -> String {
-    let home = home.trim_end_matches('/');
-    match path.strip_prefix(home) {
-        Some("") if !home.is_empty() => "~".into(),
-        Some(rest) if !home.is_empty() && rest.starts_with('/') => format!("~{rest}"),
-        _ => path.to_string(),
-    }
 }

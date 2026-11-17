@@ -1,3 +1,4 @@
+use escadre_provider::kit::workspace::instruction;
 use escadre_provider::{AgentSpec, BuiltinRight, Diagnostic, Error, Resource, Result, Right};
 use serde_json::{Map, Value};
 
@@ -42,8 +43,7 @@ pub fn render(agent: &AgentSpec) -> Result<Vec<Resource>> {
     let mut resources = Vec::new();
 
     // 1. CLAUDE.md
-    let role = agent.role.trim_end_matches('\n');
-    let claude_md = format!("<!-- Managed by Escadre. Edit escadre.yaml instead. -->\n\n{role}\n");
+    let claude_md = instruction(&agent.role);
     resources.push(file("CLAUDE.md".into(), claude_md));
 
     // 2. .claude/settings.json

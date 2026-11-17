@@ -6,6 +6,7 @@
 //! or doesn't look like a secret (DECISIONS 80).
 
 use escadre_provider::kit::dotenv::{self, EnvLine};
+use escadre_provider::kit::grammar::{is_slack_user, is_telegram_user, is_tool_name};
 use escadre_provider::kit::import::{
     NOT_SHOWN, SecretSlot, agent_name, follows_value_rules, instruction_body, is_literal,
     is_secret_name, is_variable, literal_url, literal_value, looks_secret, secret_flag,
@@ -306,7 +307,7 @@ impl<'a> Profile<'a> {
         a: &mut ImportedAgent,
         rows: &mut Vec<Unsupported>,
     ) {
-        if !is_name(server) || matches!(server, "shell" | "files" | "web") {
+        if !is_tool_name(server) {
             let shown = match looks_secret(server) {
                 true => format!(" {NOT_SHOWN}"),
                 false => format!(": {}", serde_json::Value::from(server)),
@@ -739,22 +740,6 @@ impl<'a> Profile<'a> {
 /// A profile name that isn't an agent name and looks like a secret is never shown (DECISIONS 80).
 fn hides(name: &str) -> bool {
     !is_name(name) && looks_secret(name)
-}
-
-/// A Slack member ID as M4 checks it: `U` or `W`, then at least six uppercase letters or digits.
-fn is_slack_user(id: &str) -> bool {
-    id.len() >= 7
-        && id.starts_with(['U', 'W'])
-        && id[1..]
-            .chars()
-            .all(|c| c.is_ascii_uppercase() || c.is_ascii_digit())
-}
-
-/// A Telegram user ID as M4 checks it: `[1-9][0-9]{0,18}`.
-fn is_telegram_user(id: &str) -> bool {
-    (1..=19).contains(&id.len())
-        && id.starts_with(|c: char| ('1'..='9').contains(&c))
-        && id.chars().all(|c| c.is_ascii_digit())
 }
 
 /// The variable `value`, found at `from`, moves to: the first name §7.4 proposes for `slot`,

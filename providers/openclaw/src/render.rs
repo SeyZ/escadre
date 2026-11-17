@@ -2,6 +2,7 @@
 //! `openclaw.json`, and per channel an account and the bindings that route it to the agent.
 
 use escadre_provider::kit::json_keys::{Pointer, Segment, canonical, key_id};
+use escadre_provider::kit::workspace::instruction;
 use escadre_provider::{
     AgentSpec, ChannelSpec, Diagnostic, Error, HostInfo, Resource, Result, Secret,
 };
@@ -9,8 +10,6 @@ use serde_json::{Map, Value, json};
 
 use crate::check;
 use crate::paths::{config_file, relative_home, tilde};
-
-pub const AGENTS_MD_HEADER: &str = "<!-- Managed by Escadre. Edit escadre.yaml instead. -->\n\n";
 
 pub fn render(agent: &AgentSpec, host: &HostInfo) -> Result<Vec<Resource>> {
     let name = agent.name.as_str();
@@ -62,11 +61,9 @@ pub fn render(agent: &AgentSpec, host: &HostInfo) -> Result<Vec<Resource>> {
     };
     let k = |s: &str| Segment::Key(s.to_string());
 
-    let mut resources = vec![file(
-        "AGENTS.md".into(),
-        format!("{AGENTS_MD_HEADER}{}\n", agent.role.trim_end_matches('\n')),
-        &|| check::workspace_hash(name),
-    )?];
+    let mut resources = vec![file("AGENTS.md".into(), instruction(&agent.role), &|| {
+        check::workspace_hash(name)
+    })?];
     for (index, skill) in agent.skills.iter().enumerate() {
         for skill_file in &skill.files {
             resources.push(file(
