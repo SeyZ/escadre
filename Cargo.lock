@@ -324,7 +324,9 @@ version = "0.1.0"
 dependencies = [
  "escadre-provider",
  "indexmap",
+ "json5",
  "serde_json",
+ "toml_edit",
 ]
 
 [[package]]

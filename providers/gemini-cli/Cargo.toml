@@ -9,7 +9,9 @@ repository.workspace = true
 
 [dependencies]
 escadre-provider.workspace = true
+json5.workspace = true
 serde_json.workspace = true
+toml_edit.workspace = true
 
 [dev-dependencies]
 escadre-provider = { workspace = true, features = ["testing"] }

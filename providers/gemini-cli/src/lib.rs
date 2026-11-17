@@ -4,6 +4,8 @@
 //! outside it.
 #![forbid(unsafe_code)]
 
+mod inspect;
+mod policies;
 mod rights;
 mod role;
 mod settings;
@@ -75,6 +77,11 @@ impl Provider for GeminiCli {
         ];
         resources.extend(workspace::skill_files(w, ".agents/skills", &agent.skills));
         Ok(resources)
+    }
+
+    /// What Gemini CLI loads besides `W` that can change what the agent does (M8 spec §4.8).
+    fn inspect(&self, agent: &AgentSpec, ctx: &ProviderContext) -> Result<Vec<Diagnostic>> {
+        inspect::inspect(agent, ctx)
     }
 
     fn owns(&self, id: &str) -> bool {
