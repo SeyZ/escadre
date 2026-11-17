@@ -664,6 +664,8 @@ fn tells_tool_text_that_looks_like_a_secret_from_text_it_can_quote() {
         "Bash(a,ya29.abcdefgh)",
         "x.ya29.abcdefgh",
         "mcp__github__x.ya29.abcdefgh",
+        // A flag whose name holds dots: only the segments, unsplit, keep it with its value.
+        "Bash(--app.db.password s3cretvalue)",
     ];
     let shown = [
         "Bash(npm run test *)",

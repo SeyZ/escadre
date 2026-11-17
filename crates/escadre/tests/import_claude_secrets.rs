@@ -387,3 +387,19 @@ fn hides_a_rule_holding_a_token_whose_prefix_has_a_dot() {
         );
     }
 }
+
+/// A flag whose name holds dots, inside a rule (`--app.db.password …`), is found before the dots
+/// split it.
+#[test]
+fn hides_a_rule_passing_a_dotted_secret_flag() {
+    let p = empty_project();
+    hides_token(
+        &p,
+        "s3cretvalue",
+        json!({ "mcpServers": { "github": stdio() } }),
+        &["github"],
+        json!({ "permissions": { "defaultMode": "default", "allow": ["Read"], "deny": ["Bash", "Bash(--app.db.password s3cretvalue)"] } }),
+        ".claude/settings.json has a rule that looks like it holds a secret, so it isn't shown",
+        "if it holds a secret, remove it from the tool's settings and add it to escadre.yaml as a variable; otherwise leave this agent out of Escadre for now",
+    );
+}
