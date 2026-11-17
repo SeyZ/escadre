@@ -1,0 +1,95 @@
+//! The `gemini-cli` provider: an agent is a workspace directory `W`, and running `gemini` in `W`
+//! runs it. Gemini CLI has no named agents, and its workspace settings override your user
+//! settings, so Escadre writes the agent's instructions, settings and skills in `W` and nothing
+//! outside it.
+#![forbid(unsafe_code)]
+
+mod rights;
+mod role;
+mod settings;
+mod tools;
+
+use escadre_provider::kit::diagnostics;
+use escadre_provider::kit::skills::{self, NameRule};
+use escadre_provider::kit::workspace::{self, Layout, Shape};
+use escadre_provider::{
+    AgentSpec, Capabilities, Diagnostic, Error, HostInfo, ListPaths, Provider, ProviderContext,
+    Resource, Result,
+};
+
+pub struct GeminiCli;
+
+const NAME: &str = "gemini-cli";
+
+/// The files Escadre writes in `W` (M8 spec §4.2).
+const LAYOUT: Layout = Layout {
+    provider: NAME,
+    shapes: &[
+        Shape::File("GEMINI.md"),
+        Shape::File(".gemini/settings.json"),
+        Shape::Skills(".agents/skills"),
+    ],
+};
+
+impl Provider for GeminiCli {
+    fn name(&self) -> &str {
+        NAME
+    }
+
+    fn env(&self) -> Vec<String> {
+        vec!["GEMINI_CLI_SYSTEM_SETTINGS_PATH".into()]
+    }
+
+    /// Gemini CLI keeps no list of its workspaces, so `list` needs `--path` (M8 spec §3.1).
+    fn capabilities(&self) -> Capabilities {
+        Capabilities {
+            list_paths: ListPaths::Required,
+            ..Capabilities::default()
+        }
+    }
+
+    fn check(&self, agent: &AgentSpec) -> Vec<Diagnostic> {
+        let mut found = Vec::new();
+        if agent.workspace.is_none() {
+            found.push(diagnostics::needs_workspace(NAME, &agent.name));
+        }
+        if agent.budget.is_some() {
+            found.push(diagnostics::no_budget(NAME, &agent.name));
+        }
+        found.extend(rights::check(agent));
+        found.extend(tools::check(agent));
+        found.extend(skills::check(NAME, agent, NameRule::Any));
+        found.extend(role::check(agent));
+        found
+    }
+
+    /// `GEMINI.md`, `.gemini/settings.json`, then every skill file, all in `W`.
+    fn render(&self, agent: &AgentSpec, _host: &HostInfo) -> Result<Vec<Resource>> {
+        let w = agent
+            .workspace
+            .as_deref()
+            .ok_or_else(|| Error::from(diagnostics::needs_workspace(NAME, &agent.name)))?;
+        let mut resources = vec![
+            workspace::file(w, "GEMINI.md", workspace::instruction(&agent.role)),
+            workspace::file(w, ".gemini/settings.json", settings::render(agent)),
+        ];
+        resources.extend(workspace::skill_files(w, ".agents/skills", &agent.skills));
+        Ok(resources)
+    }
+
+    fn owns(&self, id: &str) -> bool {
+        LAYOUT.owns(id)
+    }
+
+    fn read(&self, id: &str, ctx: &ProviderContext) -> Result<Option<String>> {
+        LAYOUT.read(id, ctx)
+    }
+
+    fn write(&self, resource: &Resource, ctx: &ProviderContext) -> Result<()> {
+        LAYOUT.write(resource, ctx)
+    }
+
+    fn remove(&self, id: &str, ctx: &ProviderContext) -> Result<()> {
+        LAYOUT.remove(id, ctx)
+    }
+}

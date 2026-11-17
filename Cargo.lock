@@ -319,6 +319,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "escadre-gemini-cli"
+version = "0.1.0"
+dependencies = [
+ "escadre-provider",
+ "indexmap",
+ "serde_json",
+]
+
+[[package]]
 name = "escadre-hermes"
 version = "0.1.0"
 dependencies = [
