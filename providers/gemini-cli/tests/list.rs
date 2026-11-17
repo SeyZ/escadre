@@ -763,7 +763,9 @@ fn refuses_excluded_tools_it_cant_turn_into_denies() {
     ))));
     let secret = row(
         "server github lists a tool that looks like it holds a secret, so it isn't shown",
-        Some("remove it from the tool's settings, then add it to escadre.yaml as a variable"),
+        Some(
+            "if it holds a secret, remove it from the tool's settings and add it to escadre.yaml as a variable; otherwise leave this agent out of Escadre for now",
+        ),
     );
     assert_eq!(
         agent.unsupported,

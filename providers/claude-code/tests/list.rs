@@ -523,7 +523,7 @@ fn never_quotes_tool_text_that_looks_like_a_secret() {
         row(
             S,
             "has a rule that looks like it holds a secret, so it isn't shown",
-            "remove it from the tool's settings, then add it to escadre.yaml as a variable",
+            "if it holds a secret, remove it from the tool's settings and add it to escadre.yaml as a variable; otherwise leave this agent out of Escadre for now",
         )
     };
     let cases: Vec<(String, String, Vec<Unsupported>)> = vec![

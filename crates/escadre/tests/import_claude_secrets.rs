@@ -64,6 +64,19 @@ fn hides(mcp: Value, enabled: &[&str], extra: Value, row: &str, fix: &str) {
 }
 
 fn hides_in(p: &Project, mcp: Value, enabled: &[&str], extra: Value, row: &str, fix: &str) {
+    hides_token(p, TOKEN, mcp, enabled, extra, row, fix);
+}
+
+/// [`hides_in`] for `token`.
+fn hides_token(
+    p: &Project,
+    token: &str,
+    mcp: Value,
+    enabled: &[&str],
+    extra: Value,
+    row: &str,
+    fix: &str,
+) {
     let tools = Tools::new(&["claude"]);
     workspace(p, mcp, enabled, extra);
     // Named, the preview shows every row of the agent.
@@ -81,7 +94,7 @@ fn hides_in(p: &Project, mcp: Value, enabled: &[&str], extra: Value, row: &str, 
         std::fs::read_to_string(p.path("escadre.yaml")).unwrap_or_default(),
     ]
     .concat();
-    for token in [TOKEN.to_string(), TOKEN.to_uppercase()] {
+    for token in [token.to_string(), token.to_uppercase()] {
         assert!(!all.contains(&token), "{all}");
     }
     tools.assert_only_version();
@@ -174,7 +187,7 @@ fn hides_a_permission_rule_with_a_dotted_token() {
         &["github"],
         json!({ "permissions": { "defaultMode": "default", "allow": ["Read"], "deny": ["Bash", format!("mcp__github__x.{TOKEN}")] } }),
         ".claude/settings.json has a rule that looks like it holds a secret, so it isn't shown",
-        "remove it from the tool's settings, then add it to escadre.yaml as a variable",
+        "if it holds a secret, remove it from the tool's settings and add it to escadre.yaml as a variable; otherwise leave this agent out of Escadre for now",
     );
 }
 
@@ -349,4 +362,28 @@ fn writes_the_agents_it_can_import_and_nothing_of_the_one_it_hides() {
     let yaml = std::fs::read_to_string(p.path("escadre.yaml")).unwrap();
     assert!(yaml.contains("  helper:\n"), "{yaml}");
     assert!(!yaml.contains("reviewer"), "{yaml}");
+}
+
+/// DECISIONS 100 (amended): a token whose known prefix holds a dot (`ya29.`) is found alone, inside a
+/// rule, after `__` and after another dot.
+#[test]
+fn hides_a_rule_holding_a_token_whose_prefix_has_a_dot() {
+    let token = "ya29.abcdefghijklmnopqrstuvwxyz0123456789";
+    for rule in [
+        format!("Bash({token})"),
+        format!("mcp__github__{token}"),
+        format!("mcp__github__x.{token}"),
+        format!("WebFetch(domain:x.{token})"),
+    ] {
+        let p = empty_project();
+        hides_token(
+            &p,
+            token,
+            json!({ "mcpServers": { "github": stdio() } }),
+            &["github"],
+            json!({ "permissions": { "defaultMode": "default", "allow": ["Read"], "deny": ["Bash", rule] } }),
+            ".claude/settings.json has a rule that looks like it holds a secret, so it isn't shown",
+            "if it holds a secret, remove it from the tool's settings and add it to escadre.yaml as a variable; otherwise leave this agent out of Escadre for now",
+        );
+    }
 }

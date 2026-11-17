@@ -655,6 +655,15 @@ fn tells_tool_text_that_looks_like_a_secret_from_text_it_can_quote() {
         "mcp__github__x.ghp_abcdef123",
         "${X.ghp_abcdef123}",
         "notes.npm_debug",
+        // A known prefix that holds a dot, alone, inside a rule, after `__` and after a dot.
+        "ya29.abcdefgh",
+        "Bash(ya29.abcdefgh)",
+        "mcp__github__ya29.abcdefgh",
+        "WebFetch(domain:ya29.abcdefgh)",
+        "/home/me/ya29.abcdefgh/bin",
+        "Bash(a,ya29.abcdefgh)",
+        "x.ya29.abcdefgh",
+        "mcp__github__x.ya29.abcdefgh",
     ];
     let shown = [
         "Bash(npm run test *)",

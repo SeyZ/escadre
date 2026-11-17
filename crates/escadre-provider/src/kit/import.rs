@@ -189,10 +189,12 @@ pub const NOT_SHOWN: &str = "(it looks like it holds a secret, so it isn't shown
 /// could show a secret. [`secret_flag`]'s check (DECISIONS 74: shapes and token prefixes) runs on
 /// the whole text, whose header and assignment shapes may span blanks (`-HCookie: session=…`);
 /// on its parts between blanks and quotes (a url keeps its `://`, a header its `Name: value`);
-/// and on those parts split at `(`, `)`, `,`, `/`, `:`, `.` and `__` too, so the first word in
-/// `Bash(API_KEY=… cmd)`, a path segment, the text after `domain:`, each part of
-/// `mcp__<server>__<tool>` and a token after a dot (`x.ghp_…`) stand alone (DECISIONS 80, 82,
-/// 100). Best effort, like DECISIONS 74.
+/// on those parts split at `(`, `)`, `,`, `/`, `:` and `__` too, so the first word in
+/// `Bash(API_KEY=… cmd)`, a path segment, the text after `domain:` and each part of
+/// `mcp__<server>__<tool>` stand alone (DECISIONS 80, 82); and on those split at their dots, with
+/// each pair of adjacent dot parts joined again, so a token after a dot (`x.ghp_…`) and one whose
+/// prefix holds a dot (`ya29.…`, `x.ya29.…`) are found (DECISIONS 100). Best effort, like
+/// DECISIONS 74.
 pub fn looks_secret(text: &str) -> bool {
     let parts = |text: &str, separators: &[char]| -> Vec<String> {
         text.split(|c: char| c.is_whitespace() || separators.contains(&c))
@@ -201,10 +203,22 @@ pub fn looks_secret(text: &str) -> bool {
             .collect()
     };
     const WORDS: &[char] = &['"', '\'', '`'];
-    const SEGMENTS: &[char] = &['"', '\'', '`', '(', ')', ',', '/', ':', '.'];
+    const SEGMENTS: &[char] = &['"', '\'', '`', '(', ')', ',', '/', ':'];
+    let segments = parts(&text.replace("__", " "), SEGMENTS);
+    // Each segment split at its dots, and each pair of adjacent dot parts joined again, so a token
+    // after a dot is found, and so is one whose prefix holds a dot (`x.ya29.…`).
+    let dotted: Vec<String> = segments
+        .iter()
+        .flat_map(|segment| {
+            let pieces: Vec<&str> = segment.split('.').filter(|p| !p.is_empty()).collect();
+            let pairs: Vec<String> = pieces.windows(2).map(|w| w.join(".")).collect();
+            pieces.into_iter().map(String::from).chain(pairs)
+        })
+        .collect();
     secret_flag(&[text.to_string()]).is_some()
         || secret_flag(&parts(text, WORDS)).is_some()
-        || secret_flag(&parts(&text.replace("__", " "), SEGMENTS)).is_some()
+        || secret_flag(&segments).is_some()
+        || secret_flag(&dotted).is_some()
 }
 
 /// DECISIONS 80: `text` when a row may quote it, `None` when it [`looks_secret`].
@@ -295,9 +309,9 @@ pub fn bad_server_name(
     (!is_tool_name(name) || looks_secret(name)).then(|| server_name_row(label, name, quote))
 }
 
-/// The fix of a rule that looks like it holds a secret (DECISIONS 82).
-pub const SECRET_RULE_FIX: &str =
-    "remove it from the tool's settings, then add it to escadre.yaml as a variable";
+/// The fix of a rule that looks like it holds a secret (DECISIONS 82): it may be hidden only for
+/// looking like one (DECISIONS 100), so the fix says what to do either way.
+pub const SECRET_RULE_FIX: &str = "if it holds a secret, remove it from the tool's settings and add it to escadre.yaml as a variable; otherwise leave this agent out of Escadre for now";
 
 /// DECISIONS 82: `<label> has a rule that looks like it holds a secret, so it isn't shown`. Such
 /// a rule is never quoted and never becomes a right; push it with [`push_once`].

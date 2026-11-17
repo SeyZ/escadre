@@ -92,7 +92,7 @@ fn refuses_a_rule_that_looks_like_a_secret_once() {
         ".claude/settings.json",
         "has a rule that looks like it holds a secret, so it isn't shown",
     )
-    .with_fix("remove it from the tool's settings, then add it to escadre.yaml as a variable");
+    .with_fix("if it holds a secret, remove it from the tool's settings and add it to escadre.yaml as a variable; otherwise leave this agent out of Escadre for now");
     assert_eq!(secret_rule(".claude/settings.json"), row);
     assert_eq!(row.fix.as_deref(), Some(SECRET_RULE_FIX));
     let mut rows = Vec::new();

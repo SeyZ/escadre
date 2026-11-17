@@ -727,7 +727,7 @@ fn adopts_the_trust_table_codex_wrote_and_leaves_other_forms_to_inspect() {
 fn never_quotes_tool_text_that_looks_like_a_secret() {
     let secret_rule = row(
         "mcp_servers.github lists a tool that looks like it holds a secret, so it isn't shown",
-        "remove it from the tool's settings, then add it to escadre.yaml as a variable",
+        "if it holds a secret, remove it from the tool's settings and add it to escadre.yaml as a variable; otherwise leave this agent out of Escadre for now",
     );
     let cases: Vec<(String, Vec<Unsupported>)> = vec![
         (
