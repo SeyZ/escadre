@@ -75,6 +75,14 @@ pub fn copy_to_temp(from: &Path) -> TempDir {
     dir
 }
 
+/// Whether `root` may be a root of the jail: neither inside `checkout` or `home` (the walk rules
+/// would open their files, `~/.ssh` among them) nor one of their ancestors (`/`, `/Users`), which
+/// would hold them. Compares the paths as given, reading nothing.
+pub fn jail_root_allowed(root: &Path, checkout: &Path, home: Option<&Path>) -> bool {
+    let apart = |guarded: &Path| !root.starts_with(guarded) && !guarded.starts_with(root);
+    apart(checkout) && home.is_none_or(apart)
+}
+
 /// A project dir, a separate, empty home and an empty system root (M8 spec §13).
 pub struct Project {
     pub dir: TempDir,
@@ -145,8 +153,9 @@ impl Project {
     }
 
     /// `ESCADRE_TEST_FS_ROOTS`: the project dir, its home, its system root, then `extra`. Panics
-    /// when an extra root is inside the checkout or the home this test runs with: the walk rules
-    /// would then open that home's own files (DECISIONS 96).
+    /// when an extra root fails [`jail_root_allowed`] against the checkout and the real `HOME`
+    /// cargo runs with (the binary only sees the test's temp home, so this is the real home's
+    /// guard; DECISIONS 96).
     pub fn fs_roots(&self, extra: &[&Path]) -> OsString {
         let real = |path: &Path| std::fs::canonicalize(path).unwrap_or_else(|_| path.into());
         let checkout = real(&Path::new(env!("CARGO_MANIFEST_DIR")).join("../.."));
@@ -154,8 +163,8 @@ impl Project {
         for root in extra {
             let root = real(root);
             assert!(
-                !root.starts_with(&checkout) && home.as_ref().is_none_or(|h| !root.starts_with(h)),
-                "{} can't be a root of the jail: it's inside the checkout or your home",
+                jail_root_allowed(&root, &checkout, home.as_deref()),
+                "{} can't be a root of the jail: it's inside the checkout or your home, or holds one",
                 root.display()
             );
         }

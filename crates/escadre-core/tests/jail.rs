@@ -293,6 +293,37 @@ fn refuses_everything_when_a_root_is_inside_the_home() {
 }
 
 #[test]
+fn refuses_everything_when_a_root_holds_the_home() {
+    // The tree's base holds both the root and the home, so a root at the base (or above it)
+    // would open the home's files.
+    let t = Tree::new();
+    let home = t.path("fakeuser");
+    std::fs::create_dir_all(t.path("fakeuser/.ssh")).unwrap();
+    std::fs::write(
+        t.path("fakeuser/.ssh/id"),
+        "not yours
+",
+    )
+    .unwrap();
+    let key = t.path("fakeuser/.ssh/id");
+    for wide in [t.base.path().to_string_lossy().into_owned(), "/".into()] {
+        let fs = JailedFs::new(&[wide.as_str(), &t.path("root")], Some(&home));
+        let refused = |verb: &str, path: &str| {
+            Error::Message(format!(
+                "can't {verb} {path}: ESCADRE_TEST_FS_ROOTS holds {wide}, which holds HOME {home}"
+            ))
+        };
+        assert_eq!(fs.read(&key), Err(refused("read", &key)));
+        let agents = t.path("root/AGENTS.md");
+        assert_eq!(fs.write(&agents, "x\n"), Err(refused("write", &agents)));
+    }
+    assert_eq!(
+        std::fs::read_to_string(t.path("root/AGENTS.md")).unwrap(),
+        "mine\n"
+    );
+}
+
+#[test]
 fn resolves_a_relative_symlink_from_the_directory_it_stands_in() {
     let t = Tree::new();
     let fs = t.jail();

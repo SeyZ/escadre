@@ -193,8 +193,10 @@ fn prune(path: &Path, boundary: &Path) {
 /// on macOS), compares by its real path. More than 40 links, or a path that isn't absolute, is
 /// refused. Each check is made before the access, which gets the path as given.
 ///
-/// A root inside `HOME` (the home itself is fine) makes the jail refuse everything: the walk
-/// rules would open that home's own files (DECISIONS 96).
+/// A root inside `HOME`, or one that holds it (`/`, `/Users`), makes the jail refuse everything
+/// (the home itself is fine): the walk rules, or the root itself, would open that home's own
+/// files (DECISIONS 96). `HOME` is the one escadre runs with, the test's temp home in the CLI
+/// tests; the harness's `jail_root_allowed` keeps roots away from the real home and the checkout.
 ///
 /// It covers what providers read and write on this machine through [`FileSystem`]. Not jailed:
 /// the core's own files (`escadre.yaml`, roles, skills, `.escadre/` state and locks), which go
@@ -203,7 +205,7 @@ fn prune(path: &Path, boundary: &Path) {
 #[cfg(debug_assertions)]
 pub struct JailedFs {
     roots: Vec<PathBuf>,
-    /// Why every access fails, when a root is inside `HOME`.
+    /// Why every access fails, when a root is inside `HOME` or holds it.
     refused: Option<String>,
 }
 
@@ -220,11 +222,16 @@ impl JailedFs {
             };
             if let Some((home, real_home)) = &home
                 && root != *real_home
-                && root.starts_with(real_home)
             {
-                refused.get_or_insert_with(|| {
-                    format!("ESCADRE_TEST_FS_ROOTS holds {given}, inside HOME {home}")
-                });
+                if root.starts_with(real_home) {
+                    refused.get_or_insert_with(|| {
+                        format!("ESCADRE_TEST_FS_ROOTS holds {given}, inside HOME {home}")
+                    });
+                } else if real_home.starts_with(&root) {
+                    refused.get_or_insert_with(|| {
+                        format!("ESCADRE_TEST_FS_ROOTS holds {given}, which holds HOME {home}")
+                    });
+                }
             }
             if !kept.contains(&root) {
                 kept.push(root);

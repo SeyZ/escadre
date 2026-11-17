@@ -6,7 +6,10 @@ mod common;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-use common::{Fleet, Project, Snapshot, Tools, empty_project, project_with, system_path, temp_dir};
+use common::{
+    Fleet, Project, Snapshot, Tools, empty_project, jail_root_allowed, project_with, system_path,
+    temp_dir,
+};
 use escadre_core::LocalProbe;
 use escadre_provider::{Probe, VersionOutput};
 use tempfile::TempDir;
@@ -152,6 +155,35 @@ fn fails_a_provider_read_through_a_symlink_then_dot_dot() {
     .unwrap();
     let secret = p.home.path().join("link/../secret.md");
     assert_eq!(plan_reading(&p, &[&secret]), (Some(1), refused(&secret), 1));
+}
+
+#[test]
+fn allows_a_jail_root_only_apart_from_the_checkout_and_the_home() {
+    // Fake paths only: the predicate compares paths and reads nothing.
+    let checkout = Path::new("/fakework/escadre");
+    let home = Some(Path::new("/fakehome"));
+    for root in [
+        "/fakehome/x",
+        "/fakehome",
+        "/fakework/escadre",
+        "/fakework/escadre/examples/basic",
+        "/",
+        "/fakework",
+    ] {
+        assert!(
+            !jail_root_allowed(Path::new(root), checkout, home),
+            "{root} is refused"
+        );
+    }
+    for root in ["/faketmp/escadre-1", "/fakehomes", "/fakework/escadre-copy"] {
+        assert!(
+            jail_root_allowed(Path::new(root), checkout, home),
+            "{root} is allowed"
+        );
+    }
+    // Without a home, only the checkout counts.
+    assert!(jail_root_allowed(Path::new("/fakehome/x"), checkout, None));
+    assert!(!jail_root_allowed(Path::new("/fakework"), checkout, None));
 }
 
 #[test]
