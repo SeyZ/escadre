@@ -13,6 +13,13 @@ pub fn to_permission_rule(right: &Right) -> String {
     }
 }
 
+/// A JSON file as M1 §6 writes it: `JSON.stringify(value, null, 2)`, then `\n`.
+pub(crate) fn json(value: &Value) -> Result<String> {
+    serde_json::to_string_pretty(value)
+        .map(|text| text + "\n")
+        .map_err(|e| Error::Message(e.to_string()))
+}
+
 pub fn render(agent: &AgentSpec) -> Result<Vec<Resource>> {
     let workspace = agent.workspace.as_ref().ok_or_else(|| {
         Error::Diagnostic(Box::new(
@@ -84,9 +91,7 @@ pub fn render(agent: &AgentSpec) -> Result<Vec<Resource>> {
     }
     resources.push(file(
         ".claude/settings.json".into(),
-        serde_json::to_string_pretty(&Value::Object(settings))
-            .map_err(|e| Error::Message(e.to_string()))?
-            + "\n",
+        json(&Value::Object(settings))?,
     ));
 
     // 3. .mcp.json
@@ -132,12 +137,7 @@ pub fn render(agent: &AgentSpec) -> Result<Vec<Resource>> {
         }
         let mut mcp_json = Map::new();
         mcp_json.insert("mcpServers".into(), Value::Object(mcp_servers));
-        resources.push(file(
-            ".mcp.json".into(),
-            serde_json::to_string_pretty(&Value::Object(mcp_json))
-                .map_err(|e| Error::Message(e.to_string()))?
-                + "\n",
-        ));
+        resources.push(file(".mcp.json".into(), json(&Value::Object(mcp_json))?));
     }
 
     // 4. Skills

@@ -3,6 +3,8 @@
 
 use std::collections::BTreeMap;
 
+use escadre_provider::Diagnostic;
+
 pub const CONFIG_PATH: &str = "OPENCLAW_CONFIG_PATH";
 pub const STATE_DIR: &str = "OPENCLAW_STATE_DIR";
 pub const PROFILE: &str = "OPENCLAW_PROFILE";
@@ -43,6 +45,15 @@ pub fn config_file(home: &str, env: &BTreeMap<String, String>) -> Result<String,
         (None, None) => (format!("{home}/.openclaw"), "HOME"),
     };
     absolute(format!("{}/openclaw.json", dir.trim_end_matches('/')), from)
+}
+
+/// `openclaw/relative-home` for the variable `config_file` refuses (M4 spec §7.1, §7.7).
+pub fn relative_home(variable: &str) -> Diagnostic {
+    Diagnostic::error(
+        "openclaw/relative-home",
+        format!("{variable} on this host isn't an absolute path"),
+    )
+    .with_fix("set it to an absolute path")
 }
 
 /// `path` with a leading `home` written as `~`, as labels and messages show it.

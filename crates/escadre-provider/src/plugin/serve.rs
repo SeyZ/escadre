@@ -10,13 +10,17 @@ use serde_json::{Value, json};
 
 use super::PROTOCOL;
 use super::wire::{
-    AgentNameParams, AgentParams, ContentResult, DiagnosticsResult, EntriesResult, Env,
-    ExistsResult, FixResult, FsRemoveParams, FsWriteParams, HintParams, HintResult, INVALID_PARAMS,
-    IdParams, InitializeResult, InspectParams, METHOD_NOT_FOUND, Message, NameResult, NamesResult,
-    NoteResult, PathParams, RenderParams, ResourcesResult, RpcError, UnmanagedFixParams,
-    WriteParams, receive, send,
+    AgentNameParams, AgentParams, AgentsResult, ContentResult, DetectionResult, DiagnosticsResult,
+    DirEntriesResult, EntriesResult, Env, ExistsResult, FixResult, FsRemoveParams, FsWriteParams,
+    HintParams, HintResult, HostParams, INVALID_PARAMS, IdParams, InitializeResult, InspectParams,
+    ListParams, METHOD_NOT_FOUND, Message, NameParams, NameResult, NamesResult, NormalizeParams,
+    NoteResult, PathParams, RenderParams, ResourcesResult, RpcError, StarterResult, TextResult,
+    UnmanagedFixParams, VersionResult, WhichResult, WriteParams, receive, send,
 };
-use crate::{Capabilities, Error, FileSystem, HostInfo, Provider, ProviderContext, Result};
+use crate::{
+    Capabilities, DetectContext, DirEntry, Error, FileSystem, HostInfo, ListContext, Probe,
+    Provider, ProviderContext, Result, VersionOutput,
+};
 
 /// Serves `provider` on stdin and stdout until Escadre closes stdin. Call it from `main`.
 pub fn serve(provider: impl Provider) -> ExitCode {
@@ -196,10 +200,54 @@ fn dispatch(
         "takeWarnings" => to_value(DiagnosticsResult {
             diagnostics: provider.take_warnings(),
         }),
+        "detect" => {
+            let p: HostParams = parse(params)?;
+            let probe = RemoteProbe { link };
+            let host = ctx(p.home, p.env, p.env_present);
+            to_value(DetectionResult {
+                detection: provider.detect(&DetectContext::new(host, &probe)),
+            })
+        }
+        "starter" => to_value(StarterResult {
+            starter: provider.starter(),
+        }),
+        "list" => {
+            let p: ListParams = parse(params)?;
+            let listing = ListContext {
+                host: ctx(p.home, p.env, p.env_present),
+                paths: p.paths,
+            };
+            to_value(AgentsResult {
+                agents: provider.list(&listing)?,
+            })
+        }
+        "normalize" => {
+            let p: NormalizeParams = parse(params)?;
+            to_value(TextResult {
+                text: provider.normalize(&p.id, &p.text)?,
+            })
+        }
         other => Err(RpcError::new(
             METHOD_NOT_FOUND,
             format!("unknown method \"{other}\""),
         )),
+    }
+}
+
+/// Sends Escadre one request and waits for its answer.
+fn request(link: &Link, method: &str, params: impl Serialize) -> Result<Value> {
+    let params = serde_json::to_value(params).map_err(|e| Error::Message(e.to_string()))?;
+    let mut inner = link.lock();
+    let id = inner.next_id;
+    inner.next_id += 1;
+    send(&mut *inner.output, &Message::request(id, method, params))?;
+    match receive(&mut *inner.input)? {
+        None => Err(Error::Message("escadre closed the connection".into())),
+        Some(reply) if reply.method.is_none() && reply.id == Some(id) => match reply.error {
+            Some(error) => Err(error.into()),
+            None => Ok(reply.result.unwrap_or(Value::Null)),
+        },
+        Some(_) => Err(Error::Message(format!("expected the answer to {method}"))),
     }
 }
 
@@ -210,19 +258,28 @@ struct RemoteFs<'l, 'a> {
 
 impl RemoteFs<'_, '_> {
     fn call(&self, method: &str, params: impl Serialize) -> Result<Value> {
-        let params = serde_json::to_value(params).map_err(|e| Error::Message(e.to_string()))?;
-        let mut inner = self.link.lock();
-        let id = inner.next_id;
-        inner.next_id += 1;
-        send(&mut *inner.output, &Message::request(id, method, params))?;
-        match receive(&mut *inner.input)? {
-            None => Err(Error::Message("escadre closed the connection".into())),
-            Some(reply) if reply.method.is_none() && reply.id == Some(id) => match reply.error {
-                Some(error) => Err(error.into()),
-                None => Ok(reply.result.unwrap_or(Value::Null)),
-            },
-            Some(_) => Err(Error::Message(format!("expected the answer to {method}"))),
-        }
+        request(self.link, method, params)
+    }
+}
+
+/// The plugin's probe while `detect` runs: every call is a `probe/*` request answered by Escadre.
+struct RemoteProbe<'l, 'a> {
+    link: &'l Link<'a>,
+}
+
+impl Probe for RemoteProbe<'_, '_> {
+    fn which(&self, name: &str) -> Result<Option<String>> {
+        let found = request(self.link, "probe/which", NameParams { name: name.into() })?;
+        let result: WhichResult =
+            serde_json::from_value(found).map_err(|e| Error::Message(e.to_string()))?;
+        Ok(result.path)
+    }
+
+    fn version(&self, path: &str) -> Result<VersionOutput> {
+        let ran = request(self.link, "probe/version", PathParams { path: path.into() })?;
+        let result: VersionResult =
+            serde_json::from_value(ran).map_err(|e| Error::Message(e.to_string()))?;
+        result.output()
     }
 }
 
@@ -277,6 +334,13 @@ impl FileSystem for RemoteFs<'_, '_> {
     fn list_dir(&self, path: &str) -> Result<Option<Vec<String>>> {
         let result: EntriesResult =
             serde_json::from_value(self.call("fs/listDir", PathParams { path: path.into() })?)
+                .map_err(|e| Error::Message(e.to_string()))?;
+        Ok(result.entries)
+    }
+
+    fn entries(&self, path: &str) -> Result<Option<Vec<DirEntry>>> {
+        let result: DirEntriesResult =
+            serde_json::from_value(self.call("fs/entries", PathParams { path: path.into() })?)
                 .map_err(|e| Error::Message(e.to_string()))?;
         Ok(result.entries)
     }

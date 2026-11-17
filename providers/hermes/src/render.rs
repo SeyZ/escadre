@@ -163,7 +163,7 @@ fn fill(value: &str, vars: &BTreeMap<String, Secret>) -> String {
 }
 
 /// A channel's lines in the profile's `.env` (M5 spec §4.3), values unquoted.
-fn env_block(channel: &ChannelSpec, vars: &BTreeMap<String, Secret>) -> String {
+pub(crate) fn env_block(channel: &ChannelSpec, vars: &BTreeMap<String, Secret>) -> String {
     let value = |var: &str| {
         vars.get(var)
             .cloned()

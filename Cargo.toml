@@ -9,6 +9,7 @@ members = [
     "providers/hermes",
     "providers/claude-managed-agents",
     "crates/escadre",
+    "crates/escadre-fake-tool",
 ]
 
 [workspace.package]

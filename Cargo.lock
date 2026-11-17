@@ -310,10 +310,20 @@ dependencies = [
 ]
 
 [[package]]
+name = "escadre-fake-tool"
+version = "0.1.0"
+dependencies = [
+ "escadre-core",
+ "escadre-provider",
+ "tempfile",
+]
+
+[[package]]
 name = "escadre-hermes"
 version = "0.1.0"
 dependencies = [
  "escadre-provider",
+ "indexmap",
  "saphyr-parser",
  "serde_json",
 ]
@@ -330,6 +340,7 @@ dependencies = [
 name = "escadre-provider"
 version = "0.1.0"
 dependencies = [
+ "escadre-provider",
  "indexmap",
  "json5",
  "serde",

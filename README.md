@@ -13,27 +13,19 @@ Define your agents in a single file and deploy them to Claude Code, Codex, OpenC
 npx escadre init
 ```
 
-`init` finds the agent tools installed on your machine and writes an `escadre.yaml` for the agents you already have:
+`init` finds the agent tools on your machine and writes a starter `escadre.yaml` with an agent for each, plus a role file. It asks no questions and never overwrites a file.
 
 ```yaml
-tools:
-  github:
-    command: npx
-    args: ["-y", "@modelcontextprotocol/server-github"]
-    env:
-      GITHUB_PERSONAL_ACCESS_TOKEN: ${GITHUB_PERSONAL_ACCESS_TOKEN}
+version: 1
 
 agents:
-  reviewer:
+  assistant:
     provider: claude-code
-    workspace: ./agents/reviewer
-    role: ./roles/reviewer.md
-    skills: [./skills/code-review]
-    tools: [github]
+    workspace: ./agents/assistant
+    role: ./roles/assistant.md
     rights:
-      allow: [files.read, github.get_pull_request]
-      ask: [github.add_issue_comment]
-      deny: [shell]
+      allow: [files.read]
+      ask: [files.write, shell, web.fetch]
 ```
 
 Preview the changes, then apply them:
@@ -42,6 +34,30 @@ Preview the changes, then apply them:
 npx escadre plan
 npx escadre apply
 ```
+
+To start from an example instead, run `npx escadre init --example basic`.
+
+## Bringing Existing Agents
+
+Already have agents? `import` finds them and shows what it would add to `escadre.yaml`. Nothing changes until you pass `--yes`.
+
+```
+$ npx escadre import
+
+  + reviewer  claude-code  ~/agents/reviewer
+      + allow  files.read
+      + deny   shell
+      + roles/reviewer.md
+
+  1 to import
+  Run escadre import --yes to bring it under management.
+```
+
+`import` never touches your agents' files. When a file says the same thing Escadre would write but formats it differently, `import` lists it, and your next `apply` rewrites it in Escadre's format. Tokens that OpenClaw and Hermes keep in their files become variables, and `import` tells you which ones to set. Claude Code and Codex files must already read their tokens from variables: when one holds a token, `import` tells you how to move it. When an agent uses something Escadre can't express, `import` leaves it alone and tells you what to change, and that change never gives the agent more access.
+
+Once an agent is imported, Escadre manages its files. Running `destroy`, or removing the agent from `escadre.yaml` and running `apply`, deletes them, including the ones that existed before you imported it.
+
+`import` copies each agent's instructions and skills into `roles/` and `skills/`, so check both folders for tokens before you commit.
 
 ## Switching Providers
 
@@ -189,6 +205,19 @@ $ npx escadre plan
 
 Stop the OpenClaw gateway, then run `npx escadre apply --handover`. Escadre sets up the new agent, moves its bots, then removes the old one.
 
+## Checking Your Agents
+
+```
+$ npx escadre status
+
+  reviewer  claude-code  ok       on ci
+  support   hermes       drifted  on ops
+
+  2 agents: 1 ok, 1 drifted
+```
+
+`escadre doctor` checks your setup without changing anything: `escadre.yaml`, the state file, your variables, your SSH hosts, the tools on each machine and your provider accounts. Each problem comes with a fix.
+
 ## Providers
 
 | Provider | Package | Status |
@@ -250,13 +279,14 @@ Official providers ship inside the `escadre` binary. You can name one by its pac
 
 | Command | Description |
 |---|---|
-| `escadre init` | Create `escadre.yaml` from the agents on this machine |
+| `escadre init` | Create a starter `escadre.yaml` for the tools on this machine |
 | `escadre validate` | Check your configuration |
 | `escadre plan` | Preview changes |
 | `escadre apply` | Apply changes |
 | `escadre drift` | Show changes made outside Escadre |
 | `escadre import` | Bring existing agents under management |
-| `escadre status` | List all agents across providers |
+| `escadre status` | Show every agent and whether it matches `escadre.yaml` |
+| `escadre doctor` | Check your setup and point at fixes |
 | `escadre destroy` | Remove agents |
 
 Add `--json` to any command to get one JSON document on stdout instead of text:
@@ -265,7 +295,7 @@ Add `--json` to any command to get one JSON document on stdout instead of text:
 npx escadre plan --json
 ```
 
-With `--json`, Escadre never prompts, so `apply` and `destroy` need `--yes`. Exit codes stay the same: 0 on success, 1 on an error, 2 when `drift` finds changes.
+With `--json`, Escadre never prompts, so `apply` and `destroy` need `--yes`. Exit codes stay the same: 0 on success, 1 on an error, 2 when `drift` finds changes or `status` finds an agent drifted or missing.
 
 ## How It Works
 

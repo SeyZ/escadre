@@ -4,17 +4,24 @@
 #![forbid(unsafe_code)]
 
 mod config;
+mod detect;
 mod inspect;
+mod list;
+pub mod model;
 mod rights;
 mod toml;
 mod tools;
 
 use std::collections::BTreeMap;
 
+use escadre_provider::kit::import::instruction_normal_form;
 use escadre_provider::{
-    AgentSpec, Diagnostic, Error, HostInfo, Provider, ProviderContext, Resource, Result,
+    AgentSpec, DetectContext, Detection, Diagnostic, Error, HostInfo, ImportedAgent, ListContext,
+    Provider, ProviderContext, Resource, Result, Starter,
 };
 use toml_edit::{Decor, DocumentMut, Item, RawString, Table};
+
+pub use detect::version as codex_version;
 
 pub struct Codex;
 
@@ -27,6 +34,41 @@ impl Provider for Codex {
 
     fn env(&self) -> Vec<String> {
         vec!["CODEX_HOME".into()]
+    }
+
+    fn detect(&self, ctx: &DetectContext) -> Detection {
+        detect::detect(ctx)
+    }
+
+    /// The workspaces `~/.codex/config.toml` trusts, and `--path` (M7 spec §7.3).
+    fn list(&self, ctx: &ListContext) -> Result<Vec<ImportedAgent>> {
+        Ok(list::list(ctx))
+    }
+
+    /// M7 §4: the instruction rule for `AGENTS.md`, the model rule for `.codex/config.toml`, the
+    /// text itself for the trust table, skill files and any id that could be one. Import only:
+    /// `plan` and `drift` compare bytes.
+    fn normalize(&self, id: &str, text: &str) -> Result<String> {
+        Ok(if id.contains('#') || id.contains("/.agents/skills/") {
+            text.to_string()
+        } else if id.ends_with("/AGENTS.md") {
+            instruction_normal_form(text)
+        } else if id.ends_with("/.codex/config.toml") {
+            model::normalize(text)
+        } else {
+            text.to_string()
+        })
+    }
+
+    /// Reads and shell allowed, writes asked: no M3 error and no `codex/shell-unlisted` (M7 spec
+    /// §6.2).
+    fn starter(&self) -> Option<Starter> {
+        Some(Starter {
+            workspace: true,
+            allow: vec!["files.read".into(), "shell".into()],
+            ask: vec!["files.write".into()],
+            ..Starter::default()
+        })
     }
 
     fn check(&self, agent: &AgentSpec) -> Vec<Diagnostic> {
@@ -70,20 +112,12 @@ impl Provider for Codex {
 
     fn inspect(&self, agent: &AgentSpec, ctx: &ProviderContext) -> Result<Vec<Diagnostic>> {
         let name = agent.name.as_str();
-        let relative = ctx
-            .env
-            .get("CODEX_HOME")
-            .filter(|dir| !dir.is_empty() && !dir.starts_with('/'));
         let mut found = Vec::new();
-        if let Some(dir) = relative {
+        if let Some(refused) = relative_home(&ctx.env) {
             found.push(
-                Diagnostic::error(
-                    "codex/relative-home",
-                    format!("CODEX_HOME should be an absolute path (found {dir})"),
-                )
-                .with_fix("set CODEX_HOME to an absolute path, or unset it")
-                .with_agent(name)
-                .with_path(vec!["agents".into(), name.into()]),
+                refused
+                    .with_agent(name)
+                    .with_path(vec!["agents".into(), name.into()]),
             );
             return Ok(found);
         }
@@ -276,7 +310,7 @@ fn parse(text: &str, shown: &str) -> Result<DocumentMut> {
 }
 
 /// The 1-based line and column (in characters) of byte `offset` in `text`, as toml_edit counts them.
-fn line_and_column(text: &str, offset: usize) -> (usize, usize) {
+pub(crate) fn line_and_column(text: &str, offset: usize) -> (usize, usize) {
     let before = text.get(..offset).unwrap_or(text);
     let line_start = before.rfind('\n').map_or(0, |i| i + 1);
     (
@@ -533,6 +567,21 @@ fn normalize_path(path: &str) -> String {
     } else {
         joined
     }
+}
+
+/// `codex/relative-home` when `CODEX_HOME` is set to a path that isn't absolute, read from the
+/// variable as set (so `/` is absolute).
+pub(crate) fn relative_home(env: &BTreeMap<String, String>) -> Option<Diagnostic> {
+    let dir = env
+        .get("CODEX_HOME")
+        .filter(|dir| !dir.is_empty() && !dir.starts_with('/'))?;
+    Some(
+        Diagnostic::error(
+            "codex/relative-home",
+            format!("CODEX_HOME should be an absolute path (found {dir})"),
+        )
+        .with_fix("set CODEX_HOME to an absolute path, or unset it"),
+    )
 }
 
 /// `$CODEX_HOME` when it's set and not empty, else `<home>/.codex`.

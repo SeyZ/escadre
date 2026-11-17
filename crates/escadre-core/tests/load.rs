@@ -496,3 +496,18 @@ fn describes_channels_in_the_json_schema() {
         serde_json::json!({ "type": "boolean" })
     );
 }
+
+#[test]
+fn reads_a_file_with_a_byte_order_mark_like_one_without() {
+    let plain = load(BASE);
+    let marked = load(&format!("\u{feff}{BASE}"));
+    assert_eq!(marked.diagnostics, plain.diagnostics);
+    assert_eq!(marked.config.unwrap().raw, plain.config.unwrap().raw);
+    // Locations still count from the first line and column.
+    let broken = load("\u{feff}agents:\n  reviewer:\n    provider: [\n");
+    let unmarked = load("agents:\n  reviewer:\n    provider: [\n");
+    assert_eq!(broken.diagnostics, unmarked.diagnostics);
+    let first_line = load("\u{feff}agents: 'x\n");
+    assert!(!first_line.diagnostics.is_empty());
+    assert_eq!(first_line.diagnostics, load("agents: 'x\n").diagnostics);
+}

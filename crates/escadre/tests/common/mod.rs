@@ -73,7 +73,8 @@ impl Project {
     /// environment: no provider home (`CLAUDE_CONFIG_DIR`, `CODEX_HOME`, `OPENCLAW_*`), no API
     /// key, no proxy, no value a test resolves unless the test sets it, and no agent tool on
     /// `PATH`. API requests may reach only `127.0.0.1` and `[::1]` (M6 spec §10), by default a
-    /// closed port: a test that forgets its fake server fails with `api/unreachable`.
+    /// closed port: a test that forgets its fake server fails with `api/unreachable`. A probe
+    /// waits 60 seconds for `--version`, not 5, so a fake tool answers on a loaded machine.
     pub fn escadre_in(&self, cwd: &Path) -> Command {
         let mut cmd = Command::new(env!("CARGO_BIN_EXE_escadre"));
         cmd.current_dir(cwd)
@@ -83,7 +84,8 @@ impl Project {
             .env("NO_COLOR", "1")
             .env("GITHUB_TOKEN", "s3cret")
             .env("ESCADRE_TEST_LOOPBACK_ONLY", "1")
-            .env("ESCADRE_ANTHROPIC_BASE_URL", "http://127.0.0.1:9");
+            .env("ESCADRE_ANTHROPIC_BASE_URL", "http://127.0.0.1:9")
+            .env("ESCADRE_TEST_PROBE_TIMEOUT", "60");
         cmd
     }
 
@@ -152,7 +154,8 @@ pub fn hold_a_value(p: &Project) {
 /// argument on its own line to `args.log` and the environment it was started with to `env.log`,
 /// skips the options up to `--` (`-O exit` exits 0), then runs the command with `sh`, stdin
 /// passed through, in `HOME=$ESCADRE_FAKE_SSH_ROOT/<host>/home`. Like a real host, the command
-/// sees only `HOME`, `PATH` and what `<host>/env` sets, never this machine's environment.
+/// sees only `HOME`, `PATH` (`<host>/bin`, then `/usr/bin:/bin`, M7 spec §13) and what
+/// `<host>/env` sets, never this machine's environment or tools.
 /// `down.internal` is unreachable. `echo.internal`, and a host `Fleet::echo_writes` marks, fail
 /// every write whose content holds a token (`Token"` in OpenClaw's JSON, a `_TOKEN` key in
 /// Hermes's YAML and dotenv), copying that content to stderr on one line. For a host
@@ -201,7 +204,7 @@ if [ "$echoes" = yes ] || [ -d "$dir/writes" ]; then
 fi
 HOME="$ESCADRE_FAKE_SSH_ROOT/$host/home"
 mkdir -p "$HOME" && cd "$HOME" || exit 255
-exec env -i HOME="$HOME" PATH="$PATH" sh -c '
+exec env -i HOME="$HOME" PATH="$ESCADRE_FAKE_SSH_ROOT/$host/bin:/usr/bin:/bin" sh -c '
 if [ -f "$1" ]; then set -a; . "$1"; set +a; fi
 eval "$2"' sh "$ESCADRE_FAKE_SSH_ROOT/$host/env" "$1"
 "#;
@@ -244,6 +247,11 @@ impl Fleet {
         cmd.env("PATH", path)
             .env("ESCADRE_FAKE_SSH_ROOT", self.root.path());
         cmd
+    }
+
+    /// The directory of the fake `ssh`, for a test that sets its own `PATH`.
+    pub fn bin_path(&self) -> String {
+        self.bin.path().display().to_string()
     }
 
     /// `host`'s home, as the fake `ssh` sets it.
@@ -337,5 +345,142 @@ impl Fleet {
     /// Rewrites `escadre.yaml`.
     pub fn configure(&self, config: &str) {
         std::fs::write(self.project.path("escadre.yaml"), config).unwrap();
+    }
+}
+
+/// A project dir with nothing in it, and a separate, empty home.
+pub fn empty_project() -> Project {
+    Project {
+        dir: TempDir::new().unwrap(),
+        home: TempDir::new().unwrap(),
+    }
+}
+
+/// Copies of the fake tool (M7 spec §13) in a temp `bin`, and the log every copy appends to.
+/// `PATH` for a command is that `bin`, then `system_path()`, so a real tool installed elsewhere is
+/// never found and `ssh` still refuses to run.
+pub struct Tools {
+    pub bin: TempDir,
+    log_dir: TempDir,
+}
+
+/// One run of a fake tool, as it logged it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ToolRun {
+    pub name: String,
+    pub args: String,
+    pub cwd: String,
+    pub vars: String,
+    pub pid: String,
+}
+
+/// `path`, once it's the fake tool's binary: a CLI test run on its own doesn't build it.
+pub fn fake_tool_at(path: &Path) -> std::path::PathBuf {
+    assert!(
+        path.is_file(),
+        "{} is missing: run cargo build -p escadre-fake-tool first",
+        path.display()
+    );
+    path.to_path_buf()
+}
+
+impl Tools {
+    /// The fake tool binary, built next to `escadre` by `cargo test --workspace`.
+    pub fn binary() -> std::path::PathBuf {
+        fake_tool_at(&Path::new(env!("CARGO_BIN_EXE_escadre")).with_file_name("escadre-fake-tool"))
+    }
+
+    pub fn new(names: &[&str]) -> Tools {
+        let tools = Tools {
+            bin: TempDir::new().unwrap(),
+            log_dir: TempDir::new().unwrap(),
+        };
+        let log = tools.log_dir.path().join("tools.log");
+        std::fs::write(
+            tools.bin.path().join("fake-tool.log-path"),
+            log.to_string_lossy().as_bytes(),
+        )
+        .unwrap();
+        for name in names {
+            tools.add(name);
+        }
+        tools
+    }
+
+    /// Copies (never symlinks) the fake tool in as `name`.
+    pub fn add(&self, name: &str) {
+        self.install(self.bin.path(), name);
+    }
+
+    /// Copies the fake tool into `dir` (a fake host's `bin`, say) as `name`, logging to this log.
+    pub fn install(&self, dir: &Path, name: &str) {
+        std::fs::create_dir_all(dir).unwrap();
+        std::fs::copy(Tools::binary(), dir.join(name)).unwrap();
+        if dir != self.bin.path() {
+            std::fs::copy(
+                self.bin.path().join("fake-tool.log-path"),
+                dir.join("fake-tool.log-path"),
+            )
+            .unwrap();
+        }
+    }
+
+    /// `sleep`, `silent`, `fail` or `stdin` for `name` (M7 spec §13's variants).
+    pub fn mode(&self, name: &str, mode: &str) {
+        std::fs::write(self.bin.path().join(format!("{name}.mode")), mode).unwrap();
+    }
+
+    /// `<before><bin>:<system_path()>`.
+    pub fn search_path(&self, before: &str) -> std::ffi::OsString {
+        format!("{before}{}:{}", self.bin.path().display(), system_path()).into()
+    }
+
+    pub fn runs(&self) -> Vec<ToolRun> {
+        std::fs::read_to_string(self.log_dir.path().join("tools.log"))
+            .unwrap_or_default()
+            .lines()
+            .map(|line| {
+                let f: Vec<&str> = line.split('\t').collect();
+                ToolRun {
+                    name: f[0].into(),
+                    args: f[1].into(),
+                    cwd: f[2].into(),
+                    vars: f[3].into(),
+                    pid: f[4].into(),
+                }
+            })
+            .collect()
+    }
+
+    /// Every run was `<tool> --version`, from a directory that's gone, seeing only `HOME` and
+    /// `PATH` (M7 spec §13).
+    pub fn assert_only_version(&self) {
+        for run in self.runs() {
+            assert_eq!(
+                run.args, "--version",
+                "{} ran with other arguments",
+                run.name
+            );
+            assert!(
+                !Path::new(&run.cwd).exists(),
+                "{} ran in {}, which still exists",
+                run.name,
+                run.cwd
+            );
+            assert_eq!(
+                run.vars, "HOME,PATH",
+                "{} saw more than HOME and PATH",
+                run.name
+            );
+        }
+    }
+}
+
+impl Project {
+    /// `escadre` in the project dir with `tools` first on `PATH`, then `system_path()`.
+    pub fn escadre_with(&self, tools: &Tools) -> Command {
+        let mut cmd = self.escadre();
+        cmd.env("PATH", tools.search_path(""));
+        cmd
     }
 }

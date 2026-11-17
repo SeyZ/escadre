@@ -3,7 +3,10 @@ use std::collections::{BTreeMap, BTreeSet};
 use serde::{Deserialize, Serialize};
 
 use crate::http::HttpTransport;
-use crate::{AgentSpec, Capabilities, Diagnostic, Error, Resource, Result};
+use crate::{
+    AgentSpec, Capabilities, DetectContext, Detection, Diagnostic, Error, ImportedAgent,
+    ListContext, Resource, Result, Starter,
+};
 
 /// What an applied change did to an agent, for `Provider::gateway_hint`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -35,6 +38,81 @@ pub trait FileSystem: Send + Sync {
     /// Entry names of a directory, sorted by bytes; `None` if it isn't a directory.
     fn list_dir(&self, path: &str) -> Result<Option<Vec<String>>> {
         Err(Error::Message(format!("can't list {path} here")))
+    }
+    /// M7: entries of a directory without "." and "..", sorted by name (bytewise), symlinks not
+    /// followed; `None` if `path` isn't a directory.
+    fn entries(&self, path: &str) -> Result<Option<Vec<DirEntry>>> {
+        Err(Error::Message(format!("can't list {path} here")))
+    }
+}
+
+/// What a directory entry is, without following a symlink.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum EntryKind {
+    File,
+    Dir,
+    Symlink,
+    Other,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DirEntry {
+    pub name: String,
+    pub kind: EntryKind,
+}
+
+impl DirEntry {
+    pub fn new(name: impl Into<String>, kind: EntryKind) -> DirEntry {
+        DirEntry {
+            name: name.into(),
+            kind,
+        }
+    }
+}
+
+/// The file system the core hands `detect` and `list` (M7 spec §3.4): reads go through, and every
+/// write fails with `<provider> tried to write while <activity>`.
+pub struct ReadOnlyFs<'a> {
+    inner: &'a dyn FileSystem,
+    refusal: String,
+}
+
+impl<'a> ReadOnlyFs<'a> {
+    /// `activity` is `detecting` or `listing`.
+    pub fn new(inner: &'a dyn FileSystem, provider: &str, activity: &str) -> ReadOnlyFs<'a> {
+        ReadOnlyFs {
+            inner,
+            refusal: format!("{provider} tried to write while {activity}"),
+        }
+    }
+
+    fn refuse(&self) -> Result<()> {
+        Err(Error::Message(self.refusal.clone()))
+    }
+}
+
+impl FileSystem for ReadOnlyFs<'_> {
+    fn read(&self, path: &str) -> Result<Option<String>> {
+        self.inner.read(path)
+    }
+    fn write(&self, _path: &str, _content: &str) -> Result<()> {
+        self.refuse()
+    }
+    fn remove(&self, _path: &str, _prune_up_to: Option<&str>) -> Result<()> {
+        self.refuse()
+    }
+    fn write_private(&self, _path: &str, _content: &str) -> Result<()> {
+        self.refuse()
+    }
+    fn exists(&self, path: &str) -> Result<bool> {
+        self.inner.exists(path)
+    }
+    fn list_dir(&self, path: &str) -> Result<Option<Vec<String>>> {
+        self.inner.list_dir(path)
+    }
+    fn entries(&self, path: &str) -> Result<Option<Vec<DirEntry>>> {
+        self.inner.entries(path)
     }
 }
 
@@ -79,6 +157,19 @@ impl ProviderContext<'_> {
         HostInfo {
             home: self.home.clone(),
             env: self.env.clone(),
+        }
+    }
+
+    /// The same placement seen through `fs`, such as a [`ReadOnlyFs`] over this one's. Keeps
+    /// `http` and `account`; [`DetectContext::new`] drops `http`, so detecting sends nothing.
+    pub fn with_fs<'b>(&'b self, fs: &'b dyn FileSystem) -> ProviderContext<'b> {
+        ProviderContext {
+            fs,
+            home: self.home.clone(),
+            env: self.env.clone(),
+            env_present: self.env_present.clone(),
+            http: self.http,
+            account: self.account.clone(),
         }
     }
 }
@@ -151,4 +242,51 @@ pub trait Provider: Send + Sync {
     fn take_warnings(&self) -> Vec<Diagnostic> {
         Vec::new()
     }
+    /// M7: whether this provider's tool is installed on the placement (§3.1). Never fails: a probe
+    /// error becomes a warning with its code. The default says it can't tell.
+    fn detect(&self, _ctx: &DetectContext) -> Detection {
+        no_detection(self.name())
+    }
+    /// M7: the agent `init` writes for this provider (§6.2).
+    fn starter(&self) -> Option<Starter> {
+        None
+    }
+    /// M7: the agents on the placement, for `import` (§3.3). Reads only through `ctx.host.fs`
+    /// and, for API providers, `GET` requests; never runs anything.
+    fn list(&self, _ctx: &ListContext) -> Result<Vec<ImportedAgent>> {
+        Err(no_listing(self.name()))
+    }
+    /// M7: one read-only request proving an API account answers with its key. Never contacts a
+    /// model.
+    fn ping(&self, _ctx: &ProviderContext) -> Result<()> {
+        Ok(())
+    }
+    /// M7: the normal form of `text` as the content of resource `id` (§3.5, §4). Import only. Pure.
+    /// An error fails closed: `import` never takes a text it couldn't normalize as equivalent.
+    fn normalize(&self, _id: &str, text: &str) -> Result<String> {
+        Ok(text.to_string())
+    }
+}
+
+/// The default `detect` of provider `name`, which can't tell: installed, with a warning. Also what
+/// a plugin that predates `detect` gets.
+pub(crate) fn no_detection(name: &str) -> Detection {
+    Detection {
+        installed: true,
+        version: None,
+        diagnostics: vec![Diagnostic::warning(
+            format!("{name}/no-detect"),
+            format!("escadre-provider-{name} doesn't say whether its tool is installed"),
+        )],
+    }
+}
+
+/// The default `list` of provider `name`: `import/unsupported`. Also what a plugin that predates
+/// `list` gets.
+pub(crate) fn no_listing(name: &str) -> Error {
+    Diagnostic::error(
+        "import/unsupported",
+        format!("escadre-provider-{name} can't list its agents"),
+    )
+    .into()
 }

@@ -542,6 +542,31 @@ fn suggests_quoting_a_provider_that_starts_with_an_at_sign() {
         .stderr("  ✕ unexpected character: `@'  escadre.yaml:8:15\n    → quote it: provider: \"@escadre/codex\"\n");
 }
 
+/// DECISIONS 91 (g): the global flags read true for every command, `init` and `import` too.
+#[test]
+fn describes_the_global_flags_in_words_true_for_every_command() {
+    let p = project(REVIEWER);
+    for command in ["init", "import", "apply", "destroy", "plan", "doctor"] {
+        let out = p.escadre().args([command, "--help"]).output().unwrap();
+        let help = String::from_utf8(out.stdout).unwrap();
+        assert_eq!(out.status.code(), Some(0), "{command}");
+        assert!(
+            help.contains("Don't ask; with import, write what the preview shows\n"),
+            "{command}: {help}"
+        );
+        assert!(
+            help.contains(
+                "Path to escadre.yaml (default: the nearest one in this directory or a parent; init writes ./escadre.yaml)\n"
+            ),
+            "{command}: {help}"
+        );
+        assert!(
+            !help.contains("Apply or destroy without asking"),
+            "{command}"
+        );
+    }
+}
+
 #[test]
 fn lets_only_apply_hand_bots_over() {
     let p = project(REVIEWER);

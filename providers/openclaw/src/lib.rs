@@ -6,7 +6,9 @@
 #![forbid(unsafe_code)]
 
 mod check;
+mod detect;
 mod inspect;
+mod list;
 mod paths;
 mod render;
 
@@ -15,7 +17,8 @@ use escadre_provider::kit::json_keys::{
 };
 use escadre_provider::{
     AgentSpec, Capabilities, ChangeAction, ChannelKind, ChannelSupport, ChannelTypeSupport,
-    Diagnostic, Error, HostInfo, Provider, ProviderContext, Resource, Result, Support,
+    DetectContext, Detection, Diagnostic, Error, HostInfo, ImportedAgent, ListContext, Provider,
+    ProviderContext, Resource, Result, Starter, Support,
 };
 
 use crate::paths::{CONFIG_PATH, PROFILE, STATE_DIR, tilde};
@@ -29,6 +32,36 @@ impl Provider for OpenClaw {
 
     fn env(&self) -> Vec<String> {
         vec![CONFIG_PATH.into(), STATE_DIR.into(), PROFILE.into()]
+    }
+
+    fn detect(&self, ctx: &DetectContext) -> Detection {
+        detect::detect(ctx)
+    }
+
+    /// The entries of `agents.entries` and the channels Escadre's bindings route to them, their
+    /// tokens moved to variables (M7 spec §7.3). Read only.
+    fn list(&self, ctx: &ListContext) -> Result<Vec<ImportedAgent>> {
+        list::list(ctx)
+    }
+
+    /// M7 §4: the instruction rule for `AGENTS.md`, the text itself for everything else: its keys
+    /// already read as M4's canonical text. Import only: `plan` and `drift` compare bytes.
+    fn normalize(&self, id: &str, text: &str) -> Result<String> {
+        Ok(
+            if id.starts_with("file:") && !id.contains('#') && id.ends_with("/AGENTS.md") {
+                escadre_provider::kit::import::instruction_normal_form(text)
+            } else {
+                text.to_string()
+            },
+        )
+    }
+
+    /// No rights: openclaw rejects every right (M4 §7.4, DECISIONS 21; M7 spec §6.2).
+    fn starter(&self) -> Option<Starter> {
+        Some(Starter {
+            workspace: true,
+            ..Starter::default()
+        })
     }
 
     fn check(&self, agent: &AgentSpec) -> Vec<Diagnostic> {

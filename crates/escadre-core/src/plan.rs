@@ -5,7 +5,7 @@ use std::path::Path;
 
 use escadre_provider::{
     AgentSpec, ChangeAction, Diagnostic, Error, HostInfo, PathSegment, Provider, ProviderContext,
-    Resource, Rights, Secret, Upload, mask,
+    ReadOnlyFs, Resource, Rights, Secret, Upload, mask,
 };
 use serde::Serialize;
 
@@ -295,6 +295,10 @@ pub struct PlanOutput {
     pub channel_diagnostics: Vec<Diagnostic>,
     /// `inspect` warnings and any errors; an error means the plan must not be applied.
     pub diagnostics: Vec<Diagnostic>,
+    /// Agents an error kept out of the plan, in name order: their own, or the other side of a
+    /// handover. Failures are reported once per host and account, so some have no diagnostic
+    /// naming them.
+    pub blocked: Vec<String>,
 }
 
 /// What a plan knows beyond agents and state. `Debug` shows names only.
@@ -348,7 +352,7 @@ pub fn diff_rights(previous: &RightsState, next: &RightsState) -> Vec<RightsChan
 }
 
 /// The resources an agent renders on one placement.
-struct Placement<'a> {
+struct Rendered<'a> {
     host: Option<&'a Host>,
     /// The key variable of the account an API agent is placed in.
     account: Option<String>,
@@ -506,7 +510,7 @@ pub fn compute_plan_with(
     // Diagnostics buffered per agent, so M1 order is kept (agent A's inspect, then A's resources, then B's).
     let mut agent_diagnostics: HashMap<&str, Vec<Diagnostic>> = HashMap::new();
     // The rendered resources for each agent and placement, so the main loop doesn't render again.
-    let mut placements_map: HashMap<&str, Vec<Placement>> = HashMap::new();
+    let mut placements_map: HashMap<&str, Vec<Rendered>> = HashMap::new();
     // Agents an error keeps out of the plan, in whole or in part.
     let mut blocked_agents: HashSet<String> = HashSet::new();
     // Account failures already reported, as (key variable, code, message): an account that fails
@@ -546,9 +550,9 @@ pub fn compute_plan_with(
                 if old == new || !inputs.values.contains_key(old) {
                     continue;
                 }
-                let read = hosts
-                    .account(provider, old)
-                    .and_then(|ctx| agent.provider.read(id_in_account(old, id), &ctx));
+                let read = hosts.account(provider, old).and_then(|ctx| {
+                    read_only(agent.provider.as_ref(), id_in_account(old, id), &ctx)
+                });
                 if let Err(error) = read {
                     let d = failed(error, name, None);
                     push_failure(&mut agent_diags, &mut account_errors, Some(old), d);
@@ -572,7 +576,7 @@ pub fn compute_plan_with(
                     desired.insert(name, provider, id.clone(), place);
                     agent_renders.push(id);
                 }
-                placements_list.push(Placement {
+                placements_list.push(Rendered {
                     host: None,
                     account: Some(var.to_string()),
                     rendered: agent.resources.clone(),
@@ -594,23 +598,8 @@ pub fn compute_plan_with(
                 Some(with) => placed(with, key, &ctx.home),
                 None => Cow::Borrowed(spec.as_ref()),
             };
-            match agent.provider.inspect(&valued, &ctx) {
-                Ok(found) => agent_diags.extend(found.into_iter().map(|mut d| {
-                    d.agent.get_or_insert_with(|| name.to_string());
-                    if let Some(key) = key {
-                        d.host.get_or_insert_with(|| key.to_string());
-                    }
-                    // Located for agents that listen to channels or live in an account; M1 to
-                    // M3's stay unlocated.
-                    if let Some(config) = inputs.config
-                        && (!agent.spec.channels.is_empty() || account.is_some())
-                        && d.location.is_none()
-                        && !d.path.is_empty()
-                    {
-                        d.location = Some(config.locate(&d.path));
-                    }
-                    d
-                })),
+            match inspect_placed(agent, &valued, &ctx, key, account.is_some(), inputs.config) {
+                Ok(found) => agent_diags.extend(found),
                 // An account that can't be listed isn't read either.
                 Err(error) if account.is_some() => {
                     let d = failed(error, name, key);
@@ -661,7 +650,7 @@ pub fn compute_plan_with(
                 }
                 agent_renders.push(id);
             }
-            placements_list.push(Placement {
+            placements_list.push(Rendered {
                 host,
                 account: account.map(str::to_string),
                 rendered,
@@ -804,7 +793,7 @@ pub fn compute_plan_with(
                     blocked = true;
                     continue;
                 }
-                let actual = match agent.provider.read(&resource.id, &ctx) {
+                let actual = match read_only(agent.provider.as_ref(), &resource.id, &ctx) {
                     Ok(actual) => actual,
                     Err(error) => {
                         let d = failed(error, name, key);
@@ -1205,6 +1194,9 @@ pub fn compute_plan_with(
         }
     }
     dedupe_unreachable(&mut diagnostics);
+    let mut blocked: Vec<String> = blocked_agents.into_iter().chain(stopped).collect();
+    blocked.sort();
+    blocked.dedup();
     PlanOutput {
         plan: Plan {
             changes,
@@ -1212,6 +1204,7 @@ pub fn compute_plan_with(
         },
         channel_diagnostics: by_location(channel_diagnostics),
         diagnostics,
+        blocked,
     }
 }
 
@@ -1470,6 +1463,104 @@ fn refuse_foreign(
     Ok(())
 }
 
+/// `read` of `id` in `ctx` through a file system that refuses writes and removes, a plugin's
+/// `fs/*` calls included: reading never writes, whatever the command (DECISIONS 78, 91).
+pub(crate) fn read_only(
+    provider: &dyn Provider,
+    id: &str,
+    ctx: &ProviderContext,
+) -> escadre_provider::Result<Option<String>> {
+    let fs = ReadOnlyFs::new(ctx.fs, provider.name(), "reading");
+    provider.read(id, &ctx.with_fs(&fs))
+}
+
+/// `inspect` of `agent` as `spec` (placed on `key`, values written in) in `ctx`, the way `plan`
+/// runs it: each diagnostic naming the agent and the host, and located for agents that listen to
+/// channels or live in an account (`in_account`); M1 to M3's stay unlocated.
+fn inspect_placed(
+    agent: &ResolvedAgent,
+    spec: &AgentSpec,
+    ctx: &ProviderContext,
+    key: Option<&str>,
+    in_account: bool,
+    config: Option<&LoadedConfig>,
+) -> escadre_provider::Result<Vec<Diagnostic>> {
+    let name = agent.spec.name.as_str();
+    let located = !agent.spec.channels.is_empty() || in_account;
+    // `inspect` never writes or removes, a plugin's `fs/*` calls included, whatever the command
+    // (DECISIONS 78).
+    let fs = ReadOnlyFs::new(ctx.fs, agent.provider.name(), "inspecting");
+    Ok(agent
+        .provider
+        .inspect(spec, &ctx.with_fs(&fs))?
+        .into_iter()
+        .map(|mut d| {
+            d.agent.get_or_insert_with(|| name.to_string());
+            if let Some(key) = key {
+                d.host.get_or_insert_with(|| key.to_string());
+            }
+            if let Some(config) = config
+                && located
+                && d.location.is_none()
+                && !d.path.is_empty()
+            {
+                d.location = Some(config.locate(&d.path));
+            }
+            d
+        })
+        .collect())
+}
+
+/// Where an agent runs (M7): this machine, one host of its target, or its account.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub enum Placement {
+    Local,
+    /// A host key.
+    Host(String),
+    /// The variable holding the account's key.
+    Account(String),
+}
+
+/// Every placement of `agent`, in the order `plan` reaches them.
+pub fn agent_placements(agent: &ResolvedAgent, providers: &dyn ProviderResolver) -> Vec<Placement> {
+    placements(agent, providers)
+        .into_iter()
+        .map(|spot| match spot {
+            Spot::Local => Placement::Local,
+            Spot::Host(host) => Placement::Host(host.key.clone()),
+            Spot::Account(var) => Placement::Account(var),
+        })
+        .collect()
+}
+
+/// `inspect` of `agent` on `placement` exactly as `plan` runs it (M7 `doctor` check 6, `import`
+/// step 4): the resolved ones of `values` written in, the workspace expanded against a host's
+/// home, each diagnostic naming the agent and the host, and located like `plan` locates them,
+/// through a file system that refuses every write. A failure to reach the placement or to
+/// inspect is one `provider/failed` error.
+pub fn inspect_on(
+    agent: &ResolvedAgent,
+    placement: &Placement,
+    values: &BTreeMap<String, String>,
+    hosts: &dyn Hosts,
+    config: Option<&LoadedConfig>,
+) -> Vec<Diagnostic> {
+    let name = agent.spec.name.as_str();
+    let (key, account) = match placement {
+        Placement::Local => (None, None),
+        Placement::Host(key) => (Some(key.as_str()), None),
+        Placement::Account(var) => (None, Some(var.as_str())),
+    };
+    let ctx = match context(hosts, agent, key, account) {
+        Ok(ctx) => ctx,
+        Err(error) => return vec![failed(error, name, key)],
+    };
+    let with_values = (!agent.materialized.is_empty()).then(|| agent.spec_with(values));
+    let spec = placed(with_values.as_ref().unwrap_or(&agent.spec), key, &ctx.home);
+    inspect_placed(agent, &spec, &ctx, key, account.is_some(), config)
+        .unwrap_or_else(|error| vec![failed(error, name, key)])
+}
+
 /// Where an agent's resources live.
 enum Spot<'a> {
     Local,
@@ -1539,7 +1630,7 @@ fn context<'h>(
 }
 
 /// `spec` on `key`: as resolved on this machine, `on_host` on a remote host whose home is `home`.
-fn placed<'s>(spec: &'s AgentSpec, key: Option<&str>, home: &str) -> Cow<'s, AgentSpec> {
+pub(crate) fn placed<'s>(spec: &'s AgentSpec, key: Option<&str>, home: &str) -> Cow<'s, AgentSpec> {
     match key {
         None => Cow::Borrowed(spec),
         Some(_) => Cow::Owned(on_host(spec, home)),

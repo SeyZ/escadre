@@ -650,6 +650,11 @@ fn starts_ssh_without_the_variables_it_must_not_forward() {
         .without_env(vec!["HOME".into()])
         .run(&args(&["x"]), None);
     assert_eq!(out.stdout, "unset");
+    let out = SpawnSsh::new(&script)
+        .without_env(vec!["HOME".into()])
+        .run_timed(&args(&["x"]), None, std::time::Duration::from_secs(5))
+        .unwrap();
+    assert_eq!(out.stdout, "unset", "the probe's ssh too");
     let out = SpawnSsh::new(&script).run(&args(&["x"]), None);
     assert_ne!(out.stdout, "unset");
 }

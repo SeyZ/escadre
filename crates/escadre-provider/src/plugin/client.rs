@@ -15,15 +15,18 @@ use serde_json::{Value, json};
 
 use super::PROTOCOL;
 use super::wire::{
-    AgentNameParams, AgentParams, ContentResult, DiagnosticsResult, FixResult, FsRemoveParams,
-    FsWriteParams, HintParams, HintResult, INVALID_PARAMS, IdParams, InitializeParams,
-    InitializeResult, InspectParams, METHOD_NOT_FOUND, Message, NameResult, NamesResult,
-    NoteResult, PathParams, RenderParams, ResourcesResult, RpcError, UnmanagedFixParams,
-    WriteParams, receive, send,
+    AgentNameParams, AgentParams, AgentsResult, ContentResult, DetectionResult, DiagnosticsResult,
+    DirEntriesResult, FixResult, FsRemoveParams, FsWriteParams, HintParams, HintResult, HostParams,
+    INVALID_PARAMS, IdParams, InitializeParams, InitializeResult, InspectParams, ListParams,
+    METHOD_NOT_FOUND, Message, NameParams, NameResult, NamesResult, NormalizeParams, NoteResult,
+    PathParams, RenderParams, ResourcesResult, RpcError, StarterResult, TextResult,
+    UnmanagedFixParams, VersionResult, WhichResult, WriteParams, receive, send,
 };
+use crate::provider::{no_detection, no_listing};
 use crate::{
-    AgentSpec, Capabilities, ChangeAction, Diagnostic, Error, FileSystem, HostInfo, Provider,
-    ProviderContext, Resource, Result, Severity,
+    AgentSpec, Capabilities, ChangeAction, DetectContext, Detection, Diagnostic, Error, FileSystem,
+    HostInfo, ImportedAgent, ListContext, Probe, Provider, ProviderContext, Resource, Result,
+    Severity, Starter, is_probe_name,
 };
 
 /// Where a plugin's stderr goes, one line at a time, without its newline. Escadre masks each
@@ -52,6 +55,17 @@ struct Connection {
     input: Box<dyn BufRead + Send>,
     output: Box<dyn Write + Send>,
     next_id: u64,
+}
+
+/// What answers the plugin's own requests while one of Escadre's is pending.
+#[derive(Clone, Copy, Default)]
+struct Peer<'a> {
+    /// `fs/*`; without one, every `fs/*` request is refused.
+    fs: Option<&'a dyn FileSystem>,
+    /// `probe/*`, while `detect` is pending only (M7 spec §3.6).
+    probe: Option<&'a dyn Probe>,
+    /// `detecting` or `listing`: `fs/*` writes are refused before they reach `fs`.
+    read_only: Option<&'static str>,
 }
 
 /// Why [`ExternalProvider::spawn`] gave no provider, by where it failed.
@@ -178,7 +192,11 @@ impl ExternalProvider {
         params: impl Serialize,
         fs: Option<&dyn FileSystem>,
     ) -> Result<R> {
-        let result = self.exchange(method, params, fs)?.map_err(Error::from)?;
+        let peer = Peer {
+            fs,
+            ..Peer::default()
+        };
+        let result = self.exchange(method, params, peer)?.map_err(Error::from)?;
         self.decode(method, result)
     }
 
@@ -189,21 +207,46 @@ impl ExternalProvider {
         method: &str,
         params: impl Serialize,
     ) -> Result<Option<R>> {
-        match self.exchange(method, params, None)? {
+        self.call_new_with(method, params, Peer::default())?
+            .map(|result| self.decode(method, result))
+            .transpose()
+    }
+
+    /// The result of a method added after protocol 1 was fixed, answering the plugin's requests
+    /// through `peer`; `None` when the plugin doesn't know the method.
+    fn call_new_with(
+        &self,
+        method: &str,
+        params: impl Serialize,
+        peer: Peer,
+    ) -> Result<Option<Value>> {
+        match self.exchange(method, params, peer)? {
             Err(error) if error.code == METHOD_NOT_FOUND => Ok(None),
-            outcome => {
-                let result = outcome.map_err(Error::from)?;
-                self.decode(method, result).map(Some)
-            }
+            outcome => outcome.map(Some).map_err(Error::from),
         }
     }
 
+    /// `call_new` for `detect` and `list` (M7), whose results hold what the plugin read from your
+    /// files: one that doesn't decode is an error that quotes none of it.
+    fn call_reading<R: DeserializeOwned>(
+        &self,
+        method: &str,
+        params: impl Serialize,
+        peer: Peer,
+    ) -> Result<Option<R>> {
+        let invalid = || Error::Message(format!("{} sent an invalid {method} result", self.label));
+        self.call_new_with(method, params, peer)?
+            .map(|result| serde_json::from_value(result).map_err(|_| invalid()))
+            .transpose()
+    }
+
     /// `call_new` for the optional methods whose answer decorates output (`gatewayName`,
-    /// `gatewayHint`, `unmanagedFix`, `applyNote`, `takeWarnings`): any failure but "method not
-    /// found" is a `provider/failed` error, which stops the plan. After a change that's done it
-    /// can only warn: `take_warnings` makes it a warning itself, and `apply_note` returns the
-    /// error for the core to report as one. The diagnostic names the plugin and the method and
-    /// never echoes what the plugin sent.
+    /// `gatewayHint`, `unmanagedFix`, `applyNote`, `takeWarnings`) or that must fail closed
+    /// (`normalize`, `starter`): any failure but "method not found" is a `provider/failed` error,
+    /// which stops the plan. After a change that's done it can only warn: `take_warnings` makes it
+    /// a warning itself, and `apply_note` returns the error for the core to report as one. A
+    /// failed `normalize` blocks its import candidate, and a failed `starter` is no starter. The
+    /// diagnostic names the plugin and the method and never echoes what the plugin sent.
     fn optional<R: DeserializeOwned>(
         &self,
         method: &str,
@@ -228,12 +271,13 @@ impl ExternalProvider {
         })
     }
 
-    /// The plugin's answer to one request: its result, or its JSON-RPC error.
+    /// The plugin's answer to one request: its result, or its JSON-RPC error. Its own requests
+    /// meanwhile are answered through `peer`.
     fn exchange(
         &self,
         method: &str,
         params: impl Serialize,
-        fs: Option<&dyn FileSystem>,
+        peer: Peer,
     ) -> Result<std::result::Result<Value, RpcError>> {
         let broken = |what: String| Error::Message(format!("{} {what}", self.label));
         let params = serde_json::to_value(params).map_err(|e| Error::Message(e.to_string()))?;
@@ -254,7 +298,7 @@ impl ExternalProvider {
                 .ok_or_else(|| broken(format!("stopped before answering {method}")))?;
             if let Some(request) = message.method.take() {
                 let params = message.params.take().unwrap_or(Value::Null);
-                let reply = answer_fs(&request, method, params, fs);
+                let reply = answer(&self.name, &request, method, params, peer);
                 if message.id.is_some() {
                     send(
                         &mut *connection.output,
@@ -314,22 +358,63 @@ fn wait_for_stderr(reader: JoinHandle<()>, done: Receiver<()>) {
     }
 }
 
-/// Answers the `fs/*` request `method`, which the plugin made while answering `during`. Without
-/// `fs`, the request is refused, naming `during`.
-fn answer_fs(
+/// Answers the request `method`, which plugin `provider` made while answering `during`, through
+/// `peer`: `probe/*` only while `detect` is pending (`probe/which` for tool names only), `fs/*`
+/// only with a file system, named `during` when refused, and no `fs/*` write while `peer` is
+/// read-only.
+fn answer(
+    provider: &str,
     method: &str,
     during: &str,
     params: Value,
-    fs: Option<&dyn FileSystem>,
+    peer: Peer,
 ) -> std::result::Result<Value, RpcError> {
-    let Some(fs) = fs else {
+    fn parse<T: DeserializeOwned>(params: Value) -> std::result::Result<T, RpcError> {
+        serde_json::from_value(params).map_err(|e| RpcError::new(INVALID_PARAMS, e.to_string()))
+    }
+    if let Some(call) = method.strip_prefix("probe/") {
+        let Some(probe) = peer.probe else {
+            return Err(RpcError::new(
+                METHOD_NOT_FOUND,
+                format!("{method} is only available while detect is pending"),
+            ));
+        };
+        return match call {
+            "which" => {
+                let p: NameParams = parse(params)?;
+                if !is_probe_name(&p.name) {
+                    return Err(RpcError::new(
+                        INVALID_PARAMS,
+                        "probe/which takes a tool name: a lowercase letter, then at most 62 \
+                         lowercase letters, digits or dashes",
+                    ));
+                }
+                Ok(json!(WhichResult {
+                    path: probe.which(&p.name)?
+                }))
+            }
+            "version" => {
+                let p: PathParams = parse(params)?;
+                Ok(json!(VersionResult::from(probe.version(&p.path)?)))
+            }
+            _ => Err(RpcError::new(
+                METHOD_NOT_FOUND,
+                format!("unknown method \"{method}\""),
+            )),
+        };
+    }
+    let Some(fs) = peer.fs else {
         return Err(RpcError::new(
             METHOD_NOT_FOUND,
             format!("{method} isn't available during {during}"),
         ));
     };
-    fn parse<T: DeserializeOwned>(params: Value) -> std::result::Result<T, RpcError> {
-        serde_json::from_value(params).map_err(|e| RpcError::new(INVALID_PARAMS, e.to_string()))
+    if let Some(activity) = peer.read_only
+        && matches!(method, "fs/write" | "fs/remove" | "fs/writePrivate")
+    {
+        return Err(RpcError::from(Error::Message(format!(
+            "{provider} tried to write while {activity}"
+        ))));
     }
     match method {
         "fs/read" => {
@@ -360,6 +445,12 @@ fn answer_fs(
         "fs/listDir" => {
             let p: PathParams = parse(params)?;
             Ok(json!({ "entries": fs.list_dir(&p.path)? }))
+        }
+        "fs/entries" => {
+            let p: PathParams = parse(params)?;
+            Ok(json!(DirEntriesResult {
+                entries: fs.entries(&p.path)?
+            }))
         }
         other => Err(RpcError::new(
             METHOD_NOT_FOUND,
@@ -560,14 +651,97 @@ impl Provider for ExternalProvider {
             Ok(None) => Vec::new(),
             Err(error) => vec![error.into_diagnostic("provider/failed")],
         };
-        warnings
-            .into_iter()
-            .map(|warning| Diagnostic {
-                severity: Severity::Warning,
-                ..warning
-            })
-            .collect()
+        as_warnings(warnings)
     }
+
+    /// Never fails (M7 spec §3.1): a request that fails is a warning with its code, or
+    /// `provider/failed`, and not installed. A detection holds warnings only, whatever the plugin
+    /// says.
+    fn detect(&self, ctx: &DetectContext) -> Detection {
+        let (home, env, env_present) = Self::context(&ctx.host);
+        let params = HostParams {
+            home,
+            env,
+            env_present,
+        };
+        let peer = Peer {
+            fs: Some(ctx.host.fs),
+            probe: Some(ctx.probe),
+            read_only: Some("detecting"),
+        };
+        let detection = match self.call_reading::<DetectionResult>("detect", params, peer) {
+            Ok(Some(result)) => result.detection,
+            Ok(None) => no_detection(&self.name),
+            Err(error) => Detection {
+                installed: false,
+                version: None,
+                diagnostics: vec![error.into_diagnostic("provider/failed")],
+            },
+        };
+        Detection {
+            diagnostics: as_warnings(detection.diagnostics),
+            ..detection
+        }
+    }
+
+    /// Fails closed (DECISIONS 73): a plugin that fails to give its starter has none.
+    fn starter(&self) -> Option<Starter> {
+        self.optional::<StarterResult>("starter", json!({}))
+            .ok()
+            .flatten()
+            .and_then(|result| result.starter)
+    }
+
+    /// Each agent's warnings are warnings, whatever the plugin says.
+    fn list(&self, ctx: &ListContext) -> Result<Vec<ImportedAgent>> {
+        let (home, env, env_present) = Self::context(&ctx.host);
+        let params = ListParams {
+            home,
+            env,
+            env_present,
+            paths: ctx.paths.clone(),
+        };
+        let peer = Peer {
+            fs: Some(ctx.host.fs),
+            probe: None,
+            read_only: Some("listing"),
+        };
+        let Some(result) = self.call_reading::<AgentsResult>("list", params, peer)? else {
+            return Err(no_listing(&self.name));
+        };
+        Ok(result
+            .agents
+            .into_iter()
+            .map(|agent| ImportedAgent {
+                warnings: as_warnings(agent.warnings),
+                ..agent
+            })
+            .collect())
+    }
+
+    /// Fails closed (DECISIONS 73): any failure but "method not found" is `provider/failed`, so
+    /// import blocks the candidate instead of comparing texts the plugin never normalized.
+    fn normalize(&self, id: &str, text: &str) -> Result<String> {
+        let params = NormalizeParams {
+            id: id.into(),
+            text: text.into(),
+        };
+        Ok(match self.optional::<TextResult>("normalize", params)? {
+            Some(result) => result.text,
+            None => text.to_string(),
+        })
+    }
+}
+
+/// `found` as warnings, whatever severity the plugin gave them.
+fn as_warnings(found: Vec<Diagnostic>) -> Vec<Diagnostic> {
+    found
+        .into_iter()
+        .map(|d| Diagnostic {
+            severity: Severity::Warning,
+            ..d
+        })
+        .collect()
 }
 
 impl Drop for ExternalProvider {

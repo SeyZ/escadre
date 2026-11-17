@@ -41,19 +41,36 @@ impl fmt::Debug for Secret {
 /// Longest value first, ties broken by name; each value is found left to right, without overlaps,
 /// and text already replaced is never scanned again. Empty values are skipped.
 pub fn mask(text: &str, values: &BTreeMap<String, String>) -> String {
-    let mut order: Vec<(&String, &String)> = values.iter().filter(|(_, v)| !v.is_empty()).collect();
-    order.sort_by(|(a, x), (b, y)| y.len().cmp(&x.len()).then_with(|| a.cmp(b)));
+    mask_in_one_pass(text, values.iter().map(|(n, v)| (n.as_str(), v.as_str())))
+}
+
+/// [`mask`] with name and value pairs, where a name can have several values: every value is
+/// masked in the same pass, by the same rule.
+pub fn mask_pairs(text: &str, pairs: &[(String, String)]) -> String {
+    mask_in_one_pass(text, pairs.iter().map(|(n, v)| (n.as_str(), v.as_str())))
+}
+
+fn mask_in_one_pass<'a>(text: &str, pairs: impl Iterator<Item = (&'a str, &'a str)>) -> String {
+    let mut order: Vec<(&str, &str)> = pairs.filter(|(_, v)| !v.is_empty()).collect();
+    // The value breaks the last ties, so the order never depends on how the pairs came.
+    order.sort_by(|(a, x), (b, y)| {
+        y.len()
+            .cmp(&x.len())
+            .then_with(|| a.cmp(b))
+            .then_with(|| x.cmp(y))
+    });
+    order.dedup();
     // Pieces of the result: `(text, masked)`. Masked pieces are never scanned again.
     let mut pieces: Vec<(String, bool)> = vec![(text.to_string(), false)];
     for (name, value) in order {
         let mut next = Vec::with_capacity(pieces.len());
         for (piece, masked) in pieces {
-            if masked || !piece.contains(value.as_str()) {
+            if masked || !piece.contains(value) {
                 next.push((piece, masked));
                 continue;
             }
             let mut rest = piece.as_str();
-            while let Some(at) = rest.find(value.as_str()) {
+            while let Some(at) = rest.find(value) {
                 if at > 0 {
                     next.push((rest[..at].to_string(), false));
                 }

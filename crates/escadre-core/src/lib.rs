@@ -5,15 +5,23 @@ mod ansi;
 mod api;
 mod apply;
 mod channels;
+mod commit;
+mod create;
+mod detect;
 mod diagnostics;
 mod drift;
+mod edit;
 mod fs;
 mod grammar;
 mod handover;
 mod hosts;
+mod import;
+mod init;
 mod load;
+mod lock;
 mod paths;
 mod plan;
+mod probe;
 mod render;
 mod resolve;
 mod rights;
@@ -21,6 +29,7 @@ mod schema;
 mod secrets;
 mod ssh;
 mod state;
+mod status;
 mod targets;
 mod yaml;
 
@@ -29,21 +38,37 @@ pub use api::{
     Sleeper, ThreadSleeper, account_id, accounts_in_use, base_url, id_in_account, request_url,
 };
 pub use apply::{ChangeReport, apply_plan, apply_plan_with};
+pub use commit::{Commit, commit_import};
+pub use detect::{detect_account, detect_on};
 pub use diagnostics::{format_diagnostic, has_errors};
 pub use drift::{DriftItem, DriftKind, DriftOutput, detect_drift, detect_drift_with, render_drift};
+pub use edit::{Field, NewEntry, Section, add_entries, scalar};
 pub use fs::LocalFs;
-pub use grammar::is_name;
+pub use grammar::{is_name, variables_in};
 pub use handover::Handover;
 pub use hosts::{HostPool, Hosts, display_label, known_hosts, located_id, provider_id};
+pub use import::{
+    Action, Candidate, Formatting, ImportInputs, ImportRequest, Preview, Writes, preview_import,
+    render_applied, render_hint as render_import_hint, render_preview,
+};
+pub use init::{
+    Found, STARTER_ROLE, STARTER_ROLE_PATH, create_files, detect_starters, existing, nested,
+    render_example, render_init, starter_config,
+};
 pub use load::{
     LoadOutcome, LoadedConfig, RawAgent, RawChannel, RawConfig, RawId, RawRights, RawTarget,
-    RawTool, config_not_found, find_config, load_config,
+    RawTool, config_not_found, find_config, load_config, load_config_source, load_import_config,
+};
+pub use lock::{
+    LockStatus, ProcFs, ProcessCheck, Ps, StateLock, lock_status, locked, system_processes,
+    takeover_status,
 };
 pub use plan::{
-    AgentAction, AgentChange, Level, ListensChange, Outside, Plan, PlanInputs, PlanOutput,
-    ResourceAction, ResourceChange, RightsChange, Sign, StaleHash, Summary, compute_plan,
-    compute_plan_with, diff_rights,
+    AgentAction, AgentChange, Level, ListensChange, Outside, Placement, Plan, PlanInputs,
+    PlanOutput, ResourceAction, ResourceChange, RightsChange, Sign, StaleHash, Summary,
+    agent_placements, compute_plan, compute_plan_with, diff_rights, inspect_on,
 };
+pub use probe::{LocalProbe, VERSION_TIMEOUT};
 pub use render::{
     Columns, plan_columns, render_apply_line, render_apply_summary, render_hint, render_plan,
     render_valid,
@@ -59,11 +84,12 @@ pub use secrets::{
     plan_texts, resolve_values, state_keys, values_of_names, written_names,
 };
 pub use ssh::{
-    ShowLine, SpawnSsh, SshFs, SshOutput, SshRunner, shell_quote, ssh_args, ssh_context,
+    ShowLine, SpawnSsh, SshFs, SshOutput, SshProbe, SshRunner, shell_quote, ssh_args, ssh_context,
     ssh_exit_args,
 };
 pub use state::{
     AgentState, Released, ResourceState, RetiringState, RightsState, State, hash_content,
-    read_state, write_state,
+    read_state, read_state_text, write_state,
 };
+pub use status::{AgentStatus, StatusLine, agent_statuses, render_status, status_exit_code};
 pub use targets::{BadHost, Host, ResolvedTarget, parse_host};

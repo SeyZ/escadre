@@ -1,6 +1,8 @@
 use escadre_provider::{AgentSpec, Diagnostic, ProviderContext};
 use serde_json::Value;
 
+use crate::detect::config_dir;
+
 /// Read-only warnings about host settings that widen or override what Escadre writes.
 pub fn inspect(agent: &AgentSpec, ctx: &ProviderContext) -> Vec<Diagnostic> {
     let name = agent.name.as_str();
@@ -22,11 +24,7 @@ pub fn inspect(agent: &AgentSpec, ctx: &ProviderContext) -> Vec<Diagnostic> {
             "delete it, or move its rules into escadre.yaml".into(),
         ));
     }
-    let dir = match ctx.env.get("CLAUDE_CONFIG_DIR").filter(|d| !d.is_empty()) {
-        Some(dir) => dir.trim_end_matches('/').to_string(),
-        None => format!("{}/.claude", ctx.home.trim_end_matches('/')),
-    };
-    let path = format!("{dir}/settings.json");
+    let path = format!("{}/settings.json", config_dir(&ctx.home, &ctx.env));
     let rules = match ctx.fs.read(&path) {
         Ok(Some(text)) => user_rules(&text),
         _ => Vec::new(),

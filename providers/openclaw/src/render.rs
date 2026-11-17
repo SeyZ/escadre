@@ -8,7 +8,7 @@ use escadre_provider::{
 use serde_json::{Map, Value, json};
 
 use crate::check;
-use crate::paths::{config_file, tilde};
+use crate::paths::{config_file, relative_home, tilde};
 
 pub const AGENTS_MD_HEADER: &str = "<!-- Managed by Escadre. Edit escadre.yaml instead. -->\n\n";
 
@@ -22,13 +22,9 @@ pub fn render(agent: &AgentSpec, host: &HostInfo) -> Result<Vec<Resource>> {
     })?;
     let config = config_file(&host.home, &host.env).map_err(|variable| {
         Error::from(
-            Diagnostic::error(
-                "openclaw/relative-home",
-                format!("{variable} on this host isn't an absolute path"),
-            )
-            .with_fix("set it to an absolute path")
-            .with_agent(name)
-            .with_path(vec!["agents".into(), name.into()]),
+            relative_home(variable)
+                .with_agent(name)
+                .with_path(vec!["agents".into(), name.into()]),
         )
     })?;
     let shown = tilde(&config, &host.home);

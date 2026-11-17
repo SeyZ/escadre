@@ -6,6 +6,7 @@
 mod account;
 mod check;
 mod document;
+mod list;
 mod projection;
 mod rights;
 pub mod skills;
@@ -15,10 +16,11 @@ mod write;
 
 use std::sync::{Mutex, MutexGuard};
 
+use escadre_provider::http::Method;
 use escadre_provider::kit::json_keys::canonical;
 use escadre_provider::{
-    AgentSpec, ChangeAction, Diagnostic, Error, HostInfo, Provider, ProviderContext, Resource,
-    Result,
+    AgentSpec, ChangeAction, DetectContext, Detection, Diagnostic, Error, HostInfo, ImportedAgent,
+    ListContext, Provider, ProviderContext, Resource, Result,
 };
 
 use crate::account::Listing;
@@ -174,11 +176,12 @@ impl Provider for ClaudeManagedAgents {
         })
     }
 
-    /// The agent carries Escadre's tag, so another Escadre state manages it: archiving it from
-    /// here would break that state's agent (DECISIONS 72).
+    /// The agent carries Escadre's tag, so another Escadre state may manage it: archiving it
+    /// from here would break that state's agent (DECISIONS 72), and `import` adopts it when no
+    /// other state does (M7 spec §12, DECISIONS 73 R26).
     fn unmanaged_fix(&self, agent: &AgentSpec, _resource: &Resource) -> Result<Option<String>> {
         Ok(Some(format!(
-            "{} is managed from another Escadre state; apply from there, or share that state",
+            "if no other Escadre state manages it, run escadre import {} --provider {P} to adopt it (add --on <target> if it runs on one); otherwise apply from that state, or share it",
             agent.name
         )))
     }
@@ -207,6 +210,41 @@ impl Provider for ClaudeManagedAgents {
 
     fn take_warnings(&self) -> Vec<Diagnostic> {
         std::mem::take(&mut self.lock().warnings)
+    }
+
+    /// Installed when the account's key variable is set (M7 spec §5): there's no binary, so
+    /// nothing runs and nothing is sent. Reads only `account` and `env_present`. The core, which
+    /// owns the API's base URL, says when another one is used (DECISIONS 73).
+    fn detect(&self, ctx: &DetectContext) -> Detection {
+        let installed = ctx
+            .host
+            .account
+            .as_ref()
+            .is_some_and(|account| ctx.host.env_present.contains(&account.key_var));
+        Detection {
+            installed,
+            ..Detection::default()
+        }
+    }
+
+    /// The account's live agents, read through `read`'s projection with `GET`s only (M7 spec
+    /// §7.3): the listing the rest of the command shares.
+    fn list(&self, ctx: &ListContext) -> Result<Vec<ImportedAgent>> {
+        self.with_listing(&ctx.host, |listing, _| Ok(list::agents(listing)))
+    }
+
+    /// `GET /v1/agents?limit=1`: one read that never contacts a model (M7 spec §5), sent every
+    /// time, never answered from the command's listing.
+    fn ping(&self, ctx: &ProviderContext) -> Result<()> {
+        account::send(
+            ctx,
+            Method::Get,
+            "/v1/agents",
+            &[("limit", "1")],
+            None,
+            account::Purpose::Other,
+        )
+        .map(drop)
     }
 }
 

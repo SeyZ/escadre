@@ -4,16 +4,20 @@
 #![forbid(unsafe_code)]
 
 mod check;
+mod detect;
 mod inspect;
+mod list;
 mod paths;
 mod render;
 mod rights;
+pub mod settings;
 pub mod yaml;
 
 use escadre_provider::{
     AgentSpec, BlockSyntax, Capabilities, ChangeAction, ChannelKind, ChannelSupport,
-    ChannelTypeSupport, Diagnostic, Error, HostInfo, Provider, ProviderContext, Resource, Result,
-    Support, read_block, remove_block, write_block,
+    ChannelTypeSupport, DetectContext, Detection, Diagnostic, Error, HostInfo, ImportedAgent,
+    ListContext, Provider, ProviderContext, Resource, Result, Starter, Support, read_block,
+    remove_block, write_block,
 };
 
 use crate::paths::{HERMES_HOME, is_name, is_profile, tilde};
@@ -23,7 +27,7 @@ use crate::rights::tool_variables;
 pub struct Hermes;
 
 /// Markers of Escadre's blocks in `config.yaml` and `.env`: both comment with `#`.
-const BLOCK: BlockSyntax = BlockSyntax { comment: "#" };
+pub(crate) const BLOCK: BlockSyntax = BlockSyntax { comment: "#" };
 
 impl Provider for Hermes {
     fn name(&self) -> &str {
@@ -32,6 +36,35 @@ impl Provider for Hermes {
 
     fn env(&self) -> Vec<String> {
         vec![HERMES_HOME.into()]
+    }
+
+    fn detect(&self, ctx: &DetectContext) -> Detection {
+        detect::detect(ctx)
+    }
+
+    /// The named profiles under `R/profiles/` (M7 spec §7.3).
+    fn list(&self, ctx: &ListContext) -> Result<Vec<ImportedAgent>> {
+        list::list(ctx)
+    }
+
+    /// M7 §4: the instruction rule for `SOUL.md`, the model rule for the settings block's
+    /// content, the text itself for skill files (and any id that could be one) and `.env`
+    /// blocks. Import only: `plan` and `drift` compare bytes.
+    fn normalize(&self, id: &str, text: &str) -> Result<String> {
+        Ok(if id.ends_with("/config.yaml#escadre:settings") {
+            settings::normalize(text)
+        } else if !id.contains('#') && !id.contains("/escadre-skills/") && id.ends_with("/SOUL.md")
+        {
+            escadre_provider::kit::import::instruction_normal_form(text)
+        } else {
+            text.to_string()
+        })
+    }
+
+    /// No workspace and no rights: allowing writes nothing on hermes, and denying is
+    /// experimental (M5 §5; M7 spec §6.2).
+    fn starter(&self) -> Option<Starter> {
+        Some(Starter::default())
     }
 
     fn check(&self, agent: &AgentSpec) -> Vec<Diagnostic> {

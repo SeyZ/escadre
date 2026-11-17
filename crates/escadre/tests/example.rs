@@ -4,7 +4,7 @@ use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use common::Project;
+use common::{Project, Tools, empty_project};
 use escadre_claude_managed_agents::testing::{FakeAccount, serve, serve_workspaces};
 use predicates::str::contains;
 use serde_json::{Value, json};
@@ -136,7 +136,7 @@ fn keeps_the_readme_provider_switch_true() {
         "# Code review\n",
     )
     .unwrap();
-    let yaml = readme_yaml(&readme, "## Getting Started");
+    let yaml = SWITCHED_REVIEWER.to_string();
     std::fs::write(&config, &yaml).unwrap();
     let run = |args: &[&str]| {
         let mut cmd = p.escadre();
@@ -511,6 +511,121 @@ fn keeps_the_readme_managed_agents_examples_true() {
     assert!(readme.contains(
         "Agents that run in a provider account use a target with an `api_key` instead of `hosts`."
     ));
+    assert!(
+        !readme.contains('\u{2014}'),
+        "the README never uses em dashes"
+    );
+}
+
+/// The reviewer the README's Switching Providers examples describe (its Getting Started showed
+/// it before the starter took its place).
+const SWITCHED_REVIEWER: &str = "tools:\n  github:\n    command: npx\n    args: [\"-y\", \"@modelcontextprotocol/server-github\"]\n    env:\n      GITHUB_PERSONAL_ACCESS_TOKEN: ${GITHUB_PERSONAL_ACCESS_TOKEN}\n\nagents:\n  reviewer:\n    provider: claude-code\n    workspace: ./agents/reviewer\n    role: ./roles/reviewer.md\n    skills: [./skills/code-review]\n    tools: [github]\n    rights:\n      allow: [files.read, github.get_pull_request]\n      ask: [github.add_issue_comment]\n      deny: [shell]\n";
+
+/// The output block after `$ <command>` in the section starting at `marker`.
+fn readme_block(readme: &str, marker: &str, command: &str) -> String {
+    let after = &readme[readme.find(marker).expect("README has the marker")..];
+    let open = format!("```\n$ {command}\n");
+    let start = after.find(&open).expect("an output block") + open.len();
+    after[start..start + after[start..].find("```").unwrap()].to_string()
+}
+
+#[test]
+fn keeps_the_readme_init_import_and_status_examples_true() {
+    let readme = std::fs::read_to_string(repo().join("README.md")).unwrap();
+    let tools = Tools::new(&["claude"]);
+    // init writes exactly the starter Getting Started shows.
+    let p = empty_project();
+    p.escadre_with(&tools).arg("init").assert().code(0);
+    assert_eq!(
+        p.read("escadre.yaml"),
+        readme_yaml(&readme, "## Getting Started")
+    );
+    // import shows exactly the preview Bringing Existing Agents shows.
+    let p = empty_project();
+    let ws = p.home.path().join("agents/reviewer");
+    std::fs::create_dir_all(ws.join(".claude")).unwrap();
+    // Byte for byte what Escadre writes, so the preview lists no formatting update.
+    std::fs::write(
+        ws.join("CLAUDE.md"),
+        "<!-- Managed by Escadre. Edit escadre.yaml instead. -->\n\nReview pull requests.\n",
+    )
+    .unwrap();
+    std::fs::write(
+        ws.join(".claude/settings.json"),
+        "{\n  \"permissions\": {\n    \"defaultMode\": \"default\",\n    \"allow\": [\n      \"Read\"\n    ],\n    \"deny\": [\n      \"Bash\"\n    ]\n  }\n}\n",
+    )
+    .unwrap();
+    std::fs::write(
+        p.home.path().join(".claude.json"),
+        json!({ "projects": { ws.to_string_lossy(): {} } }).to_string(),
+    )
+    .unwrap();
+    let out = p.escadre_with(&tools).arg("import").output().unwrap();
+    assert_eq!(out.status.code(), Some(0));
+    assert_eq!(String::from_utf8(out.stderr).unwrap(), "");
+    let preview = String::from_utf8(out.stdout).unwrap();
+    assert_eq!(
+        preview,
+        readme_block(&readme, "## Bringing Existing Agents", "npx escadre import")
+    );
+    // Once imported, destroy deletes the files that were there before.
+    p.escadre_with(&tools)
+        .args(["import", "--yes"])
+        .assert()
+        .code(0);
+    p.escadre_with(&tools)
+        .args(["destroy", "--yes"])
+        .assert()
+        .code(0);
+    assert!(!ws.join("CLAUDE.md").exists());
+    assert!(!ws.join(".claude/settings.json").exists());
+    tools.assert_only_version();
+    // status lines up its words as Checking Your Agents shows.
+    let line = |agent: &str, provider: &str, state, target: &str| escadre_core::StatusLine {
+        agent: agent.into(),
+        provider: provider.into(),
+        target: Some(target.into()),
+        state,
+        resources: Vec::new(),
+    };
+    assert_eq!(
+        escadre_core::render_status(
+            &[
+                line(
+                    "reviewer",
+                    "claude-code",
+                    escadre_core::AgentStatus::Ok,
+                    "ci"
+                ),
+                line(
+                    "support",
+                    "hermes",
+                    escadre_core::AgentStatus::Drifted,
+                    "ops"
+                ),
+            ],
+            false
+        ),
+        readme_block(&readme, "## Checking Your Agents", "npx escadre status")
+    );
+    for row in [
+        "| `escadre init` | Create a starter `escadre.yaml` for the tools on this machine |",
+        "| `escadre import` | Bring existing agents under management |",
+        "| `escadre status` | Show every agent and whether it matches `escadre.yaml` |\n| `escadre doctor` | Check your setup and point at fixes |",
+    ] {
+        assert!(readme.contains(row), "{row}");
+    }
+    assert!(readme.contains("including the ones that existed before you imported it."));
+    for claim in [
+        "Tokens that OpenClaw and Hermes keep in their files become variables",
+        "Claude Code and Codex files must already read their tokens from variables",
+        "so check both folders for tokens before you commit.",
+        "2 when `drift` finds changes or `status` finds an agent drifted or missing.",
+        "Running `destroy`, or removing the agent from `escadre.yaml` and running `apply`, deletes them",
+        "and that change never gives the agent more access.",
+    ] {
+        assert!(readme.contains(claim), "{claim}");
+    }
     assert!(
         !readme.contains('\u{2014}'),
         "the README never uses em dashes"

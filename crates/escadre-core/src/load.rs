@@ -1,3 +1,4 @@
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
 use escadre_provider::{Diagnostic, Location, PathSegment};
@@ -111,6 +112,9 @@ pub struct LoadedConfig {
     pub display_path: String,
     pub raw: RawConfig,
     root: Node,
+    /// Files `import` is about to write (role files and skill files), read instead of the disk
+    /// while it checks the config it would write.
+    pub overlay: BTreeMap<PathBuf, String>,
 }
 
 pub struct LoadOutcome {
@@ -177,23 +181,33 @@ pub fn config_not_found() -> Diagnostic {
 
 /// Reads, parses and shape-checks `path`. `display_path` is how diagnostics name the file.
 pub fn load_config(path: &Path, display_path: &str) -> LoadOutcome {
+    let Ok(source) = std::fs::read_to_string(path) else {
+        return LoadOutcome {
+            config: None,
+            diagnostics: vec![config_not_found()],
+        };
+    };
+    load_config_source(&source, path, display_path)
+}
+
+/// `load_config` on `source`, the text `path` would hold, so `import` can check the config it
+/// would write before it writes it. A leading byte order mark reads like none.
+pub fn load_config_source(source: &str, path: &Path, display_path: &str) -> LoadOutcome {
     let fail = |diagnostic: Diagnostic| LoadOutcome {
         config: None,
         diagnostics: vec![diagnostic],
     };
-    let Ok(source) = std::fs::read_to_string(path) else {
-        return fail(config_not_found());
-    };
+    let source = source.strip_prefix('\u{feff}').unwrap_or(source);
     let at = |pos: Pos| Location {
         file: display_path.to_string(),
         line: pos.line,
         col: pos.col,
     };
-    let mut root = match yaml::parse(&source) {
+    let mut root = match yaml::parse(source) {
         Ok(root) => root,
         Err(YamlError::Syntax { message, pos }) => {
             let mut d = Diagnostic::error("config/syntax", message).with_location(at(pos));
-            if let Some(fix) = quote_fix(&source, pos) {
+            if let Some(fix) = quote_fix(source, pos) {
                 d = d.with_fix(fix);
             }
             return fail(d);
@@ -258,9 +272,44 @@ pub fn load_config(path: &Path, display_path: &str) -> LoadOutcome {
             display_path: display_path.to_string(),
             raw,
             root,
+            overlay: BTreeMap::new(),
         }),
         diagnostics: Vec::new(),
     }
+}
+
+/// `load_config_source` as `import` reads `escadre.yaml` (DECISIONS 91 (a)): a file without an
+/// `agents` key (only `targets:`, only `version: 1`) loads as if it ended with `agents: {}`, since
+/// import adds the section itself. The text import edits stays as it is. Where that can't be
+/// appended (a flow map), M1's error says how to add it.
+pub fn load_import_config(source: &str, path: &Path, display_path: &str) -> LoadOutcome {
+    let mut loaded = load_config_source(source, path, display_path);
+    let missing = |d: &Diagnostic| {
+        d.code == "config/missing-key" && d.path.is_empty() && d.message.ends_with("\"agents\"")
+    };
+    if !loaded.diagnostics.iter().any(missing) {
+        return loaded;
+    }
+    let newline = match source.is_empty() || source.ends_with('\n') {
+        true => "",
+        false => "\n",
+    };
+    let appended = load_config_source(
+        &format!("{source}{newline}agents: {{}}\n"),
+        path,
+        display_path,
+    );
+    if appended.config.is_some() {
+        return appended;
+    }
+    let name = path
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    for d in loaded.diagnostics.iter_mut().filter(|d| missing(d)) {
+        d.fix = Some(format!("write agents: {{}} in {name}"));
+    }
+    loaded
 }
 
 /// `quote it: provider: "@escadre/codex"` when the error points at a plain value starting with `@`,

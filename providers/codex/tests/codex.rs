@@ -820,6 +820,31 @@ fn passes_the_conformance_suite() {
         },
         ..base()
     };
+    // `approval_policy = "never"`, without `approvals_reviewer` (M3 spec §3).
+    let never = AgentSpec {
+        rights: Rights {
+            allow: vec![Right::Builtin(BuiltinRight::Shell)],
+            ask: vec![],
+            deny: vec![
+                Right::Builtin(BuiltinRight::FilesWrite),
+                Right::Builtin(BuiltinRight::WebFetch),
+                Right::Builtin(BuiltinRight::WebSearch),
+            ],
+        },
+        ..base()
+    };
+    // `workspace-write` with `network_access = true`.
+    let writes = AgentSpec {
+        rights: Rights {
+            allow: vec![
+                Right::Builtin(BuiltinRight::Shell),
+                Right::Builtin(BuiltinRight::FilesWrite),
+                Right::Builtin(BuiltinRight::WebFetch),
+            ],
+            ..Rights::default()
+        },
+        ..base()
+    };
     conformance(
         &Codex,
         &[
@@ -828,6 +853,11 @@ fn passes_the_conformance_suite() {
             Case::new("with tools", with_tools),
             Case::new("codex home elsewhere", base()).on(host(&[("CODEX_HOME", "/opt/codex")])),
             Case::new("workspace with spaces, quotes and non-ASCII", unusual),
+            Case::new(
+                "never asks: files.write, web.fetch and web.search denied",
+                never,
+            ),
+            Case::new("writes and fetches", writes),
         ],
     );
 }

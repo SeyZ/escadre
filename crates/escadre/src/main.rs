@@ -4,12 +4,16 @@
 mod api;
 mod cli;
 mod color;
+mod doctor;
+mod import;
+mod init;
 mod mask;
 mod paths;
 mod prompt;
 mod providers;
 mod report;
 mod run;
+mod setup;
 
 use std::process::ExitCode;
 

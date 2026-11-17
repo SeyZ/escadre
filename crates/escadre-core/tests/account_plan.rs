@@ -14,17 +14,37 @@ use escadre_core::{
 use escadre_provider::http::{HttpRequest, HttpResponse, Method};
 use escadre_provider::testing::MemoryFs;
 use escadre_provider::{
-    AgentSpec, ChangeAction, Diagnostic, Error, HostInfo, Provider, ProviderContext, Resource,
-    Result, Upload,
+    AgentSpec, ChangeAction, Diagnostic, Error, FileSystem, HostInfo, Provider, ProviderContext,
+    Resource, Result, Upload,
 };
 
 /// An API provider keeping each agent's role as a document at `/v1/docs/<agent>`. It owns only
 /// `cloud://agents/<name>` ids, never their located form, warns once per `untidy` in a role it
-/// writes, and has no note for an agent named `mute`.
+/// writes, and has no note for an agent named `mute`. With `scribble`, its `read` first tries to
+/// write `/scribbled`, keeps what the file system answered in `scribbled`, and reads on.
 #[derive(Default)]
 struct Cloud {
     warnings: Mutex<Vec<Diagnostic>>,
+    scribble: bool,
+    scribbled: Mutex<Vec<String>>,
 }
+
+impl Cloud {
+    fn scribbling() -> Cloud {
+        Cloud {
+            scribble: true,
+            ..Cloud::default()
+        }
+    }
+
+    /// What each write `read` tried got, then forgets them.
+    fn scribbled(&self) -> Vec<String> {
+        std::mem::take(&mut *self.scribbled.lock().unwrap())
+    }
+}
+
+/// What a read-only file system answers a write `Cloud` tries while it reads (DECISIONS 78, 91).
+const REFUSED: &str = "cloud tried to write while reading";
 
 fn doc(id: &str) -> String {
     format!("/v1/docs/{}", id.trim_start_matches("cloud://agents/"))
@@ -85,6 +105,13 @@ impl Provider for Cloud {
             .is_some_and(|name| !name.is_empty() && !name.contains('/'))
     }
     fn read(&self, id: &str, ctx: &ProviderContext) -> Result<Option<String>> {
+        if self.scribble {
+            let answer = match ctx.fs.write("/scribbled", "x") {
+                Ok(()) => "wrote".to_string(),
+                Err(error) => error.to_string(),
+            };
+            self.scribbled.lock().unwrap().push(answer);
+        }
         let response = call(ctx, Method::Get, doc(id), "")?;
         Ok((response.status == 200).then(|| String::from_utf8(response.body).unwrap()))
     }
@@ -409,6 +436,16 @@ fn creates_updates_and_destroys_an_agent_in_its_account() {
     let drift = detect_drift_with(&recorded, &providers, &hosts, &values);
     assert_eq!(drift.diagnostics, vec![]);
     assert_eq!(drift.items.len(), 1);
+    // `read` can't write while drift reads, and the drift is still found.
+    let scribbler = Arc::new(Cloud::scribbling());
+    let scribbling = resolver([scribbler.clone() as Arc<dyn Provider>]).with_api(CLOUD);
+    let again = detect_drift_with(&recorded, &scribbling, &hosts, &values);
+    assert_eq!(
+        (again.diagnostics, again.items),
+        (drift.diagnostics.clone(), drift.items.clone())
+    );
+    assert_eq!(scribbler.scribbled(), [REFUSED]);
+    assert_eq!(fs.read("/scribbled").unwrap(), None);
     assert_eq!(
         (
             drift.items[0].kind,
@@ -942,7 +979,8 @@ fn turns_a_note_that_fails_into_a_warning_after_the_change() {
 fn reads_the_old_account_first_and_only_with_its_key() {
     let (fs, dir) = (MemoryFs::new(), write_fixture(&[]));
     let world = World::new(&[("sk-one", "acme"), ("sk-prod", "prod")]);
-    let provider: Arc<dyn Provider> = Arc::new(Cloud::default());
+    let cloud = Arc::new(Cloud::scribbling());
+    let provider: Arc<dyn Provider> = cloud.clone();
     let providers = resolver([provider.clone()]).with_api(CLOUD);
     apply(
         &[researcher("Research.\n", None, &provider)],
@@ -952,6 +990,7 @@ fn reads_the_old_account_first_and_only_with_its_key() {
         &keys(&[("CLOUD_API_KEY", "sk-one")]),
     );
     world.log();
+    cloud.scribbled();
     let state = read_state(dir.path()).unwrap();
     let plan_move = |values: &[(&str, &str)]| {
         let hosts = pool(&fs, &world);
@@ -979,10 +1018,15 @@ fn reads_the_old_account_first_and_only_with_its_key() {
     );
     assert_eq!(out.plan.changes, vec![]);
     assert_eq!(world.log(), ["GET /v1/docs/researcher (sk-revoked)"]);
+    // Reading the old account can't write either.
+    assert_eq!(cloud.scribbled(), [REFUSED]);
 
     // Without the old key, the old account isn't read; the new one is, and the move is planned.
     let out = plan_move(&[("PROD_CLOUD_API_KEY", "sk-prod")]);
     assert_eq!(out.diagnostics, vec![]);
+    // Its `read` tried to write and was refused, and the move is planned all the same.
+    assert_eq!(cloud.scribbled(), [REFUSED]);
+    assert_eq!(fs.read("/scribbled").unwrap(), None);
     let resources: Vec<(&str, ResourceAction)> = out.plan.changes[0]
         .resources
         .iter()

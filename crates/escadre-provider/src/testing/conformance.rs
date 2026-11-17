@@ -1,5 +1,6 @@
-//! The checks every provider passes (M3 spec §2, M4 spec §9, M6 spec §4.3). Call [`conformance`],
-//! or [`conformance_api`] for a provider that reaches an account, from a `#[test]`.
+//! The checks every provider passes (M3 spec §2, M4 spec §9, M6 spec §4.3, M7 spec §3.5). Call
+//! [`conformance`], or [`conformance_api`] for a provider that reaches an account, from a
+//! `#[test]`.
 
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::sync::Mutex;
@@ -7,7 +8,8 @@ use std::sync::Mutex;
 use super::{MemoryFs, NoFiles};
 use crate::http::{HttpRequest, HttpResponse, HttpTransport, Method, is_forwardable};
 use crate::{
-    Account, AgentSpec, HostInfo, Provider, ProviderContext, Resource, Secret, mask, values_of,
+    Account, AgentSpec, HostInfo, ImportedAgent, ListContext, Provider, ProviderContext, Resource,
+    Secret, mask, values_of,
 };
 
 /// One agent to run the suite on, rendered for `host`. The suite gives it its own `vars`: a fake
@@ -18,6 +20,9 @@ pub struct Case {
     pub agent: AgentSpec,
     /// Defaults to home `/home/test` and an empty environment.
     pub host: Option<HostInfo>,
+    /// Native texts, each with its resource id, that must normalize to the placeholder render of
+    /// that resource (rule 12).
+    pub variants: Vec<(String, String)>,
 }
 
 impl Case {
@@ -26,7 +31,14 @@ impl Case {
             name: name.into(),
             agent,
             host: None,
+            variants: Vec::new(),
         }
+    }
+
+    /// Adds `text`, a native text of resource `id` that must normalize to its rendered content.
+    pub fn with_variant(mut self, id: impl Into<String>, text: impl Into<String>) -> Case {
+        self.variants.push((id.into(), text.into()));
+        self
     }
 
     /// Renders and runs the case on `host`.
@@ -118,10 +130,131 @@ fn check_case(provider: &dyn Provider, case: &Case) -> Result<(), String> {
     check_removes(provider, &resources, &ctx)?;
     check_codes(provider, &bare)?;
     check_channels(agent, &resources)?;
-    check_values(agent, &resources, &render(&placeholders)?)
+    let placeholder = render(&placeholders)?;
+    check_normal_forms(provider, &placeholder, &case.variants)?;
+    check_listing(provider, agent, &resources, &host)?;
+    check_values(agent, &resources, &placeholder)
 }
 
-/// Runs rules 1 to 6 and 9 to 11 on every case, plus (M6 spec §4.3): (A1) no request carries a
+/// A right string back into a right: a built-in's name, or `<tool>.<name>`.
+fn right_of(text: &str) -> Option<crate::Right> {
+    if let Some(builtin) = crate::BuiltinRight::from_name(text) {
+        return Some(crate::Right::Builtin(builtin));
+    }
+    let (tool, name) = text.split_once('.')?;
+    Some(crate::Right::Mcp {
+        tool: tool.into(),
+        name: name.into(),
+    })
+}
+
+/// Rule 13 (M7 spec §3.5, rule 12 there; DECISIONS 73 R1): with exactly the value render written
+/// to a fresh file system, `list` (given the case's workspace as `--path`) returns one agent,
+/// besides carriers of warnings, with nothing it can't import, whose spec renders the same ids
+/// and bytes. A provider that writes values finds them in its files, so the listed agent renders
+/// with the values it found, under the names it proposes, and a placeholder for any other name
+/// (plan Decision 31); for one that writes none, the value render is the placeholder render.
+/// Providers whose `list` is `import/unsupported` are skipped.
+fn check_listing(
+    provider: &dyn Provider,
+    agent: &AgentSpec,
+    rendered: &[Resource],
+    host: &HostInfo,
+) -> Result<(), String> {
+    let fs = MemoryFs::new();
+    let ctx = ProviderContext {
+        fs: &fs,
+        home: host.home.clone(),
+        env: host.env.clone(),
+        env_present: BTreeSet::new(),
+        http: None,
+        account: None,
+    };
+    for resource in rendered {
+        provider
+            .write(resource, &ctx)
+            .map_err(|e| format!("rule 13, writing {} failed: {e}", resource.id))?;
+    }
+    let read_only = crate::ReadOnlyFs::new(&fs, provider.name(), "listing");
+    let listed = provider.list(&ListContext {
+        host: ctx.with_fs(&read_only),
+        paths: agent.workspace.iter().cloned().collect(),
+    });
+    let agents = match listed {
+        Err(crate::Error::Diagnostic(d)) if d.code == "import/unsupported" => return Ok(()),
+        Err(e) => return Err(format!("rule 13, list failed: {e}")),
+        Ok(agents) => agents,
+    };
+    let agents: Vec<ImportedAgent> = agents.into_iter().filter(|a| !a.name.is_empty()).collect();
+    let [found] = agents.as_slice() else {
+        return Err(format!(
+            "rule 13, list found {} agents, not 1",
+            agents.len()
+        ));
+    };
+    if let Some(row) = found.unsupported.first() {
+        return Err(format!("rule 13, {} {}", row.label, row.message));
+    }
+    // Every file the listing names is one the render writes, or the adoption check blocks it.
+    if let Some(id) = found
+        .files
+        .iter()
+        .find(|id| !rendered.iter().any(|r| &&r.id == id))
+    {
+        return Err(format!(
+            "rule 13, list gave {id}, which the render doesn't write"
+        ));
+    }
+    let parse = |list: &[String]| -> Result<Vec<crate::Right>, String> {
+        list.iter()
+            .map(|r| right_of(r).ok_or_else(|| format!("rule 13, list gave the right {r}")))
+            .collect()
+    };
+    // The spec import builds (M7 spec §7.6 step 1): the provider and what the listing gives,
+    // nothing taken from the case.
+    let mut spec = AgentSpec {
+        name: found.name.clone(),
+        provider: provider.name().to_string(),
+        model: found.model.clone(),
+        workspace: found.workspace.clone(),
+        role: found.role.clone(),
+        skills: found.skills.clone(),
+        tools: found.tools.clone(),
+        rights: crate::Rights {
+            allow: parse(&found.rights.allow)?,
+            ask: parse(&found.rights.ask)?,
+            deny: parse(&found.rights.deny)?,
+        },
+        channels: found.channels.clone(),
+        ..AgentSpec::default()
+    };
+    let names = provider.materializes(&spec);
+    spec = with_vars(&spec, &names, &|_, name| {
+        found
+            .vars
+            .get(name)
+            .cloned()
+            .unwrap_or_else(|| Secret::placeholder(name))
+    });
+    let again = provider
+        .render(&spec, host)
+        .map_err(|e| format!("rule 13, rendering the listed agent failed: {e}"))?;
+    for (expected, got) in rendered.iter().zip(&again) {
+        if expected.id != got.id || expected.content != got.content {
+            return Err(format!(
+                "rule 13, the listed agent renders {} differently",
+                expected.id
+            ));
+        }
+    }
+    if again.len() != rendered.len() {
+        return Err("rule 13, the listed agent renders other resources".into());
+    }
+    Ok(())
+}
+
+/// Runs rules 1 to 6 and 9 to 12 on every case (rule 13, the listing, is for file providers and
+/// runs in [`conformance`] only), plus (M6 spec §4.3): (A1) no request carries a
 /// header the core's transport refuses; (A2) every path is one it forwards; (A3) `read` and
 /// `inspect` send only `GET`s; (A4) a second identical `write` sends only `GET`s. Each case gets
 /// a fresh account from `new_account` (`CONFORMANCE_API_KEY` at
@@ -266,7 +399,9 @@ fn check_api_case(
 
     check_removes(provider, &resources, &ctx)?;
     check_codes(provider, &bare)?;
-    check_values(agent, &resources, &render(&placeholders)?)?;
+    let placeholder = render(&placeholders)?;
+    check_normal_forms(provider, &placeholder, &case.variants)?;
+    check_values(agent, &resources, &placeholder)?;
 
     // A1 and A2: every request is one the core's transport forwards (M6 spec §3.4 step 1), its
     // headers and its path checked apart so the rule names which one it refuses.
@@ -400,6 +535,46 @@ fn check_channels(agent: &AgentSpec, resources: &[Resource]) -> Result<(), Strin
     Ok(())
 }
 
+/// Rule 12 (M7 spec §3.5): `normalize` returns each rendered content unchanged, every variant
+/// normalizes to the rendered content of its id, and normalizing that again changes nothing. A
+/// `normalize` that fails breaks the rule: import blocks a file it can't normalize.
+fn check_normal_forms(
+    provider: &dyn Provider,
+    rendered: &[Resource],
+    variants: &[(String, String)],
+) -> Result<(), String> {
+    let normalize = |id: &str, text: &str, what: &str| {
+        provider
+            .normalize(id, text)
+            .map_err(|_| format!("rule 12, normalize fails on {what}"))
+    };
+    for resource in rendered {
+        let what = format!("the rendered content of {}", resource.id);
+        if normalize(&resource.id, &resource.content, &what)? != resource.content {
+            return Err(format!("rule 12, normalize changes {what}"));
+        }
+    }
+    for (i, (id, text)) in variants.iter().enumerate() {
+        let Some(resource) = rendered.iter().find(|r| &r.id == id) else {
+            return Err(format!(
+                "rule 12, variant {i} is for {id}, which isn't rendered"
+            ));
+        };
+        let what = format!("variant {i} of {id}");
+        // Idempotence first: once a variant matches, the first loop already shows it.
+        let once = normalize(id, text, &what)?;
+        if normalize(id, &once, &what)? != once {
+            return Err(format!("rule 12, normalize isn't idempotent on {what}"));
+        }
+        if once != resource.content {
+            return Err(format!(
+                "rule 12, {what} doesn't normalize to its rendered content"
+            ));
+        }
+    }
+    Ok(())
+}
+
 /// Rule 9: no value shows up in an id or a label. Rule 10: masking the value render gives the
 /// placeholder render, with the same resources, labels and channel marks. Rule 11: the value
 /// render never holds `${NAME}` for a name it materializes, nor do the files it uploads.
@@ -491,6 +666,20 @@ mod tests {
         OtherMark,
         WritesPlaceholder,
         UploadsPlaceholder,
+        Reformats,
+        FailsToNormalize,
+        TrimsOneNewline,
+        Lists,
+        ListsWrong,
+        ListsTwo,
+        ListsBlocked,
+        ListsBadRight,
+        ListsExtraFile,
+        ListsChannel,
+        ListFails,
+        RendersBudget,
+        ListsValues,
+        ListsNoValues,
     }
 
     /// Renders `/w/A.md` (the role), `/w/B.md` (the host's home) and `/w/<channel>.txt` (its bot
@@ -591,6 +780,9 @@ mod tests {
             if self.flaw == Flaw::Impure {
                 role.push_str(&n.to_string());
             }
+            if self.flaw == Flaw::RendersBudget && agent.budget.is_some() {
+                role.push_str("budget\n");
+            }
             let (second, label) = match self.flaw {
                 Flaw::SameId => ("/w/A.md", "B.md"),
                 Flaw::NoLabel => ("/w/B.md", ""),
@@ -628,6 +820,96 @@ mod tests {
                 _ => resource.content.clone(),
             };
             ctx.fs.write(&resource.id, &content)
+        }
+        /// `Lists` lists the role it finds in `/w/A.md`; `ListsWrong` loses its last line;
+        /// `ListsTwo` finds it twice; `ListsBlocked` says it can't be imported; `ListsBadRight`
+        /// gives a right that doesn't parse; `ListsExtraFile` names a file the render doesn't
+        /// write; `ListsChannel` finds a channel the render didn't have; `ListFails` fails;
+        /// `RendersBudget` renders a budget line the listing can't give back. Every listing starts with a carrier of warnings,
+        /// which isn't a candidate. Other flaws can't list.
+        fn list(&self, ctx: &ListContext) -> Result<Vec<ImportedAgent>> {
+            let role = ctx.host.fs.read("/w/A.md")?.unwrap_or_default();
+            let found = ImportedAgent {
+                name: "reviewer".into(),
+                identity: "/w".into(),
+                native: "/w".into(),
+                workspace: Some("/w".into()),
+                role: role.clone(),
+                ..Default::default()
+            };
+            let carrier = ImportedAgent {
+                warnings: vec![Diagnostic::warning("sample/listing", "careful")],
+                ..Default::default()
+            };
+            let found = match self.flaw {
+                Flaw::Lists => vec![found],
+                Flaw::ListsWrong => vec![ImportedAgent {
+                    role: role.lines().next().unwrap_or_default().to_string(),
+                    ..found
+                }],
+                Flaw::ListsTwo => vec![found.clone(), found],
+                Flaw::ListsBlocked => vec![ImportedAgent {
+                    unsupported: vec![crate::Unsupported::new("A.md", "is odd")],
+                    ..found
+                }],
+                Flaw::ListsBadRight => vec![ImportedAgent {
+                    rights: crate::ImportedRights {
+                        ask: vec!["everything".into()],
+                        ..Default::default()
+                    },
+                    ..found
+                }],
+                Flaw::ListsExtraFile => vec![ImportedAgent {
+                    files: vec!["/w/A.md".into(), "/w/C.md".into()],
+                    ..found
+                }],
+                Flaw::ListsChannel => vec![ImportedAgent {
+                    channels: listening().channels,
+                    ..found
+                }],
+                // Reads the budget line as a setting, which the listing has no field for.
+                Flaw::RendersBudget => vec![ImportedAgent {
+                    role: role.replace("budget\n", ""),
+                    ..found
+                }],
+                // The token it finds in `/w/alerts.txt`, under the name it proposes for it.
+                Flaw::ListsValues | Flaw::ListsNoValues => {
+                    let token = ctx.host.fs.read("/w/alerts.txt")?.unwrap_or_default();
+                    let mut vars = BTreeMap::new();
+                    if self.flaw == Flaw::ListsValues {
+                        vars.insert("ALERTS_TELEGRAM_BOT_TOKEN".to_string(), Secret::new(token));
+                    }
+                    vec![ImportedAgent {
+                        channels: vec![ChannelSpec::Telegram {
+                            name: "alerts".into(),
+                            token: "ALERTS_TELEGRAM_BOT_TOKEN".into(),
+                            chats: vec![],
+                            users: vec![],
+                            dm_only: false,
+                        }],
+                        vars,
+                        ..found
+                    }]
+                }
+                Flaw::ListFails => return Err(Error::Message("can't read /w".into())),
+                _ => return Err(crate::provider::no_listing(self.name())),
+            };
+            Ok(std::iter::once(carrier).chain(found).collect())
+        }
+        /// Trailing newlines of the role don't count; `Reformats` also uppercases it.
+        fn normalize(&self, id: &str, text: &str) -> Result<String> {
+            if id != "/w/A.md" {
+                return Ok(text.to_string());
+            }
+            if self.flaw == Flaw::TrimsOneNewline && text.ends_with("\n\n") {
+                return Ok(text[..text.len() - 1].to_string());
+            }
+            let text = format!("{}\n", text.trim_end_matches('\n'));
+            match self.flaw {
+                Flaw::Reformats => Ok(text.to_uppercase()),
+                Flaw::FailsToNormalize => Err(Error::Message("can't read it".into())),
+                _ => Ok(text),
+            }
         }
         fn remove(&self, id: &str, ctx: &ProviderContext) -> Result<()> {
             match self.flaw {
@@ -767,6 +1049,122 @@ mod tests {
                 "{flaw:?}"
             );
         }
+    }
+
+    #[test]
+    fn checks_normal_forms_against_the_placeholder_render() {
+        let ok = Case::new("bare agent", agent())
+            .with_variant("/w/A.md", "Review.")
+            .with_variant("/w/A.md", "Review.\n\n\n");
+        assert_eq!(check_all(&sample(Flaw::None), &[ok]), Ok(()));
+        let failures = [
+            (
+                Flaw::Reformats,
+                Case::new("bare agent", agent()),
+                "rule 12, normalize changes the rendered content of /w/A.md",
+            ),
+            (
+                Flaw::FailsToNormalize,
+                Case::new("bare agent", agent()),
+                "rule 12, normalize fails on the rendered content of /w/A.md",
+            ),
+            (
+                Flaw::None,
+                Case::new("bare agent", agent()).with_variant("/w/A.md", "Review it."),
+                "rule 12, variant 0 of /w/A.md doesn't normalize to its rendered content",
+            ),
+            (
+                Flaw::None,
+                Case::new("bare agent", agent()).with_variant("/w/C.md", "Review."),
+                "rule 12, variant 0 is for /w/C.md, which isn't rendered",
+            ),
+            (
+                Flaw::TrimsOneNewline,
+                Case::new("bare agent", agent()).with_variant("/w/A.md", "Review.\n\n\n"),
+                "rule 12, normalize isn't idempotent on variant 0 of /w/A.md",
+            ),
+        ];
+        for (flaw, case, what) in failures {
+            assert_eq!(
+                check_all(&sample(flaw), &[case]),
+                Err(format!("sample conformance, bare agent: {what}")),
+                "{flaw:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn lists_what_it_rendered_back_into_the_same_render() {
+        let mut two_lines = agent();
+        two_lines.role = "Review.\nThen merge.\n".into();
+        assert_eq!(
+            check_all(
+                &sample(Flaw::Lists),
+                &[Case::new("bare agent", two_lines.clone())]
+            ),
+            Ok(())
+        );
+        let failures = [
+            (
+                Flaw::ListsWrong,
+                "rule 13, the listed agent renders /w/A.md differently",
+            ),
+            (Flaw::ListsTwo, "rule 13, list found 2 agents, not 1"),
+            (Flaw::ListsBlocked, "rule 13, A.md is odd"),
+            (
+                Flaw::ListsBadRight,
+                "rule 13, list gave the right everything",
+            ),
+            (
+                Flaw::ListsExtraFile,
+                "rule 13, list gave /w/C.md, which the render doesn't write",
+            ),
+            (
+                Flaw::ListsChannel,
+                "rule 13, the listed agent renders other resources",
+            ),
+            (Flaw::ListFails, "rule 13, list failed: can't read /w"),
+        ];
+        // Only what a listing gives makes the spec: a budget import never reads isn't kept.
+        let mut budgeted = agent();
+        budgeted.budget = Some(crate::Budget {
+            amount: 5.0,
+            currency: "usd".into(),
+            period: "month".into(),
+        });
+        assert_eq!(
+            check_all(
+                &sample(Flaw::RendersBudget),
+                &[Case::new("budget", budgeted)]
+            ),
+            Err(
+                "sample conformance, budget: rule 13, the listed agent renders /w/A.md differently"
+                    .into()
+            )
+        );
+        for (flaw, what) in failures {
+            assert_eq!(
+                check_all(&sample(flaw), &[Case::new("two lines", two_lines.clone())]),
+                Err(format!("sample conformance, two lines: {what}")),
+                "{flaw:?}"
+            );
+        }
+    }
+
+    /// Plan Decision 31: a provider that writes values finds them in its files, so rule 13 writes
+    /// the value render and renders the listed agent with the values it found, under the names it
+    /// proposes. A listing that leaves the value out renders the placeholder instead.
+    #[test]
+    fn lists_a_provider_that_writes_values_with_the_values_it_found() {
+        let case = || [Case::new("listening to a channel", listening())];
+        assert_eq!(check_all(&sample(Flaw::ListsValues), &case()), Ok(()));
+        assert_eq!(
+            check_all(&sample(Flaw::ListsNoValues), &case()),
+            Err(
+                "sample conformance, listening to a channel: rule 13, the listed agent renders /w/alerts.txt differently"
+                    .into()
+            )
+        );
     }
 
     #[test]

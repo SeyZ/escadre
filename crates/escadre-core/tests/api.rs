@@ -385,3 +385,70 @@ fn says_which_account_it_couldnt_reach() {
         ))
     );
 }
+
+/// Connects every account to `Scripted`.
+struct To(Scripted);
+
+impl escadre_core::Connector for To {
+    fn connect(&self, _base_url: &str) -> escadre_provider::Result<Box<dyn ApiClient>> {
+        Ok(Box::new(self.0.clone()))
+    }
+}
+
+/// DECISIONS 73 (R11): a command that only reads sends `GET`s, and nothing else ever leaves.
+#[test]
+fn sends_gets_only_when_a_command_only_reads() {
+    let client = Scripted {
+        responses: Arc::new(Mutex::new(vec![response(200, None)])),
+        ..Scripted::default()
+    };
+    let write = |method| HttpRequest {
+        method,
+        path: "/v1/agents/agent_1".into(),
+        query: vec![],
+        headers: vec![],
+        body: Vec::new(),
+    };
+    let refused = |method: &str| {
+        Err(Error::from(Diagnostic::error(
+            "provider/bad-request",
+            format!("cloud sent a {method} request, and this command only reads"),
+        )))
+    };
+    let account = transport(&client, &Waits::default(), "http://127.0.0.1:9").get_only();
+    assert_eq!(account.send(&write(Method::Post)), refused("POST"));
+    assert_eq!(account.send(&write(Method::Delete)), refused("DELETE"));
+    assert!(client.seen.lock().unwrap().is_empty(), "nothing sent");
+    assert_eq!(account.send(&list()), Ok(response(200, None)));
+    // Every transport of accounts made `get_only`.
+    let use_ = escadre_core::AccountUse {
+        service: AGENTS,
+        key_var: "CLOUD_API_KEY".into(),
+        target: None,
+    };
+    let env = BTreeMap::from([(
+        "ESCADRE_CLOUD_BASE_URL".to_string(),
+        "http://127.0.0.1:9".to_string(),
+    )]);
+    let reading = Scripted {
+        responses: Arc::new(Mutex::new(vec![response(200, None)])),
+        ..Scripted::default()
+    };
+    let accounts = escadre_core::Accounts::new(
+        vec![use_],
+        &env,
+        Arc::new(To(reading.clone())),
+        Arc::new(Waits::default()),
+    )
+    .get_only();
+    accounts.add_keys(&BTreeMap::from([(
+        "CLOUD_API_KEY".to_string(),
+        "sk-canary-5e1b7c".to_string(),
+    )]));
+    let ctx = accounts.context("cloud", "CLOUD_API_KEY").unwrap();
+    let http = ctx.http.unwrap();
+    assert_eq!(http.send(&write(Method::Post)), refused("POST"));
+    assert!(reading.seen.lock().unwrap().is_empty(), "nothing sent");
+    assert_eq!(http.send(&list()), Ok(response(200, None)));
+    assert_eq!(reading.seen.lock().unwrap().len(), 1);
+}

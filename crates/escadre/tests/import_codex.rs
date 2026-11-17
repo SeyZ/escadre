@@ -1,0 +1,120 @@
+//! `import` end to end for `codex` (M7 spec §0, §13): an agent Escadre wrote from another
+//! project imports with no change; reformatted, with exactly its formatting updates.
+
+mod common;
+
+use common::{Project, Tools, project_with};
+
+/// A project whose config applies `helper` to `~/agents/helper`, then forgets it: what's left in
+/// the home is byte for byte what Escadre renders, the trust table in `~/.codex/config.toml`
+/// included.
+fn written_elsewhere(tools: &Tools) -> Project {
+    let p = project_with(
+        "agents:\n  helper:\n    provider: codex\n    workspace: ~/agents/helper\n    role: ./reviewer.md\n    rights:\n      allow: [shell]\n      ask: [files.write]\n",
+    );
+    p.escadre_with(tools)
+        .args(["apply", "--yes"])
+        .assert()
+        .code(0);
+    std::fs::remove_file(p.path("escadre.yaml")).unwrap();
+    std::fs::remove_dir_all(p.path(".escadre")).unwrap();
+    std::fs::remove_file(p.path("reviewer.md")).unwrap();
+    p
+}
+
+#[test]
+fn imports_a_codex_agent_it_wrote_and_plans_no_changes() {
+    let tools = Tools::new(&["codex"]);
+    let p = written_elsewhere(&tools);
+    let trust = std::fs::read_to_string(p.home.path().join(".codex/config.toml")).unwrap();
+    let out = p
+        .escadre_with(&tools)
+        .args(["import", "--yes"])
+        .output()
+        .unwrap();
+    assert_eq!(
+        out.status.code(),
+        Some(0),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert_eq!(
+        String::from_utf8(out.stdout).unwrap(),
+        "\n  + helper  codex  ~/agents/helper\n      + allow  shell\n      + ask    files.write\n      + ask    web.fetch\n      + deny   web.search\n      + roles/helper.md\n\n  1 to import\n\n  ✓ helper  codex  imported\n\n  Done. 1 imported.\n"
+    );
+    assert_eq!(
+        p.read("escadre.yaml"),
+        "version: 1\n\nagents:\n  helper:\n    provider: codex\n    workspace: ~/agents/helper\n    role: ./roles/helper.md\n    rights:\n      allow: [shell]\n      ask: [files.write, web.fetch]\n      deny: [web.search]\n"
+    );
+    assert_eq!(p.read("roles/helper.md"), "Review pull requests.\n");
+    assert_eq!(
+        std::fs::read_to_string(p.home.path().join(".codex/config.toml")).unwrap(),
+        trust,
+        "import never touches the trust table"
+    );
+    let plan = p.escadre_with(&tools).arg("plan").output().unwrap();
+    assert_eq!(
+        String::from_utf8(plan.stdout).unwrap(),
+        "\n  No changes. Your agents match escadre.yaml.\n"
+    );
+    assert_eq!(
+        p.escadre_with(&tools)
+            .arg("drift")
+            .output()
+            .unwrap()
+            .status
+            .code(),
+        Some(0)
+    );
+    tools.assert_only_version();
+}
+
+#[test]
+fn imports_a_reformatted_codex_agent_with_its_formatting_updates() {
+    let tools = Tools::new(&["codex"]);
+    let p = written_elsewhere(&tools);
+    let config = p.home.path().join("agents/helper/.codex/config.toml");
+    let text = std::fs::read_to_string(&config).unwrap();
+    std::fs::write(
+        &config,
+        text.replace(" = ", "=")
+            .replace("# Managed by Escadre. Edit escadre.yaml instead.\n\n", ""),
+    )
+    .unwrap();
+    let out = p
+        .escadre_with(&tools)
+        .args(["import", "--yes"])
+        .output()
+        .unwrap();
+    let stdout = String::from_utf8(out.stdout).unwrap();
+    assert_eq!(out.status.code(), Some(0), "{stdout}");
+    assert_eq!(
+        stdout,
+        "\n  + helper  codex  ~/agents/helper\n      + allow  shell\n      + ask    files.write\n      + ask    web.fetch\n      + deny   web.search\n      + roles/helper.md\n      ~ .codex/config.toml  (Escadre will rewrite its formatting on the next apply)\n\n  1 to import\n\n  ✓ helper  codex  imported\n\n  ~ helper  .codex/config.toml  (Escadre will rewrite its formatting on the next apply)\n\n  Done. 1 imported.\n"
+    );
+    let plan = p.escadre_with(&tools).arg("plan").output().unwrap();
+    assert_eq!(
+        String::from_utf8(plan.stdout).unwrap(),
+        "\n  ~ helper  codex  update\n      ~ .codex/config.toml\n\n  1 to update\n"
+    );
+    assert_eq!(
+        p.escadre_with(&tools)
+            .arg("drift")
+            .output()
+            .unwrap()
+            .status
+            .code(),
+        Some(0)
+    );
+    p.escadre_with(&tools)
+        .args(["apply", "--yes"])
+        .assert()
+        .code(0);
+    assert_eq!(std::fs::read_to_string(&config).unwrap(), text);
+    let plan = p.escadre_with(&tools).arg("plan").output().unwrap();
+    assert_eq!(
+        String::from_utf8(plan.stdout).unwrap(),
+        "\n  No changes. Your agents match escadre.yaml.\n"
+    );
+    tools.assert_only_version();
+}

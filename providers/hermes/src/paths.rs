@@ -19,23 +19,31 @@ pub struct Profile {
     pub dir: String,
 }
 
-/// `agent`'s profile on the host whose home is `home`. `HERMES_HOME` is trimmed, blank counts as
-/// unset, and a leading `~` expands against `home`. The root is then read without its `.`
-/// segments and repeated or trailing `/`, which name the same directory. Fails with
-/// `hermes/relative-home` when the root isn't absolute, and `hermes/home-is-profile` when
-/// `HERMES_HOME` ends in `/profiles/<name>`: Hermes anchors profiles to its root, not to the
-/// current `HERMES_HOME`. A `..` segment stays as written: only the file system can resolve it.
+/// `agent`'s profile on the host whose home is `home`: `R/profiles/<agent>` under [`root`]'s `R`,
+/// whose diagnostic it gives with the agent and its path when `R` can't be used.
 pub fn profile(
     agent: &str,
     home: &str,
     env: &BTreeMap<String, String>,
 ) -> Result<Profile, Box<Diagnostic>> {
-    let fail = |d: Diagnostic| {
+    let root = root(home, env).map_err(|d| {
         Box::new(
-            d.with_agent(agent)
+            (*d).with_agent(agent)
                 .with_path(vec!["agents".into(), agent.into()]),
         )
-    };
+    })?;
+    let dir = format!("{}/profiles/{agent}", root.trim_end_matches('/'));
+    Ok(Profile { root, dir })
+}
+
+/// Hermes's root `R` on the host whose home is `home`: `HERMES_HOME`, or `<home>/.hermes`.
+/// `HERMES_HOME` is trimmed, blank counts as unset, and a leading `~` expands against `home`. The
+/// root is then read without its `.` segments and repeated or trailing `/`, which name the same
+/// directory. Fails with `hermes/relative-home` when the root isn't absolute, and
+/// `hermes/home-is-profile` when `HERMES_HOME` ends in `/profiles/<name>`: Hermes anchors profiles
+/// to its root, not to the current `HERMES_HOME`. A `..` segment stays as written: only the file
+/// system can resolve it. The diagnostic names no agent and no path.
+pub fn root(home: &str, env: &BTreeMap<String, String>) -> Result<String, Box<Diagnostic>> {
     let home = home.trim_end_matches('/');
     let set = env
         .get(HERMES_HOME)
@@ -46,7 +54,7 @@ pub fn profile(
         None => (format!("{home}/.hermes"), "HOME"),
     };
     if !root.starts_with('/') {
-        return Err(fail(
+        return Err(Box::new(
             Diagnostic::error(
                 "hermes/relative-home",
                 format!("{from} on this host isn't an absolute path"),
@@ -56,7 +64,7 @@ pub fn profile(
     }
     let root = normal(&root);
     if let (Some(_), Some(parent)) = (set, profiles_root(&root)) {
-        return Err(fail(
+        return Err(Box::new(
             Diagnostic::error(
                 "hermes/home-is-profile",
                 format!(
@@ -70,8 +78,7 @@ pub fn profile(
             )),
         ));
     }
-    let dir = format!("{}/profiles/{agent}", root.trim_end_matches('/'));
-    Ok(Profile { root, dir })
+    Ok(root)
 }
 
 /// Whether `dir` is a profile `profile` returns for an agent `check` accepts: `R/profiles/<agent>`

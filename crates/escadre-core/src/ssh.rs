@@ -4,13 +4,19 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::OsString;
 use std::io::Write;
-use std::process::{Command, Stdio};
+use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, MutexGuard};
+use std::thread::JoinHandle;
+use std::time::Duration;
 
-use escadre_provider::{Diagnostic, Error, FileSystem, ProviderContext, Result};
+use escadre_provider::{
+    Diagnostic, DirEntry, EntryKind, Error, FileSystem, Probe, ProviderContext, Result,
+    VersionOutput,
+};
 
 use crate::grammar::is_variable_name;
+use crate::probe::{Deadline, Returned, answered, check_tool_name, drain};
 use crate::targets::Host;
 
 /// What one `ssh` invocation gave.
@@ -24,6 +30,17 @@ pub struct SshOutput {
 /// Runs `ssh` with `args`, writing `input` (or nothing) to its stdin, then closing it.
 pub trait SshRunner: Send + Sync {
     fn run(&self, args: &[String], input: Option<&str>) -> SshOutput;
+
+    /// M7: `run`, with `ssh` killed after `timeout`; `None` when it didn't finish in time. The
+    /// default waits as long as `run` does.
+    fn run_timed(
+        &self,
+        args: &[String],
+        input: Option<&str>,
+        _timeout: Duration,
+    ) -> Option<SshOutput> {
+        Some(self.run(args, input))
+    }
 
     /// What an error shows of `line`, a line the host wrote on stderr: the line itself unless
     /// the runner masks it. Asked only for a line an error is about to quote.
@@ -74,6 +91,41 @@ impl SpawnSsh {
         self.show = Some(show);
         self
     }
+
+    /// `ssh` with `args`, without the hidden variables, its output piped.
+    fn spawn(&self, args: &[String], stdin: Stdio) -> std::io::Result<Child> {
+        let mut command = Command::new(&self.program);
+        for name in &self.hidden {
+            command.env_remove(name);
+        }
+        command
+            .args(args)
+            .stdin(stdin)
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+    }
+}
+
+/// Feeds `input` (or nothing) to `child`'s stdin from another thread, then closes it, so a large
+/// write never waits on a full stdout pipe. ssh may exit before reading it all; that write error
+/// is expected.
+fn feed(child: &mut Child, input: Option<&str>) -> Option<JoinHandle<()>> {
+    child.stdin.take().map(|mut stdin| {
+        let input = input.unwrap_or_default().to_string();
+        std::thread::spawn(move || {
+            let _ = stdin.write_all(input.as_bytes());
+        })
+    })
+}
+
+/// What `ssh` gives when it can't run: exit code 255, so it reads as an unreachable host.
+fn cant_run(e: std::io::Error) -> SshOutput {
+    SshOutput {
+        code: 255,
+        stdout: String::new(),
+        stderr: format!("can't run ssh: {e}"),
+    }
 }
 
 impl Default for SpawnSsh {
@@ -85,33 +137,11 @@ impl Default for SpawnSsh {
 impl SshRunner for SpawnSsh {
     /// A program that can't start gives exit code 255, so it reads as an unreachable host.
     fn run(&self, args: &[String], input: Option<&str>) -> SshOutput {
-        let failed = |e: std::io::Error| SshOutput {
-            code: 255,
-            stdout: String::new(),
-            stderr: format!("can't run ssh: {e}"),
-        };
-        let mut command = Command::new(&self.program);
-        for name in &self.hidden {
-            command.env_remove(name);
-        }
-        let mut child = match command
-            .args(args)
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .spawn()
-        {
+        let mut child = match self.spawn(args, Stdio::piped()) {
             Ok(child) => child,
-            Err(e) => return failed(e),
+            Err(e) => return cant_run(e),
         };
-        // Feed stdin from another thread so a large write never waits on a full stdout pipe.
-        // ssh may exit before reading it all; that write error is expected.
-        let writer = child.stdin.take().map(|mut stdin| {
-            let input = input.unwrap_or_default().to_string();
-            std::thread::spawn(move || {
-                let _ = stdin.write_all(input.as_bytes());
-            })
-        });
+        let writer = feed(&mut child, input);
         let output = child.wait_with_output();
         if let Some(writer) = writer {
             let _ = writer.join();
@@ -122,8 +152,42 @@ impl SshRunner for SpawnSsh {
                 stdout: String::from_utf8_lossy(&out.stdout).into_owned(),
                 stderr: String::from_utf8_lossy(&out.stderr).into_owned(),
             },
-            Err(e) => failed(e),
+            Err(e) => cant_run(e),
         }
+    }
+
+    /// `run`, with stdin closed when there's no `input`. One deadline covers the run and the read
+    /// of its output: `ssh` is killed once it passes, and output still open by then (something
+    /// `ssh` started holds it) is `None` too. The stdin writer is never waited for.
+    fn run_timed(
+        &self,
+        args: &[String],
+        input: Option<&str>,
+        timeout: Duration,
+    ) -> Option<SshOutput> {
+        let stdin = if input.is_some() {
+            Stdio::piped()
+        } else {
+            Stdio::null()
+        };
+        let mut child = match self.spawn(args, stdin) {
+            Ok(child) => child,
+            Err(e) => return Some(cant_run(e)),
+        };
+        let deadline = Deadline::after(timeout);
+        feed(&mut child, input);
+        let stdout = drain(child.stdout.take());
+        let stderr = drain(child.stderr.take());
+        let Ok(Some(status)) = deadline.wait(&mut child) else {
+            let _ = child.kill();
+            let _ = child.wait();
+            return None;
+        };
+        Some(SshOutput {
+            code: status.code().unwrap_or(255),
+            stdout: deadline.collect(&stdout)?,
+            stderr: deadline.collect(&stderr)?,
+        })
     }
 
     fn show(&self, line: &str) -> String {
@@ -238,9 +302,10 @@ impl SshFs {
         format!("check that ssh {dest} works without a password prompt")
     }
 
-    /// Runs `command`; exit codes outside `expected` are errors (255 means unreachable).
-    fn exec(&self, command: &str, input: Option<&str>, expected: &[i32]) -> Result<SshOutput> {
-        let mut unreachable = self
+    /// The unreachable cache, held for one invocation, and the arguments that run `command`.
+    /// Fails at once when the host was already unreachable.
+    fn begin(&self, command: &str) -> Result<(MutexGuard<'_, Option<Error>>, Vec<String>)> {
+        let unreachable = self
             .unreachable
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
@@ -249,10 +314,60 @@ impl SshFs {
         }
         self.contacted.store(true, Ordering::Relaxed);
         let args = ssh_args(&self.host, command, self.control_path.as_deref());
+        Ok((unreachable, args))
+    }
+
+    /// Runs `command`; exit codes outside `expected` are errors (255 means unreachable).
+    fn exec(&self, command: &str, input: Option<&str>, expected: &[i32]) -> Result<SshOutput> {
+        let (mut unreachable, args) = self.begin(command)?;
         let out = self.run.run(&args, input);
         if expected.contains(&out.code) {
             return Ok(out);
         }
+        Err(self.failure(&out, &mut unreachable))
+    }
+
+    /// M7: `command` with `ssh` killed after `timeout` (`Ok(None)`); exit codes `expected`
+    /// refuses are errors (255 means unreachable).
+    fn exec_timed(
+        &self,
+        command: &str,
+        expected: impl Fn(i32) -> bool,
+        timeout: Duration,
+    ) -> Result<Option<SshOutput>> {
+        let (mut unreachable, args) = self.begin(command)?;
+        match self.run.run_timed(&args, None, timeout) {
+            None => Ok(None),
+            Some(out) if expected(out.code) => Ok(Some(out)),
+            Some(out) => Err(self.failure(&out, &mut unreachable)),
+        }
+    }
+
+    /// M7: `exec` within `SSH_VERSION_TIMEOUT`. No answer by then is `ssh/failed`, never
+    /// remembered: the host may answer the next command.
+    fn exec_bounded(&self, command: &str, expected: &[i32]) -> Result<SshOutput> {
+        let key = &self.host.key;
+        self.exec_timed(
+            command,
+            |code| expected.contains(&code),
+            SSH_VERSION_TIMEOUT,
+        )?
+        .ok_or_else(|| {
+            Diagnostic::error(
+                "ssh/failed",
+                format!(
+                    "command failed on {key}: no answer within {} seconds",
+                    SSH_VERSION_TIMEOUT.as_secs()
+                ),
+            )
+            .with_host(key)
+            .into()
+        })
+    }
+
+    /// `ssh/unreachable` for exit 255 (remembered, so every later call fails the same way),
+    /// `ssh/failed` otherwise.
+    fn failure(&self, out: &SshOutput, unreachable: &mut Option<Error>) -> Error {
         let line = out
             .stderr
             .lines()
@@ -270,13 +385,16 @@ impl SshFs {
                     .with_host(key),
             );
             *unreachable = Some(error.clone());
-            return Err(error);
+            return error;
         }
-        Err(
-            Diagnostic::error("ssh/failed", format!("command failed on {key}: {line}"))
-                .with_host(key)
-                .into(),
-        )
+        Diagnostic::error("ssh/failed", format!("command failed on {key}: {line}"))
+            .with_host(key)
+            .into()
+    }
+
+    /// M7: `ssh … true` (`doctor`'s check 4): `Ok` when the host answers in time.
+    pub fn answers(&self) -> Result<()> {
+        self.exec_bounded("true", &[0]).map(drop)
     }
 
     /// Writes a file atomically through a temp file, with optional mode 600 and directory 700.
@@ -383,6 +501,50 @@ impl FileSystem for SshFs {
         Ok(Some(names))
     }
 
+    /// M7: kinds come back as `l/`, `d/`, `f/` or `o/` before each NUL-separated name, symlinks
+    /// first so they're never followed (broken ones included), and are sorted here. A directory
+    /// that can't be read or searched is an error (exit 45), never an empty listing, and so is
+    /// output that isn't a listing (a login shell's banner, a name holding `/`).
+    fn entries(&self, path: &str) -> Result<Option<Vec<DirEntry>>> {
+        let path = absolute(path)?;
+        let p = shell_quote(path);
+        let command = format!(
+            r#"if [ -d {p} ]; then {{ [ -r {p} ] && [ -x {p} ]; }} || exit 45; for f in {p}/* {p}/.[!.]* {p}/..?*; do n="${{f##*/}}"; if [ -L "$f" ]; then printf 'l/%s\0' "$n"; elif [ -d "$f" ]; then printf 'd/%s\0' "$n"; elif [ -f "$f" ]; then printf 'f/%s\0' "$n"; elif [ -e "$f" ]; then printf 'o/%s\0' "$n"; fi; done; exit 0; else exit 44; fi"#
+        );
+        let out = self.exec(&command, None, &[0, 44, 45])?;
+        match out.code {
+            44 => return Ok(None),
+            45 => {
+                return Err(Error::Message(format!(
+                    "can't list {path}: permission denied"
+                )));
+            }
+            _ => {}
+        }
+        let unexpected = || Error::Message(format!("can't list {path}: unexpected output"));
+        let mut entries = out
+            .stdout
+            .split('\0')
+            .filter(|item| !item.is_empty())
+            .map(|item| {
+                let (kind, name) = item.split_once('/').ok_or_else(unexpected)?;
+                let kind = match kind {
+                    "l" => EntryKind::Symlink,
+                    "d" => EntryKind::Dir,
+                    "f" => EntryKind::File,
+                    "o" => EntryKind::Other,
+                    _ => return Err(unexpected()),
+                };
+                if name.is_empty() || name.contains('/') || name == "." || name == ".." {
+                    return Err(unexpected());
+                }
+                Ok(DirEntry::new(name, kind))
+            })
+            .collect::<Result<Vec<_>>>()?;
+        entries.sort_by(|a, b| a.name.as_bytes().cmp(b.name.as_bytes()));
+        Ok(Some(entries))
+    }
+
     fn remove(&self, path: &str, prune_up_to: Option<&str>) -> Result<()> {
         let path = absolute(path)?;
         let mut command = format!("rm -f {}", shell_quote(path));
@@ -449,4 +611,62 @@ pub fn ssh_context<'a>(
         http: None,
         account: None,
     })
+}
+
+/// How long the SSH probe's `--version` may take, `ssh` included; `which` and `answers` get as
+/// long.
+pub(crate) const SSH_VERSION_TIMEOUT: Duration = Duration::from_secs(15);
+
+/// One host's probe, for one `detect` (M7 spec §3.1): each call is one `ssh` invocation, and
+/// `version` runs only paths `which` returned.
+pub struct SshProbe<'a> {
+    fs: &'a SshFs,
+    returned: Returned,
+}
+
+impl<'a> SshProbe<'a> {
+    pub fn new(fs: &'a SshFs) -> SshProbe<'a> {
+        SshProbe {
+            fs,
+            returned: Returned::default(),
+        }
+    }
+}
+
+impl Probe for SshProbe<'_> {
+    /// `command -v -- <name>`, `name` checked before anything is sent; an output that isn't one
+    /// absolute, normalized path is not found, so `version` only ever runs a path M2 would send.
+    fn which(&self, name: &str) -> Result<Option<String>> {
+        check_tool_name(name)?;
+        let out = self
+            .fs
+            .exec_bounded(&format!("command -v -- {name}"), &[0, 1, 127])?;
+        let path = out.stdout.strip_suffix('\n').unwrap_or(&out.stdout);
+        let found = (out.code == 0 && !path.contains('\n') && absolute(path).is_ok())
+            .then(|| path.to_string());
+        Ok(self.returned.remember(found))
+    }
+
+    /// `<path> --version` in a fresh temp directory that is its `HOME`, removed on exit, with an
+    /// environment of `PATH` and `HOME` only, stdin from `/dev/null` and stderr discarded;
+    /// `ssh` is killed after 15 seconds. The tool's own exit 255 comes back as 254, so only
+    /// `ssh`'s 255 reads as an unreachable host.
+    fn version(&self, path: &str) -> Result<VersionOutput> {
+        self.returned.check(path)?;
+        let command = format!(
+            r#"d=$(mktemp -d) && trap 'cd / && rm -rf "$d"' EXIT HUP INT TERM && cd "$d" && env -i PATH="$PATH" HOME="$d" {} --version </dev/null 2>/dev/null || {{ s=$?; [ "$s" -ne 255 ] || s=254; exit "$s"; }}"#,
+            shell_quote(path)
+        );
+        let any_but_ssh_failing = |code| code != 255;
+        Ok(
+            match self
+                .fs
+                .exec_timed(&command, any_but_ssh_failing, SSH_VERSION_TIMEOUT)?
+            {
+                None => VersionOutput::TimedOut,
+                Some(out) if out.code == 0 => answered(&out.stdout),
+                Some(out) => VersionOutput::Exited(out.code),
+            },
+        )
+    }
 }

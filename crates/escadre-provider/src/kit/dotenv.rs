@@ -34,8 +34,21 @@ pub fn scan(text: &str) -> Vec<EnvLine> {
 /// The value of the last assignment of `name` outside Escadre's blocks; `None` if there's none
 /// or it's empty.
 pub fn value(text: &str, name: &str) -> Option<Secret> {
+    last_value(text, name, None)
+}
+
+/// The value of the last assignment of `name` inside Escadre's block `block`; `None` if there's
+/// none or it's empty. A block name opened twice marks both copies, so this reads across them:
+/// callers refuse a duplicated block first (`hermes/duplicate-block`).
+pub fn value_in(text: &str, block: &str, name: &str) -> Option<Secret> {
+    last_value(text, name, Some(block))
+}
+
+/// The value of the last assignment of `name` in `block` (`None`: outside every block), unless
+/// it's empty.
+fn last_value(text: &str, name: &str, block: Option<&str>) -> Option<Secret> {
     assignments(text)
-        .filter(|(_, n, _, block)| *n == name && block.is_none())
+        .filter(|(_, n, _, b)| *n == name && *b == block)
         .last()
         .map(|(_, _, value, _)| value)
         .filter(|value| !value.is_empty())

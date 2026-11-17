@@ -6,7 +6,10 @@ use std::io::{BufRead, Write};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-use crate::{AgentSpec, Capabilities, ChangeAction, Diagnostic, Error, Resource, Result};
+use crate::{
+    AgentSpec, Capabilities, ChangeAction, Detection, Diagnostic, DirEntry, Error, ImportedAgent,
+    Resource, Result, Starter, VersionOutput,
+};
 
 /// A JSON-RPC 2.0 request (has `method`) or response (has `result` or `error`).
 #[derive(Debug, Default, Serialize, Deserialize)]
@@ -108,7 +111,8 @@ pub(crate) fn send(output: &mut dyn Write, message: &Message) -> Result<()> {
     Ok(())
 }
 
-/// The next message, skipping blank lines. `Ok(None)` at end of input.
+/// The next message, skipping blank lines. `Ok(None)` at end of input. A line that isn't a
+/// message is an error naming its position only: serde's text can quote what the line holds.
 pub(crate) fn receive(input: &mut dyn BufRead) -> Result<Option<Message>> {
     loop {
         let mut line = String::new();
@@ -118,9 +122,13 @@ pub(crate) fn receive(input: &mut dyn BufRead) -> Result<Option<Message>> {
         if line.trim().is_empty() {
             continue;
         }
-        return serde_json::from_str(&line)
-            .map(Some)
-            .map_err(|e| Error::Message(format!("invalid message: {e}")));
+        return serde_json::from_str(&line).map(Some).map_err(|e| {
+            Error::Message(format!(
+                "invalid message at line {} column {}",
+                e.line(),
+                e.column()
+            ))
+        });
     }
 }
 
@@ -277,4 +285,122 @@ pub(crate) struct ExistsResult {
 #[derive(Serialize, Deserialize)]
 pub(crate) struct EntriesResult {
     pub entries: Option<Vec<String>>,
+}
+
+/// `detect` (M7) carries the host like `inspect`; `envPresent` is omitted when empty.
+#[derive(Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct HostParams {
+    pub home: String,
+    pub env: Env,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub env_present: Vec<String>,
+}
+
+/// `list` (M7): the host, and the absolute directories of `--path`.
+#[derive(Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct ListParams {
+    pub home: String,
+    pub env: Env,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub env_present: Vec<String>,
+    pub paths: Vec<String>,
+}
+
+#[derive(Serialize, Deserialize)]
+pub(crate) struct DetectionResult {
+    pub detection: Detection,
+}
+
+/// `starter` (M7): `{ "starter": Starter | null }`.
+#[derive(Serialize, Deserialize)]
+pub(crate) struct StarterResult {
+    pub starter: Option<Starter>,
+}
+
+#[derive(Serialize, Deserialize)]
+pub(crate) struct AgentsResult {
+    pub agents: Vec<ImportedAgent>,
+}
+
+/// `normalize` (M7): params `{ "id", "text" }`, result `{ "text" }`.
+#[derive(Serialize, Deserialize)]
+pub(crate) struct NormalizeParams {
+    pub id: String,
+    pub text: String,
+}
+
+#[derive(Serialize, Deserialize)]
+pub(crate) struct TextResult {
+    pub text: String,
+}
+
+/// `probe/which` (M7): `{ "name" }` to `{ "path": string | null }`.
+#[derive(Serialize, Deserialize)]
+pub(crate) struct NameParams {
+    pub name: String,
+}
+
+#[derive(Serialize, Deserialize)]
+pub(crate) struct WhichResult {
+    pub path: Option<String>,
+}
+
+/// `probe/version` (M7): `{ "line": string }`, `{ "exited": number }` or `{ "timedOut": true }`.
+#[derive(Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct VersionResult {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub line: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub exited: Option<i32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub timed_out: Option<bool>,
+}
+
+impl From<VersionOutput> for VersionResult {
+    fn from(output: VersionOutput) -> VersionResult {
+        match output {
+            VersionOutput::Line(line) => VersionResult {
+                line: Some(line),
+                ..VersionResult::default()
+            },
+            VersionOutput::Exited(code) => VersionResult {
+                exited: Some(code),
+                ..VersionResult::default()
+            },
+            VersionOutput::TimedOut => VersionResult {
+                timed_out: Some(true),
+                ..VersionResult::default()
+            },
+        }
+    }
+}
+
+impl VersionResult {
+    /// The output this result describes; one that describes none is an error.
+    pub fn output(self) -> Result<VersionOutput> {
+        match self {
+            VersionResult {
+                line: Some(line), ..
+            } => Ok(VersionOutput::Line(line)),
+            VersionResult {
+                exited: Some(code), ..
+            } => Ok(VersionOutput::Exited(code)),
+            VersionResult {
+                timed_out: Some(true),
+                ..
+            } => Ok(VersionOutput::TimedOut),
+            _ => Err(Error::Message(
+                "escadre sent an empty probe/version result".into(),
+            )),
+        }
+    }
+}
+
+/// `fs/entries` (M7): `{ "entries": [DirEntry] | null }`.
+#[derive(Serialize, Deserialize)]
+pub(crate) struct DirEntriesResult {
+    pub entries: Option<Vec<DirEntry>>,
 }

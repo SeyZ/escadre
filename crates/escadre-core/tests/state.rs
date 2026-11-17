@@ -103,11 +103,32 @@ fn reports_a_corrupted_state_file() {
     let Err(Error::Diagnostic(d)) = read_state(dir.path()) else {
         panic!("expected a diagnostic")
     };
-    assert_eq!(d.code, "state/invalid");
-    assert!(
-        d.message.starts_with(".escadre/state.json isn't valid: "),
-        "{}",
-        d.message
+    assert_eq!(
+        *d,
+        Diagnostic::error(
+            "state/invalid",
+            "can't read .escadre/state.json: line 1, column 3"
+        )
+        .with_fix("restore it from git or a backup")
+    );
+    // A shape error has a position too, and no text from the file.
+    let shape = "{\n  \"version\": 1,\n  \"agents\": { \"x\": 5 }\n}\n";
+    let dir = write_fixture(&[(".escadre/state.json", shape)]);
+    let Err(Error::Diagnostic(d)) = read_state(dir.path()) else {
+        panic!("expected a diagnostic")
+    };
+    assert_eq!(
+        d.message,
+        "can't read .escadre/state.json: line 3, column 20"
+    );
+    let quoted = "{\n  \"version\": 1,\n  \"agents\": \"xoxb-test-state-0001\"\n}\n";
+    let dir = write_fixture(&[(".escadre/state.json", quoted)]);
+    let Err(Error::Diagnostic(d)) = read_state(dir.path()) else {
+        panic!("expected a diagnostic")
+    };
+    assert_eq!(
+        d.message,
+        "can't read .escadre/state.json: line 3, column 34"
     );
 }
 #[test]

@@ -1,13 +1,19 @@
 //! The `claude-code` provider: an agent is a workspace directory that `claude` runs in.
 #![forbid(unsafe_code)]
 
+mod detect;
 mod inspect;
+mod list;
+pub mod model;
 mod render;
 
+use escadre_provider::kit::import::instruction_normal_form;
 use escadre_provider::{
-    AgentSpec, Diagnostic, Error, HostInfo, Provider, ProviderContext, Resource, Result,
+    AgentSpec, DetectContext, Detection, Diagnostic, Error, HostInfo, ImportedAgent, ListContext,
+    Provider, ProviderContext, Resource, Result, Starter,
 };
 
+pub use detect::version as claude_version;
 pub use render::to_permission_rule;
 
 pub struct ClaudeCode;
@@ -19,6 +25,42 @@ impl Provider for ClaudeCode {
 
     fn env(&self) -> Vec<String> {
         vec!["CLAUDE_CONFIG_DIR".into()]
+    }
+
+    fn detect(&self, ctx: &DetectContext) -> Detection {
+        detect::detect(ctx)
+    }
+
+    /// The trusted workspaces of `~/.claude.json` and `--path` (M7 spec §7.3).
+    fn list(&self, ctx: &ListContext) -> Result<Vec<ImportedAgent>> {
+        list::list(ctx)
+    }
+
+    /// M7 §4: the instruction rule for `CLAUDE.md`, the model rule for the two JSON files, the
+    /// text itself for skill files, and for any id that could be one (a skill can hold a file
+    /// named `CLAUDE.md`). Import only: `plan` and `drift` compare bytes.
+    fn normalize(&self, id: &str, text: &str) -> Result<String> {
+        Ok(if id.contains("/.claude/skills/") {
+            text.to_string()
+        } else if id.ends_with("/CLAUDE.md") {
+            instruction_normal_form(text)
+        } else if id.ends_with("/.claude/settings.json") {
+            model::normalize_settings(text)?
+        } else if id.ends_with("/.mcp.json") {
+            model::normalize_servers(text)?
+        } else {
+            text.to_string()
+        })
+    }
+
+    /// Reads allowed; writes, shell and fetches asked (M7 spec §6.2).
+    fn starter(&self) -> Option<Starter> {
+        Some(Starter {
+            workspace: true,
+            allow: vec!["files.read".into()],
+            ask: vec!["files.write".into(), "shell".into(), "web.fetch".into()],
+            ..Starter::default()
+        })
     }
 
     fn check(&self, agent: &AgentSpec) -> Vec<Diagnostic> {

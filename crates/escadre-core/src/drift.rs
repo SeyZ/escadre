@@ -6,7 +6,7 @@ use serde::Serialize;
 use crate::ansi::{dim, red, yellow};
 use crate::api::id_in_account;
 use crate::hosts::{Hosts, dedupe_unreachable, display_label, provider_context, provider_id};
-use crate::plan::{push_failure, seen, unavailable};
+use crate::plan::{push_failure, read_only, seen, unavailable};
 use crate::resolve::ProviderResolver;
 use crate::state::{State, hash_content, recorded_vars};
 
@@ -39,6 +39,9 @@ pub struct DriftItem {
 pub struct DriftOutput {
     pub items: Vec<DriftItem>,
     pub diagnostics: Vec<Diagnostic>,
+    /// Agents with a resource that couldn't be read, in state order. Failures are reported once
+    /// per host and account, so some have no diagnostic naming them.
+    pub unread: Vec<String>,
 }
 
 /// Every resource in state whose content no longer matches its hash, whatever the config says
@@ -66,6 +69,7 @@ pub fn detect_drift_with(
 ) -> DriftOutput {
     let mut items = Vec::new();
     let mut diagnostics = Vec::new();
+    let mut unread: Vec<String> = Vec::new();
     // Account failures already reported, as (key variable, code, message): an account that fails
     // once fails the same way for every resource in it.
     let mut failed_accounts: HashSet<(String, String, String)> = HashSet::new();
@@ -74,10 +78,12 @@ pub fn detect_drift_with(
             Ok(Some(provider)) => provider,
             Ok(None) => {
                 diagnostics.push(unavailable(agent, &recorded.provider));
+                unread.push(agent.clone());
                 continue;
             }
             Err(error) => {
                 diagnostics.push(error.into_diagnostic("provider/failed").with_agent(agent));
+                unread.push(agent.clone());
                 continue;
             }
         };
@@ -108,9 +114,9 @@ pub fn detect_drift_with(
             let read = match account {
                 Some(var) => hosts
                     .account(provider.name(), var)
-                    .and_then(|ctx| provider.read(id_in_account(var, id), &ctx)),
+                    .and_then(|ctx| read_only(provider.as_ref(), id_in_account(var, id), &ctx)),
                 None => provider_context(hosts, host, provider.as_ref(), &materialized)
-                    .and_then(|ctx| provider.read(provider_id(host, id), &ctx)),
+                    .and_then(|ctx| read_only(provider.as_ref(), provider_id(host, id), &ctx)),
             };
             let kind = match read {
                 Ok(None) => DriftKind::Deleted,
@@ -126,6 +132,9 @@ pub fn detect_drift_with(
                         d.host = resource.host.clone();
                     }
                     push_failure(&mut diagnostics, &mut failed_accounts, account, d);
+                    if !unread.contains(agent) {
+                        unread.push(agent.clone());
+                    }
                     continue;
                 }
             };
@@ -133,7 +142,11 @@ pub fn detect_drift_with(
         }
     }
     dedupe_unreachable(&mut diagnostics);
-    DriftOutput { items, diagnostics }
+    DriftOutput {
+        items,
+        diagnostics,
+        unread,
+    }
 }
 
 /// M1 spec §10; a remote resource is labeled `<host key>:<label>` (M2 spec §5). A resource that

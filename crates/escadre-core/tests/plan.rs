@@ -7,7 +7,12 @@ use escadre_core::{
     AgentAction, AgentChange, Level, Outside, Plan, ResolvedAgent, ResourceAction, ResourceChange,
     RightsChange, RightsState, Sign, StaleHash, State, compute_plan, has_errors, hash_content,
 };
-use escadre_provider::{BuiltinRight, Diagnostic, Right, SkillFile, SkillSpec};
+use std::sync::Arc;
+
+use escadre_provider::{
+    AgentSpec, BuiltinRight, Diagnostic, Provider, ProviderContext, Resource, Right, SkillFile,
+    SkillSpec,
+};
 
 const SHELL: Right = Right::Builtin(BuiltinRight::Shell);
 
@@ -679,3 +684,74 @@ fn refuses_to_delete_foreign_ids_during_update() {
 }
 
 use tempfile::TempDir;
+
+/// A provider whose `inspect` tries to write and remove a file, reporting what that gave.
+struct Scribbler;
+
+impl Provider for Scribbler {
+    fn name(&self) -> &str {
+        "scribbler"
+    }
+    fn check(&self, _agent: &AgentSpec) -> Vec<Diagnostic> {
+        Vec::new()
+    }
+    fn render(
+        &self,
+        _agent: &AgentSpec,
+        _host: &escadre_provider::HostInfo,
+    ) -> escadre_provider::Result<Vec<Resource>> {
+        Ok(Vec::new())
+    }
+    fn inspect(
+        &self,
+        _agent: &AgentSpec,
+        ctx: &ProviderContext,
+    ) -> escadre_provider::Result<Vec<Diagnostic>> {
+        let refusals = [
+            ctx.fs.write("/home/test/scribbled", "x"),
+            ctx.fs.remove("/home/test/kept", None),
+            ctx.fs.write_private("/home/test/private", "x"),
+        ];
+        Ok(refusals
+            .into_iter()
+            .filter_map(|r| r.err())
+            .map(|e| Diagnostic::warning("scribbler/refused", e.to_string()))
+            .collect())
+    }
+    fn read(&self, _id: &str, _ctx: &ProviderContext) -> escadre_provider::Result<Option<String>> {
+        Ok(None)
+    }
+    fn write(&self, _resource: &Resource, _ctx: &ProviderContext) -> escadre_provider::Result<()> {
+        Ok(())
+    }
+    fn remove(&self, _id: &str, _ctx: &ProviderContext) -> escadre_provider::Result<()> {
+        Ok(())
+    }
+}
+
+/// M7 `doctor` check 6 and `import` step 4 never write: `inspect_on` hands `inspect` a file system
+/// that refuses every write, whatever the provider (a plugin's included) asks.
+#[test]
+fn inspects_one_placement_read_only() {
+    let provider: Arc<dyn Provider> = Arc::new(Scribbler);
+    let agent = resolved(spec("reviewer"), &provider);
+    let fs = MemoryFs::new();
+    fs.set("/home/test/kept", "mine\n");
+    let found = escadre_core::inspect_on(
+        &agent,
+        &escadre_core::Placement::Local,
+        &std::collections::BTreeMap::new(),
+        &ctx_for(&fs),
+        None,
+    );
+    let refused = Diagnostic::warning(
+        "scribbler/refused",
+        "scribbler tried to write while inspecting",
+    )
+    .with_agent("reviewer");
+    assert_eq!(found, vec![refused.clone(), refused.clone(), refused]);
+    assert_eq!(
+        fs.files(),
+        [("/home/test/kept".to_string(), "mine\n".to_string())].into()
+    );
+}

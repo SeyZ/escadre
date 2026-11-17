@@ -5,11 +5,12 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use super::{ExternalProvider, serve_io};
-use crate::testing::{MemoryFs, Mode};
+use crate::testing::{FakeProbe, MemoryFs, Mode};
 use crate::{
     AgentSpec, Capabilities, ChangeAction, ChannelKind, ChannelSpec, ChannelSupport,
-    ChannelTypeSupport, Diagnostic, Error, HostInfo, Provider, ProviderContext, Resource, Result,
-    Rights, Support,
+    ChannelTypeSupport, DetectContext, Detection, Diagnostic, Error, FileSystem, HostInfo,
+    ImportedAgent, ListContext, Provider, ProviderContext, Resource, Result, Rights, Starter,
+    Support, VersionOutput,
 };
 
 /// Renders `<workspace>/AGENT.md` (`<home>/AGENT.md` without a workspace) with the role and keeps
@@ -1119,4 +1120,462 @@ fn is_failed(err: &Error, method: &str) -> bool {
             && d.message.contains(method)
             && !d.message.contains("invalid params")
             && !d.message.contains('X'))
+}
+
+/// M7: detects `finder` through the probe, lists the one agent `<home>/finder.json` names, and
+/// normalizes by trimming trailing newlines.
+struct Finder;
+
+impl Provider for Finder {
+    fn name(&self) -> &str {
+        "finder"
+    }
+    fn check(&self, _agent: &AgentSpec) -> Vec<Diagnostic> {
+        Vec::new()
+    }
+    fn render(&self, _agent: &AgentSpec, _host: &HostInfo) -> Result<Vec<Resource>> {
+        Ok(Vec::new())
+    }
+    fn read(&self, _id: &str, _ctx: &ProviderContext) -> Result<Option<String>> {
+        Ok(None)
+    }
+    fn write(&self, _resource: &Resource, _ctx: &ProviderContext) -> Result<()> {
+        Ok(())
+    }
+    fn remove(&self, _id: &str, _ctx: &ProviderContext) -> Result<()> {
+        Ok(())
+    }
+    fn detect(&self, ctx: &DetectContext) -> Detection {
+        let found = ctx.probe.which("finder").ok().flatten();
+        let version = found
+            .as_deref()
+            .and_then(|path| ctx.probe.version(path).ok());
+        Detection {
+            installed: found.is_some(),
+            version: match version {
+                Some(VersionOutput::Line(line)) => line.split(' ').nth(1).map(String::from),
+                _ => None,
+            },
+            diagnostics: Vec::new(),
+        }
+    }
+    fn starter(&self) -> Option<Starter> {
+        Some(Starter {
+            workspace: true,
+            allow: vec!["files.read".into()],
+            ..Starter::default()
+        })
+    }
+    fn list(&self, ctx: &ListContext) -> Result<Vec<ImportedAgent>> {
+        let file = format!("{}/finder.json", ctx.host.home);
+        let Some(name) = ctx.host.fs.read(&file)? else {
+            return Ok(Vec::new());
+        };
+        let kinds: Vec<String> = ctx
+            .host
+            .fs
+            .entries(&ctx.host.home)?
+            .unwrap_or_default()
+            .into_iter()
+            .map(|e| format!("{}:{:?}", e.name, e.kind))
+            .collect();
+        Ok(vec![ImportedAgent {
+            name: name.trim().to_string(),
+            identity: name.trim().to_string(),
+            native: kinds.join(","),
+            name_is_native: true,
+            files: vec![format!("file:{file}")]
+                .into_iter()
+                .chain(ctx.paths.clone())
+                .collect(),
+            ..ImportedAgent::default()
+        }])
+    }
+    fn normalize(&self, _id: &str, text: &str) -> Result<String> {
+        Ok(format!("{}\n", text.trim_end_matches('\n')))
+    }
+}
+
+#[test]
+fn serves_what_m7_adds_to_the_protocol() {
+    let output = Shared::default();
+    let input = script(&[
+        r#"{"jsonrpc":"2.0","id":2,"method":"detect","params":{"home":"/home/test","env":{}}}"#,
+        r#"{"jsonrpc":"2.0","id":1,"result":{"path":"/bin/finder"}}"#,
+        r#"{"jsonrpc":"2.0","id":2,"result":{"line":"finder 1.2.3"}}"#,
+        r#"{"jsonrpc":"2.0","id":3,"method":"starter","params":{}}"#,
+        r#"{"jsonrpc":"2.0","id":4,"method":"list","params":{"home":"/home/test","env":{},"paths":["/srv/w"]}}"#,
+        r#"{"jsonrpc":"2.0","id":3,"result":{"content":"helper\n"}}"#,
+        r#"{"jsonrpc":"2.0","id":4,"result":{"entries":[{"name":"finder.json","kind":"file"},{"name":"w","kind":"symlink"}]}}"#,
+        r#"{"jsonrpc":"2.0","id":5,"method":"normalize","params":{"id":"file:/w/a","text":"x\n\n\n"}}"#,
+    ]);
+    serve_io(&Finder, input, output.clone()).unwrap();
+    assert_eq!(
+        output.lines(),
+        [
+            r#"{"jsonrpc":"2.0","id":1,"method":"probe/which","params":{"name":"finder"}}"#,
+            r#"{"jsonrpc":"2.0","id":2,"method":"probe/version","params":{"path":"/bin/finder"}}"#,
+            r#"{"jsonrpc":"2.0","id":2,"result":{"detection":{"installed":true,"version":"1.2.3"}}}"#,
+            r#"{"jsonrpc":"2.0","id":3,"result":{"starter":{"workspace":true,"allow":["files.read"]}}}"#,
+            r#"{"jsonrpc":"2.0","id":3,"method":"fs/read","params":{"path":"/home/test/finder.json"}}"#,
+            r#"{"jsonrpc":"2.0","id":4,"method":"fs/entries","params":{"path":"/home/test"}}"#,
+            r#"{"jsonrpc":"2.0","id":4,"result":{"agents":[{"name":"helper","identity":"helper","native":"finder.json:File,w:Symlink","nameIsNative":true,"role":"","rights":{"allow":[],"ask":[],"deny":[]},"files":["file:/home/test/finder.json","/srv/w"]}]}}"#,
+            r#"{"jsonrpc":"2.0","id":5,"result":{"text":"x\n"}}"#,
+        ]
+    );
+}
+
+#[test]
+fn round_trips_m7_requests_through_serve_and_external_provider() {
+    let (plugin_reads, core_writes) = pipe();
+    let (core_reads, plugin_writes) = pipe();
+    let plugin =
+        std::thread::spawn(move || serve_io(&Finder, BufReader::new(plugin_reads), plugin_writes));
+    let provider = ExternalProvider::connect(
+        "finder",
+        Box::new(BufReader::new(core_reads)),
+        Box::new(core_writes),
+    )
+    .unwrap();
+    let fs = MemoryFs::new();
+    fs.set("/home/test/finder.json", "helper\n");
+    let probe = FakeProbe::new().with_tool(
+        "finder",
+        "/bin/finder",
+        VersionOutput::Line("finder 1.2.3".into()),
+    );
+    let detection = provider.detect(&DetectContext::new(ctx(&fs), &probe));
+    assert_eq!(
+        (detection.installed, detection.version.as_deref()),
+        (true, Some("1.2.3"))
+    );
+    assert_eq!(probe.calls(), ["which finder", "version /bin/finder"]);
+    assert_eq!(
+        provider.starter().map(|s| s.allow),
+        Some(vec!["files.read".to_string()])
+    );
+    let agents = provider
+        .list(&ListContext {
+            host: ctx(&fs),
+            paths: vec!["/srv/w".into()],
+        })
+        .unwrap();
+    assert_eq!(
+        (agents[0].name.as_str(), agents[0].native.as_str()),
+        ("helper", "finder.json:File")
+    );
+    assert_eq!(
+        provider.normalize("file:/w/a", "x\n\n"),
+        Ok("x\n".to_string())
+    );
+    assert!(fs.ops().is_empty());
+    drop(provider);
+    assert_eq!(plugin.join().unwrap(), Ok(()));
+}
+
+#[test]
+fn answers_probes_only_while_detect_is_pending() {
+    let output = Shared::default();
+    let input = script(&[
+        HELLO,
+        // During `detect`: a name `which` finds, then a path it never returned.
+        r#"{"jsonrpc":"2.0","id":1,"method":"probe/which","params":{"name":"echo"}}"#,
+        r#"{"jsonrpc":"2.0","id":2,"method":"probe/version","params":{"path":"/bin/sh"}}"#,
+        r#"{"jsonrpc":"2.0","id":3,"method":"probe/version","params":{"path":"/bin/echo"}}"#,
+        r#"{"jsonrpc":"2.0","id":2,"result":{"detection":{"installed":true}}}"#,
+        // During `list`, no probe at all.
+        r#"{"jsonrpc":"2.0","id":4,"method":"probe/which","params":{"name":"echo"}}"#,
+        r#"{"jsonrpc":"2.0","id":3,"result":{"agents":[]}}"#,
+    ]);
+    let provider = ExternalProvider::connect("echo", input, Box::new(output.clone())).unwrap();
+    let fs = MemoryFs::new();
+    let probe = FakeProbe::new().with_tool("echo", "/bin/echo", VersionOutput::Exited(1));
+    let detection = provider.detect(&DetectContext::new(ctx(&fs), &probe));
+    assert!(detection.installed);
+    let listed = provider.list(&ListContext {
+        host: ctx(&fs),
+        paths: Vec::new(),
+    });
+    assert_eq!(listed, Ok(vec![]));
+    assert_eq!(
+        output.lines()[1..],
+        [
+            r#"{"jsonrpc":"2.0","id":2,"method":"detect","params":{"home":"/home/test","env":{}}}"#,
+            r#"{"jsonrpc":"2.0","id":1,"result":{"path":"/bin/echo"}}"#,
+            r#"{"jsonrpc":"2.0","id":2,"error":{"code":-32000,"message":"/bin/sh isn't a path which returned"}}"#,
+            r#"{"jsonrpc":"2.0","id":3,"result":{"exited":1}}"#,
+            r#"{"jsonrpc":"2.0","id":3,"method":"list","params":{"home":"/home/test","env":{},"paths":[]}}"#,
+            r#"{"jsonrpc":"2.0","id":4,"error":{"code":-32601,"message":"probe/which is only available while detect is pending"}}"#,
+        ]
+    );
+}
+
+#[test]
+fn refuses_writes_while_a_plugin_detects_or_lists() {
+    let output = Shared::default();
+    let input = script(&[
+        HELLO,
+        r#"{"jsonrpc":"2.0","id":1,"method":"fs/write","params":{"path":"/home/test/x","content":"y"}}"#,
+        r#"{"jsonrpc":"2.0","id":2,"method":"fs/read","params":{"path":"/home/test/x"}}"#,
+        r#"{"jsonrpc":"2.0","id":2,"result":{"detection":{"installed":false}}}"#,
+        r#"{"jsonrpc":"2.0","id":3,"method":"fs/remove","params":{"path":"/home/test/.hermes"}}"#,
+        r#"{"jsonrpc":"2.0","id":4,"method":"fs/writePrivate","params":{"path":"/home/test/x","content":"y"}}"#,
+        r#"{"jsonrpc":"2.0","id":3,"error":{"code":-32000,"message":"can't list"}}"#,
+    ]);
+    let provider = ExternalProvider::connect("echo", input, Box::new(output.clone())).unwrap();
+    let fs = MemoryFs::new();
+    fs.set("/home/test/.hermes", "keep");
+    let probe = FakeProbe::new();
+    assert!(
+        !provider
+            .detect(&DetectContext::new(ctx(&fs), &probe))
+            .installed
+    );
+    assert_eq!(
+        provider.list(&ListContext {
+            host: ctx(&fs),
+            paths: Vec::new(),
+        }),
+        Err(Error::Message("can't list".into()))
+    );
+    let lines = output.lines();
+    assert_eq!(
+        [lines[2].as_str(), lines[3].as_str()],
+        [
+            r#"{"jsonrpc":"2.0","id":1,"error":{"code":-32000,"message":"echo tried to write while detecting"}}"#,
+            r#"{"jsonrpc":"2.0","id":2,"result":{"content":null}}"#,
+        ]
+    );
+    assert_eq!(
+        lines[5..],
+        [
+            r#"{"jsonrpc":"2.0","id":3,"error":{"code":-32000,"message":"echo tried to write while listing"}}"#,
+            r#"{"jsonrpc":"2.0","id":4,"error":{"code":-32000,"message":"echo tried to write while listing"}}"#,
+        ]
+    );
+    assert!(fs.ops().is_empty() && fs.read("/home/test/.hermes").unwrap().is_some());
+}
+
+#[test]
+fn uses_the_m7_defaults_with_a_plugin_that_predates_them() {
+    let missing = |id: u64| {
+        format!(
+            r#"{{"jsonrpc":"2.0","id":{id},"error":{{"code":-32601,"message":"unknown method"}}}}"#
+        )
+    };
+    let lines = [
+        HELLO.to_string(),
+        missing(2),
+        missing(3),
+        missing(4),
+        missing(5),
+    ];
+    let lines: Vec<&str> = lines.iter().map(String::as_str).collect();
+    let provider =
+        ExternalProvider::connect("echo", script(&lines), Box::new(Shared::default())).unwrap();
+    let fs = MemoryFs::new();
+    let probe = FakeProbe::new();
+    assert_eq!(
+        provider.detect(&DetectContext::new(ctx(&fs), &probe)),
+        Detection {
+            installed: true,
+            version: None,
+            diagnostics: vec![Diagnostic::warning(
+                "echo/no-detect",
+                "escadre-provider-echo doesn't say whether its tool is installed"
+            )],
+        }
+    );
+    assert_eq!(provider.starter(), None);
+    assert_eq!(
+        provider.list(&ListContext {
+            host: ctx(&fs),
+            paths: Vec::new(),
+        }),
+        Err(Error::from(Diagnostic::error(
+            "import/unsupported",
+            "escadre-provider-echo can't list its agents"
+        )))
+    );
+    assert_eq!(
+        provider.normalize("file:/w/a", "x\n\n"),
+        Ok("x\n\n".to_string())
+    );
+    assert_eq!(provider.ping(&ctx(&fs)), Ok(()), "plugins have no ping");
+}
+
+#[test]
+fn turns_a_failed_detect_into_a_warning() {
+    let lines = [
+        HELLO,
+        r#"{"jsonrpc":"2.0","id":2,"error":{"code":-32000,"message":"can't reach ci-1.internal","data":{"severity":"error","code":"ssh/unreachable","message":"can't reach ci-1.internal","host":"ci-1.internal"}}}"#,
+        // A detection is warnings only, whatever the plugin says.
+        r#"{"jsonrpc":"2.0","id":3,"result":{"detection":{"installed":true,"diagnostics":[{"severity":"error","code":"echo/odd","message":"odd"}]}}}"#,
+    ];
+    let provider =
+        ExternalProvider::connect("echo", script(&lines), Box::new(Shared::default())).unwrap();
+    let fs = MemoryFs::new();
+    let probe = FakeProbe::new();
+    let detection = provider.detect(&DetectContext::new(ctx(&fs), &probe));
+    assert_eq!(
+        detection,
+        Detection {
+            installed: false,
+            version: None,
+            diagnostics: vec![
+                Diagnostic::warning("ssh/unreachable", "can't reach ci-1.internal")
+                    .with_host("ci-1.internal")
+            ],
+        }
+    );
+    assert_eq!(
+        provider.detect(&DetectContext::new(ctx(&fs), &probe)),
+        Detection {
+            installed: true,
+            version: None,
+            diagnostics: vec![Diagnostic::warning("echo/odd", "odd")],
+        }
+    );
+}
+
+#[test]
+fn fails_normalize_closed_unless_the_plugin_lacks_it() {
+    let input = script(&BROKEN_ANSWERS);
+    let provider = ExternalProvider::connect("echo", input, Box::new(Shared::default())).unwrap();
+    for _ in 0..3 {
+        let err = provider.normalize("file:/w/AGENT.md", "X").unwrap_err();
+        assert!(is_failed(&err, "normalize"), "got {err:?}");
+    }
+    // A starter that fails is no starter: `init` leaves the provider out.
+    let input = script(&BROKEN_ANSWERS);
+    let provider = ExternalProvider::connect("echo", input, Box::new(Shared::default())).unwrap();
+    for _ in 0..3 {
+        assert_eq!(provider.starter(), None);
+    }
+}
+
+#[test]
+fn quotes_nothing_from_a_detection_or_listing_it_cant_read() {
+    let leaked = "xoxb-test-quoted-5e1a";
+    let lines = [
+        HELLO.to_string(),
+        format!(
+            r#"{{"jsonrpc":"2.0","id":2,"result":{{"detection":{{"installed":"{leaked}"}}}}}}"#
+        ),
+        format!(
+            r#"{{"jsonrpc":"2.0","id":3,"result":{{"agents":[{{"name":"a","identity":"a","native":"a","nameIsNative":true,"role":"","rights":"{leaked}","files":[]}}]}}}}"#
+        ),
+    ];
+    let lines: Vec<&str> = lines.iter().map(String::as_str).collect();
+    let provider =
+        ExternalProvider::connect("echo", script(&lines), Box::new(Shared::default())).unwrap();
+    let fs = MemoryFs::new();
+    let probe = FakeProbe::new();
+    assert_eq!(
+        provider.detect(&DetectContext::new(ctx(&fs), &probe)),
+        Detection {
+            installed: false,
+            version: None,
+            diagnostics: vec![Diagnostic::warning(
+                "provider/failed",
+                "escadre-provider-echo sent an invalid detect result"
+            )],
+        }
+    );
+    assert_eq!(
+        provider.list(&ListContext {
+            host: ctx(&fs),
+            paths: Vec::new(),
+        }),
+        Err(Error::Message(
+            "escadre-provider-echo sent an invalid list result".into()
+        ))
+    );
+}
+
+#[test]
+fn quotes_nothing_from_a_message_it_cant_read() {
+    let leaked = "xoxb-test-in-id-7c2f";
+    let lines = [
+        HELLO.to_string(),
+        format!(
+            r#"{{"jsonrpc":"2.0","id":"{leaked}","result":{{"detection":{{"installed":true}}}}}}"#
+        ),
+        format!(r#"{{"jsonrpc":"2.0","id":3,"error":{{"code":"{leaked}","message":"no"}}}}"#),
+    ];
+    let lines: Vec<&str> = lines.iter().map(String::as_str).collect();
+    let provider =
+        ExternalProvider::connect("echo", script(&lines), Box::new(Shared::default())).unwrap();
+    let fs = MemoryFs::new();
+    let probe = FakeProbe::new();
+    assert_eq!(
+        provider.detect(&DetectContext::new(ctx(&fs), &probe)),
+        Detection {
+            installed: false,
+            version: None,
+            diagnostics: vec![Diagnostic::warning(
+                "provider/failed",
+                "escadre-provider-echo sent an invalid message at line 1 column 44"
+            )],
+        }
+    );
+    assert_eq!(
+        provider.list(&ListContext {
+            host: ctx(&fs),
+            paths: Vec::new(),
+        }),
+        Err(Error::Message(
+            "escadre-provider-echo sent an invalid message at line 1 column 62".into()
+        ))
+    );
+}
+
+#[test]
+fn keeps_a_listed_agents_warnings_warnings() {
+    let lines = [
+        HELLO,
+        r#"{"jsonrpc":"2.0","id":2,"result":{"agents":[{"name":"a","identity":"a","native":"a","nameIsNative":true,"role":"","rights":{"allow":[],"ask":[],"deny":[]},"files":[],"warnings":[{"severity":"error","code":"echo/odd","message":"odd"}]}]}}"#,
+    ];
+    let provider =
+        ExternalProvider::connect("echo", script(&lines), Box::new(Shared::default())).unwrap();
+    let fs = MemoryFs::new();
+    let agents = provider
+        .list(&ListContext {
+            host: ctx(&fs),
+            paths: Vec::new(),
+        })
+        .unwrap();
+    assert_eq!(agents[0].warnings, [Diagnostic::warning("echo/odd", "odd")]);
+}
+
+#[test]
+fn refuses_to_probe_a_name_that_isnt_a_tool_name() {
+    let output = Shared::default();
+    let input = script(&[
+        HELLO,
+        r#"{"jsonrpc":"2.0","id":1,"method":"probe/which","params":{"name":"echo;id"}}"#,
+        r#"{"jsonrpc":"2.0","id":2,"method":"probe/which","params":{"name":"../bin/echo"}}"#,
+        r#"{"jsonrpc":"2.0","id":2,"result":{"detection":{"installed":false}}}"#,
+    ]);
+    let provider = ExternalProvider::connect("echo", input, Box::new(output.clone())).unwrap();
+    let fs = MemoryFs::new();
+    let probe = FakeProbe::new().with_tool("echo", "/bin/echo", VersionOutput::Exited(0));
+    assert!(
+        !provider
+            .detect(&DetectContext::new(ctx(&fs), &probe))
+            .installed
+    );
+    assert_eq!(
+        probe.calls(),
+        Vec::<String>::new(),
+        "never reached the probe"
+    );
+    let refused = r#"{"code":-32602,"message":"probe/which takes a tool name: a lowercase letter, then at most 62 lowercase letters, digits or dashes"}"#;
+    assert_eq!(
+        output.lines()[2..],
+        [
+            format!(r#"{{"jsonrpc":"2.0","id":1,"error":{refused}}}"#),
+            format!(r#"{{"jsonrpc":"2.0","id":2,"error":{refused}}}"#),
+        ]
+    );
 }
