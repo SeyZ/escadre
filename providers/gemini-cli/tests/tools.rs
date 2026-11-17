@@ -43,6 +43,19 @@ fn dollar(shown: &str, dotted: &str, name: &str, path: Vec<PathSegment>) -> Diag
     .with_path(path)
 }
 
+/// `gemini-cli/dollar` for text after a `$` that isn't an M1 variable name (DECISIONS 97).
+fn not_a_name(dotted: &str, path: Vec<PathSegment>) -> Diagnostic {
+    Diagnostic::error(
+        "gemini-cli/dollar",
+        format!("gemini-cli would expand a $ in {dotted}"),
+    )
+    .with_fix(
+        "use ${NAME} with uppercase letters, digits and underscores if it's a variable, or remove the $",
+    )
+    .with_agent("reviewer")
+    .with_path(path)
+}
+
 #[test]
 fn keeps_variables_in_env_values_as_written() {
     let agent = with_tools(vec![stdio(
@@ -175,17 +188,13 @@ fn rejects_a_literal_dollar_in_env_that_gemini_cli_would_expand() {
                 "HOME",
                 at(&["tools", "github", "env", "CACHE_DIR"]),
             ),
-            dollar(
-                "$_tmp",
+            not_a_name(
                 "tools.github.env.PREFIX",
-                "_tmp",
-                at(&["tools", "github", "env", "PREFIX"]),
+                at(&["tools", "github", "env", "PREFIX"])
             ),
-            dollar(
-                "$token",
+            not_a_name(
                 "tools.github.env.LOWER",
-                "token",
-                at(&["tools", "github", "env", "LOWER"]),
+                at(&["tools", "github", "env", "LOWER"])
             ),
             dollar(
                 "${GITHUB_TOKEN",
@@ -265,10 +274,10 @@ fn names_only_the_field_of_a_literal_dollar_that_looks_like_a_secret() {
         Diagnostic::error(
             "gemini-cli/dollar",
             format!(
-                "tools.github.env.{key} holds a $ that gemini-cli would expand (it looks like it holds a secret, so it isn't shown)"
+                "gemini-cli would expand a $ in tools.github.env.{key} (it looks like it holds a secret, so it isn't shown)"
             ),
         )
-        .with_fix("write it as ${<name>} if it's a variable, or remove the $")
+        .with_fix("use ${NAME} here and set its value in your environment or .env")
         .with_agent("reviewer")
         .with_path(at(&["tools", "github", "env", key]))
     };
@@ -283,4 +292,54 @@ fn names_only_the_field_of_a_literal_dollar_that_looks_like_a_secret() {
     );
     let shown = format!("{found:?}");
     assert!(!shown.contains("abcdefghijklmnop"), "{shown}");
+}
+
+#[test]
+fn never_quotes_a_password_holding_a_dollar() {
+    // DECISIONS 97: mixed case after a `$` isn't a variable name, and the secret check can't
+    // tell it from a password, so the row names the field only.
+    let agent = with_tools(vec![stdio(
+        "github",
+        "npx",
+        &[],
+        &[("DB_PASSWORD", "p$Wd9xKq2LmZ7vB4")],
+    )]);
+    let found = GeminiCli.check(&agent);
+    assert_eq!(
+        found,
+        [
+            unverified("shell, web.fetch, web.search, github.*"),
+            not_a_name(
+                "tools.github.env.DB_PASSWORD",
+                at(&["tools", "github", "env", "DB_PASSWORD"])
+            ),
+        ]
+    );
+    for d in &found {
+        let text = format!("{} {}", d.message, d.fix.as_deref().unwrap_or_default());
+        assert!(!text.contains("Wd9xKq"), "{text}");
+    }
+}
+
+#[test]
+fn never_names_a_variable_that_looks_like_a_secret_outside_env() {
+    let agent = with_tools(vec![stdio(
+        "github",
+        "npx",
+        &["${AKIAIOSFODNN7EXAMPLE}"],
+        &[],
+    )]);
+    let found = GeminiCli.check(&agent);
+    assert_eq!(
+        found,
+        [
+            unverified("shell, web.fetch, web.search, github.*"),
+            variable(
+                "tools.github.args[0]",
+                "pass it through env as a variable, since gemini-cli expands variables only there",
+                vec!["tools".into(), "github".into(), "args".into(), 0.into()],
+            ),
+        ]
+    );
+    assert!(!format!("{found:?}").contains("AKIA"));
 }

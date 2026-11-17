@@ -2,7 +2,7 @@
 //! repeats, each with the spec's example verbatim.
 
 use escadre_provider::kit::diagnostics::{
-    self, LEAVE_OUT, ToolDefault, agent_path, export_fix, invalid_json, invalid_toml,
+    self, LEAVE_OUT, ToolDefault, agent_path, dotted, export_fix, invalid_json, invalid_toml,
     literal_secret, missing, missing_role, no_skill_md, unmanaged,
 };
 use escadre_provider::kit::rights::Level;
@@ -500,4 +500,19 @@ fn blocks_import_of_a_secret_kept_in_the_file_and_says_where_to_export_it() {
             "server github keeps a secret in the file (it looks like it holds a secret, so it isn't shown)"
         );
     }
+}
+
+#[test]
+fn writes_a_value_path_dotted_with_brackets_for_list_items() {
+    let path: Vec<PathSegment> = vec![
+        "tools".into(),
+        "github".into(),
+        "args".into(),
+        PathSegment::Index(1),
+        PathSegment::Index(0),
+        "env".into(),
+    ];
+    assert_eq!(dotted(&path), "tools.github.args[1][0].env");
+    assert_eq!(dotted(&[PathSegment::Index(2), "a".into()]), "[2].a");
+    assert_eq!(dotted(&[]), "");
 }

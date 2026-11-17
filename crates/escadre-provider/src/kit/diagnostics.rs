@@ -17,6 +17,22 @@ pub fn agent_path(agent: &str, rest: &[&str]) -> Vec<PathSegment> {
         .collect()
 }
 
+/// A value's path as `escadre.yaml` writes it: `tools.github.args[1]`.
+pub fn dotted(path: &[PathSegment]) -> String {
+    let mut out = String::new();
+    for segment in path {
+        match segment {
+            PathSegment::Key(key) if out.is_empty() => out.push_str(key),
+            PathSegment::Key(key) => {
+                out.push('.');
+                out.push_str(key);
+            }
+            PathSegment::Index(i) => out.push_str(&format!("[{i}]")),
+        }
+    }
+    out
+}
+
 fn error(code: String, message: String, fix: String, agent: &str, rest: &[&str]) -> Diagnostic {
     Diagnostic::error(code, message)
         .with_fix(fix)

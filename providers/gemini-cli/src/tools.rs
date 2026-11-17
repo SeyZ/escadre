@@ -2,6 +2,7 @@
 //! and `${VAR}` in `env` values only, so `${NAME}` stays as written there and is an error in any
 //! other field, as is a literal `$` in `env` that Gemini CLI would expand.
 
+use escadre_provider::kit::diagnostics::dotted;
 use escadre_provider::kit::grammar::{first_variable, is_variable_name};
 use escadre_provider::kit::import::{NOT_SHOWN, looks_secret};
 use escadre_provider::{AgentSpec, Diagnostic, PathSegment, Rights, ToolSpec};
@@ -98,23 +99,6 @@ pub fn check(agent: &AgentSpec) -> Vec<Diagnostic> {
         .collect()
 }
 
-/// `tools.github.args[1]`.
-fn dotted(path: &[PathSegment]) -> String {
-    let mut out = String::new();
-    for segment in path {
-        match segment {
-            PathSegment::Key(key) => {
-                if !out.is_empty() {
-                    out.push('.');
-                }
-                out.push_str(key);
-            }
-            PathSegment::Index(i) => out.push_str(&format!("[{i}]")),
-        }
-    }
-    out
-}
-
 /// `gemini-cli/variable` for a `${` outside `env`. A stdio server can read the value from its
 /// environment instead, when there is a whole `${NAME}` to pass.
 fn variable(path: Vec<PathSegment>, value: &str, stdio: bool) -> Option<Diagnostic> {
@@ -123,6 +107,10 @@ fn variable(path: Vec<PathSegment>, value: &str, stdio: bool) -> Option<Diagnost
     }
     let name = first_variable(value).filter(|name| is_variable_name(name));
     let fix = match name {
+        Some(name) if stdio && looks_secret(name) => {
+            "pass it through env as a variable, since gemini-cli expands variables only there"
+                .into()
+        }
         Some(name) if stdio => format!("pass it through env as {name}: ${{{name}}}"),
         _ => "remove the variable, since gemini-cli can't read it from your environment".into(),
     };
@@ -140,22 +128,27 @@ fn variable(path: Vec<PathSegment>, value: &str, stdio: bool) -> Option<Diagnost
 }
 
 /// `gemini-cli/dollar` for the first `$` in an `env` value that Gemini CLI would expand and that
-/// isn't a whole `${NAME}`: one followed by a letter, `_` or `{`. Text after the `$` that looks
-/// like a secret is never quoted (DECISIONS 61): the row names the field only.
+/// isn't a whole `${NAME}`: one followed by a letter, `_` or `{` (DECISIONS 97). The text after
+/// it is quoted only when it's an M1 variable name that doesn't look like a secret; otherwise
+/// the row names the field only, since that text may be part of a password (DECISIONS 61).
 fn dollar(path: Vec<PathSegment>, value: &str) -> Option<Diagnostic> {
     let (shown, name) = literal_dollar(value)?;
+    let at = dotted(&path);
     let (message, fix) = if looks_secret(name) {
         (
-            format!(
-                "{} holds a $ that gemini-cli would expand {NOT_SHOWN}",
-                dotted(&path)
-            ),
-            "write it as ${<name>} if it's a variable, or remove the $".to_string(),
+            format!("gemini-cli would expand a $ in {at} {NOT_SHOWN}"),
+            "use ${NAME} here and set its value in your environment or .env".to_string(),
+        )
+    } else if is_variable_name(name) {
+        (
+            format!("gemini-cli would expand {shown} in {at}"),
+            format!("write it as ${{{name}}} if it's a variable, or remove the $"),
         )
     } else {
         (
-            format!("gemini-cli would expand {shown} in {}", dotted(&path)),
-            format!("write it as ${{{name}}} if it's a variable, or remove the $"),
+            format!("gemini-cli would expand a $ in {at}"),
+            "use ${NAME} with uppercase letters, digits and underscores if it's a variable, or remove the $"
+                .to_string(),
         )
     };
     Some(
