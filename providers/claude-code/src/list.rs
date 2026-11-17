@@ -531,30 +531,31 @@ fn settings(
         return;
     };
     let enabled = found.enabled.clone().unwrap_or_default();
-    if enabled != servers && servers.iter().any(|s| looks_secret(s)) {
-        rows.push(
-            Unsupported::new(
-                SETTINGS,
-                format!(
-                    "should set enabledMcpjsonServers to the servers of .mcp.json in order {NOT_SHOWN}"
-                ),
-            )
-            .with_fix("set it to the names of the servers in .mcp.json, in order"),
-        );
-    } else if enabled != servers {
+    if enabled == servers {
+        return;
+    }
+    // DECISIONS 94: the list would quote every server name, so a secret-looking one hides it.
+    let row = if servers.iter().any(|s| looks_secret(s)) {
+        Unsupported::new(
+            SETTINGS,
+            format!(
+                "should set enabledMcpjsonServers to the servers of .mcp.json in order {NOT_SHOWN}"
+            ),
+        )
+        .with_fix("set it to the names of the servers in .mcp.json, in order")
+    } else {
         let list: Vec<String> = servers
             .iter()
             .map(|s| Value::from(s.as_str()).to_string())
             .collect();
-        rows.push(
-            Unsupported::new(
-                SETTINGS,
-                format!(
-                    "should set enabledMcpjsonServers to [{}], the servers of .mcp.json in order",
-                    list.join(", ")
-                ),
-            )
-            .with_fix("set it to that list"),
-        );
-    }
+        Unsupported::new(
+            SETTINGS,
+            format!(
+                "should set enabledMcpjsonServers to [{}], the servers of .mcp.json in order",
+                list.join(", ")
+            ),
+        )
+        .with_fix("set it to that list")
+    };
+    rows.push(row);
 }
