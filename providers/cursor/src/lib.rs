@@ -5,6 +5,7 @@
 //! be made the main agent, so Escadre writes none.
 #![forbid(unsafe_code)]
 
+mod inspect;
 mod rights;
 mod tools;
 
@@ -82,6 +83,11 @@ impl Provider for Cursor {
         }
         resources.extend(workspace::skill_files(w, ".cursor/skills", &agent.skills));
         Ok(resources)
+    }
+
+    /// §5.8: what Cursor's CLI loads besides `W`'s files, read through `ctx.fs` only.
+    fn inspect(&self, agent: &AgentSpec, ctx: &ProviderContext) -> Result<Vec<Diagnostic>> {
+        inspect::inspect(agent, ctx)
     }
 
     fn owns(&self, id: &str) -> bool {

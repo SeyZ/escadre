@@ -44,9 +44,14 @@ fn rule(right: &Right, deny: bool) -> Option<String> {
     }
 }
 
+/// Whether a denied `right` is written as a deny rule in `cli.json` (`check` rejects the others).
+pub(crate) fn writes_deny(right: &Right) -> bool {
+    rule(right, true).is_some()
+}
+
 /// The rules of one list: built-ins in the order `shell`, `files.read`, `files.write`,
 /// `web.fetch`, then MCP rules in rights order.
-fn rules(list: &[Right], deny: bool) -> Vec<String> {
+pub(crate) fn rules(list: &[Right], deny: bool) -> Vec<String> {
     let builtins = BuiltinRight::ALL
         .into_iter()
         .map(Right::Builtin)
