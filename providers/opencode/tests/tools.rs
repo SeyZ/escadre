@@ -230,10 +230,11 @@ fn refuses_a_literal_substitution_in_every_field_opencode_would_replace() {
         ),
         (
             http("docs", "https://x/{file:a}/{env:B}", &[]),
-            substitution(
-                "{file:a}",
+            unquoted(
+                "file",
                 "tools.docs.url",
                 path(&["tools", "docs", "url"]),
+                false,
             ),
         ),
     ];
@@ -287,6 +288,10 @@ fn unquoted(kind: &str, at: &str, path: Vec<PathSegment>, hidden: bool) -> Diagn
             " (it looks like it holds a secret, so it isn't shown)",
             "use ${NAME} here and set its value in your environment or .env",
         ),
+        false if kind == "env" => (
+            "",
+            "use ${NAME} with uppercase letters, digits and underscores if it's a variable, or remove the {",
+        ),
         false => ("", "remove the braces, or pass the value through env"),
     };
     Diagnostic::error(
@@ -332,11 +337,21 @@ fn never_quotes_a_substitution_or_an_env_key_that_looks_like_a_secret() {
             stdio("github", "npx", &[], &[(TOKEN, "{env:GITHUB_TOKEN}")]),
             Diagnostic::error(
                 "opencode/substitution",
-                "opencode would replace {env:GITHUB_TOKEN} in tools.github.env (it looks like it holds a secret, so it isn't shown)",
+                "opencode would replace {env:GITHUB_TOKEN} in an entry of tools.github.env (its name looks like it holds a secret, so it isn't shown)",
             )
             .with_fix("remove the braces, or pass the value through env")
             .with_agent("reviewer")
             .with_path(path(&["tools", "github", "env"])),
+        ),
+        (
+            http("docs", "https://mcp.example.com/mcp", &[(TOKEN, "{env:DOCS_TOKEN}")]),
+            Diagnostic::error(
+                "opencode/substitution",
+                "opencode would replace {env:DOCS_TOKEN} in an entry of tools.docs.headers (its name looks like it holds a secret, so it isn't shown)",
+            )
+            .with_fix("remove the braces, or pass the value through env")
+            .with_agent("reviewer")
+            .with_path(path(&["tools", "docs", "headers"])),
         ),
     ];
     for (tool, expected) in cases {
@@ -390,6 +405,15 @@ fn names_only_the_field_of_a_substitution_that_isn_t_a_variable_name() {
             ),
         ),
         (
+            stdio("github", "npx", &[], &[("DB_PASSWORD", "p{file:Wd9xKq7}z")]),
+            unquoted(
+                "file",
+                "tools.github.env.DB_PASSWORD",
+                path(&["tools", "github", "env", "DB_PASSWORD"]),
+                false,
+            ),
+        ),
+        (
             stdio(
                 "github",
                 "npx",
@@ -432,6 +456,7 @@ fn refuses_a_tool_whose_rules_would_match_opencode_s_own_keys() {
         ("external", "external_directory"),
         ("doom", "doom_loop"),
         ("plan", "plan_enter, plan_exit"),
+        ("apply", "apply_patch"),
         ("experimental", "experimental_image_generate"),
         (
             "opencode",

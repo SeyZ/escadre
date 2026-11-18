@@ -272,7 +272,6 @@ fn needs_a_model_like_provider_slash_model() {
         "anthropic/claude-sonnet-4-20250514",
         "a/b",
         "openrouter/anthropic/claude-sonnet-4",
-        "anthropic/claude-sonnet-5-5#high",
     ] {
         assert_eq!(Opencode.check(&agent(good)), [], "{good}");
     }
@@ -283,6 +282,7 @@ fn needs_a_model_like_provider_slash_model() {
         "a/b c",
         "",
         "a\t/b",
+        "a/b#c d",
         "a#b/c",
         "a/b#c#d",
         "a/b#",
@@ -299,6 +299,26 @@ fn needs_a_model_like_provider_slash_model() {
         Opencode.check(&agent("a\"b"))[0].message,
         "opencode needs a model like anthropic/claude-sonnet-4-20250514, not \"a\\\"b\""
     );
+}
+
+#[test]
+fn warns_that_a_model_variant_works_on_opencode_2_only() {
+    let agent = AgentSpec {
+        model: Some("anthropic/claude-sonnet-5-5#high".into()),
+        ..reviewer()
+    };
+    let found = Opencode.check(&agent);
+    assert_eq!(
+        found,
+        [Diagnostic::warning(
+            "opencode/experimental",
+            "opencode support for model variants (#…) is experimental"
+        )
+        .with_fix("it works on opencode 2.x; on 1.x, remove the #… from model")
+        .with_agent("reviewer")
+        .with_path(at(&["model"]))]
+    );
+    assert!(!format!("{found:?}").contains("high"));
 }
 
 #[test]

@@ -8,7 +8,7 @@ mod config;
 mod rights;
 mod tools;
 
-use escadre_provider::kit::diagnostics::{agent_path, needs_workspace, no_budget};
+use escadre_provider::kit::diagnostics::{agent_path, experimental, needs_workspace, no_budget};
 use escadre_provider::kit::import::{NOT_SHOWN, looks_secret};
 use escadre_provider::kit::skills::{self, NameRule};
 use escadre_provider::kit::workspace::{self, Layout, Shape};
@@ -99,6 +99,21 @@ impl Provider for Opencode {
                 .with_agent(name)
                 .with_path(agent_path(name, &["model"])),
             );
+        }
+        // DECISIONS 104 (b): `#variant` is V2's form only; the variant is never quoted. A model
+        // `model-format` refuses gets that row alone.
+        if agent
+            .model
+            .as_deref()
+            .is_some_and(|m| is_provider_model(m) && m.contains('#'))
+        {
+            found.push(experimental(
+                NAME,
+                name,
+                "model variants (#…)",
+                "it works on opencode 2.x; on 1.x, remove the #… from model",
+                agent_path(name, &["model"]),
+            ));
         }
         if BUILT_IN_AGENTS.contains(&name) {
             found.push(

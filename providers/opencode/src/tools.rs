@@ -11,11 +11,13 @@ use serde_json::{Map, Value, json};
 use crate::rights;
 
 /// OpenCode's own permission keys that hold a `_`, which a server's rules could match.
-const OWN_KEYS: [&str; 7] = [
+const OWN_KEYS: [&str; 8] = [
     "external_directory",
     "doom_loop",
     "plan_enter",
     "plan_exit",
+    // 2.x reads it as `edit` (DECISIONS 104 (a)).
+    "apply_patch",
     "experimental_image_generate",
     "opencode_list_mcp_resources",
     "opencode_read_mcp_resource",
@@ -140,12 +142,13 @@ fn substitutions(agent: &AgentSpec) -> Vec<Diagnostic> {
         .collect()
 }
 
-/// `opencode/substitution` for `found` at `path` (DECISIONS 97's three forms): the substitution
-/// is quoted when it's a `{file:…}` or an M1 variable name in `{env:…}` and doesn't look like a
-/// secret; one that looks like a secret takes the hidden form; anything else names the field
-/// only, since it may be part of a password. An `env` key or header name that looks like a
-/// secret is left out of the path: that's every key holding a substitution that does, since
-/// `looks_secret` reads the `:` after `{env` or `{file` as a separator.
+/// `opencode/substitution` for `found` at `path` (DECISIONS 97's three forms, 104 (c) and (d)):
+/// the substitution is quoted when it's an M1 variable name in `{env:…}`, or a closed `{file:…}`
+/// whose path starts with `./`, `../`, `/` or `~/`, and doesn't look like a secret; one that looks
+/// like a secret takes the hidden form; anything else names the field only, since it may be part
+/// of a password. An `env` key or header name that looks like a secret is left out of the path:
+/// that's every key holding a substitution that does, since `looks_secret` reads the `:` after
+/// `{env` or `{file` as a separator.
 fn replaced(agent: &str, mut path: Vec<PathSegment>, found: Substitution) -> Diagnostic {
     let hidden = matches!(
         path.as_slice(),
@@ -165,18 +168,22 @@ fn replaced(agent: &str, mut path: Vec<PathSegment>, found: Substitution) -> Dia
     } else {
         let quotable = match found.kind {
             "env" => is_variable_name(found.inner),
-            _ => found.closed,
+            _ => found.closed && FILE_FORMS.iter().any(|form| found.inner.starts_with(form)),
         };
         let shown = if quotable { found.text } else { &elided };
-        let marker = if hidden {
-            format!(" {NOT_SHOWN}")
+        let message = if hidden {
+            format!(
+                "opencode would replace {shown} in an entry of {at} (its name looks like it holds a secret, so it isn't shown)"
+            )
         } else {
-            String::new()
+            format!("opencode would replace {shown} in {at}")
         };
-        (
-            format!("opencode would replace {shown} in {at}{marker}"),
-            "remove the braces, or pass the value through env",
-        )
+        let fix = if quotable || hidden || found.kind == "file" {
+            "remove the braces, or pass the value through env"
+        } else {
+            "use ${NAME} with uppercase letters, digits and underscores if it's a variable, or remove the {"
+        };
+        (message, fix)
     };
     Diagnostic::error("opencode/substitution", message)
         .with_fix(fix)
@@ -218,6 +225,9 @@ fn copied(tool: &ToolSpec) -> Vec<(Vec<PathSegment>, &str)> {
     }
     strings
 }
+
+/// The starts of a `{file:…}` path (relative, absolute, or under the home) a row may quote.
+const FILE_FORMS: [&str; 4] = ["./", "../", "/", "~/"];
 
 /// A `{env:…}` or `{file:…}` found in a string.
 struct Substitution<'a> {
