@@ -208,7 +208,7 @@ fn unknown_user_right(entry: &str, file: &str) -> Diagnostic {
     error(
         "cursor/user-rights",
         &format!(
-            "your Cursor CLI config allows {entry}, and Escadre can't tell what that lets reviewer run without asking"
+            "your Cursor CLI config allows {entry}, and Escadre can't tell what that lets reviewer run"
         ),
         &format!("remove it from {file}"),
     )
@@ -900,7 +900,7 @@ fn treats_a_file_of_l_it_can_t_parse_as_setting_every_key_it_checks() {
             approval_mode(EXAMPLE_ASKS, "~/.cursor/cli-config.json"),
             error(
                 "cursor/user-rights",
-                "can't read ~/.cursor/cli-config.json: line 3, column 3, so Escadre can't tell what it lets reviewer run without asking",
+                "can't read ~/.cursor/cli-config.json: line 3, column 3, so Escadre can't tell what it lets reviewer run",
                 "fix that line, then rerun",
             ),
             sandbox_shell("~/.cursor/cli-config.json"),
@@ -1069,7 +1069,7 @@ fn refuses_a_user_allow_entry_that_can_override_a_deny() {
         vec![
             error(
                 "cursor/user-rights",
-                "can't read ~/.cursor/cli-config.json: line 3, column 3, so Escadre can't tell what it lets reviewer run without asking",
+                "can't read ~/.cursor/cli-config.json: line 3, column 3, so Escadre can't tell what it lets reviewer run",
                 "fix that line, then rerun",
             ),
             editor_ignores_rights(),
@@ -1138,7 +1138,7 @@ fn never_quotes_an_allow_entry_that_looks_like_a_secret() {
             error(
                 "cursor/user-rights",
                 &format!(
-                    "your Cursor CLI config allows an entry, and Escadre can't tell what that lets reviewer run without asking {NOT_SHOWN}"
+                    "your Cursor CLI config allows an entry, and Escadre can't tell what that lets reviewer run {NOT_SHOWN}"
                 ),
                 &format!("remove it from {file}"),
             ),
@@ -1235,7 +1235,7 @@ fn never_names_a_home_variable_path_that_looks_like_a_secret() {
             error(
                 "cursor/user-rights",
                 &format!(
-                    "can't read the cursor/cli-config.json in XDG_CONFIG_HOME: line 3, column 1, so Escadre can't tell what it lets reviewer run without asking {NOT_SHOWN}"
+                    "can't read the cursor/cli-config.json in XDG_CONFIG_HOME: line 3, column 1, so Escadre can't tell what it lets reviewer run {NOT_SHOWN}"
                 ),
                 "fix that line, then rerun",
             ),
@@ -1380,6 +1380,26 @@ fn reads_a_tilde_in_a_home_variable_against_your_home_and_the_workspace() {
             editor_ignores_rights(),
         ]
     );
+    // A lone `~` too.
+    let fs = MemoryFs::new();
+    fs.set(CLI_CONFIG, ALLOWLIST);
+    fs.set(
+        &format!("{W}/~/cli-config.json"),
+        r#"{"permissions": {"allow": ["Shell(git)"]}}"#,
+    );
+    let env = [("CURSOR_CONFIG_DIR", "~")];
+    assert_eq!(
+        inspect_with(&example(), &fs, &env, not_managed()),
+        vec![
+            user_rights(
+                "Shell(git)",
+                "runs git commands",
+                "~/agents/reviewer/~/cli-config.json",
+                "shell"
+            ),
+            editor_ignores_rights(),
+        ]
+    );
 }
 
 #[test]
@@ -1461,7 +1481,7 @@ fn fails_closed_on_cli_config_shapes_it_can_t_read() {
             approval_mode(EXAMPLE_ASKS, "~/.cursor/cli-config.json"),
             error(
                 "cursor/user-rights",
-                "~/.cursor/cli-config.json isn't a JSON object, so Escadre can't tell what it lets reviewer run without asking",
+                "~/.cursor/cli-config.json isn't a JSON object, so Escadre can't tell what it lets reviewer run",
                 "make it a JSON object, then rerun",
             ),
             sandbox_shell("~/.cursor/cli-config.json"),
@@ -1479,17 +1499,28 @@ fn fails_closed_on_cli_config_shapes_it_can_t_read() {
 
     let not_a_list = error(
         "cursor/user-rights",
-        "~/.cursor/cli-config.json has a permissions.allow that isn't a list, so Escadre can't tell what it lets reviewer run without asking",
+        "~/.cursor/cli-config.json has a permissions.allow that isn't a list, so Escadre can't tell what it lets reviewer run",
         "make permissions.allow a list of rules, then rerun",
     );
-    for text in [
-        r#"{"approvalMode": "allowlist", "permissions": {"allow": "Shell(*)"}}"#,
-        r#"{"approvalMode": "allowlist", "permissions": ["Shell(*)"]}"#,
+    let not_an_object = error(
+        "cursor/user-rights",
+        "~/.cursor/cli-config.json has a permissions setting that isn't an object, so Escadre can't tell what it lets reviewer run",
+        "make permissions an object with an allow list, then rerun",
+    );
+    for (text, row) in [
+        (
+            r#"{"approvalMode": "allowlist", "permissions": {"allow": "Shell(*)"}}"#,
+            not_a_list,
+        ),
+        (
+            r#"{"approvalMode": "allowlist", "permissions": ["Shell(*)"]}"#,
+            not_an_object,
+        ),
     ] {
         fs.set(CLI_CONFIG, text);
         assert_eq!(
             inspect(&example(), &fs),
-            vec![not_a_list.clone(), editor_ignores_rights()],
+            vec![row, editor_ignores_rights()],
             "{text}"
         );
         assert_eq!(inspect(&relies_on_nothing(), &fs), vec![], "{text}");
@@ -1522,7 +1553,7 @@ fn turns_a_file_it_can_t_read_into_a_row() {
             approval_mode(EXAMPLE_ASKS, "~/.cursor/cli-config.json"),
             error(
                 "cursor/user-rights",
-                "can't read ~/.cursor/cli-config.json, so Escadre can't tell what it lets reviewer run without asking",
+                "can't read ~/.cursor/cli-config.json, so Escadre can't tell what it lets reviewer run",
                 READABLE,
             ),
             sandbox_shell("~/.cursor/cli-config.json"),
@@ -1623,6 +1654,49 @@ fn turns_a_file_it_can_t_read_into_a_row() {
             READABLE,
         )]
     );
+    // A `.git` above `W` it can't check, while the agent only relies on asking.
+    let fs = MemoryFs::new();
+    fs.set(CLI_CONFIG, ALLOWLIST);
+    let failing = Failing {
+        fs: &fs,
+        failing: vec!["/home/me/agents/.git".into()],
+    };
+    ctx.fs = &failing;
+    assert_eq!(
+        Cursor.inspect(&no_deny, &ctx).unwrap(),
+        vec![error(
+            "cursor/project-root",
+            "can't check ~/agents/.git, and a repository there could make cursor read .cursor/cli.json and hooks.json from there for reviewer",
+            READABLE,
+        )]
+    );
+    // `W`'s own `.git` it can't check is no row: the walk goes on above it.
+    let failing = Failing {
+        fs: &fs,
+        failing: vec![format!("{W}/.git")],
+    };
+    ctx.fs = &failing;
+    assert_eq!(
+        Cursor.inspect(&example(), &ctx).unwrap(),
+        vec![editor_ignores_rights()]
+    );
+    // A hooks.json it can't check, for an agent that only denies.
+    let failing = Failing {
+        fs: &fs,
+        failing: vec!["/home/me/.cursor/hooks.json".into()],
+    };
+    ctx.fs = &failing;
+    assert_eq!(
+        Cursor.inspect(&denies_without_asking(), &ctx).unwrap(),
+        vec![
+            error(
+                "cursor/hooks",
+                "can't check ~/.cursor/hooks.json, and hooks there may approve what reviewer denies",
+                READABLE,
+            ),
+            editor_ignores_rights(),
+        ]
+    );
     assert_eq!(fs.ops(), Vec::<String>::new());
 }
 
@@ -1673,4 +1747,111 @@ fn inspects_through_a_file_system_that_refuses_writes() {
     );
     assert_eq!(fs.ops(), Vec::<String>::new());
     assert_eq!(fs.files(), before);
+}
+
+fn hooks_above(file: &str) -> Diagnostic {
+    error(
+        "cursor/project-root",
+        &format!(
+            "cursor may run the hooks in {file} for reviewer, since ~/agents/reviewer is inside the repository ~/agents"
+        ),
+        "remove it, or give reviewer a workspace that is its own repository root",
+    )
+}
+
+#[test]
+fn refuses_hooks_in_a_folder_above_the_workspace() {
+    // Which directory is cursor's project isn't documented, and "all sources run".
+    let fs = MemoryFs::new();
+    fs.set(CLI_CONFIG, ALLOWLIST);
+    fs.set_dir("/home/me/agents/.git");
+    fs.set("/home/me/agents/.cursor/hooks.json", "{}\n");
+    fs.set(
+        "/home/me/agents/.cursor/cli.json",
+        "{\"permissions\": {\"allow\": []}}\n",
+    );
+    let cli_above = error(
+        "cursor/project-root",
+        "cursor may read ~/agents/.cursor/cli.json for reviewer, since ~/agents/reviewer is inside the repository ~/agents, and Escadre doesn't check what that file allows",
+        "remove it, or give reviewer a workspace that is its own repository root",
+    );
+    let no_deny = agent(vec![], &["web.fetch"], &[], &["web.search"]);
+    assert_eq!(
+        inspect(&no_deny, &fs),
+        vec![
+            cli_above.clone(),
+            hooks_above("~/agents/.cursor/hooks.json")
+        ]
+    );
+    let denies_fetch = agent(vec![], &[], &[], &["web.fetch"]);
+    assert_eq!(
+        inspect(&denies_fetch, &fs),
+        vec![
+            project_root("~/agents"),
+            cli_above,
+            hooks_above("~/agents/.cursor/hooks.json"),
+        ]
+    );
+    assert_eq!(inspect(&relies_on_nothing(), &fs), vec![]);
+
+    // One it can't check.
+    let fs = MemoryFs::new();
+    fs.set(CLI_CONFIG, ALLOWLIST);
+    fs.set_dir("/home/me/agents/.git");
+    let failing = Failing {
+        fs: &fs,
+        failing: vec!["/home/me/agents/.cursor/hooks.json".into()],
+    };
+    let mut ctx = context(&fs, &[], not_managed());
+    ctx.fs = &failing;
+    assert_eq!(
+        Cursor.inspect(&no_deny, &ctx).unwrap(),
+        vec![error(
+            "cursor/project-root",
+            "can't check ~/agents/.cursor/hooks.json, and cursor may run its hooks for reviewer, since ~/agents/reviewer is inside the repository ~/agents",
+            READABLE,
+        )]
+    );
+    assert_eq!(fs.ops(), Vec::<String>::new());
+}
+
+#[test]
+fn refuses_hooks_while_cli_json_holds_a_deny() {
+    // How a hook's allow meets a cli.json deny isn't documented (DECISIONS 102).
+    let fs = MemoryFs::new();
+    fs.set("/home/me/.cursor/hooks.json", "{}\n");
+    fs.set(&format!("{W}/.cursor/hooks.json"), "{}\n");
+    let deny_form = |file: &str| {
+        error(
+            "cursor/hooks",
+            &format!("{file} runs hooks that may approve what reviewer denies"),
+            "remove it",
+        )
+    };
+    assert_eq!(
+        inspect(&denies_without_asking(), &fs),
+        vec![
+            deny_form("~/.cursor/hooks.json"),
+            deny_form("~/agents/reviewer/.cursor/hooks.json"),
+            editor_ignores_rights(),
+        ]
+    );
+    // One row per file: the asking form wins for an agent that also relies on asking.
+    fs.set(CLI_CONFIG, ALLOWLIST);
+    assert_eq!(
+        inspect(&example(), &fs),
+        vec![
+            hooks("~/.cursor/hooks.json"),
+            hooks("~/agents/reviewer/.cursor/hooks.json"),
+            editor_ignores_rights(),
+        ]
+    );
+    // A deny of a built-in cli.json doesn't write isn't one.
+    let shell_denied = agent(
+        vec![],
+        &["files.write", "web.fetch", "web.search"],
+        &[],
+        &["shell"],
+    );
+    assert_eq!(inspect(&shell_denied, &fs), vec![]);
 }

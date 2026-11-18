@@ -56,7 +56,7 @@ pub fn inspect(agent: &AgentSpec, ctx: &ProviderContext) -> Result<Vec<Diagnosti
         found.extend(approval_mode(name, &configs, last, &relied));
     }
     found.extend(user_rights(name, &configs, &relied, &denied));
-    found.extend(hooks(ctx, name, w, &places.hooks, &relied));
+    found.extend(hooks(ctx, name, w, &places.hooks, &relied, &denied));
     found.extend(sandbox_shell(name, &configs, &relied));
     found.extend(project_root(ctx, agent, w, restricted));
     found.extend(editor_ignores_rights(agent));
@@ -334,17 +334,24 @@ impl Entry {
     }
 }
 
-/// `permissions.allow`, in file order and each once, or `None` when `permissions` or its
-/// `allow` is there but isn't what the docs show (an object, a list).
-fn allow_entries(value: &Value) -> Option<Vec<Entry>> {
+/// What a file's `permissions` is when it isn't what the docs show.
+enum BadShape {
+    /// `permissions` isn't an object.
+    Permissions,
+    /// `permissions.allow` isn't a list.
+    Allow,
+}
+
+/// `permissions.allow`, in file order and each once.
+fn allow_entries(value: &Value) -> std::result::Result<Vec<Entry>, BadShape> {
     let listed = match value.get("permissions") {
-        None => return Some(Vec::new()),
+        None => return Ok(Vec::new()),
         Some(Value::Object(permissions)) => match permissions.get("allow") {
-            None => return Some(Vec::new()),
+            None => return Ok(Vec::new()),
             Some(Value::Array(listed)) => listed,
-            Some(_) => return None,
+            Some(_) => return Err(BadShape::Allow),
         },
-        Some(_) => return None,
+        Some(_) => return Err(BadShape::Permissions),
     };
     let mut entries: Vec<Entry> = Vec::new();
     for entry in listed {
@@ -356,7 +363,7 @@ fn allow_entries(value: &Value) -> Option<Vec<Entry>> {
             entries.push(entry);
         }
     }
-    Some(entries)
+    Ok(entries)
 }
 
 /// `cursor/user-rights`, file by file: an error per allow entry of `L` that can match a right
@@ -383,7 +390,7 @@ fn user_rights(
                     "user-rights",
                     file.says(
                         format!(
-                            "{}, so Escadre can't tell what it lets {agent} run without asking",
+                            "{}, so Escadre can't tell what it lets {agent} run",
                             unread.reason(label)
                         ),
                         false,
@@ -405,21 +412,34 @@ fn user_rights(
                 continue;
             }
         };
-        let Some(entries) = allow_entries(value) else {
-            if restricted {
-                errors.push(error(
-                    agent,
-                    "user-rights",
-                    file.says(
-                        format!(
-                            "{label} has a permissions.allow that isn't a list, so Escadre can't tell what it lets {agent} run without asking"
-                        ),
-                        false,
+        let entries = match allow_entries(value) {
+            Ok(entries) => entries,
+            Err(shape) => {
+                let (what, fix) = match shape {
+                    BadShape::Allow => (
+                        "a permissions.allow that isn't a list",
+                        "make permissions.allow a list of rules, then rerun",
                     ),
-                    "make permissions.allow a list of rules, then rerun",
-                ));
+                    BadShape::Permissions => (
+                        "a permissions setting that isn't an object",
+                        "make permissions an object with an allow list, then rerun",
+                    ),
+                };
+                if restricted {
+                    errors.push(error(
+                        agent,
+                        "user-rights",
+                        file.says(
+                            format!(
+                                "{label} has {what}, so Escadre can't tell what it lets {agent} run"
+                            ),
+                            false,
+                        ),
+                        fix,
+                    ));
+                }
+                continue;
             }
-            continue;
         };
         let mut others: Vec<&str> = Vec::new();
         let mut others_hidden = false;
@@ -470,7 +490,7 @@ fn user_rights(
                     "user-rights",
                     file.says(
                         format!(
-                            "your Cursor CLI config allows {shown}, and Escadre can't tell what that lets {agent} run without asking"
+                            "your Cursor CLI config allows {shown}, and Escadre can't tell what that lets {agent} run"
                         ),
                         hidden,
                     ),
@@ -669,18 +689,27 @@ fn command(pattern: &str) -> &str {
 }
 
 /// `cursor/hooks` for each `hooks.json` that exists, user (and `CURSOR_CONFIG_DIR`'s), enterprise
-/// (under the system root), then workspace, while the agent relies on asking. One it can't check
-/// is a row too.
+/// (under the system root), then workspace, while the agent relies on asking or `cli.json` holds
+/// a deny rule, since how a hook's allow meets a deny isn't documented (DECISIONS 102). One row
+/// per file, the asking form first; one it can't check is a row too.
 fn hooks(
     ctx: &ProviderContext,
     agent: &str,
     w: &str,
     config_dir: &[Named],
     relied: &[Right],
+    denied: &[Right],
 ) -> Vec<Diagnostic> {
-    if relied.is_empty() {
+    if relied.is_empty() && denied.is_empty() {
         return Vec::new();
     }
+    let (what, fix) = match relied.is_empty() {
+        false => (
+            format!("can approve what {agent} would otherwise ask you about"),
+            "remove it, or allow or deny those rights in escadre.yaml",
+        ),
+        true => (format!("may approve what {agent} denies"), "remove it"),
+    };
     let plain = |path: String| Named {
         label: shown(ctx, &path),
         path,
@@ -705,16 +734,9 @@ fn hooks(
         let label = &file.label;
         let (message, fix) = match ctx.fs.exists(&file.path) {
             Ok(false) => continue,
-            Ok(true) => (
-                format!(
-                    "{label} runs hooks that can approve what {agent} would otherwise ask you about"
-                ),
-                "remove it, or allow or deny those rights in escadre.yaml",
-            ),
+            Ok(true) => (format!("{label} runs hooks that {what}"), fix),
             Err(_) => (
-                format!(
-                    "can't check {label}, and hooks there can approve what {agent} would otherwise ask you about"
-                ),
+                format!("can't check {label}, and hooks there {what}"),
                 READABLE,
             ),
         };
@@ -750,9 +772,10 @@ fn sandbox_shell(agent: &str, configs: &[Config], relied: &[Right]) -> Vec<Diagn
 }
 
 /// `cursor/project-root`, when the repository root `R` is an ancestor of `W`: one row when
-/// `cli.json` holds a deny rule, then one per `.cursor/cli.json` between `W` and `R`, which
-/// cursor may read for the agent instead of (or with) its own, while the agent relies on asking
-/// or a deny. A `.git` it can't check above `W` is a row while `cli.json` holds a deny rule.
+/// `cli.json` holds a deny rule, then, for each folder between `W` and `R`, one for its
+/// `.cursor/cli.json` and one for its `.cursor/hooks.json`, which cursor may read or run for the
+/// agent instead of (or with) its own, while the agent relies on asking or a deny. A `.git` it
+/// can't check above `W` is a row too.
 fn project_root(
     ctx: &ProviderContext,
     agent: &AgentSpec,
@@ -776,15 +799,25 @@ fn project_root(
             }
             Ok(false) => {}
             // `W`'s own `.git` it can't check: look further up, which can only add rows.
-            Err(_) if denies && dir != w => found.push(error(
-                name,
-                "project-root",
-                format!(
-                    "can't check {}, and a repository there could make cursor read .cursor/cli.json from there instead, which would drop {name}'s deny rules",
-                    shown(ctx, &git)
-                ),
-                READABLE,
-            )),
+            Err(_) if dir != w => {
+                let consequence = match denies {
+                    true => format!(
+                        "could make cursor read .cursor/cli.json from there instead, which would drop {name}'s deny rules"
+                    ),
+                    false => format!(
+                        "could make cursor read .cursor/cli.json and hooks.json from there for {name}"
+                    ),
+                };
+                found.push(error(
+                    name,
+                    "project-root",
+                    format!(
+                        "can't check {}, and a repository there {consequence}",
+                        shown(ctx, &git)
+                    ),
+                    READABLE,
+                ));
+            }
             Err(_) => {}
         }
     }
@@ -820,6 +853,27 @@ fn project_root(
                 "project-root",
                 format!(
                     "can't check {file}, and cursor may read it for {name}, since {inside} is inside the repository {repository}"
+                ),
+                READABLE,
+            )),
+        }
+        let path = join(&dir, ".cursor/hooks.json");
+        let file = shown(ctx, &path);
+        match ctx.fs.exists(&path) {
+            Ok(false) => {}
+            Ok(true) => found.push(error(
+                name,
+                "project-root",
+                format!(
+                    "cursor may run the hooks in {file} for {name}, since {inside} is inside the repository {repository}"
+                ),
+                format!("remove it, or give {name} a workspace that is its own repository root"),
+            )),
+            Err(_) => found.push(error(
+                name,
+                "project-root",
+                format!(
+                    "can't check {file}, and cursor may run its hooks for {name}, since {inside} is inside the repository {repository}"
                 ),
                 READABLE,
             )),
