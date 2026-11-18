@@ -1250,10 +1250,30 @@ mod tests {
         assert!(
             check_all(
                 &sample(Flaw::ListsBlocked),
-                &[Case::new("unlisted", two_lines)]
+                &[Case::new("unlisted", two_lines.clone())]
             )
             .is_err()
         );
+        // Every other rule still runs on it: rules 1 to 12, and rules 9 to 11's value checks
+        // after the listing.
+        for (flaw, case, what) in [
+            (
+                Flaw::Lossy,
+                Case::new("unlisted", two_lines).unlisted(),
+                "rule 3, /w/A.md doesn't read back what was written",
+            ),
+            (
+                Flaw::ValueInId,
+                Case::new("unlisted", listening()).unlisted(),
+                "rule 9, /w/conformance-value-0.txt has a secret value in its id or label",
+            ),
+        ] {
+            assert_eq!(
+                check_all(&sample(flaw), &[case]),
+                Err(format!("sample conformance, unlisted: {what}")),
+                "{flaw:?}"
+            );
+        }
     }
 
     /// Plan Decision 31: a provider that writes values finds them in its files, so rule 13 writes
