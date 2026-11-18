@@ -79,6 +79,9 @@ fn gives_cli_json_the_model_rule_s_normal_form() {
         r#"{"permissions":{"deny":["Mcp(github:merge_pull_request)"],"allow":["WebFetch(*)","Mcp(github:get_pull_request)"]}}"#,
         "{\n\t\"permissions\": {\n\t\t\"allow\": [\"WebFetch(*)\", \"Mcp(github:get_pull_request)\"],\n\t\t\"deny\": [\"Mcp(github:merge_pull_request)\"]\n\t}\n}",
         CLI_JSON.trim_end(),
+        // Render order, each rule once: the same rights.
+        r#"{"permissions":{"allow":["Mcp(github:get_pull_request)","WebFetch(*)"],"deny":["Mcp(github:merge_pull_request)"]}}"#,
+        r#"{"permissions":{"allow":["WebFetch(*)","Mcp(github:get_pull_request)","WebFetch(*)","Mcp(github:get_pull_request)"],"deny":["Mcp(github:merge_pull_request)","Mcp(github:merge_pull_request)"]}}"#,
     ] {
         assert_eq!(
             normalize(".cursor/cli.json", variant),
@@ -125,10 +128,23 @@ fn keeps_what_cli_json_s_model_doesn_t_hold_as_a_difference() {
     assert_eq!(
         normalize(
             ".cursor/cli.json",
-            "{\"permissions\": {\"allow\": [\"Mcp(github:x)\", \"Shell(*)\"], \"deny\": []}}"
+            "{\"permissions\": {\"allow\": [\"Mcp(github:x)\", \"Write(**)\", \"Bash(ls)\", \"Mcp(docs:*)\", \"Shell(*)\", \"WebFetch(*)\", \"Read(**)\", \"Shell(*)\"], \"deny\": [\"Mcp(github:y)\", \"WebFetch(*)\"]}}"
         ),
-        "{\n  \"permissions\": {\n    \"allow\": [\n      \"Mcp(github:x)\",\n      \"Shell(*)\"\n    ],\n    \"deny\": []\n  }\n}\n",
-        "rules keep their order"
+        "{\n  \"permissions\": {\n    \"allow\": [\n      \"Shell(*)\",\n      \"Read(**)\",\n      \"Write(**)\",\n      \"WebFetch(*)\",\n      \"Mcp(github:x)\",\n      \"Bash(ls)\",\n      \"Mcp(docs:*)\"\n    ],\n    \"deny\": [\n      \"WebFetch(*)\",\n      \"Mcp(github:y)\"\n    ]\n  }\n}\n",
+        "built-in rules first in render order, then the others in file order, each once"
+    );
+    assert_eq!(
+        normalize(
+            ".cursor/cli.json",
+            "{\"permissions\": {\"allow\": [\"Shell(*)\"]}}"
+        ),
+        "{\n  \"permissions\": {\n    \"allow\": [\n      \"Shell(*)\"\n    ]\n  }\n}\n",
+        "and so does an absent deny"
+    );
+    assert_eq!(
+        normalize(".cursor/cli.json", "{\"permissions\": {}}"),
+        "{\n  \"permissions\": {}\n}\n",
+        "and two absent lists"
     );
 }
 

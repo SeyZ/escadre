@@ -1,7 +1,8 @@
 //! `cursor` through the conformance suite and rules 14 and 15 (M8 spec §11): the §5.3 example
 //! with a variant per normal form row (rule 12), a minimal agent, each cell of §5.4 that isn't
 //! an error, every per-tool and `<tool>.*` combination §5.4 allows, and tools with variables in
-//! every field. Rule 13 lists each case back from its workspace, with `paths = [W]`.
+//! every field. Rule 13 lists each case back from its workspace, with `paths = [W]`, except
+//! those with `github.*` denied, which can't come back by design (DECISIONS 103).
 
 use std::collections::BTreeMap;
 
@@ -251,7 +252,15 @@ fn passes_the_conformance_suite_and_keeps_every_file_in_the_workspace() {
             &["github.*", "github.merge_pull_request"],
         ),
     ] {
-        cases.push(Case::new(name, with_rights(allow, ask, deny)));
+        let case = Case::new(name, with_rights(allow, ask, deny));
+        // Rule 13 can't list these back by design (DECISIONS 103): render writes `github.*`
+        // denied as `Mcp(github:*)` and leaves github out of mcp.json, so import can't give the
+        // tool back, and `list` blocks the agent with its own row instead of a right the core
+        // would refuse. `refuses_an_mcp_rule_whose_server_mcp_json_doesn_t_define` pins it.
+        cases.push(match deny.contains(&"github.*") {
+            true => case.unlisted(),
+            false => case,
+        });
     }
     cases.push(Case::new(
         "tools with variables in every field",

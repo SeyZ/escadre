@@ -24,6 +24,9 @@ pub struct Case {
     /// Native texts, each with its resource id, that must normalize to the placeholder render of
     /// that resource (rule 12).
     pub variants: Vec<(String, String)>,
+    /// Whether rule 13 lists the case back: `false` for an agent whose files can't give it back
+    /// by design (cursor writes a denied `<tool>.*` and leaves the tool out, DECISIONS 103).
+    pub listed: bool,
 }
 
 impl Case {
@@ -33,7 +36,14 @@ impl Case {
             agent,
             host: None,
             variants: Vec::new(),
+            listed: true,
         }
+    }
+
+    /// Skips rule 13 for this case; say why where you call it.
+    pub fn unlisted(mut self) -> Case {
+        self.listed = false;
+        self
     }
 
     /// Adds `text`, a native text of resource `id` that must normalize to its rendered content.
@@ -135,7 +145,9 @@ fn check_case(provider: &dyn Provider, case: &Case) -> Result<(), String> {
     check_channels(agent, &resources)?;
     let placeholder = render(&placeholders)?;
     check_normal_forms(provider, &placeholder, &case.variants)?;
-    check_listing(provider, agent, &resources, &host)?;
+    if case.listed {
+        check_listing(provider, agent, &resources, &host)?;
+    }
     check_values(agent, &resources, &placeholder)
 }
 
@@ -1232,6 +1244,16 @@ mod tests {
                 "{flaw:?}"
             );
         }
+        // A case that can't round-trip by design skips rule 13 only.
+        let unlisted = Case::new("unlisted", two_lines.clone()).unlisted();
+        assert_eq!(check_all(&sample(Flaw::ListsBlocked), &[unlisted]), Ok(()));
+        assert!(
+            check_all(
+                &sample(Flaw::ListsBlocked),
+                &[Case::new("unlisted", two_lines)]
+            )
+            .is_err()
+        );
     }
 
     /// Plan Decision 31: a provider that writes values finds them in its files, so rule 13 writes

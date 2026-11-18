@@ -5,7 +5,10 @@
 
 use escadre_provider::kit::json_keys::{Syntax, value_at};
 use escadre_provider::kit::workspace;
+use escadre_provider::{BuiltinRight, Right};
 use serde_json::{Map, Value};
+
+use crate::rights;
 
 /// Where a file that doesn't parse goes wrong, 1-based, in characters; never its text.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -88,8 +91,8 @@ pub fn cli(value: &Value) -> Option<Cli> {
 }
 
 /// The model rule for `.cursor/cli.json`: two string arrays under `permissions`, `allow` then
-/// `deny`, each rule where the file has it. An absent list stays absent, and so does an absent
-/// `permissions`; anything outside the model is its own normal form.
+/// `deny`, each in render order (DECISIONS 103). An absent list stays absent, and so does an
+/// absent `permissions`; anything outside the model is its own normal form.
 pub fn normalize_cli(text: &str) -> String {
     let Some(cli) = parse(text).ok().as_ref().and_then(cli) else {
         return text.to_string();
@@ -107,11 +110,28 @@ pub fn normalize_cli(text: &str) -> String {
             let Some(strings) = rules.strings() else {
                 return text.to_string();
             };
-            lists.insert(key.into(), strings.into());
+            lists.insert(key.into(), in_render_order(strings).into());
         }
         out.insert("permissions".into(), lists.into());
     }
     workspace::json(&Value::Object(out))
+}
+
+/// `rules` in the order render writes them (§5.3): the built-in rules first, in `shell`,
+/// `files.read`, `files.write`, `web.fetch` order, then the others in file order, each once. The
+/// same rights in another order or twice are only a formatting difference.
+fn in_render_order(rules: Vec<String>) -> Vec<String> {
+    let mut ordered: Vec<String> = BuiltinRight::ALL
+        .into_iter()
+        .filter_map(|builtin| rights::rule(&Right::Builtin(builtin), false))
+        .filter(|rule| rules.contains(rule))
+        .collect();
+    for rule in rules {
+        if !ordered.contains(&rule) {
+            ordered.push(rule);
+        }
+    }
+    ordered
 }
 
 /// One server in §5.5's shapes, its values as the file has them.

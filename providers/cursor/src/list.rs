@@ -55,6 +55,15 @@ pub fn list(ctx: &ListContext) -> Vec<ImportedAgent> {
     agents
 }
 
+/// What `.cursor/mcp.json` held.
+enum McpJson {
+    Missing,
+    /// Its row is already there.
+    Unreadable,
+    Invalid(model::Invalid),
+    Parsed(Value),
+}
+
 fn agent(ctx: &ListContext, w: &str) -> ImportedAgent {
     let fs = ctx.host.fs;
     let mut a = ImportedAgent {
@@ -71,6 +80,26 @@ fn agent(ctx: &ListContext, w: &str) -> ImportedAgent {
         Some(None) => rows.push(missing_role("AGENTS.md")),
         None => {}
     }
+    // mcp.json is read first, since cli.json's rules name its servers; its id and rows still
+    // come after cli.json's.
+    let (mut mcp_files, mut mcp_rows) = (Vec::new(), Vec::new());
+    let mcp = match read_or_row(fs, w, MCP, &mut mcp_files, &mut mcp_rows) {
+        Some(None) => McpJson::Missing,
+        Some(Some(text)) => match model::parse(&text) {
+            Ok(value) => McpJson::Parsed(value),
+            Err(at) => McpJson::Invalid(at),
+        },
+        None => McpJson::Unreadable,
+    };
+    // The servers it defines; `None` when it can't be read, which blocks the agent anyway.
+    let defined: Option<Vec<String>> = match &mcp {
+        McpJson::Missing => Some(Vec::new()),
+        McpJson::Parsed(value) => model::servers(value).map(|found| {
+            let servers = found.servers.into_iter().flatten();
+            servers.map(|(name, _)| name).collect()
+        }),
+        McpJson::Invalid(_) | McpJson::Unreadable => None,
+    };
     match read_or_row(fs, w, CLI, &mut a.files, &mut rows) {
         Some(None) => rows.push(missing(
             CLI,
@@ -79,15 +108,16 @@ fn agent(ctx: &ListContext, w: &str) -> ImportedAgent {
         )),
         Some(Some(text)) => match model::parse(&text) {
             Err(at) => rows.push(invalid_json(CLI, at.line, at.column)),
-            Ok(value) => a.rights = permissions(&value, &mut rows),
+            Ok(value) => a.rights = permissions(&value, defined.as_deref(), &mut rows),
         },
         None => {}
     }
-    if let Some(Some(text)) = read_or_row(fs, w, MCP, &mut a.files, &mut rows) {
-        match model::parse(&text) {
-            Err(at) => rows.push(invalid_json(MCP, at.line, at.column)),
-            Ok(value) => servers(&value, &mut a, &mut rows),
-        }
+    a.files.extend(mcp_files);
+    rows.extend(mcp_rows);
+    match mcp {
+        McpJson::Invalid(at) => rows.push(invalid_json(MCP, at.line, at.column)),
+        McpJson::Parsed(value) => servers(&value, &mut a, &mut rows),
+        McpJson::Missing | McpJson::Unreadable => {}
     }
     let found = skills(fs, &join(w, ".cursor/skills"), ".cursor/skills");
     a.skills = found.skills;
@@ -97,16 +127,25 @@ fn agent(ctx: &ListContext, w: &str) -> ImportedAgent {
     a
 }
 
-/// `.cursor/cli.json`'s rules back into rights, in file order. `ask` writes no rule, so it can't
-/// be told from "not listed": no right is ever listed at `ask`, which renders the same files. A
-/// rule that looks like it holds a secret is never quoted and never a right (DECISIONS 80, 82);
-/// no deny row has a fix that widens.
-fn permissions(value: &Value, rows: &mut Vec<Unsupported>) -> ImportedRights {
+/// `.cursor/cli.json`'s rules back into rights, in file order, each once. `ask` writes no rule,
+/// so it can't be told from "not listed": no right is ever listed at `ask`, which renders the
+/// same files. A rule that looks like it holds a secret is never quoted and never a right
+/// (DECISIONS 80, 82); nor is an `Mcp(t:…)` rule for a server `defined` doesn't hold, since
+/// import couldn't give its tool back (DECISIONS 103). No deny row has a fix that widens.
+fn permissions(
+    value: &Value,
+    defined: Option<&[String]>,
+    rows: &mut Vec<Unsupported>,
+) -> ImportedRights {
     let mut found = ImportedRights::default();
     let Some(cli) = model::cli(value) else {
         rows.push(unmanaged(CLI, &["the whole file"]));
         return found;
     };
+    // Render always writes both lists (DECISIONS 101); a `permissions` that isn't an object is
+    // in `other`.
+    let both =
+        matches!(&cli.permissions, Some(lists) if lists.allow.is_some() && lists.deny.is_some());
     let lists = cli.permissions.unwrap_or_default();
     for (deny, rules) in [(false, &lists.allow), (true, &lists.deny)] {
         let entries = match rules {
@@ -122,17 +161,51 @@ fn permissions(value: &Value, rows: &mut Vec<Unsupported>) -> ImportedRights {
                 None => push_once(rows, cant_write(deny, "an entry that isn't a string")),
                 Some(rule) if looks_secret(rule) => push_once(rows, secret_rule(CLI)),
                 Some(rule) => match right_of(rule, deny) {
-                    Some(right) if deny => found.deny.push(text(&right)),
-                    Some(right) => found.allow.push(text(&right)),
+                    Some(Right::Mcp { tool, .. })
+                        if defined.is_some_and(|servers| !servers.contains(&tool)) =>
+                    {
+                        push_once(rows, no_server(deny, rule, &tool));
+                    }
+                    Some(right) => {
+                        let list = if deny {
+                            &mut found.deny
+                        } else {
+                            &mut found.allow
+                        };
+                        let right = text(&right);
+                        if !list.contains(&right) {
+                            list.push(right);
+                        }
+                    }
                     None => push_once(rows, cant_write(deny, rule)),
                 },
             }
         }
     }
+    if !both && !cli.other.iter().any(|key| key == "permissions") {
+        rows.push(
+            Unsupported::new(CLI, "doesn't list allow and deny the way Escadre writes them")
+                .with_fix(r#"rewrite it as {"permissions": {"allow": [...], "deny": [...]}}, then rerun escadre import"#),
+        );
+    }
     if !cli.other.is_empty() {
         rows.push(unmanaged(CLI, &cli.other));
     }
     found
+}
+
+/// An `Mcp(<tool>:…)` rule, `rule`, for a server `.cursor/mcp.json` doesn't define (DECISIONS
+/// 103). `~/.cursor/mcp.json` may define it, so dropping a deny would widen.
+fn no_server(deny: bool, rule: &str, tool: &str) -> Unsupported {
+    let (verb, fix) = match deny {
+        true => ("denies", LEAVE_OUT),
+        false => ("allows", "remove it, then rerun escadre import"),
+    };
+    Unsupported::new(
+        CLI,
+        format!("{verb} {rule}, but {MCP} has no server {tool}"),
+    )
+    .with_fix(fix)
 }
 
 /// A rule `render` never writes in `allow` (`deny` when `deny` is set), shown as `shown`.
@@ -303,14 +376,14 @@ fn tool(t: &str, server: &Server, a: &mut ImportedAgent, rows: &mut Vec<Unsuppor
 /// The row for a `${...}` Cursor expands and Escadre can't express. It's quoted only when it
 /// doesn't look like a secret, judged without its `$`, `{` and `}` as the core judges a malformed
 /// reference (DECISIONS 95 (b)), and a `:-` default never is, since it's often a literal token
-/// (DECISIONS 73 R6, 80).
+/// (DECISIONS 73 R6, 80). The fix says what Escadre can write instead (DECISIONS 103).
 fn unexpressed(holder: &str, variable: &str) -> Unsupported {
     let secret = |text: &str| looks_secret(&text.replace(['$', '{', '}'], " "));
     let hidden = Unsupported::new(
         MCP,
         format!("{holder} uses a variable Escadre can't express {NOT_SHOWN}"),
     )
-    .with_fix(PATH_FIX);
+    .with_fix("if it holds a secret, read it from ${env:NAME} instead; otherwise replace it with the text it stands for, then rerun escadre import");
     let inner = &variable[2..variable.len() - 1];
     let (shown, fix) = match inner.split_once(":-") {
         Some((name, _)) => {
@@ -324,19 +397,34 @@ fn unexpressed(holder: &str, variable: &str) -> Unsupported {
             }
             // Without its default, `${env:NAME}` is a variable Escadre writes.
             let fix = match name.strip_prefix("env:").is_some_and(is_variable_name) {
-                true => "drop the :- part, then rerun escadre import",
-                false => PATH_FIX,
+                true => "remove the :- default, then rerun escadre import",
+                false => {
+                    "replace it with ${env:NAME} or the text it stands for, then rerun escadre import"
+                }
             };
-            (format!("${{{name}:-…}}"), fix)
+            (format!("${{{name}:-…}}"), fix.to_string())
         }
         None if secret(inner) => return hidden,
-        None => (variable.to_string(), PATH_FIX),
+        None => (variable.to_string(), plain_fix(inner)),
     };
     Unsupported::new(
         MCP,
         format!("{holder} uses {shown}, which Escadre can't express"),
     )
     .with_fix(fix)
+}
+
+/// The fix for `${inner}` with no default: Escadre's own `${NAME}`, which Cursor doesn't document
+/// expanding, is written `${env:NAME}`; an `env:` name outside M1's grammar is renamed; Cursor's
+/// own variables (`${userHome}`, `${workspaceFolder}`) are paths.
+fn plain_fix(inner: &str) -> String {
+    if is_variable_name(inner) {
+        format!("write it as ${{env:{inner}}}, then rerun escadre import")
+    } else if inner.starts_with("env:") {
+        "rename the variable with uppercase letters, digits and underscores, then rerun escadre import".into()
+    } else {
+        PATH_FIX.into()
+    }
 }
 
 /// The rows and warnings of one `env` value of server `t`, in Escadre's `${NAME}` syntax: a key

@@ -271,18 +271,110 @@ fn maps_every_rule_escadre_writes_back_to_its_right() {
 }
 
 #[test]
-fn keeps_the_deny_of_a_server_escadre_left_out_of_mcp_json() {
-    let agent = listed(&workspace(
-        &cli(&[], &["Mcp(github:*)"]),
-        Some(&mcp(serde_json::json!({
-            "docs": { "url": "https://mcp.example.com/mcp" },
-        }))),
-    ));
-    assert_eq!(agent.unsupported, []);
-    assert_eq!(agent.rights.deny, ["github.*"]);
+fn refuses_an_mcp_rule_whose_server_mcp_json_doesn_t_define() {
+    // Escadre writes `github.*` denied as a deny rule and leaves its server out of mcp.json, so
+    // import can't give the tool back; ~/.cursor/mcp.json may define it, so the deny stays.
+    let docs = mcp(serde_json::json!({
+        "docs": { "url": "https://mcp.example.com/mcp" },
+    }));
+    let agent = listed(&workspace(&cli(&[], &["Mcp(github:*)"]), Some(&docs)));
+    assert_eq!(
+        agent.unsupported,
+        [cli_row(
+            "denies Mcp(github:*), but .cursor/mcp.json has no server github",
+            LEAVE_OUT
+        )]
+    );
+    assert_eq!(agent.rights, ImportedRights::default(), "never a right");
     assert_eq!(
         agent.tools.iter().map(ToolSpec::name).collect::<Vec<_>>(),
         ["docs"]
+    );
+    let agent = listed(&workspace(
+        &cli(
+            &[
+                "Mcp(github:get_pull_request)",
+                "Mcp(docs:*)",
+                "Mcp(github:get_pull_request)",
+            ],
+            &["Mcp(jira:delete)"],
+        ),
+        None,
+    ));
+    assert_eq!(
+        agent.unsupported,
+        [
+            cli_row(
+                "allows Mcp(github:get_pull_request), but .cursor/mcp.json has no server github",
+                "remove it, then rerun escadre import"
+            ),
+            cli_row(
+                "allows Mcp(docs:*), but .cursor/mcp.json has no server docs",
+                "remove it, then rerun escadre import"
+            ),
+            cli_row(
+                "denies Mcp(jira:delete), but .cursor/mcp.json has no server jira",
+                LEAVE_OUT
+            ),
+        ],
+        "no mcp.json defines no server; each rule once"
+    );
+    assert_eq!(agent.rights, ImportedRights::default());
+    // An mcp.json that can't be read already blocks the agent, with its own row only.
+    let agent = listed(&workspace(
+        &cli(&[], &["Mcp(github:*)"]),
+        Some("{\"mcpServers\": }"),
+    ));
+    assert_eq!(
+        agent.unsupported,
+        [mcp_row(
+            "isn't valid JSON (line 1, column 16)",
+            "fix it, then rerun escadre import"
+        )]
+    );
+}
+
+#[test]
+fn says_a_cli_json_without_both_lists_isn_t_written_the_way_escadre_writes_it() {
+    let row = cli_row(
+        "doesn't list allow and deny the way Escadre writes them",
+        "rewrite it as {\"permissions\": {\"allow\": [...], \"deny\": [...]}}, then rerun escadre import",
+    );
+    for text in [
+        "{}",
+        "{\"permissions\": {}}",
+        "{\"permissions\": {\"allow\": [\"Shell(*)\"]}}",
+        "{\"permissions\": {\"deny\": [\"WebFetch(*)\"]}}",
+    ] {
+        assert_eq!(rows(text, None), std::slice::from_ref(&row), "{text}");
+    }
+    assert_eq!(
+        rows("{\"permissions\": []}", None),
+        [cli_row(
+            "holds settings Escadre doesn't manage: permissions",
+            RERUN
+        )],
+        "a permissions that isn't an object is a setting Escadre doesn't manage, once"
+    );
+}
+
+#[test]
+fn lists_each_right_once_in_any_order() {
+    let agent = listed(&workspace(
+        &cli(
+            &["WebFetch(*)", "Shell(*)", "WebFetch(*)", "Read(**)"],
+            &["WebFetch(*)", "WebFetch(*)"],
+        ),
+        None,
+    ));
+    assert_eq!(agent.unsupported, []);
+    assert_eq!(
+        agent.rights,
+        ImportedRights {
+            allow: strings(&["web.fetch", "shell", "files.read"]),
+            ask: vec![],
+            deny: strings(&["web.fetch"]),
+        }
     );
 }
 
@@ -612,11 +704,11 @@ fn refuses_a_variable_cursor_expands_but_escadre_can_t_express() {
             ),
             mcp_row(
                 "server github uses ${env:lower}, which Escadre can't express",
-                fix
+                "rename the variable with uppercase letters, digits and underscores, then rerun escadre import"
             ),
             mcp_row(
                 "server github uses ${GITHUB_TOKEN}, which Escadre can't express",
-                fix
+                "write it as ${env:GITHUB_TOKEN}, then rerun escadre import"
             ),
             mcp_row(
                 "server docs uses ${workspaceFolderBasename}, which Escadre can't express",
@@ -783,7 +875,7 @@ fn shows_no_token(agent: &ImportedAgent) {
 
 #[test]
 fn never_quotes_mcp_json_text_that_looks_like_a_secret() {
-    let fix = "replace it with the path, then rerun escadre import";
+    let fix = "if it holds a secret, read it from ${env:NAME} instead; otherwise replace it with the text it stands for, then rerun escadre import";
     for (servers, message, fix) in [
         (
             serde_json::json!({ "github": { "command": "npx", TOKEN: 1 } }),
@@ -837,7 +929,7 @@ fn never_quotes_mcp_json_text_that_looks_like_a_secret() {
         [
             mcp_row(
                 "server github uses ${env:GITHUB_TOKEN:-…}, which Escadre can't express",
-                "drop the :- part, then rerun escadre import"
+                "remove the :- default, then rerun escadre import"
             ),
             mcp_row(
                 &format!("server github uses a variable Escadre can't express {NOT_SHOWN}"),
@@ -864,7 +956,7 @@ fn never_quotes_mcp_json_text_that_looks_like_a_secret() {
         ),
         [mcp_row(
             "server github uses ${userHome:-…}, which Escadre can't express",
-            fix
+            "replace it with ${env:NAME} or the text it stands for, then rerun escadre import"
         )]
     );
     // A command by absolute path is quoted only when it doesn't look like a secret.
