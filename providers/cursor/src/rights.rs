@@ -34,7 +34,7 @@ pub(crate) fn server_level(rights: &Rights, tool: &str) -> Level {
 
 /// The rule `right` turns into in the `allow` list, or in `deny` when `deny` is set. `None` for
 /// a right Cursor can't write there (a `check` error).
-fn rule(right: &Right, deny: bool) -> Option<String> {
+pub(crate) fn rule(right: &Right, deny: bool) -> Option<String> {
     match right {
         // "every domain".
         Right::Builtin(BuiltinRight::WebFetch) => Some("WebFetch(*)".into()),

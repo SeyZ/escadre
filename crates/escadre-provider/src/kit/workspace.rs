@@ -14,6 +14,20 @@ pub fn instruction(role: &str) -> String {
     format!("{HEADER}\n\n{}\n", role.trim_end_matches('\n'))
 }
 
+/// Whether `id` is a file of a skill under the skills directory `dir` (`.cursor/skills`):
+/// `/<dir>/` after some workspace, then a skill folder (never a hidden one, DECISIONS 81) and a
+/// path in it. A workspace that is itself such a directory keeps its own files' rules.
+pub fn is_skill_file(id: &str, dir: &str) -> bool {
+    let marker = format!("/{dir}/");
+    id.match_indices(&marker).any(|(at, _)| {
+        let rest = &id[at + marker.len()..];
+        at > "file:".len()
+            && rest.split_once('/').is_some_and(|(skill, path)| {
+                !skill.is_empty() && !skill.starts_with('.') && !path.is_empty()
+            })
+    })
+}
+
 /// A JSON file: the bytes of `serde_json::to_string_pretty(value)`, then `\n`.
 pub fn json(value: &serde_json::Value) -> String {
     format!("{value:#}\n")

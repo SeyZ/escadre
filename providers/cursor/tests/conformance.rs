@@ -1,6 +1,7 @@
-//! `cursor` through the conformance suite and rules 14 and 15 (M8 spec §11): the §5.3 example, a
-//! minimal agent, each cell of §5.4 that isn't an error, every per-tool and `<tool>.*`
-//! combination §5.4 allows, and tools with variables in every field.
+//! `cursor` through the conformance suite and rules 14 and 15 (M8 spec §11): the §5.3 example
+//! with a variant per normal form row (rule 12), a minimal agent, each cell of §5.4 that isn't
+//! an error, every per-tool and `<tool>.*` combination §5.4 allows, and tools with variables in
+//! every field. Rule 13 lists each case back from its workspace, with `paths = [W]`.
 
 use std::collections::BTreeMap;
 
@@ -99,11 +100,45 @@ fn example() -> AgentSpec {
     }
 }
 
+fn id(file: &str) -> String {
+    format!("file:{W}/{file}")
+}
+
+/// §5.3's `.cursor/cli.json` with its keys reordered, tabs, and no trailing newline.
+const CLI_JSON: &str = "{\"permissions\":{\n\t\"deny\": [\"Mcp(github:merge_pull_request)\"],\n\t\"allow\": [\"WebFetch(*)\", \"Mcp(github:get_pull_request)\"]}}";
+
+/// §5.3's `.cursor/mcp.json` with each server's keys reordered, four spaces, github's `type`
+/// left out, and no trailing newline.
+const MCP_JSON: &str = r#"{
+    "mcpServers": {
+        "github": {
+            "env": { "GITHUB_PERSONAL_ACCESS_TOKEN": "${env:GITHUB_TOKEN}" },
+            "args": ["-y", "@modelcontextprotocol/server-github"],
+            "command": "npx"
+        },
+        "docs": {
+            "headers": { "Authorization": "Bearer ${env:DOCS_TOKEN}" },
+            "url": "https://mcp.example.com/mcp"
+        }
+    }
+}"#;
+
 #[test]
 fn passes_the_conformance_suite_and_keeps_every_file_in_the_workspace() {
     let mut cases = vec![
-        Case::new("the §5.3 example", example()),
-        Case::new("a minimal agent", minimal()),
+        // Rule 12's variants, one per normal form row of §5.9.
+        Case::new("the §5.3 example", example())
+            .with_variant(id("AGENTS.md"), "You review pull requests.")
+            .with_variant(
+                id("AGENTS.md"),
+                "<!-- Managed by Escadre. Edit escadre.yaml instead. -->\nYou review pull requests.\n\n",
+            )
+            .with_variant(id(".cursor/cli.json"), CLI_JSON)
+            .with_variant(id(".cursor/mcp.json"), MCP_JSON),
+        Case::new("a minimal agent", minimal()).with_variant(
+            id(".cursor/cli.json"),
+            "{ \"permissions\": { \"deny\": [], \"allow\": [] } }",
+        ),
     ];
     // Each cell of §5.4 that isn't an error, on its own.
     for (name, allow, ask, deny) in [

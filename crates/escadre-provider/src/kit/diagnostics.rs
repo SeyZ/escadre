@@ -264,17 +264,28 @@ pub fn unreadable(
     )
 }
 
-/// `<p>/relative-home`: the home variable `var` isn't an absolute path on the host.
-pub fn relative_home(provider: &str, agent: &str, var: &str) -> Diagnostic {
-    warning(
+/// `<p>/relative-home` as `detect` gives it (M7 spec "Implementation resolutions", R12): the
+/// home variable `var` isn't an absolute path on the host, so its directory isn't looked at.
+pub fn relative_home_var(provider: &str, var: &str) -> Diagnostic {
+    Diagnostic::warning(
         format!("{provider}/relative-home"),
-        format!(
-            "{var} on this host isn't an absolute path, so Escadre can't check {provider}'s own settings"
-        ),
-        "set it to an absolute path".into(),
-        agent,
-        &[],
+        format!("{var} on this host isn't an absolute path"),
     )
+    .with_fix("set it to an absolute path")
+}
+
+/// `<p>/relative-home` as `inspect` gives it: [`relative_home_var`], and what it can't check.
+pub fn relative_home(provider: &str, agent: &str, var: &str) -> Diagnostic {
+    let skipped = relative_home_var(provider, var);
+    Diagnostic {
+        message: format!(
+            "{}, so Escadre can't check {provider}'s own settings",
+            skipped.message
+        ),
+        ..skipped
+    }
+    .with_agent(agent)
+    .with_path(agent_path(agent, &[]))
 }
 
 /// The fix of every import row where importing would drop a restriction (M8 spec §3.5).

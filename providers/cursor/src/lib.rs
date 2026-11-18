@@ -5,16 +5,20 @@
 //! be made the main agent, so Escadre writes none.
 #![forbid(unsafe_code)]
 
+mod detect;
 mod inspect;
+mod list;
+mod model;
 mod rights;
 mod tools;
 
 use escadre_provider::kit::diagnostics;
+use escadre_provider::kit::import::instruction_normal_form;
 use escadre_provider::kit::skills::{self, NameRule};
 use escadre_provider::kit::workspace::{self, Layout, Shape};
 use escadre_provider::{
-    AgentSpec, Capabilities, Diagnostic, Error, HostInfo, ListPaths, Provider, ProviderContext,
-    Resource, Result,
+    AgentSpec, Capabilities, DetectContext, Detection, Diagnostic, Error, HostInfo, ImportedAgent,
+    ListContext, ListPaths, Provider, ProviderContext, Resource, Result,
 };
 
 pub struct Cursor;
@@ -47,6 +51,36 @@ impl Provider for Cursor {
             list_paths: ListPaths::Required,
             ..Capabilities::default()
         }
+    }
+
+    // No starter (M8 spec §3.5): every agent gets `cursor/unlisted-unverified`, so `starter`
+    // keeps its default.
+    /// §5.9: `agent --version` runs only from `~/.local/bin`; an `agent` found elsewhere counts
+    /// when Cursor's directory exists.
+    fn detect(&self, ctx: &DetectContext) -> Detection {
+        detect::detect(ctx)
+    }
+
+    /// The `--path` directories holding `AGENTS.md` or `.cursor/cli.json` (§5.9).
+    fn list(&self, ctx: &ListContext) -> Result<Vec<ImportedAgent>> {
+        Ok(list::list(ctx))
+    }
+
+    /// §5.9: the instruction rule for `AGENTS.md`, the model rule for `.cursor/cli.json` and
+    /// `.cursor/mcp.json`; skill files, whatever their names, as they are. Never an error: text
+    /// the model can't read is its own normal form.
+    fn normalize(&self, id: &str, text: &str) -> Result<String> {
+        Ok(if workspace::is_skill_file(id, ".cursor/skills") {
+            text.to_string()
+        } else if id.ends_with("/AGENTS.md") {
+            instruction_normal_form(text)
+        } else if id.ends_with("/.cursor/cli.json") {
+            model::normalize_cli(text)
+        } else if id.ends_with("/.cursor/mcp.json") {
+            model::normalize_servers(text)
+        } else {
+            text.to_string()
+        })
     }
 
     /// §5.6 and §5.7: the workspace, budget, model and skills rows, then the rights.
