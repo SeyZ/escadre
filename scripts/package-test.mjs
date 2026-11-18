@@ -58,6 +58,15 @@ writeFileSync(
   join(gemini, "escadre.yaml"),
   'agents:\n  reviewer:\n    provider: "@escadre/gemini-cli"\n    workspace: ./ws\n    role: ./reviewer.md\n    rights:\n      ask: [files.write]\n',
 );
+// A cursor agent, named the long way, so the installed binary proves it ships the cursor provider.
+// It's only validated too: validate reads no Cursor config and never runs agent.
+const cursor = join(temp, "cursor");
+mkdirSync(cursor);
+writeFileSync(join(cursor, "reviewer.md"), "Review pull requests.\n");
+writeFileSync(
+  join(cursor, "escadre.yaml"),
+  'agents:\n  reviewer:\n    provider: "@escadre/cursor"\n    workspace: ./ws\n    role: ./reviewer.md\n    rights:\n      ask: [shell]\n',
+);
 
 function fail(message) {
   console.error(`package test failed: ${message}`);
@@ -93,6 +102,8 @@ function check(label, binary, extraEnv = {}) {
   delete env.HERMES_HOME;
   delete env.ANTHROPIC_API_KEY;
   delete env.GEMINI_CLI_SYSTEM_SETTINGS_PATH;
+  delete env.CURSOR_CONFIG_DIR;
+  delete env.XDG_CONFIG_HOME;
   expect(`${label} --version`, run(binary, ["--version"], { env }), 0, `escadre ${launcher.version}\n`);
   expect(`${label} validate`, run(binary, ["validate", "--config", example], { env }), 0, "\n  ✓ escadre.yaml is valid (1 agent)\n");
   expect(`${label} validate (codex)`, run(binary, ["validate", "--config", join(codex, "escadre.yaml")], { env }), 0, "\n  ✓ escadre.yaml is valid (1 agent)\n");
@@ -100,6 +111,7 @@ function check(label, binary, extraEnv = {}) {
   expect(`${label} validate (hermes)`, run(binary, ["validate", "--config", join(hermes, "escadre.yaml")], { env }), 0, "\n  ✓ escadre.yaml is valid (1 agent)\n");
   expect(`${label} validate (claude-managed-agents)`, run(binary, ["validate", "--config", join(managed, "escadre.yaml")], { env }), 0, "\n  ✓ escadre.yaml is valid (1 agent)\n");
   expect(`${label} validate (gemini-cli)`, run(binary, ["validate", "--config", join(gemini, "escadre.yaml")], { env }), 0, "\n  ✓ escadre.yaml is valid (1 agent)\n");
+  expect(`${label} validate (cursor)`, run(binary, ["validate", "--config", join(cursor, "escadre.yaml")], { env }), 0, "\n  ✓ escadre.yaml is valid (1 agent)\n");
   expect(`${label} validate (missing config)`, run(binary, ["validate", "--config", join(temp, "missing.yaml")], { env }), 1);
 }
 

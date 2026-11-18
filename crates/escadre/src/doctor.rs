@@ -550,6 +550,7 @@ fn expansion(provider: &str) -> Option<Expansion> {
         "claude-code" => ("claude", false, false),
         "codex" => ("codex", false, false),
         "gemini-cli" => ("gemini", true, true),
+        "cursor" => ("agent", false, true),
         _ => return None,
     };
     Some(Expansion {

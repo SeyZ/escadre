@@ -636,3 +636,46 @@ fn lists_gemini_cli_as_an_experimental_provider() {
         .code(0)
         .stdout("\n  ✓ escadre.yaml is valid (1 agent)\n");
 }
+
+/// The README lists Cursor as experimental under the package name the binary takes, and its note
+/// says what `plan` holds a Cursor agent to and what it doesn't check.
+#[test]
+fn lists_cursor_as_an_experimental_provider() {
+    let readme = std::fs::read_to_string(repo().join("README.md")).unwrap();
+    assert!(readme.contains(
+        "| Gemini CLI | `@escadre/gemini-cli` | Experimental |\n| Cursor | `@escadre/cursor` | Experimental |\n"
+    ));
+    assert!(readme.contains("\n\nOn Cursor, rights apply to the `agent` command, not the editor, and asking needs `\"approvalMode\": \"allowlist\"` in your Cursor CLI config. Escadre doesn't check the `AGENTS.md`, rules, MCP servers or skills in the folders above the workspace, subagent folders, or the MCP tool allowlist of Cursor's Enterprise dashboard, so review those yourself.\n\n"));
+    let p = empty_project();
+    std::fs::write(p.path("reviewer.md"), "Review pull requests.\n").unwrap();
+    std::fs::write(
+        p.path("escadre.yaml"),
+        "agents:\n  reviewer:\n    provider: \"@escadre/cursor\"\n    workspace: ./ws\n    role: ./reviewer.md\n    rights:\n      ask: [shell]\n",
+    )
+    .unwrap();
+    p.escadre()
+        .arg("validate")
+        .assert()
+        .code(0)
+        .stdout("\n  ✓ escadre.yaml is valid (1 agent)\n");
+    // Asking needs allowlist mode in your Cursor CLI config.
+    p.escadre()
+        .arg("plan")
+        .assert()
+        .code(1)
+        .stdout("")
+        .stderr(contains(
+            "    → set \"approvalMode\": \"allowlist\" in ~/.cursor/cli-config.json, or allow or deny those rights in escadre.yaml\n",
+        ));
+    std::fs::create_dir_all(p.home.path().join(".cursor")).unwrap();
+    std::fs::write(
+        p.home.path().join(".cursor/cli-config.json"),
+        "{\"approvalMode\": \"allowlist\"}\n",
+    )
+    .unwrap();
+    p.escadre()
+        .arg("plan")
+        .assert()
+        .code(0)
+        .stdout("\n  + reviewer  cursor  create\n      + ask    shell\n\n  1 to create\n");
+}

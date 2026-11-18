@@ -534,6 +534,16 @@ pub fn files(entries: &[(&str, &str)]) -> BTreeMap<String, String> {
         .collect()
 }
 
+/// Writes each `(path, content)` of `entries` under `dir`, creating its parents: your own
+/// settings in a home, say, such as Cursor's `~/.cursor/cli-config.json`.
+pub fn write_files(dir: &Path, entries: &[(&str, &str)]) {
+    for (path, content) in entries {
+        let path = dir.join(path);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, content).unwrap();
+    }
+}
+
 /// Where §2.8's `reviewer` runs in an end-to-end test, and how the output names it there.
 pub struct Place<'a> {
     /// `escadre <args>` in the project.
@@ -581,7 +591,14 @@ impl<'a> Place<'a> {
 /// A project left with no `escadre.yaml`, state or sources after its `apply` of `config` wrote
 /// `~/agents/reviewer`: a workspace Escadre wrote, for `import --path` to find.
 pub fn written_elsewhere(config: &str, tools: &Tools) -> Project {
+    written_elsewhere_with(config, tools, &[])
+}
+
+/// `written_elsewhere`, with `home` written into the home before `apply` (`write_files`): the
+/// settings of your own that the provider needs for `apply` to pass, which stay there.
+pub fn written_elsewhere_with(config: &str, tools: &Tools, home: &[(&str, &str)]) -> Project {
     let p = example_project(config);
+    write_files(p.home.path(), home);
     p.escadre_with(tools)
         .args(["apply", "--yes"])
         .assert()

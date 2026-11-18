@@ -6,7 +6,7 @@ mod common;
 use std::collections::BTreeMap;
 use std::path::Path;
 
-use common::{Fleet, Project, Tools, project_with};
+use common::{Fleet, Project, Tools, project_with, write_files};
 use escadre_claude_managed_agents::testing::{FakeAccount, serve};
 use escadre_provider::http::Method;
 use serde_json::{Value, json};
@@ -438,6 +438,44 @@ fn warns_about_variables_gemini_cli_reads_from_env_values_when_it_runs() {
         (
             Some(0),
             "\n  ✓ escadre.yaml is valid (1 agent)\n  ! reviewer: gemini-cli may not ask before shell, web.fetch, web.search, github.* when escadre.yaml doesn't list them  escadre.yaml:16:5\n    → list them where gemini-cli can enforce them, or check its behavior after apply\n  ✓ no state yet, nothing applied\n  ! MY_GITHUB_TOKEN isn't set here, and reviewer's tool github reads it when it runs  escadre.yaml:5:7\n    → export it where you run gemini\n  ✓ gemini-cli 0.67.0 on this machine\n  ! reviewer: gemini-cli support for workspace settings in folders it hasn't trusted is experimental\n    → after apply, run gemini in ~/agents/reviewer, trust the folder if it asks, and check /settings\n\n  All checks passed, 3 warnings.\n".to_string(),
+            String::new()
+        )
+    );
+    assert_eq!(tools.runs().len(), 1);
+    tools.assert_only_version();
+}
+
+#[test]
+fn warns_about_variables_cursor_reads_in_every_field_when_it_runs() {
+    // M8 spec §3.5, §5.5: Cursor expands variables in every field of a server. `jira.*` is
+    // denied, so its server is left out of `mcp.json` and reads nothing (§2.4, §5.4).
+    let p = project_with(
+        "tools:\n  github:\n    command: npx\n    args: [\"${MY_GITHUB_SERVER}\"]\n    env:\n      GITHUB_PERSONAL_ACCESS_TOKEN: ${MY_GITHUB_TOKEN}\n  docs:\n    url: https://mcp.example.com/mcp\n    headers:\n      Authorization: Bearer ${MY_DOCS_TOKEN}\n  jira:\n    command: npx\n    env:\n      JIRA_API_TOKEN: ${MY_JIRA_TOKEN}\nagents:\n  reviewer:\n    provider: cursor\n    workspace: ~/agents/reviewer\n    role: ./reviewer.md\n    tools: [github, docs, jira]\n    rights:\n      deny: [jira.*]\n",
+    );
+    // Cursor's agent where `detect` runs it, and your CLI config in allowlist mode (§5.8, §5.9).
+    let tools = Tools::new(&[]);
+    tools.install_local_bin(p.home.path(), "agent");
+    write_files(
+        p.home.path(),
+        &[(
+            ".cursor/cli-config.json",
+            "{\"approvalMode\": \"allowlist\"}\n",
+        )],
+    );
+    let out = p
+        .escadre_with_local_bin(&tools)
+        .arg("doctor")
+        .output()
+        .unwrap();
+    assert_eq!(
+        (
+            out.status.code(),
+            String::from_utf8(out.stdout).unwrap(),
+            String::from_utf8(out.stderr).unwrap()
+        ),
+        (
+            Some(0),
+            "\n  ✓ escadre.yaml is valid (1 agent)\n  ! reviewer: cursor may not ask before files.write, web.search when escadre.yaml doesn't list them  escadre.yaml:21:5\n    → list them where cursor can enforce them, or check its behavior after apply\n  ✓ no state yet, nothing applied\n  ! MY_GITHUB_SERVER isn't set here, and reviewer's tool github reads it when it runs  escadre.yaml:4:12\n    → export it where you run agent\n  ! MY_GITHUB_TOKEN isn't set here, and reviewer's tool github reads it when it runs  escadre.yaml:6:7\n    → export it where you run agent\n  ! MY_DOCS_TOKEN isn't set here, and reviewer's tool docs reads it when it runs  escadre.yaml:10:7\n    → export it where you run agent\n  ✓ cursor 2026.11.06 on this machine\n  ! reviewer: Cursor's editor loads reviewer's MCP servers but not its rules, so they apply only to the agent command\n    → use reviewer with agent, not in the editor\n\n  All checks passed, 5 warnings.\n".to_string(),
             String::new()
         )
     );

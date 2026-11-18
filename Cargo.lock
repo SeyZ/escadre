@@ -255,6 +255,7 @@ dependencies = [
  "escadre-claude-managed-agents",
  "escadre-codex",
  "escadre-core",
+ "escadre-cursor",
  "escadre-gemini-cli",
  "escadre-hermes",
  "escadre-openclaw",
