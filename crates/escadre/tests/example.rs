@@ -679,3 +679,55 @@ fn lists_cursor_as_an_experimental_provider() {
         .code(0)
         .stdout("\n  + reviewer  cursor  create\n      + ask    shell\n\n  1 to create\n");
 }
+
+/// The README lists OpenCode as experimental under the package name the binary takes, and each
+/// claim of its note holds: an agent with rules denies `task`, a model variant warns, and looking
+/// for OpenCode runs only `opencode --version`.
+#[test]
+fn lists_opencode_as_an_experimental_provider() {
+    let readme = std::fs::read_to_string(repo().join("README.md")).unwrap();
+    assert!(readme.contains(
+        "| Cursor | `@escadre/cursor` | Experimental |\n| OpenCode | `@escadre/opencode` | Experimental |\n\nExperimental providers"
+    ));
+    assert!(readme.contains("so review those yourself.\n\nOn OpenCode, an agent that asks before or denies anything can't hand work to subagents, so they can't get around its rules. Escadre writes `opencode.json` in the format OpenCode 1.x and 2.x both read, and `plan` warns you when a model names a variant (`#high`), which only 2.x supports. OpenCode pastes the variables your tools read into that file as text when it starts, so a value holding a `\"` can break it. When `doctor`, `init` or `import` looks for OpenCode, it runs `opencode --version`, which may update OpenCode's cache.\n\n"));
+    let p = empty_project();
+    std::fs::write(p.path("reviewer.md"), "Review pull requests.\n").unwrap();
+    let config = |model: &str| {
+        format!(
+            "agents:\n  reviewer:\n    provider: \"@escadre/opencode\"\n    workspace: ./ws\n{model}    role: ./reviewer.md\n    rights:\n      deny: [shell]\n"
+        )
+    };
+    std::fs::write(p.path("escadre.yaml"), config("")).unwrap();
+    p.escadre()
+        .arg("validate")
+        .assert()
+        .code(0)
+        .stderr("")
+        .stdout("\n  ✓ escadre.yaml is valid (1 agent)\n");
+    // An agent that denies anything can't hand work to subagents.
+    p.escadre()
+        .args(["apply", "--yes"])
+        .assert()
+        .code(0)
+        .stderr("")
+        .stdout("\n  + reviewer  opencode  create\n      + deny   shell\n\n  1 to create\n\n  ✓ reviewer  opencode  created\n\n  Done. 1 created.\n");
+    assert!(p.read("ws/opencode.json").contains("\"task\": \"deny\""));
+    // A model variant works on 2.x only, and `plan` says so.
+    std::fs::write(
+        p.path("escadre.yaml"),
+        config("    model: anthropic/claude-sonnet-4-20250514#high\n"),
+    )
+    .unwrap();
+    p.escadre()
+        .arg("plan")
+        .assert()
+        .code(0)
+        .stderr("  ! reviewer: opencode support for model variants (#…) is experimental  escadre.yaml:5:5\n    → it works on opencode 2.x; on 1.x, remove the #… from model\n")
+        .stdout("\n  ~ reviewer  opencode  update\n      ~ opencode.json\n\n  1 to update\n");
+    // Looking for OpenCode runs `opencode --version` and nothing else.
+    let tools = Tools::new(&["opencode"]);
+    p.escadre_with(&tools).arg("doctor").assert().code(0);
+    let runs: Vec<String> = tools.runs().into_iter().map(|run| run.args).collect();
+    assert_eq!(runs, ["--version"]);
+    tools.assert_only_version();
+}

@@ -259,6 +259,7 @@ dependencies = [
  "escadre-gemini-cli",
  "escadre-hermes",
  "escadre-openclaw",
+ "escadre-opencode",
  "escadre-provider",
  "predicates",
  "serde",

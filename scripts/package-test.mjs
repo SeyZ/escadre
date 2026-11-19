@@ -67,6 +67,15 @@ writeFileSync(
   join(cursor, "escadre.yaml"),
   'agents:\n  reviewer:\n    provider: "@escadre/cursor"\n    workspace: ./ws\n    role: ./reviewer.md\n    rights:\n      ask: [shell]\n',
 );
+// An opencode agent, named the long way, so the installed binary proves it ships the opencode
+// provider. It's only validated too: validate reads no OpenCode config and never runs opencode.
+const opencode = join(temp, "opencode");
+mkdirSync(opencode);
+writeFileSync(join(opencode, "reviewer.md"), "Review pull requests.\n");
+writeFileSync(
+  join(opencode, "escadre.yaml"),
+  'agents:\n  reviewer:\n    provider: "@escadre/opencode"\n    workspace: ./ws\n    role: ./reviewer.md\n    rights:\n      deny: [shell]\n',
+);
 
 function fail(message) {
   console.error(`package test failed: ${message}`);
@@ -104,6 +113,10 @@ function check(label, binary, extraEnv = {}) {
   delete env.GEMINI_CLI_SYSTEM_SETTINGS_PATH;
   delete env.CURSOR_CONFIG_DIR;
   delete env.XDG_CONFIG_HOME;
+  delete env.OPENCODE_CONFIG;
+  delete env.OPENCODE_CONFIG_DIR;
+  delete env.OPENCODE_CONFIG_CONTENT;
+  delete env.OPENCODE_DISABLE_CLAUDE_CODE_PROMPT;
   expect(`${label} --version`, run(binary, ["--version"], { env }), 0, `escadre ${launcher.version}\n`);
   expect(`${label} validate`, run(binary, ["validate", "--config", example], { env }), 0, "\n  ✓ escadre.yaml is valid (1 agent)\n");
   expect(`${label} validate (codex)`, run(binary, ["validate", "--config", join(codex, "escadre.yaml")], { env }), 0, "\n  ✓ escadre.yaml is valid (1 agent)\n");
@@ -112,6 +125,7 @@ function check(label, binary, extraEnv = {}) {
   expect(`${label} validate (claude-managed-agents)`, run(binary, ["validate", "--config", join(managed, "escadre.yaml")], { env }), 0, "\n  ✓ escadre.yaml is valid (1 agent)\n");
   expect(`${label} validate (gemini-cli)`, run(binary, ["validate", "--config", join(gemini, "escadre.yaml")], { env }), 0, "\n  ✓ escadre.yaml is valid (1 agent)\n");
   expect(`${label} validate (cursor)`, run(binary, ["validate", "--config", join(cursor, "escadre.yaml")], { env }), 0, "\n  ✓ escadre.yaml is valid (1 agent)\n");
+  expect(`${label} validate (opencode)`, run(binary, ["validate", "--config", join(opencode, "escadre.yaml")], { env }), 0, "\n  ✓ escadre.yaml is valid (1 agent)\n");
   expect(`${label} validate (missing config)`, run(binary, ["validate", "--config", join(temp, "missing.yaml")], { env }), 1);
 }
 

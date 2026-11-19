@@ -484,6 +484,47 @@ fn warns_about_variables_cursor_reads_in_every_field_when_it_runs() {
 }
 
 #[test]
+fn warns_about_variables_opencode_reads_in_every_field_when_it_runs() {
+    // M8 spec §3.5, §6.5: OpenCode substitutes `{env:NAME}` in every string of a server.
+    // `jira.*` is denied, so its server is left out of `mcp` and reads nothing (§2.4). `notes.*`
+    // is denied too, but `notes.search` is allowed, so its server stays and reads its host (§6.4).
+    let p = project_with(
+        "tools:\n  github:\n    command: npx\n    args: [\"${MY_GITHUB_SERVER}\"]\n    env:\n      GITHUB_PERSONAL_ACCESS_TOKEN: ${MY_GITHUB_TOKEN}\n  docs:\n    url: https://mcp.example.com/mcp\n    headers:\n      Authorization: Bearer ${MY_DOCS_TOKEN}\n  jira:\n    command: npx\n    env:\n      JIRA_API_TOKEN: ${MY_JIRA_TOKEN}\n  notes:\n    url: https://${MY_NOTES_HOST}/mcp\nagents:\n  reviewer:\n    provider: opencode\n    workspace: ~/agents/reviewer\n    role: ./reviewer.md\n    tools: [github, docs, jira, notes]\n    rights:\n      allow: [notes.search]\n      deny: [jira.*, notes.*]\n",
+    );
+    let tools = Tools::new(&["opencode"]);
+    assert_eq!(
+        doctor(&p, &tools),
+        (
+            Some(0),
+            "\n  ✓ escadre.yaml is valid (1 agent)\n  ✓ no state yet, nothing applied\n  ! MY_GITHUB_SERVER isn't set here, and reviewer's tool github reads it when it runs  escadre.yaml:4:12\n    → export it where you run opencode\n  ! MY_GITHUB_TOKEN isn't set here, and reviewer's tool github reads it when it runs  escadre.yaml:6:7\n    → export it where you run opencode\n  ! MY_DOCS_TOKEN isn't set here, and reviewer's tool docs reads it when it runs  escadre.yaml:10:7\n    → export it where you run opencode\n  ! MY_NOTES_HOST isn't set here, and reviewer's tool notes reads it when it runs  escadre.yaml:16:5\n    → export it where you run opencode\n  ✓ opencode 1.1.53 on this machine\n  ✓ 1 agent checked where it runs, nothing to report\n\n  All checks passed, 4 warnings.\n".to_string(),
+            String::new()
+        )
+    );
+    assert_eq!(tools.runs().len(), 1);
+    tools.assert_only_version();
+}
+
+#[test]
+fn warns_about_variables_of_a_denied_server_opencode_keeps_for_a_tool_it_asks_before() {
+    // M8 spec §6.4: asking before one of a server's tools keeps it in `mcp` too, so it reads
+    // its variables although its `<tool>.*` is denied.
+    let p = project_with(
+        "tools:\n  notes:\n    url: https://${MY_NOTES_HOST}/mcp\nagents:\n  reviewer:\n    provider: opencode\n    workspace: ~/agents/reviewer\n    role: ./reviewer.md\n    tools: [notes]\n    rights:\n      ask: [notes.search]\n      deny: [notes.*]\n",
+    );
+    let tools = Tools::new(&["opencode"]);
+    assert_eq!(
+        doctor(&p, &tools),
+        (
+            Some(0),
+            "\n  ✓ escadre.yaml is valid (1 agent)\n  ✓ no state yet, nothing applied\n  ! MY_NOTES_HOST isn't set here, and reviewer's tool notes reads it when it runs  escadre.yaml:3:5\n    → export it where you run opencode\n  ✓ opencode 1.1.53 on this machine\n  ✓ 1 agent checked where it runs, nothing to report\n\n  All checks passed, 1 warning.\n".to_string(),
+            String::new()
+        )
+    );
+    assert_eq!(tools.runs().len(), 1);
+    tools.assert_only_version();
+}
+
+#[test]
 fn prints_every_check_in_json() {
     let p = project_with(REVIEWER);
     let tools = Tools::new(&[]);

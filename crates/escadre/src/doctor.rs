@@ -540,7 +540,9 @@ struct Expansion {
     binary: &'static str,
     /// Only `env` values: Gemini CLI expands variables nowhere else (M8 spec §4.5).
     env_only: bool,
-    /// A `<tool>.*` deny turns the server off, so it reads none of its variables (M8 spec §2.4).
+    /// A `<tool>.*` deny turns the server off, so it reads none of its variables (M8 spec §2.4),
+    /// unless one of its tools is allowed or asked: `opencode` keeps the server for it (§6.4),
+    /// and the other providers reject such a right, so `doctor` never gets that far.
     off_when_denied: bool,
 }
 
@@ -551,6 +553,7 @@ fn expansion(provider: &str) -> Option<Expansion> {
         "codex" => ("codex", false, false),
         "gemini-cli" => ("gemini", true, true),
         "cursor" => ("agent", false, true),
+        "opencode" => ("opencode", false, true),
         _ => return None,
     };
     Some(Expansion {
@@ -578,7 +581,16 @@ fn runtime_variables(
                 tool: name.into(),
                 name: "*".into(),
             };
-            if expansion.off_when_denied && level(&agent.spec.rights, &all) == Level::Deny {
+            let rights = &agent.spec.rights;
+            let kept_for_its_tools = rights
+                .allow
+                .iter()
+                .chain(&rights.ask)
+                .any(|right| matches!(right, Right::Mcp { tool, .. } if tool == name));
+            if expansion.off_when_denied
+                && level(rights, &all) == Level::Deny
+                && !kept_for_its_tools
+            {
                 continue;
             }
             let at = |rest: &[&str]| {

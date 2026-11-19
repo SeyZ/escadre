@@ -229,10 +229,13 @@ $ npx escadre status
 | Claude Managed Agents | `@escadre/claude-managed-agents` | Available |
 | Gemini CLI | `@escadre/gemini-cli` | Experimental |
 | Cursor | `@escadre/cursor` | Experimental |
+| OpenCode | `@escadre/opencode` | Experimental |
 
 Experimental providers can't enforce every right yet. `plan` fails for each right a provider can't enforce, including the ones you leave out of `rights`, and tells you which levels work there. When something Escadre writes relies on behavior we haven't confirmed, `plan` warns you.
 
 On Cursor, rights apply to the `agent` command, not the editor, and asking needs `"approvalMode": "allowlist"` in your Cursor CLI config. Escadre doesn't check the `AGENTS.md`, rules, MCP servers or skills in the folders above the workspace, subagent folders, or the MCP tool allowlist of Cursor's Enterprise dashboard, so review those yourself.
+
+On OpenCode, an agent that asks before or denies anything can't hand work to subagents, so they can't get around its rules. Escadre writes `opencode.json` in the format OpenCode 1.x and 2.x both read, and `plan` warns you when a model names a variant (`#high`), which only 2.x supports. OpenCode pastes the variables your tools read into that file as text when it starts, so a value holding a `"` can break it. When `doctor`, `init` or `import` looks for OpenCode, it runs `opencode --version`, which may update OpenCode's cache.
 
 OpenClaw agents live in your existing `openclaw.json`. Escadre adds each agent's entry, its channel accounts and their bindings, keeps the rest of the file (rewritten as plain JSON, as OpenClaw does), and tells you when to restart the gateway. Agents that listen to channels need every channel routed through a binding:
 

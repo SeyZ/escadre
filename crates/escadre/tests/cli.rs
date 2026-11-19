@@ -232,7 +232,7 @@ fn names_unknown_providers() {
         .code(1)
         .stderr(contains("unknown provider \"nope\""))
         .stderr(contains(
-            "→ available providers: claude-code, codex, openclaw, hermes, claude-managed-agents, gemini-cli, cursor\n",
+            "→ available providers: claude-code, codex, openclaw, hermes, claude-managed-agents, gemini-cli, cursor, opencode\n",
         ));
 }
 

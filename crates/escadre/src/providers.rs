@@ -11,6 +11,7 @@ use escadre_cursor::Cursor;
 use escadre_gemini_cli::GeminiCli;
 use escadre_hermes::Hermes;
 use escadre_openclaw::OpenClaw;
+use escadre_opencode::Opencode;
 use escadre_provider::plugin::{ExternalProvider, SpawnError, StderrSink};
 use escadre_provider::{
     AgentSpec, Capabilities, ChangeAction, ChannelTypeSupport, DetectContext, Detection,
@@ -51,6 +52,7 @@ pub fn builtins() -> Vec<Arc<dyn Provider>> {
         Arc::new(ClaudeManagedAgents::default()),
         Arc::new(GeminiCli),
         Arc::new(Cursor),
+        Arc::new(Opencode),
     ]
 }
 

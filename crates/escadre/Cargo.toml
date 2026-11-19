@@ -16,6 +16,7 @@ escadre-hermes.workspace = true
 escadre-claude-managed-agents.workspace = true
 escadre-gemini-cli.workspace = true
 escadre-cursor.workspace = true
+escadre-opencode.workspace = true
 escadre-core.workspace = true
 escadre-provider.workspace = true
 serde.workspace = true
