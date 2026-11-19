@@ -24,6 +24,8 @@ struct Host {
     env: Vec<(&'static str, &'static str)>,
     present: Vec<&'static str>,
     state: Option<InspectState>,
+    /// `/home/me` when `None`.
+    home: Option<&'static str>,
 }
 
 fn run(agent: &AgentSpec, fs: &MemoryFs, host: &Host) -> Vec<Diagnostic> {
@@ -39,7 +41,7 @@ fn run_on(
 ) -> Vec<Diagnostic> {
     let ctx = ProviderContext {
         fs: through,
-        home: "/home/me".into(),
+        home: host.home.unwrap_or("/home/me").into(),
         env: host
             .env
             .iter()
@@ -1019,6 +1021,7 @@ fn gives_its_rows_in_the_order_of_section_6_8() {
         env: vec![("XDG_CONFIG_HOME", "xdg")],
         present: vec!["OPENCODE_CONFIG_CONTENT"],
         state: None,
+        home: None,
     };
     let (fs, _) = applied(&example());
     fs.set(
@@ -1651,6 +1654,132 @@ fn never_reports_files_state_records_as_layers_agents_or_instructions() {
             two_files(),
             overrides("~/agents/reviewer/.opencode/opencode.json", "model"),
             user_instructions("~/.config/opencode/AGENTS.md"),
+        ]
+    );
+}
+
+/// A file system where every folder under `~/.config/opencode/agents` holds the links `a` and
+/// `b` back to itself, and a `helper.md` that sets rules: two links back to one folder, as a
+/// real file system shows them.
+struct Looping<'a> {
+    fs: &'a MemoryFs,
+}
+
+impl Looping<'_> {
+    fn inside(path: &str) -> bool {
+        path == format!("{G}/agents") || path.starts_with(&format!("{G}/agents/"))
+    }
+}
+
+impl FileSystem for Looping<'_> {
+    fn read(&self, path: &str) -> Result<Option<String>> {
+        match Looping::inside(path) && path.ends_with("/helper.md") {
+            true => Ok(Some("---\npermission: {}\n---\n".into())),
+            false => self.fs.read(path),
+        }
+    }
+    fn write(&self, path: &str, content: &str) -> Result<()> {
+        self.fs.write(path, content)
+    }
+    fn remove(&self, path: &str, prune_up_to: Option<&str>) -> Result<()> {
+        self.fs.remove(path, prune_up_to)
+    }
+    fn exists(&self, path: &str) -> Result<bool> {
+        self.fs.exists(path)
+    }
+    fn list_dir(&self, path: &str) -> Result<Option<Vec<String>>> {
+        self.fs.list_dir(path)
+    }
+    fn entries(&self, path: &str) -> Result<Option<Vec<DirEntry>>> {
+        match Looping::inside(path) && !path.ends_with(".md") {
+            true => Ok(Some(vec![
+                DirEntry::new("a", escadre_provider::EntryKind::Symlink),
+                DirEntry::new("b", escadre_provider::EntryKind::Symlink),
+                DirEntry::new("helper.md", escadre_provider::EntryKind::File),
+            ])),
+            false => self.fs.entries(path),
+        }
+    }
+}
+
+#[test]
+fn gives_one_row_for_a_folder_its_links_loop_back_to() {
+    // Each looped path reaches the same `helper.md`: it counts once, and the folder fails closed
+    // with one row (DECISIONS 105, amended).
+    let fs = MemoryFs::new();
+    let looping = Looping { fs: &fs };
+    assert_eq!(
+        run_on(&example(), &looping, &fs, &Host::default()),
+        vec![
+            error(
+                "opencode/other-rights",
+                "~/.config/opencode/agents holds more folders than Escadre checks, and OpenCode would combine any permission rules in the agents there with Escadre's in an order Escadre can't check",
+                "move what isn't an agent out of it, then rerun escadre plan",
+            ),
+            other_rights("~/.config/opencode/agents/helper.md", "front matter"),
+        ]
+    );
+}
+
+#[test]
+fn counts_a_markdown_agent_a_link_reaches_again_once_but_keeps_distinct_ones() {
+    let fs = MemoryFs::new();
+    let rules = "---\npermission: {}\n---\n";
+    fs.set(&format!("{G}/agents/helper.md"), rules);
+    // The same folder through a link: its `helper.md` is the one above.
+    fs.set_symlink(&format!("{G}/agents/again"), &format!("{G}/agents"));
+    fs.set(&format!("{G}/agents/again/helper.md"), rules);
+    // A different file under a link, and a copy outside any link, still count.
+    fs.set_symlink(&format!("{G}/agents/team"), "/opt/team");
+    fs.set(
+        &format!("{G}/agents/team/helper.md"),
+        "---\ntools: {}\n---\n",
+    );
+    fs.set(&format!("{G}/agents/copy/helper.md"), rules);
+    assert_eq!(
+        inspect(&example(), &fs),
+        vec![
+            other_rights("~/.config/opencode/agents/copy/helper.md", "front matter"),
+            other_rights("~/.config/opencode/agents/helper.md", "front matter"),
+            other_rights("~/.config/opencode/agents/team/helper.md", "front matter"),
+        ]
+    );
+}
+
+#[test]
+fn reads_a_tilde_without_a_home_in_the_workspace() {
+    let host = Host {
+        env: vec![("OPENCODE_CONFIG", "~/oc.json")],
+        home: Some(""),
+        ..Host::default()
+    };
+    let fs = MemoryFs::new();
+    fs.set(&in_w("~/oc.json"), r#"{"tools": {}}"#);
+    assert_eq!(
+        run(&example(), &fs, &host),
+        vec![
+            relative_home("OPENCODE_CONFIG"),
+            other_rights("/home/me/agents/reviewer/~/oc.json", "tools"),
+        ]
+    );
+}
+
+#[test]
+fn reads_a_relative_home_variable_with_dots_as_the_path_it_names() {
+    let host = with_env(&[
+        ("OPENCODE_CONFIG", "./oc.json"),
+        ("OPENCODE_CONFIG_DIR", "../oc/./x/.."),
+    ]);
+    let fs = MemoryFs::new();
+    fs.set("/home/me/agents/oc/opencode.json", r#"{"tools": {}}"#);
+    fs.set(&in_w("oc.json"), r#"{"tools": {}}"#);
+    assert_eq!(
+        run(&example(), &fs, &host),
+        vec![
+            relative_home("OPENCODE_CONFIG"),
+            relative_home("OPENCODE_CONFIG_DIR"),
+            other_rights("~/agents/oc/opencode.json", "tools"),
+            other_rights("~/agents/reviewer/oc.json", "tools"),
         ]
     );
 }

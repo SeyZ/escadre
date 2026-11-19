@@ -538,9 +538,10 @@ pub fn inspect(agent: &AgentSpec, ctx: &ProviderContext) -> Vec<Diagnostic> {
 
 impl<'a> Places<'a> {
     /// The places for `W` and `home`, from the host's home variables. A variable that isn't an
-    /// absolute path is skipped, with `opencode/relative-home` in `found`. One that starts with
-    /// `~` is read against the home and, since whether opencode expands it isn't documented,
-    /// also as the folder `~` in `W`, where opencode runs.
+    /// absolute path warns `opencode/relative-home` in `found` and is read against `W`, where
+    /// opencode runs (DECISIONS 105 (b)), `~` without a home included. One that starts with `~`
+    /// is read against the home and, since whether opencode expands it isn't documented, also as
+    /// the folder `~` in `W`. Values read against `W` have their `.` and `..` resolved.
     fn new(
         ctx: &'a ProviderContext<'a>,
         agent: &'a str,
@@ -556,7 +557,7 @@ impl<'a> Places<'a> {
                     found.push(relative_home(NAME, agent, var));
                     // Opencode resolves it against its cwd, `W` (DECISIONS 105 (b)).
                     let raw = ctx.env.get(var).map_or("", |value| value.trim());
-                    let path = join(w, raw.trim_end_matches('/'));
+                    let path = lexical(&join(w, raw));
                     if looks_secret(&shown(ctx, &path)) {
                         hidden.push(Hidden {
                             root: path.clone(),
@@ -572,7 +573,7 @@ impl<'a> Places<'a> {
             let raw = ctx.env.get(var).map_or("", |value| value.trim());
             let mut paths = vec![(path, false)];
             if raw == "~" || raw.starts_with("~/") {
-                paths.push((join(w, raw.trim_end_matches('/')), true));
+                paths.push((lexical(&join(w, raw)), true));
             }
             for (root, literal) in &paths {
                 if looks_secret(&shown(ctx, root)) {
@@ -729,6 +730,22 @@ impl<'a> Places<'a> {
     }
 }
 
+/// `path` with its `.` and empty parts dropped and each `..` taking off the part before it, as
+/// opencode's own path resolution reads a relative value against `W`.
+fn lexical(path: &str) -> String {
+    let mut parts: Vec<&str> = Vec::new();
+    for part in path.split('/') {
+        match part {
+            "" | "." => {}
+            ".." => {
+                parts.pop();
+            }
+            part => parts.push(part),
+        }
+    }
+    format!("/{}", parts.join("/"))
+}
+
 /// Adds `item` unless it's there already.
 fn push(items: &mut Vec<String>, item: String) {
     if !items.contains(&item) {
@@ -804,58 +821,102 @@ fn holds(value: &Value) -> bool {
 }
 
 /// The `.md` files under the agent directories of every config directory, in directory order,
-/// with a folder it can't list in its place.
+/// with a folder it can't check in its place. A file a folder link reaches again (the same name
+/// and text as one already found) counts once (DECISIONS 105, amended).
 fn markdown_agents(ctx: &ProviderContext, dirs: &[String]) -> Vec<MarkdownAgent> {
     let mut agents = Vec::new();
     for dir in dirs {
         for root in AGENT_DIRS.map(|sub| join(dir, sub)) {
-            for (relative, unread) in markdown_files(ctx.fs, &root) {
-                let path = match relative.is_empty() {
+            let mut read = Vec::new();
+            for found in markdown_files(ctx.fs, &root) {
+                let path = match found.relative.is_empty() {
                     true => root.clone(),
-                    false => join(&root, &relative),
+                    false => join(&root, &found.relative),
                 };
-                if let Some(unread) = unread {
-                    agents.push(MarkdownAgent {
-                        path,
-                        name: String::new(),
-                        sets_rules: Err(unread),
-                    });
+                if let Some(unread) = found.unread {
+                    read.push((
+                        None,
+                        MarkdownAgent {
+                            path,
+                            name: String::new(),
+                            sets_rules: Err(unread),
+                        },
+                    ));
                     continue;
                 }
                 if is_recorded(ctx, &path) {
                     continue;
                 }
-                let sets_rules = match ctx.fs.read(&path) {
+                let (text, sets_rules) = match ctx.fs.read(&path) {
                     Ok(None) => continue,
-                    Ok(Some(text)) => sets_rules(text).map_err(Unread::At),
-                    Err(_) => Err(Unread::Failed),
+                    Ok(Some(text)) => (Some(text.clone()), sets_rules(text).map_err(Unread::At)),
+                    Err(_) => (None, Err(Unread::Failed)),
                 };
-                let name = relative
+                let name = found
+                    .relative
                     .strip_suffix(".md")
-                    .unwrap_or(&relative)
+                    .unwrap_or(&found.relative)
                     .to_string();
-                agents.push(MarkdownAgent {
-                    path,
-                    name,
-                    sets_rules,
-                });
+                let key = text.map(|text| (base_name(&name).to_string(), text, found.linked));
+                read.push((
+                    key,
+                    MarkdownAgent {
+                        path,
+                        name,
+                        sets_rules,
+                    },
+                ));
+            }
+            // Files reached without a link first, so a link never hides one of them.
+            let mut seen: Vec<(String, String)> = read
+                .iter()
+                .filter_map(|(key, _)| key.as_ref())
+                .filter(|(_, _, linked)| !linked)
+                .map(|(name, text, _)| (name.clone(), text.clone()))
+                .collect();
+            for (key, agent) in read {
+                if let Some((name, text, true)) = key {
+                    let key = (name, text);
+                    if seen.contains(&key) {
+                        continue;
+                    }
+                    seen.push(key);
+                }
+                agents.push(agent);
             }
         }
     }
     agents
 }
 
-/// The paths under `root`, relative to it and sorted: the files and symlinks whose name ends
-/// with `.md` (`None`), and the folders it couldn't check, with why (`""` for `root` itself).
-/// Folder links are followed [`LINKS`] deep, and at most [`FOLDERS`] folders are listed, in
-/// name order; past that, `root` can't be checked.
-fn markdown_files(fs: &dyn FileSystem, root: &str) -> Vec<(String, Option<Unread>)> {
+/// The last part of a markdown agent's name: `helper` for `team/helper`.
+fn base_name(name: &str) -> &str {
+    name.rsplit('/').next().unwrap_or(name)
+}
+
+/// What [`markdown_files`] finds under an agent folder.
+struct Found {
+    /// Relative to the agent folder; `""` for the folder itself.
+    relative: String,
+    /// Why it can't be checked, for a folder.
+    unread: Option<Unread>,
+    /// Reached through a folder link.
+    linked: bool,
+}
+
+/// The paths under `root`, sorted: the files and symlinks whose name ends with `.md`, and the
+/// folders it couldn't list. Folder links are followed [`LINKS`] deep, and at most [`FOLDERS`]
+/// folders are listed, in name order. Past either limit `root` fails closed with one row: the
+/// budget's, or else the first link too deep (DECISIONS 105, amended).
+fn markdown_files(fs: &dyn FileSystem, root: &str) -> Vec<Found> {
     let mut found = Vec::new();
     let mut stack = vec![(String::new(), 0)];
     let mut listed = 0;
+    let mut too_deep: Option<String> = None;
+    let mut over_budget = false;
     while let Some((prefix, links)) = stack.pop() {
         if listed == FOLDERS {
-            found.push((String::new(), Some(Unread::Budget)));
+            over_budget = true;
             break;
         }
         listed += 1;
@@ -866,7 +927,11 @@ fn markdown_files(fs: &dyn FileSystem, root: &str) -> Vec<(String, Option<Unread
         let entries = match fs.entries(&dir) {
             Ok(entries) => entries.unwrap_or_default(),
             Err(_) => {
-                found.push((prefix, Some(Unread::Unlisted)));
+                found.push(Found {
+                    relative: prefix,
+                    unread: Some(Unread::Unlisted),
+                    linked: links > 0,
+                });
                 continue;
             }
         };
@@ -879,17 +944,33 @@ fn markdown_files(fs: &dyn FileSystem, root: &str) -> Vec<(String, Option<Unread
             match entry.kind {
                 EntryKind::Dir => folders.push((relative, links)),
                 EntryKind::File | EntryKind::Symlink if relative.ends_with(".md") => {
-                    found.push((relative, None));
+                    found.push(Found {
+                        relative,
+                        unread: None,
+                        linked: links > 0,
+                    });
                 }
                 EntryKind::Symlink if links < LINKS => folders.push((relative, links + 1)),
-                EntryKind::Symlink => found.push((relative, Some(Unread::Links))),
+                EntryKind::Symlink => {
+                    too_deep.get_or_insert(relative);
+                }
                 _ => {}
             }
         }
         // Popped in name order.
         stack.extend(folders.into_iter().rev());
     }
-    found.sort_by(|a, b| a.0.cmp(&b.0));
+    let fails = match (over_budget, too_deep) {
+        (true, _) => Some((String::new(), Unread::Budget)),
+        (false, Some(relative)) => Some((relative, Unread::Links)),
+        (false, None) => None,
+    };
+    found.extend(fails.map(|(relative, unread)| Found {
+        relative,
+        unread: Some(unread),
+        linked: false,
+    }));
+    found.sort_by(|a, b| a.relative.cmp(&b.relative));
     found
 }
 
