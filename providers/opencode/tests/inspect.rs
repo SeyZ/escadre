@@ -1783,3 +1783,83 @@ fn reads_a_relative_home_variable_with_dots_as_the_path_it_names() {
         ]
     );
 }
+
+/// Like [`Looping`], but every folder under `~/.config/opencode/agents` holds the links `a` and
+/// `b` back to itself, a `broken.md` it can't read and a `locked` folder it can't list.
+struct LoopingUnreadable<'a> {
+    fs: &'a MemoryFs,
+}
+
+impl FileSystem for LoopingUnreadable<'_> {
+    fn read(&self, path: &str) -> Result<Option<String>> {
+        match Looping::inside(path) && path.ends_with("/broken.md") {
+            true => Err(Error::Message(format!(
+                "can't open {path}: permission denied"
+            ))),
+            false => self.fs.read(path),
+        }
+    }
+    fn write(&self, path: &str, content: &str) -> Result<()> {
+        self.fs.write(path, content)
+    }
+    fn remove(&self, path: &str, prune_up_to: Option<&str>) -> Result<()> {
+        self.fs.remove(path, prune_up_to)
+    }
+    fn exists(&self, path: &str) -> Result<bool> {
+        self.fs.exists(path)
+    }
+    fn list_dir(&self, path: &str) -> Result<Option<Vec<String>>> {
+        self.fs.list_dir(path)
+    }
+    fn entries(&self, path: &str) -> Result<Option<Vec<DirEntry>>> {
+        if !Looping::inside(path) || path.ends_with(".md") {
+            return self.fs.entries(path);
+        }
+        if path.ends_with("/locked") {
+            return Err(Error::Message(format!(
+                "can't open {path}: permission denied"
+            )));
+        }
+        Ok(Some(vec![
+            DirEntry::new("a", escadre_provider::EntryKind::Symlink),
+            DirEntry::new("b", escadre_provider::EntryKind::Symlink),
+            DirEntry::new("broken.md", escadre_provider::EntryKind::File),
+            DirEntry::new("locked", escadre_provider::EntryKind::Dir),
+        ]))
+    }
+}
+
+#[test]
+fn gives_one_row_per_problem_in_a_folder_its_links_loop_back_to() {
+    // Each looped path reaches the same unreadable file and the same unlistable folder: one row
+    // each, beside the folder's own (DECISIONS 105, amended).
+    let fs = MemoryFs::new();
+    let looping = LoopingUnreadable { fs: &fs };
+    let any_rules = "and OpenCode would combine any permission rules";
+    assert_eq!(
+        run_on(&example(), &looping, &fs, &Host::default()),
+        vec![
+            error(
+                "opencode/other-rights",
+                &format!(
+                    "~/.config/opencode/agents holds more folders than Escadre checks, {any_rules} in the agents there with Escadre's in an order Escadre can't check"
+                ),
+                "move what isn't an agent out of it, then rerun escadre plan",
+            ),
+            error(
+                "opencode/other-rights",
+                &format!(
+                    "can't read ~/.config/opencode/agents/broken.md, {any_rules} there with Escadre's in an order Escadre can't check"
+                ),
+                READABLE,
+            ),
+            error(
+                "opencode/other-rights",
+                &format!(
+                    "can't list ~/.config/opencode/agents/locked, {any_rules} in the agents there with Escadre's in an order Escadre can't check"
+                ),
+                READABLE,
+            ),
+        ]
+    );
+}

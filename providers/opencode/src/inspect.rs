@@ -13,6 +13,8 @@
 //! Not read: the remote `.well-known/opencode` defaults (a network request), a layer's
 //! `skills` paths, and what an `{env:…}` in a layer expands to.
 
+use std::collections::VecDeque;
+
 use escadre_provider::kit::diagnostics::{agent_path, relative_home};
 use escadre_provider::kit::import::{NOT_SHOWN, looks_secret, quotable};
 use escadre_provider::kit::inspect::{is_recorded, non_empty, other_skills};
@@ -821,8 +823,9 @@ fn holds(value: &Value) -> bool {
 }
 
 /// The `.md` files under the agent directories of every config directory, in directory order,
-/// with a folder it can't check in its place. A file a folder link reaches again (the same name
-/// and text as one already found) counts once (DECISIONS 105, amended).
+/// with a folder it can't check in its place. A file or folder a folder link reaches again (the
+/// same name, and the same text for a file it can read, as one already found) counts once
+/// (DECISIONS 105, amended).
 fn markdown_agents(ctx: &ProviderContext, dirs: &[String]) -> Vec<MarkdownAgent> {
     let mut agents = Vec::new();
     for dir in dirs {
@@ -834,8 +837,13 @@ fn markdown_agents(ctx: &ProviderContext, dirs: &[String]) -> Vec<MarkdownAgent>
                     false => join(&root, &found.relative),
                 };
                 if let Some(unread) = found.unread {
+                    // A folder it can't list, reached again through a link, is the same problem.
+                    let key = matches!(unread, Unread::Unlisted).then(|| {
+                        let folder = base_name(&found.relative);
+                        (format!("list {folder}"), String::new(), found.linked)
+                    });
                     read.push((
-                        None,
+                        key,
                         MarkdownAgent {
                             path,
                             name: String::new(),
@@ -847,17 +855,22 @@ fn markdown_agents(ctx: &ProviderContext, dirs: &[String]) -> Vec<MarkdownAgent>
                 if is_recorded(ctx, &path) {
                     continue;
                 }
-                let (text, sets_rules) = match ctx.fs.read(&path) {
-                    Ok(None) => continue,
-                    Ok(Some(text)) => (Some(text.clone()), sets_rules(text).map_err(Unread::At)),
-                    Err(_) => (None, Err(Unread::Failed)),
-                };
                 let name = found
                     .relative
                     .strip_suffix(".md")
                     .unwrap_or(&found.relative)
                     .to_string();
-                let key = text.map(|text| (base_name(&name).to_string(), text, found.linked));
+                // A file is known by its name and text, or by its name when it can't be read.
+                let file = base_name(&name);
+                let (key, sets_rules) = match ctx.fs.read(&path) {
+                    Ok(None) => continue,
+                    Ok(Some(text)) => (
+                        (format!("file {file}"), text.clone()),
+                        sets_rules(text).map_err(Unread::At),
+                    ),
+                    Err(_) => ((format!("read {file}"), String::new()), Err(Unread::Failed)),
+                };
+                let key = Some((key.0, key.1, found.linked));
                 read.push((
                     key,
                     MarkdownAgent {
@@ -867,7 +880,9 @@ fn markdown_agents(ctx: &ProviderContext, dirs: &[String]) -> Vec<MarkdownAgent>
                     },
                 ));
             }
-            // Files reached without a link first, so a link never hides one of them.
+            // What a folder link reaches again (the same file or folder, by name, or by name and
+            // text) is one row; what's reached without a link comes first, so a link never hides
+            // one of them (DECISIONS 105, amended).
             let mut seen: Vec<(String, String)> = read
                 .iter()
                 .filter_map(|(key, _)| key.as_ref())
@@ -906,15 +921,17 @@ struct Found {
 
 /// The paths under `root`, sorted: the files and symlinks whose name ends with `.md`, and the
 /// folders it couldn't list. Folder links are followed [`LINKS`] deep, and at most [`FOLDERS`]
-/// folders are listed, in name order. Past either limit `root` fails closed with one row: the
-/// budget's, or else the first link too deep (DECISIONS 105, amended).
+/// folders are listed, breadth first and in name order. Past either limit `root` fails closed
+/// with one row: the budget's, or else the first link too deep (DECISIONS 105, amended).
 fn markdown_files(fs: &dyn FileSystem, root: &str) -> Vec<Found> {
     let mut found = Vec::new();
-    let mut stack = vec![(String::new(), 0)];
+    // Breadth first, in name order: what a link loop reaches again is reached first at its
+    // shallowest path, and the budget is spent level by level.
+    let mut queue = VecDeque::from([(String::new(), 0)]);
     let mut listed = 0;
     let mut too_deep: Option<String> = None;
     let mut over_budget = false;
-    while let Some((prefix, links)) = stack.pop() {
+    while let Some((prefix, links)) = queue.pop_front() {
         if listed == FOLDERS {
             over_budget = true;
             break;
@@ -957,8 +974,7 @@ fn markdown_files(fs: &dyn FileSystem, root: &str) -> Vec<Found> {
                 _ => {}
             }
         }
-        // Popped in name order.
-        stack.extend(folders.into_iter().rev());
+        queue.extend(folders);
     }
     let fails = match (over_budget, too_deep) {
         (true, _) => Some((String::new(), Unread::Budget)),
