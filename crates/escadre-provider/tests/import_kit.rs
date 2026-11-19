@@ -666,6 +666,20 @@ fn tells_tool_text_that_looks_like_a_secret_from_text_it_can_quote() {
         "mcp__github__x.ya29.abcdefgh",
         // A flag whose name holds dots: only the segments, unsplit, keep it with its value.
         "Bash(--app.db.password s3cretvalue)",
+        // DECISIONS 106: each `_`-joined tail is judged on its own.
+        "github_ghp_abcdef123",
+        "github_x_sk-abcdef123",
+        "github_ya29.abcdefgh",
+        // `$`, `{`, `}`, `[` and `]` separate parts, and a `:-` default loses its `-`.
+        "${X:-ghp_abcdef123}",
+        "${X:-sk-abcdef123}",
+        "{ghp_abcdef123}",
+        "[ghp_abcdef123]",
+        "a[0]ghp_abcdef123",
+        "$ghp_abcdef123",
+        "/opt/{ghp_abcdef123}/s",
+        "{x.ya29.abcdefgh}",
+        "${X:-x_ghp_abcdef123}",
     ];
     let shown = [
         "Bash(npm run test *)",
@@ -687,6 +701,19 @@ fn tells_tool_text_that_looks_like_a_secret_from_text_it_can_quote() {
         "LOG.LEVEL",
         "X.Team",
         "github.com",
+        // DECISIONS 106: ordinary snake_case, braces, brackets and defaults stay shown.
+        "get_pull_request",
+        "merge_pull_request",
+        "github_get_pull_request",
+        "external_directory",
+        "GITHUB_PERSONAL_ACCESS_TOKEN",
+        "${GITHUB_TOKEN}",
+        "Bearer ${DOCS_TOKEN}",
+        "${API_URL:-https://api.example.com}",
+        "{env:GITHUB_TOKEN}",
+        "{file:./token}",
+        "tools.github.args[0]",
+        "--token ${API_TOKEN}",
     ];
     assert_eq!(
         failing(&hidden, |t| !looks_secret(t)),

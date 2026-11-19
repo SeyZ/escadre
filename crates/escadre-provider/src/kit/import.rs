@@ -193,8 +193,11 @@ pub const NOT_SHOWN: &str = "(it looks like it holds a secret, so it isn't shown
 /// `Bash(API_KEY=… cmd)`, a path segment, the text after `domain:` and each part of
 /// `mcp__<server>__<tool>` stand alone (DECISIONS 80, 82); and on those split at their dots, with
 /// each pair of adjacent dot parts joined again, so a token after a dot (`x.ghp_…`) and one whose
-/// prefix holds a dot (`ya29.…`, `x.ya29.…`) are found (DECISIONS 100). Best effort, like
-/// DECISIONS 74.
+/// prefix holds a dot (`ya29.…`, `x.ya29.…`) are found (DECISIONS 100). Last, each part is judged
+/// alone once `$`, `{`, `}`, `[` and `]` split it too and a `:-` default has lost its `-`
+/// (`${X:-ghp_…}`, `{ghp_…}`), and so is the text after each of its `_` (`github_ghp_…`),
+/// DECISIONS 106: alone, since a flag split from its `${…}` value would read as a literal one.
+/// Best effort, like DECISIONS 74.
 pub fn looks_secret(text: &str) -> bool {
     let parts = |text: &str, separators: &[char]| -> Vec<String> {
         text.split(|c: char| c.is_whitespace() || separators.contains(&c))
@@ -204,21 +207,34 @@ pub fn looks_secret(text: &str) -> bool {
     };
     const WORDS: &[char] = &['"', '\'', '`'];
     const SEGMENTS: &[char] = &['"', '\'', '`', '(', ')', ',', '/', ':'];
-    let segments = parts(&text.replace("__", " "), SEGMENTS);
-    // Each segment split at its dots, and each pair of adjacent dot parts joined again, so a token
+    const PIECES: &[char] = &[
+        '"', '\'', '`', '(', ')', ',', '/', ':', '$', '{', '}', '[', ']',
+    ];
+    // Each part split at its dots, and each pair of adjacent dot parts joined again, so a token
     // after a dot is found, and so is one whose prefix holds a dot (`x.ya29.…`).
-    let dotted: Vec<String> = segments
-        .iter()
-        .flat_map(|segment| {
-            let pieces: Vec<&str> = segment.split('.').filter(|p| !p.is_empty()).collect();
-            let pairs: Vec<String> = pieces.windows(2).map(|w| w.join(".")).collect();
-            pieces.into_iter().map(String::from).chain(pairs)
-        })
-        .collect();
+    let dotted = |parts: &[String]| -> Vec<String> {
+        parts
+            .iter()
+            .flat_map(|part| {
+                let pieces: Vec<&str> = part.split('.').filter(|p| !p.is_empty()).collect();
+                let pairs: Vec<String> = pieces.windows(2).map(|w| w.join(".")).collect();
+                pieces.into_iter().map(String::from).chain(pairs)
+            })
+            .collect()
+    };
+    let segments = parts(&text.replace("__", " "), SEGMENTS);
+    let pieces = parts(&text.replace("__", " ").replace(":-", ":"), PIECES);
+    let alone = pieces.iter().chain(&dotted(&pieces)).any(|piece| {
+        let tails = piece.match_indices('_').map(|(at, _)| &piece[at + 1..]);
+        std::iter::once(piece.as_str())
+            .chain(tails)
+            .any(|part| !part.is_empty() && secret_flag(&[part.to_string()]).is_some())
+    });
     secret_flag(&[text.to_string()]).is_some()
         || secret_flag(&parts(text, WORDS)).is_some()
         || secret_flag(&segments).is_some()
-        || secret_flag(&dotted).is_some()
+        || secret_flag(&dotted(&segments)).is_some()
+        || alone
 }
 
 /// DECISIONS 80: `text` when a row may quote it, `None` when it [`looks_secret`].

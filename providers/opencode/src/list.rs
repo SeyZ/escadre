@@ -345,7 +345,7 @@ fn mapped(
                     _ => ("denies", LEAVE_OUT),
                 };
                 rows.push(row(
-                    format!("{verb} {key}, but its mcp has no server {tool}"),
+                    format!("{verb} {key}, but mcp defines no server {tool}"),
                     fix,
                 ));
             }
@@ -490,6 +490,13 @@ fn tool(
     warnings: &mut Vec<Diagnostic>,
 ) -> Option<ToolSpec> {
     let holder = format!("server {t}");
+    if !entry.is_object() {
+        rows.push(row(
+            format!("{holder} isn't an object, so Escadre can't read it"),
+            REMOVE_IT,
+        ));
+        return None;
+    }
     let beyond = beyond(entry);
     if !beyond.is_empty() {
         let fix = match entry.get("enabled") {
@@ -643,10 +650,10 @@ fn header_value(t: &str, holder: &str, header: &str, value: &str, rows: &mut Vec
 /// The settings of an `mcp` entry outside §6.5's shapes: a `type` other than `local` or
 /// `remote` (shown with its value), or the keys its type doesn't have or whose value has
 /// another shape. Without a `type`, every key. Each is quoted only when it doesn't look like a
-/// secret (the kit's `listed`).
+/// secret (the kit's `listed`). An entry that isn't an object has none.
 fn beyond(entry: &Value) -> Vec<String> {
     let Some(entry) = entry.as_object() else {
-        return vec!["its whole entry".into()];
+        return Vec::new();
     };
     match entry.get("type") {
         Some(kind) if kind != "local" && kind != "remote" => vec![format!("type {kind}")],
@@ -702,8 +709,10 @@ fn unexpressed(holder: &str, text: &str) -> Option<Unsupported> {
                 fix,
             ));
         }
+        // A path holding `$`, `{` or `}` may be cut at the wrong brace (DECISIONS 106).
         let path = closed
             && hidden.is_empty()
+            && !inner.contains(['$', '{', '}'])
             && ["./", "../", "/", "~/"]
                 .iter()
                 .any(|p| inner.starts_with(p));

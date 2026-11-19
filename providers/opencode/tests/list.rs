@@ -553,6 +553,13 @@ fn says_which_server_settings_escadre_doesn_t_manage() {
             ),
         ),
         (
+            edited(|c| c["mcp"]["jira"] = json!("npx jira")),
+            row(
+                "server jira isn't an object, so Escadre can't read it",
+                "remove it, then rerun escadre import",
+            ),
+        ),
+        (
             edited(|c| c["mcp"]["jira"] = json!({ "enabled": false })),
             row(
                 "server jira uses settings Escadre doesn't manage: enabled",
@@ -893,11 +900,11 @@ fn refuses_rules_for_a_server_mcp_doesn_t_define() {
         agent.unsupported,
         vec![
             row(
-                "denies github_*, but its mcp has no server github",
+                "denies github_*, but mcp defines no server github",
                 LEAVE_OUT
             ),
             row(
-                "denies github_delete_repo, but its mcp has no server github",
+                "denies github_delete_repo, but mcp defines no server github",
                 LEAVE_OUT
             ),
         ],
@@ -912,11 +919,11 @@ fn refuses_rules_for_a_server_mcp_doesn_t_define() {
         rows(&text),
         vec![
             row(
-                "asks before jira_*, but its mcp has no server jira",
+                "asks before jira_*, but mcp defines no server jira",
                 LEAVE_OUT
             ),
             row(
-                "allows jira_search, but its mcp has no server jira",
+                "allows jira_search, but mcp defines no server jira",
                 "remove it, then rerun escadre import"
             ),
         ]
@@ -955,6 +962,26 @@ fn never_quotes_or_maps_a_rule_that_looks_like_a_secret() {
         (
             "a token after a newline inside a pattern's level",
             json!({ "bash": { "git *": format!("allow\n{TOKEN}") } }),
+        ),
+        (
+            "a token after a server's _, allowed",
+            json!({ format!("github_{TOKEN}"): "allow" }),
+        ),
+        (
+            "a token after a server's _, denied",
+            json!({ format!("github_{TOKEN}"): "deny" }),
+        ),
+        (
+            "a dotted token after a server's _",
+            json!({ "github_ya29.canary0123456789abcdef": "allow" }),
+        ),
+        (
+            "a default that holds a token, as a key",
+            json!({ format!("${{X:-{TOKEN}}}"): "deny" }),
+        ),
+        (
+            "a default that holds a token, in a pattern",
+            json!({ "bash": { format!("${{X:-{TOKEN}}}"): "allow" } }),
         ),
         (
             "two of them, one row",
@@ -1117,6 +1144,9 @@ fn says_which_file_paths_and_variables_a_server_uses_that_escadre_can_t_express(
         ("{file:/run/token}", file("{file:/run/token}")),
         ("{file:token}", file("{file:…}")),
         ("{file:./token", file("{file:…}")),
+        ("{file:./${X}/token}", file("{file:…}")),
+        ("{file:./{a}", file("{file:…}")),
+        ("{file:./$HOME/t}", file("{file:…}")),
         ("{env:github_token}", env.clone()),
         ("{env:GITHUB_TOKEN", env),
         ("${GITHUB_TOKEN}", dollar.clone()),
@@ -1318,5 +1348,169 @@ fn lists_no_server_right_for_a_server_it_can_t_give_back() {
             &["files.write", "github.add_issue_comment"],
             &["shell", "web.fetch", "web.search"]
         )
+    );
+}
+
+/// `${X:-<token>}`, the shape DECISIONS 106 makes the kit judge part by part.
+fn defaulted() -> String {
+    format!("${{X:-{TOKEN}}}")
+}
+
+#[test]
+fn never_quotes_a_default_or_a_braced_token_in_any_row() {
+    let unmanaged_hidden = row(
+        "holds settings Escadre doesn't manage (it looks like it holds a secret, so it isn't shown)",
+        "remove them, then rerun escadre import",
+    );
+    let server_hidden = |server: &str| {
+        row(
+            &format!(
+                "server {server} uses settings Escadre doesn't manage (it looks like it holds a secret, so it isn't shown)"
+            ),
+            "remove them, then rerun escadre import",
+        )
+    };
+    let cases: Vec<(&str, String, Vec<Unsupported>)> = vec![
+        (
+            "a top-level key",
+            edited(|c| drop(c.insert(defaulted(), json!(1)))),
+            vec![unmanaged_hidden.clone()],
+        ),
+        (
+            "a key of the agent's entry",
+            edited(|c| {
+                drop(
+                    c["agent"]["reviewer"]
+                        .as_object_mut()
+                        .unwrap()
+                        .insert(defaulted(), json!(1)),
+                )
+            }),
+            vec![unmanaged_hidden.clone()],
+        ),
+        (
+            "another agent's name",
+            edited(|c| {
+                drop(
+                    c["agent"]
+                        .as_object_mut()
+                        .unwrap()
+                        .insert(defaulted(), json!({})),
+                )
+            }),
+            vec![unmanaged_hidden],
+        ),
+        (
+            "a server name",
+            edited(|c| {
+                let github = c["mcp"]["github"].clone();
+                c["mcp"]
+                    .as_object_mut()
+                    .unwrap()
+                    .insert(defaulted(), github);
+            }),
+            vec![row(
+                "has a server name Escadre can't use (it looks like it holds a secret, so it isn't shown)",
+                "rename it with lowercase letters, digits and dashes (not shell, files or web)",
+            )],
+        ),
+        (
+            "a server key",
+            edited(|c| {
+                drop(
+                    c["mcp"]["docs"]
+                        .as_object_mut()
+                        .unwrap()
+                        .insert(defaulted(), json!(1)),
+                )
+            }),
+            vec![server_hidden("docs")],
+        ),
+        (
+            "a type",
+            edited(|c| c["mcp"]["docs"]["type"] = json!(defaulted())),
+            vec![server_hidden("docs")],
+        ),
+        (
+            "a {file:} path",
+            edited(|c| {
+                c["mcp"]["github"]["environment"]["GITHUB_PERSONAL_ACCESS_TOKEN"] =
+                    json!(format!("{{file:./{}}}", defaulted()))
+            }),
+            vec![row(
+                "server github reads {file:…}, which Escadre can't express (it looks like it holds a secret, so it isn't shown)",
+                "use {env:NAME} instead",
+            )],
+        ),
+        (
+            "a braced env key",
+            edited(|c| {
+                drop(
+                    c["mcp"]["github"]["environment"]
+                        .as_object_mut()
+                        .unwrap()
+                        .insert(format!("{{{TOKEN}}}"), json!("{env:A}")),
+                )
+            }),
+            vec![row(
+                "server github keeps a secret in the file: environment (it looks like it holds a secret, so it isn't shown)",
+                "rename that env key, then rerun escadre import",
+            )],
+        ),
+        (
+            "a braced header name",
+            edited(|c| {
+                drop(
+                    c["mcp"]["docs"]["headers"]
+                        .as_object_mut()
+                        .unwrap()
+                        .insert(format!("{{{TOKEN}}}"), json!("{env:A}")),
+                )
+            }),
+            vec![row(
+                "server docs keeps a secret in the file: header (it looks like it holds a secret, so it isn't shown)",
+                "rename that header, then rerun escadre import",
+            )],
+        ),
+        (
+            "a bracketed env value",
+            edited(|c| {
+                drop(
+                    c["mcp"]["github"]["environment"]
+                        .as_object_mut()
+                        .unwrap()
+                        .insert("LOG_LEVEL".into(), json!(format!("[{TOKEN}]"))),
+                )
+            }),
+            vec![row(
+                "server github keeps a secret in the file: environment LOG_LEVEL",
+                "replace it with {env:LOG_LEVEL}, then export that variable where you run opencode",
+            )],
+        ),
+    ];
+    for (case, text, expected) in cases {
+        let agent = listed(&with_config(&text));
+        assert_eq!(agent.unsupported, expected, "{case}");
+        shows_no_token(&agent);
+        assert!(
+            !agent
+                .tools
+                .iter()
+                .any(|t| format!("{t:?}").to_lowercase().contains("canary")),
+            "{case}: nothing for escadre.yaml holds it"
+        );
+    }
+    let agent = listed(&with_config(&edited(|c| {
+        c["mcp"]["github"]["command"] = json!([format!("/opt/{{{TOKEN}}}/s")])
+    })));
+    assert_eq!(
+        agent.warnings,
+        vec![
+            Diagnostic::warning(
+                "import/absolute-command",
+                "tools.github.command runs a command by absolute path (it looks like it holds a secret, so it isn't shown)"
+            )
+            .with_fix("use the command's name if it's on PATH")
+        ]
     );
 }
