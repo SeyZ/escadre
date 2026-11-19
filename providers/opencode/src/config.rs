@@ -7,18 +7,23 @@ use serde_json::{Map, Value, json};
 use crate::{rights, tools};
 
 /// 1.1.53 rewrites a config file without it, which would show as drift.
-const SCHEMA: &str = "https://opencode.ai/config.json";
+pub const SCHEMA: &str = "https://opencode.ai/config.json";
 const DESCRIPTION: &str = "Managed by Escadre. Edit escadre.yaml instead.";
 /// JSON has no comments, so the agent's description, which OpenCode shows in its agent list,
 /// says why `task` is denied.
 const SUBAGENTS_OFF: &str = " Subagents are turned off, so they can't get around its rules.";
 
+/// The agent's description: the longer one when `task` is denied.
+pub fn description(subagents_off: bool) -> String {
+    match subagents_off {
+        true => format!("{DESCRIPTION}{SUBAGENTS_OFF}"),
+        false => DESCRIPTION.to_string(),
+    }
+}
+
 pub fn render(agent: &AgentSpec) -> String {
     let rules = rights::rules(agent);
-    let mut description = DESCRIPTION.to_string();
-    if rules.iter().any(|(key, _)| key == "task") {
-        description.push_str(SUBAGENTS_OFF);
-    }
+    let description = description(rules.iter().any(|(key, _)| key == "task"));
     let mut entry = json!({ "description": description, "mode": "primary" });
     if let Some(model) = &agent.model {
         entry["model"] = Value::from(model.as_str());

@@ -214,3 +214,53 @@ pub fn at(rest: &[&str]) -> Vec<PathSegment> {
         .map(|k| PathSegment::from(*k))
         .collect()
 }
+
+/// `id` of `W/<label>`.
+pub fn id(label: &str) -> String {
+    format!("file:{W}/{label}")
+}
+
+/// The §6.3 example's `opencode.json` with its keys reordered at every level (top level, agent
+/// entry, servers), four-space indentation, arrays on one line and no final newline.
+pub const REORDERED: &str = r#"{
+    "mcp": {
+        "github": {
+            "environment": {
+                "GITHUB_PERSONAL_ACCESS_TOKEN": "{env:GITHUB_TOKEN}"
+            },
+            "command": ["npx", "-y", "@modelcontextprotocol/server-github"],
+            "type": "local"
+        },
+        "docs": {
+            "headers": {"Authorization": "Bearer {env:DOCS_TOKEN}"},
+            "url": "https://mcp.example.com/mcp",
+            "type": "remote"
+        }
+    },
+    "permission": {
+        "bash": "deny",
+        "edit": "ask",
+        "webfetch": "deny",
+        "websearch": "deny",
+        "codesearch": "deny",
+        "task": "deny",
+        "github_*": "ask",
+        "github_get_pull_request": "allow",
+        "github_add_issue_comment": "ask",
+        "docs_*": "ask"
+    },
+    "agent": {
+        "reviewer": {
+            "model": "anthropic/claude-sonnet-4-20250514",
+            "mode": "primary",
+            "description": "Managed by Escadre. Edit escadre.yaml instead. Subagents are turned off, so they can't get around its rules."
+        }
+    },
+    "default_agent": "reviewer",
+    "$schema": "https://opencode.ai/config.json"
+}"#;
+
+/// The same file with tabs, comments and trailing commas (JSON5), and its `permission` keys in
+/// an order that changes no rule OpenCode applies: built-ins last and reversed, each server's
+/// keys after its `<tool>_*`, levels mixed.
+pub const COMMENTED: &str = "// Escadre's agent\n{\n\t\"$schema\": \"https://opencode.ai/config.json\",\n\t\"default_agent\": \"reviewer\",\n\t\"agent\": {\"reviewer\": {\"description\": \"Managed by Escadre. Edit escadre.yaml instead. Subagents are turned off, so they can't get around its rules.\", \"mode\": \"primary\", \"model\": \"anthropic/claude-sonnet-4-20250514\"}},\n\t\"permission\": {\n\t\t\"github_*\": \"ask\",\n\t\t\"docs_*\": \"ask\",\n\t\t\"github_add_issue_comment\": \"ask\", /* asked */\n\t\t\"task\": \"deny\",\n\t\t\"github_get_pull_request\": \"allow\",\n\t\t\"codesearch\": \"deny\",\n\t\t\"websearch\": \"deny\",\n\t\t\"webfetch\": \"deny\",\n\t\t\"edit\": \"ask\",\n\t\t\"bash\": \"deny\",\n\t},\n\t\"mcp\": {\n\t\t\"github\": {\"type\": \"local\", \"command\": [\"npx\", \"-y\", \"@modelcontextprotocol/server-github\"], \"environment\": {\"GITHUB_PERSONAL_ACCESS_TOKEN\": \"{env:GITHUB_TOKEN}\"}},\n\t\t\"docs\": {\"type\": \"remote\", \"url\": \"https://mcp.example.com/mcp\", \"headers\": {\"Authorization\": \"Bearer {env:DOCS_TOKEN}\"},},\n\t},\n}\n";

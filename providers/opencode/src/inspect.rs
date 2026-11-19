@@ -18,7 +18,7 @@ use std::collections::VecDeque;
 use escadre_provider::kit::diagnostics::{agent_path, relative_home};
 use escadre_provider::kit::import::{NOT_SHOWN, looks_secret, quotable};
 use escadre_provider::kit::inspect::{is_recorded, non_empty, other_skills};
-use escadre_provider::kit::json_keys::{Syntax, value_at};
+use escadre_provider::kit::json_keys::Syntax;
 use escadre_provider::kit::paths::{
     HomeVar, ancestors, has_exact_name, home_var, join, shown, system, up_to,
 };
@@ -29,10 +29,11 @@ use escadre_provider::{
 };
 use serde_json::{Map, Value};
 
+use crate::json::{self, Position};
 use crate::{NAME, rights};
 
 /// The keys that set permission rules, at the top level or in an entry of an agent table.
-const RIGHTS_KEYS: [&str; 3] = ["permission", "permissions", "tools"];
+pub const RIGHTS_KEYS: [&str; 3] = ["permission", "permissions", "tools"];
 /// The tables whose entries are agents: V1's `agent`, V2's `agents`, and V1's deprecated `mode`,
 /// which isn't in the note, so it's read like `agent` (it can only add rows).
 const AGENT_TABLES: [&str; 3] = ["agent", "agents", "mode"];
@@ -61,9 +62,6 @@ const READABLE: &str = "make it readable, then rerun escadre plan";
 const MOVE_RULES: &str = "move them into escadre.yaml, or remove them";
 const ANY_RULES: &str = "and OpenCode would combine any permission rules";
 const ORDER: &str = "with Escadre's in an order Escadre can't check";
-
-/// Where a file stops parsing: a 1-based line and column.
-type Position = (usize, usize);
 
 /// Why a file that may hold permission rules can't be checked.
 #[derive(Clone, Copy)]
@@ -755,34 +753,13 @@ fn push(items: &mut Vec<String>, item: String) {
     }
 }
 
-/// A layer's top-level object: JSONC for a `.jsonc` file, JSON otherwise, with the kit's
-/// positions (R15). Blank text holds nothing; a top level that isn't an object doesn't parse,
-/// at its first character.
+/// A layer's top-level object: JSONC for a `.jsonc` file, JSON otherwise.
 fn parse(path: &str, text: &str) -> std::result::Result<Map<String, Value>, Position> {
-    if text.trim().is_empty() {
-        return Ok(Map::new());
-    }
     let syntax = match path.ends_with(".jsonc") {
         true => Syntax::Json5,
         false => Syntax::Json,
     };
-    match value_at(text, syntax)? {
-        Value::Object(doc) => Ok(doc),
-        _ => Err(first_character(text)),
-    }
-}
-
-/// Where the first character of `text` that isn't whitespace is.
-fn first_character(text: &str) -> Position {
-    let (mut line, mut column) = (1, 1);
-    for c in text.chars().take_while(|c| c.is_whitespace()) {
-        if c == '\n' {
-            (line, column) = (line + 1, 1);
-        } else {
-            column += 1;
-        }
-    }
-    (line, column)
+    json::parse(text, syntax)
 }
 
 /// The dotted keys of `doc` that set permission rules, in file order. A key sets them whatever

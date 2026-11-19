@@ -5,17 +5,21 @@
 #![forbid(unsafe_code)]
 
 mod config;
+mod detect;
 mod inspect;
+mod json;
+mod list;
+mod model;
 mod rights;
 mod tools;
 
 use escadre_provider::kit::diagnostics::{agent_path, experimental, needs_workspace, no_budget};
-use escadre_provider::kit::import::{NOT_SHOWN, looks_secret};
+use escadre_provider::kit::import::{NOT_SHOWN, instruction_normal_form, looks_secret};
 use escadre_provider::kit::skills::{self, NameRule};
 use escadre_provider::kit::workspace::{self, Layout, Shape};
 use escadre_provider::{
-    AgentSpec, Capabilities, Diagnostic, Error, HostInfo, ListPaths, Provider, ProviderContext,
-    Resource, Result,
+    AgentSpec, Capabilities, DetectContext, Detection, Diagnostic, Error, HostInfo, ImportedAgent,
+    ListContext, ListPaths, Provider, ProviderContext, Resource, Result, Starter,
 };
 
 pub struct Opencode;
@@ -164,6 +168,40 @@ impl Provider for Opencode {
 
     fn remove(&self, id: &str, ctx: &ProviderContext) -> Result<()> {
         LAYOUT.remove(id, ctx)
+    }
+
+    /// The binary `opencode`, its version from a line like `1.1.53`, and either `G` (§6.9).
+    fn detect(&self, ctx: &DetectContext) -> Detection {
+        detect::detect(ctx)
+    }
+
+    /// Reads allowed; edits, shell commands and fetches asked (M8 spec §3.5): no `check`
+    /// diagnostic.
+    fn starter(&self) -> Option<Starter> {
+        Some(Starter {
+            workspace: true,
+            allow: vec!["files.read".into()],
+            ask: vec!["files.write".into(), "shell".into(), "web.fetch".into()],
+            ..Starter::default()
+        })
+    }
+
+    /// Only the `--path` directories (§6.9): OpenCode keeps no list of its workspaces. Never
+    /// fails: what can't be read is a row on its workspace.
+    fn list(&self, ctx: &ListContext) -> Result<Vec<ImportedAgent>> {
+        Ok(list::list(ctx))
+    }
+
+    /// §6.9: the instruction rule for `AGENTS.md`, the model rule for `opencode.json`; skill
+    /// files and anything else are compared as they are.
+    fn normalize(&self, id: &str, text: &str) -> Result<String> {
+        Ok(if id.ends_with("/AGENTS.md") {
+            instruction_normal_form(text)
+        } else if id.ends_with("/opencode.json") {
+            model::normalize(text)
+        } else {
+            text.to_string()
+        })
     }
 }
 

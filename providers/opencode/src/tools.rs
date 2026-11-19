@@ -11,7 +11,7 @@ use serde_json::{Map, Value, json};
 use crate::rights;
 
 /// OpenCode's own permission keys that hold a `_`, which a server's rules could match.
-const OWN_KEYS: [&str; 8] = [
+pub const OWN_KEYS: [&str; 8] = [
     "external_directory",
     "doom_loop",
     "plan_enter",

@@ -3,16 +3,63 @@
 //! `codesearch` and `task` first, then each server's `<tool>_*` before its per-tool keys.
 
 use escadre_provider::kit::diagnostics::shell_bypass;
+use escadre_provider::kit::grammar::{is_mcp_tool_name, is_tool_name};
 use escadre_provider::kit::rights::{Level, bypassed, level};
 use escadre_provider::{AgentSpec, BuiltinRight, Diagnostic, Right, Rights};
 
 use crate::NAME;
+use crate::tools::OWN_KEYS;
 
 /// A key of `permission` and its level.
 pub type Rule = (String, Level);
 
 /// The keys a listed `files.read` writes.
-const READ_KEYS: [&str; 5] = ["read", "glob", "grep", "list", "lsp"];
+pub const READ_KEYS: [&str; 5] = ["read", "glob", "grep", "list", "lsp"];
+
+/// The keys of `permission` that aren't a server's, in §6.4's order.
+pub const BUILTIN_KEYS: [&str; 11] = [
+    "bash",
+    "read",
+    "glob",
+    "grep",
+    "list",
+    "lsp",
+    "edit",
+    "webfetch",
+    "websearch",
+    "codesearch",
+    "task",
+];
+
+/// What a key of `permission` is to Escadre.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Key<'a> {
+    /// One of [`BUILTIN_KEYS`].
+    Builtin,
+    /// `<tool>_<name>`, split at the first `_`, as render writes it: `tool` an M1 tool name and
+    /// `name` `*` or an M1 right name, which holds no wildcard.
+    Server { tool: &'a str, name: &'a str },
+    /// Anything else: OpenCode's own keys, and patterns or names Escadre never writes.
+    Other,
+}
+
+/// What `key` is. OpenCode matches keys as wildcards (`*` and `?`), so a key holding one
+/// anywhere but a final `_*` is a pattern, never a server's.
+pub fn key(key: &str) -> Key<'_> {
+    if BUILTIN_KEYS.contains(&key) {
+        return Key::Builtin;
+    }
+    match key.split_once('_') {
+        Some((tool, name))
+            if !OWN_KEYS.contains(&key)
+                && is_tool_name(tool)
+                && (name == "*" || is_mcp_tool_name(name)) =>
+        {
+            Key::Server { tool, name }
+        }
+        _ => Key::Other,
+    }
+}
 
 /// Every rule, in §6.4's order.
 pub fn rules(agent: &AgentSpec) -> Vec<Rule> {
