@@ -65,6 +65,13 @@ pub fn rules(agent: &AgentSpec) -> Vec<Rule> {
     rules
 }
 
+/// Whether `permission` holds an `ask` or a `deny`: the agent "has rules" (§6.8).
+pub fn has_rules(agent: &AgentSpec) -> bool {
+    rules(agent)
+        .iter()
+        .any(|(_, level)| matches!(level, Level::Ask | Level::Deny))
+}
+
 /// `<tool>_*`, then the tool's own rights in rights order (allow, ask, deny). An allowed tool
 /// is written only after a stricter `<tool>_*`, so no rule ever allows by wildcard.
 pub fn server_rules(rights: &Rights, tool: &str) -> Vec<Rule> {

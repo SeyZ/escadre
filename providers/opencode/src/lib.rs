@@ -5,6 +5,7 @@
 #![forbid(unsafe_code)]
 
 mod config;
+mod inspect;
 mod rights;
 mod tools;
 
@@ -142,6 +143,11 @@ impl Provider for Opencode {
         ];
         resources.extend(workspace::skill_files(w, ".opencode/skills", &agent.skills));
         Ok(resources)
+    }
+
+    /// What OpenCode loads besides `W` (§6.8): read through `ctx.fs` only, never written.
+    fn inspect(&self, agent: &AgentSpec, ctx: &ProviderContext) -> Result<Vec<Diagnostic>> {
+        Ok(inspect::inspect(agent, ctx))
     }
 
     fn owns(&self, id: &str) -> bool {
