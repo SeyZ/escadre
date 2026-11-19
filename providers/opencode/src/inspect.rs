@@ -2,8 +2,13 @@
 //! every config layer of §6.1 that exists, the markdown agents and plugins of every config
 //! directory, the instruction files and the other skill sources. It reads through `ctx.fs` only,
 //! system paths under `ctx.system_root`, and never runs `opencode`. A file or folder it can't
-//! read is a row, never a failure: an error where it could hold permission rules, a
-//! `opencode/unreadable` warning elsewhere.
+//! read is a row, never a failure: an error where it could hold permission rules (or plugins,
+//! while the agent has rules), a `opencode/unreadable` warning elsewhere.
+//!
+//! Folder links under an agent folder are followed, although whether OpenCode's glob follows
+//! them isn't verified: [`LINKS`] links deep and [`FOLDERS`] folders listed per agent folder,
+//! then the walk stops and fails closed. A relative or `~` home variable is also read against
+//! `W`, where opencode runs (DECISIONS 105).
 //!
 //! Not read: the remote `.well-known/opencode` defaults (a network request), a layer's
 //! `skills` paths, and what an `{env:…}` in a layer expands to.
@@ -15,6 +20,7 @@ use escadre_provider::kit::json_keys::{Syntax, value_at};
 use escadre_provider::kit::paths::{
     HomeVar, ancestors, has_exact_name, home_var, join, shown, system, up_to,
 };
+use escadre_provider::kit::rights::Level;
 use escadre_provider::kit::skills::{FrontMatterProblem, front_matter};
 use escadre_provider::{
     AgentSpec, Diagnostic, EntryKind, FileSystem, ProviderContext, SkillFile, SkillSpec,
@@ -38,9 +44,15 @@ const AGENT_DIRS: [&str; 4] = ["agent", "agents", "mode", "modes"];
 const SKILL_DIRS: [&str; 2] = ["skills", "skill"];
 /// The managed directories, above everything; the file names inside aren't known.
 const MANAGED: [&str; 2] = ["/etc/opencode", "/Library/Application Support/opencode"];
+/// Where a config directory keeps plugins: `plugins/` (note L40), and `plugin/` read the same way
+/// (DECISIONS 105 (a)).
+const PLUGIN_DIRS: [&str; 2] = ["plugins", "plugin"];
 /// How many folder links deep the markdown agents are looked for: whether OpenCode follows them
-/// isn't documented, so they're followed, and a deeper one (a loop) is a folder it can't list.
+/// isn't documented, so they're followed, and a deeper one (a loop) fails closed.
 const LINKS: usize = 8;
+/// How many folders are listed under one agent folder before the walk fails closed
+/// (DECISIONS 105 (c)): links back to a folder multiply the walk.
+const FOLDERS: usize = 256;
 
 /// The fix of every row for something `inspect` couldn't open.
 const READABLE: &str = "make it readable, then rerun escadre plan";
@@ -60,6 +72,10 @@ enum Unread {
     Failed,
     /// Listing the folder failed.
     Unlisted,
+    /// The folder lies more than [`LINKS`] folder links deep.
+    Links,
+    /// The agent folder holds more than [`FOLDERS`] folders.
+    Budget,
 }
 
 /// A config file OpenCode merges with Escadre's `W/opencode.json`.
@@ -186,6 +202,14 @@ pub fn inspect(agent: &AgentSpec, ctx: &ProviderContext) -> Vec<Diagnostic> {
     let cant_check = |path: &str, unread: Unread| {
         let (named, fix) = match unread {
             Unread::Unlisted => (folder(path), READABLE),
+            Unread::Links => (
+                folder(path),
+                "replace the links with folders, then rerun escadre plan",
+            ),
+            Unread::Budget => (
+                folder(path),
+                "move what isn't an agent out of it, then rerun escadre plan",
+            ),
             Unread::Failed => (file(path), READABLE),
             Unread::At(_) => (file(path), MOVE_RULES),
         };
@@ -198,6 +222,12 @@ pub fn inspect(agent: &AgentSpec, ctx: &ProviderContext) -> Vec<Diagnostic> {
             Unread::Unlisted => {
                 format!("can't list {label}, {ANY_RULES} in the agents there {ORDER}")
             }
+            Unread::Links => format!(
+                "{label} leads through more than {LINKS} folder links, {ANY_RULES} in the agents there {ORDER}"
+            ),
+            Unread::Budget => format!(
+                "{label} holds more folders than Escadre checks, {ANY_RULES} in the agents there {ORDER}"
+            ),
         };
         error("other-rights", named.says(message, false), fix)
     };
@@ -289,11 +319,23 @@ pub fn inspect(agent: &AgentSpec, ctx: &ProviderContext) -> Vec<Diagnostic> {
     }
 
     for (layer, doc) in parsed() {
-        if let Some(Value::Object(servers)) = doc.get("mcp")
-            && !servers.is_empty()
-        {
+        let Some(Value::Object(mcp)) = doc.get("mcp") else {
+            continue;
+        };
+        // V1 names servers under `mcp`; V2 under `mcp.servers`, beside `mcp.timeout`
+        // (DECISIONS 105 (d)).
+        let mut names: Vec<&str> = Vec::new();
+        for (key, value) in mcp {
+            match (key.as_str(), value) {
+                ("servers", Value::Object(servers)) => {
+                    names.extend(servers.keys().map(String::as_str));
+                }
+                ("servers" | "timeout", _) => {}
+                (server, _) => names.push(server),
+            }
+        }
+        if !names.is_empty() {
             let named = file(&layer.path);
-            let names: Vec<&str> = servers.keys().map(String::as_str).collect();
             let (shown, hidden) = quotable(&names);
             let servers = match shown.is_empty() {
                 true => String::new(),
@@ -338,27 +380,61 @@ pub fn inspect(agent: &AgentSpec, ctx: &ProviderContext) -> Vec<Diagnostic> {
         found.push(replaces(&md.path, &[format!("agent.{name}")]));
     }
 
-    let loads_plugins = |named: Named| {
-        let message = format!(
-            "{} loads OpenCode plugins, which can add tools escadre.yaml doesn't describe",
-            named.label
-        );
-        warning(
-            "plugins",
-            named.says(message, false),
-            "review them, since Escadre's rights don't cover what plugins add",
-        )
+    // Plugins run inside opencode and may answer its permission asks, so while the agent has
+    // rules they're an error, like cursor's hooks (DECISIONS 105 (a)).
+    let asks = rights::rules(agent)
+        .iter()
+        .any(|(_, level)| *level == Level::Ask);
+    let approve = match (asks, rights::has_rules(agent)) {
+        (true, _) => Some((
+            format!("can approve what {name} would otherwise ask you about"),
+            "remove them, or allow or deny those rights in escadre.yaml",
+        )),
+        (false, true) => Some((format!("may approve what {name} denies"), "remove them")),
+        (false, false) => None,
+    };
+    let loads_plugins = |named: Named| match &approve {
+        Some((what, fix)) => {
+            let message = format!("{} loads OpenCode plugins, which {what}", named.label);
+            error("plugins", named.says(message, false), fix)
+        }
+        None => {
+            let message = format!(
+                "{} loads OpenCode plugins, which can add tools escadre.yaml doesn't describe",
+                named.label
+            );
+            warning(
+                "plugins",
+                named.says(message, false),
+                "review them, since Escadre's rights don't cover what plugins add",
+            )
+        }
     };
     for (layer, _) in parsed().filter(|(_, doc)| doc.get("plugin").is_some_and(holds)) {
         found.push(loads_plugins(file(&layer.path)));
     }
     for dir in &config_dirs {
-        let plugins = join(dir, "plugins");
-        match fs.list_dir(&plugins) {
-            Ok(Some(names)) if !names.is_empty() => found.push(loads_plugins(folder(dir))),
-            Ok(_) => {}
-            Err(_) => found.push(skipped("list", folder(&plugins))),
+        let mut loads = false;
+        let mut unlisted = Vec::new();
+        for plugins in PLUGIN_DIRS.map(|sub| join(dir, sub)) {
+            match fs.list_dir(&plugins) {
+                Ok(Some(names)) => loads |= !names.is_empty(),
+                Ok(None) => {}
+                Err(_) => unlisted.push(match &approve {
+                    Some((what, _)) => {
+                        let named = folder(&plugins);
+                        let message =
+                            format!("can't list {}, and plugins there {what}", named.label);
+                        error("plugins", named.says(message, false), READABLE)
+                    }
+                    None => skipped("list", folder(&plugins)),
+                }),
+            }
         }
+        if loads {
+            found.push(loads_plugins(folder(dir)));
+        }
+        found.extend(unlisted);
     }
 
     let empty_it = "empty it, or move its content into a role file";
@@ -478,7 +554,18 @@ impl<'a> Places<'a> {
                 HomeVar::Path(path) => path,
                 HomeVar::Relative => {
                     found.push(relative_home(NAME, agent, var));
-                    return Vec::new();
+                    // Opencode resolves it against its cwd, `W` (DECISIONS 105 (b)).
+                    let raw = ctx.env.get(var).map_or("", |value| value.trim());
+                    let path = join(w, raw.trim_end_matches('/'));
+                    if looks_secret(&shown(ctx, &path)) {
+                        hidden.push(Hidden {
+                            root: path.clone(),
+                            var,
+                            file,
+                            literal: true,
+                        });
+                    }
+                    return vec![path];
                 }
                 HomeVar::Unset => return Vec::new(),
             };
@@ -722,16 +809,16 @@ fn markdown_agents(ctx: &ProviderContext, dirs: &[String]) -> Vec<MarkdownAgent>
     let mut agents = Vec::new();
     for dir in dirs {
         for root in AGENT_DIRS.map(|sub| join(dir, sub)) {
-            for (relative, listed) in markdown_files(ctx.fs, &root) {
+            for (relative, unread) in markdown_files(ctx.fs, &root) {
                 let path = match relative.is_empty() {
                     true => root.clone(),
                     false => join(&root, &relative),
                 };
-                if !listed {
+                if let Some(unread) = unread {
                     agents.push(MarkdownAgent {
                         path,
                         name: String::new(),
-                        sets_rules: Err(Unread::Unlisted),
+                        sets_rules: Err(unread),
                     });
                     continue;
                 }
@@ -759,12 +846,19 @@ fn markdown_agents(ctx: &ProviderContext, dirs: &[String]) -> Vec<MarkdownAgent>
 }
 
 /// The paths under `root`, relative to it and sorted: the files and symlinks whose name ends
-/// with `.md` (`true`), and the folders it can't list (`false`; `""` for `root` itself). Folder
-/// links are followed, [`LINKS`] deep.
-fn markdown_files(fs: &dyn FileSystem, root: &str) -> Vec<(String, bool)> {
+/// with `.md` (`None`), and the folders it couldn't check, with why (`""` for `root` itself).
+/// Folder links are followed [`LINKS`] deep, and at most [`FOLDERS`] folders are listed, in
+/// name order; past that, `root` can't be checked.
+fn markdown_files(fs: &dyn FileSystem, root: &str) -> Vec<(String, Option<Unread>)> {
     let mut found = Vec::new();
     let mut stack = vec![(String::new(), 0)];
+    let mut listed = 0;
     while let Some((prefix, links)) = stack.pop() {
+        if listed == FOLDERS {
+            found.push((String::new(), Some(Unread::Budget)));
+            break;
+        }
+        listed += 1;
         let dir = match prefix.is_empty() {
             true => root.to_string(),
             false => join(root, &prefix),
@@ -772,27 +866,30 @@ fn markdown_files(fs: &dyn FileSystem, root: &str) -> Vec<(String, bool)> {
         let entries = match fs.entries(&dir) {
             Ok(entries) => entries.unwrap_or_default(),
             Err(_) => {
-                found.push((prefix, false));
+                found.push((prefix, Some(Unread::Unlisted)));
                 continue;
             }
         };
+        let mut folders = Vec::new();
         for entry in entries {
             let relative = match prefix.is_empty() {
                 true => entry.name.clone(),
                 false => format!("{prefix}/{}", entry.name),
             };
             match entry.kind {
-                EntryKind::Dir => stack.push((relative, links)),
+                EntryKind::Dir => folders.push((relative, links)),
                 EntryKind::File | EntryKind::Symlink if relative.ends_with(".md") => {
-                    found.push((relative, true));
+                    found.push((relative, None));
                 }
-                EntryKind::Symlink if links < LINKS => stack.push((relative, links + 1)),
-                EntryKind::Symlink => found.push((relative, false)),
+                EntryKind::Symlink if links < LINKS => folders.push((relative, links + 1)),
+                EntryKind::Symlink => found.push((relative, Some(Unread::Links))),
                 _ => {}
             }
         }
+        // Popped in name order.
+        stack.extend(folders.into_iter().rev());
     }
-    found.sort();
+    found.sort_by(|a, b| a.0.cmp(&b.0));
     found
 }
 

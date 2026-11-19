@@ -75,6 +75,15 @@ fn open() -> AgentSpec {
     }
 }
 
+/// An agent whose rules only deny: every built-in allowed but `web.search`, which unlisted
+/// writes `websearch: deny` (and `task: deny`), with no ask.
+fn deny_only() -> AgentSpec {
+    AgentSpec {
+        rights: rights(&allowing_all_but(&["web.search"]), &[], &[]),
+        ..reviewer()
+    }
+}
+
 /// `W/<label>`.
 fn in_w(label: &str) -> String {
     format!("{W}/{label}")
@@ -177,6 +186,26 @@ fn plugins(place: &str) -> Diagnostic {
             "{place} loads OpenCode plugins, which can add tools escadre.yaml doesn't describe"
         ),
         "review them, since Escadre's rights don't cover what plugins add",
+    )
+}
+
+/// `opencode/plugins` while the agent asks (DECISIONS 105 (a), P1).
+fn plugins_ask(place: &str) -> Diagnostic {
+    error(
+        "opencode/plugins",
+        &format!(
+            "{place} loads OpenCode plugins, which can approve what reviewer would otherwise ask you about"
+        ),
+        "remove them, or allow or deny those rights in escadre.yaml",
+    )
+}
+
+/// `opencode/plugins` while the agent only denies (P2).
+fn plugins_deny(place: &str) -> Diagnostic {
+    error(
+        "opencode/plugins",
+        &format!("{place} loads OpenCode plugins, which may approve what reviewer denies"),
+        "remove them",
     )
 }
 
@@ -546,6 +575,8 @@ fn refuses_opencode_config_content_while_the_agent_has_rules() {
     assert_eq!(run(&example(), &fs, &host), vec![inline_config()]);
     // Unlisted rights ask, so an agent without rights has rules too.
     assert_eq!(run(&reviewer(), &fs, &host), vec![inline_config()]);
+    // An agent whose rules only deny has rules too.
+    assert_eq!(run(&deny_only(), &fs, &host), vec![inline_config()]);
     assert_eq!(run(&open(), &fs, &host), vec![]);
 }
 
@@ -554,6 +585,7 @@ fn refuses_managed_settings_under_the_system_root_while_the_agent_has_rules() {
     let fs = MemoryFs::new();
     fs.set("/sys-root/etc/opencode/opencode.json", "{}");
     assert_eq!(inspect(&example(), &fs), vec![managed("/etc/opencode")]);
+    assert_eq!(inspect(&deny_only(), &fs), vec![managed("/etc/opencode")]);
     assert_eq!(inspect(&open(), &fs), vec![]);
 
     let fs = MemoryFs::new();
@@ -645,15 +677,25 @@ fn warns_about_plugins_a_layer_or_a_config_directory_loads() {
     fs.set(&in_w(".opencode/plugins/lint.js"), "export default {}\n");
     fs.set("/opt/oc/plugins/x.js", "export default {}\n");
     fs.set_dir("/home/me/.opencode/plugins");
-    for agent in [example(), open()] {
+    // `plugin/` is read like `plugins/`; a folder holding both is one row.
+    fs.set(&format!("{G}/plugin/other.ts"), "export default {}\n");
+    fs.set("/home/me/.opencode/plugin/x.js", "export default {}\n");
+    let places = [
+        "~/agents/opencode.json",
+        "~/.config/opencode",
+        "~/agents/reviewer/.opencode",
+        "~/.opencode",
+        "/opt/oc",
+    ];
+    // Plugins can approve what an agent with rules would ask about or deny (DECISIONS 105 (a)).
+    for (agent, row) in [
+        (example(), plugins_ask as fn(&str) -> Diagnostic),
+        (deny_only(), plugins_deny),
+        (open(), plugins),
+    ] {
         assert_eq!(
             run(&agent, &fs, &host),
-            vec![
-                plugins("~/agents/opencode.json"),
-                plugins("~/.config/opencode"),
-                plugins("~/agents/reviewer/.opencode"),
-                plugins("/opt/oc"),
-            ]
+            places.iter().map(|place| row(place)).collect::<Vec<_>>()
         );
     }
 }
@@ -909,13 +951,43 @@ fn ignores_relative_home_variables_with_a_warning() {
     fs.set(&in_w("oc.json"), r#"{"permission": "deny"}"#);
     fs.set(&in_w("opencode/opencode.json"), r#"{"permission": "deny"}"#);
     fs.set(&format!("{G}/opencode.json"), r#"{"permission": "deny"}"#);
+    fs.set(
+        &in_w("$HOME/.config/opencode/opencode.json"),
+        r#"{"tools": {}}"#,
+    );
+    // Still warned about, and also read against the workspace, where opencode runs
+    // (DECISIONS 105 (b)).
     assert_eq!(
         run(&example(), &fs, &host),
         vec![
             relative_home("OPENCODE_CONFIG"),
             relative_home("OPENCODE_CONFIG_DIR"),
             relative_home("XDG_CONFIG_HOME"),
+            other_rights(
+                "~/agents/reviewer/$HOME/.config/opencode/opencode.json",
+                "tools"
+            ),
             other_rights("~/.config/opencode/opencode.json", "permission"),
+            other_rights("~/agents/reviewer/opencode/opencode.json", "permission"),
+            other_rights("~/agents/reviewer/oc.json", "permission"),
+        ]
+    );
+
+    // A secret-looking relative value is named by what it is, read in the workspace.
+    let dir = format!("{TOKEN}/oc");
+    let host = with_env(&[("OPENCODE_CONFIG_DIR", dir.clone().leak())]);
+    let fs = MemoryFs::new();
+    fs.set(&in_w(&format!("{dir}/opencode.json")), r#"{"tools": {}}"#);
+    let found = run(&example(), &fs, &host);
+    shows_no_token(&found);
+    assert_eq!(
+        found,
+        vec![
+            relative_home("OPENCODE_CONFIG_DIR"),
+            not_shown(other_rights(
+                "the opencode.json in OPENCODE_CONFIG_DIR, read in reviewer's workspace",
+                "tools"
+            )),
         ]
     );
 }
@@ -1144,9 +1216,9 @@ fn names_files_a_secret_looking_home_variable_locates_by_what_they_are() {
             )),
             not_shown(other_tools(in_dir, "jira")),
             not_shown(overrides(in_dir, "model")),
-            not_shown(plugins(in_dir)),
-            not_shown(plugins("the opencode folder in XDG_CONFIG_HOME")),
-            not_shown(plugins("the folder OPENCODE_CONFIG_DIR names")),
+            not_shown(plugins_ask(in_dir)),
+            not_shown(plugins_ask("the opencode folder in XDG_CONFIG_HOME")),
+            not_shown(plugins_ask("the folder OPENCODE_CONFIG_DIR names")),
             not_shown(user_instructions(in_dir)),
             not_shown(user_instructions("the AGENTS.md in OPENCODE_CONFIG_DIR")),
             not_shown(other_skills(
@@ -1177,7 +1249,7 @@ fn reads_a_tilde_in_a_home_variable_against_the_home_and_in_the_workspace() {
             other_rights("~/agents/reviewer/~/xdg/opencode/opencode.jsonc", "tools"),
             other_rights("~/agents/reviewer/~/opencode.json", "permission"),
             other_rights("~/agents/reviewer/~/oc.json", "tools"),
-            plugins("~/agents/reviewer/~"),
+            plugins_ask("~/agents/reviewer/~"),
         ]
     );
 
@@ -1254,7 +1326,11 @@ fn turns_what_it_can_t_read_into_rows() {
             "can't check /etc/opencode, and managed settings there would override what Escadre writes",
             READABLE,
         ),
-        unreadable("can't list ~/agents/reviewer/.opencode/plugins, so Escadre skipped its checks"),
+        error(
+            "opencode/plugins",
+            "can't list ~/agents/reviewer/.opencode/plugins, and plugins there can approve what reviewer would otherwise ask you about",
+            READABLE,
+        ),
         unreadable("can't read ~/.claude/CLAUDE.md, so Escadre skipped its checks"),
         unreadable("can't list ~/agents, so Escadre skipped its checks"),
         unreadable("can't check ~/agents/.git, so Escadre skipped its checks"),
@@ -1264,7 +1340,19 @@ fn turns_what_it_can_t_read_into_rows() {
         run_on(&example(), &failing, &fs, &Host::default()),
         expected
     );
-    // The managed directories matter only while the agent has rules.
+    // Deny-only: the plugins row takes the deny form.
+    expected[5] = error(
+        "opencode/plugins",
+        "can't list ~/agents/reviewer/.opencode/plugins, and plugins there may approve what reviewer denies",
+        READABLE,
+    );
+    assert_eq!(
+        run_on(&deny_only(), &failing, &fs, &Host::default()),
+        expected
+    );
+    // Without rules, the managed directories don't matter and plugins only warn.
+    expected[5] =
+        unreadable("can't list ~/agents/reviewer/.opencode/plugins, so Escadre skipped its checks");
     expected.remove(4);
     assert_eq!(run_on(&open(), &failing, &fs, &Host::default()), expected);
 }
@@ -1306,10 +1394,69 @@ fn follows_folder_links_in_an_agent_folder_up_to_eight_deep() {
         vec![error(
             "opencode/other-rights",
             &format!(
-                "can't list {}, and OpenCode would combine any permission rules in the agents there with Escadre's in an order Escadre can't check",
+                "{} leads through more than 8 folder links, and OpenCode would combine any permission rules in the agents there with Escadre's in an order Escadre can't check",
                 dir.replace("/home/me", "~")
             ),
-            READABLE,
+            "replace the links with folders, then rerun escadre plan",
+        )]
+    );
+}
+
+#[test]
+fn lists_at_most_256_folders_under_an_agent_folder_then_fails_closed() {
+    // The agent folder and 255 below it: 256 listed, all checked.
+    let wide = |folders: usize| {
+        let fs = MemoryFs::new();
+        for i in 0..folders {
+            fs.set(&format!("{G}/agents/d{i:03}/helper.md"), "Help.\n");
+        }
+        fs.set(
+            &format!("{G}/agents/d000/rules.md"),
+            "---\npermission: {}\n---\n",
+        );
+        fs
+    };
+    assert_eq!(
+        inspect(&example(), &wide(255)),
+        vec![other_rights(
+            "~/.config/opencode/agents/d000/rules.md",
+            "front matter"
+        )]
+    );
+    // One more folder than that: what it found still counts, then it stops (DECISIONS 105 (c)).
+    assert_eq!(
+        inspect(&example(), &wide(256)),
+        vec![
+            error(
+                "opencode/other-rights",
+                "~/.config/opencode/agents holds more folders than Escadre checks, and OpenCode would combine any permission rules in the agents there with Escadre's in an order Escadre can't check",
+                "move what isn't an agent out of it, then rerun escadre plan",
+            ),
+            other_rights("~/.config/opencode/agents/d000/rules.md", "front matter"),
+        ]
+    );
+}
+
+#[test]
+fn reads_v2_mcp_servers_as_servers() {
+    let fs = MemoryFs::new();
+    fs.set(
+        &format!("{G}/opencode.json"),
+        r#"{"mcp": {"timeout": {"startup": 1}, "servers": {"jira": {}, "github": {}}, "docs": {}}}"#,
+    );
+    fs.set(
+        "/home/me/agents/opencode.json",
+        r#"{"mcp": {"servers": {}, "timeout": {"startup": 1}}}"#,
+    );
+    fs.set(
+        &in_w(".opencode/opencode.json"),
+        r#"{"mcp": {"servers": "x"}}"#,
+    );
+    assert_eq!(
+        inspect(&example(), &fs),
+        vec![other_tools(
+            "~/.config/opencode/opencode.json",
+            "jira, github, docs"
         )]
     );
 }
@@ -1441,8 +1588,8 @@ fn reads_plugin_and_instructions_only_when_they_hold_something() {
     assert_eq!(
         inspect(&example(), &fs),
         vec![
-            plugins("~/agents/reviewer/.opencode/opencode.json"),
-            plugins("~/.opencode/opencode.json"),
+            plugins_ask("~/agents/reviewer/.opencode/opencode.json"),
+            plugins_ask("~/.opencode/opencode.json"),
             project_instructions("~/agents/opencode.json"),
             user_instructions("~/.opencode/opencode.json"),
         ]
