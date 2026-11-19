@@ -972,6 +972,14 @@ fn never_quotes_or_maps_a_rule_that_looks_like_a_secret() {
             json!({ format!("github_{TOKEN}"): "deny" }),
         ),
         (
+            "a token after a dash in a server's tool, allowed",
+            json!({ format!("github_x-{TOKEN}"): "allow" }),
+        ),
+        (
+            "a token after a wildcard",
+            json!({ format!("github_*{TOKEN}"): "ask" }),
+        ),
+        (
             "a dotted token after a server's _",
             json!({ "github_ya29.canary0123456789abcdef": "allow" }),
         ),

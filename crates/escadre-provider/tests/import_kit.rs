@@ -680,6 +680,18 @@ fn tells_tool_text_that_looks_like_a_secret_from_text_it_can_quote() {
         "/opt/{ghp_abcdef123}/s",
         "{x.ya29.abcdefgh}",
         "${X:-x_ghp_abcdef123}",
+        // DECISIONS 107: a known prefix anywhere it starts a word, whatever comes before.
+        "x-ghp_abcdef123",
+        "x*ghp_abcdef123",
+        "x|ghp_abcdef123",
+        "x;ghp_abcdef123",
+        "x@ghp_abcdef123",
+        "x+ghp_abcdef123",
+        "x#ghp_abcdef123",
+        "github_*ghp_abcdef123",
+        "!sk-abcdef123",
+        "x&ya29.abcdefgh",
+        "x~AKIAABCDEFGHIJKLMNOP",
     ];
     let shown = [
         "Bash(npm run test *)",
@@ -714,6 +726,14 @@ fn tells_tool_text_that_looks_like_a_secret_from_text_it_can_quote() {
         "{file:./token}",
         "tools.github.args[0]",
         "--token ${API_TOKEN}",
+        // DECISIONS 107: a prefix inside a word, or with nothing after it, isn't a token.
+        "mask-ghp",
+        "task-sk-",
+        "desk-top",
+        "github_get_pull_request",
+        "flashk-abc",
+        "chunk_size",
+        "sk_test_123",
     ];
     assert_eq!(
         failing(&hidden, |t| !looks_secret(t)),

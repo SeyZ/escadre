@@ -197,7 +197,8 @@ pub const NOT_SHOWN: &str = "(it looks like it holds a secret, so it isn't shown
 /// alone once `$`, `{`, `}`, `[` and `]` split it too and a `:-` default has lost its `-`
 /// (`${X:-ghp_…}`, `{ghp_…}`), and so is the text after each of its `_` (`github_ghp_…`),
 /// DECISIONS 106: alone, since a flag split from its `${…}` value would read as a literal one.
-/// Best effort, like DECISIONS 74.
+/// And a known token prefix anywhere it starts a word, whatever character comes before it
+/// (`x-ghp_…`, `x|ghp_…`), DECISIONS 107. Best effort, like DECISIONS 74.
 pub fn looks_secret(text: &str) -> bool {
     let parts = |text: &str, separators: &[char]| -> Vec<String> {
         text.split(|c: char| c.is_whitespace() || separators.contains(&c))
@@ -230,11 +231,31 @@ pub fn looks_secret(text: &str) -> bool {
             .chain(tails)
             .any(|part| !part.is_empty() && secret_flag(&[part.to_string()]).is_some())
     });
-    secret_flag(&[text.to_string()]).is_some()
+    prefix_anywhere(text)
+        || secret_flag(&[text.to_string()]).is_some()
         || secret_flag(&parts(text, WORDS)).is_some()
         || secret_flag(&segments).is_some()
         || secret_flag(&dotted(&segments)).is_some()
         || alone
+}
+
+/// DECISIONS 107: a known token prefix that starts `text` or follows a character that isn't a
+/// letter or a digit, with a letter or a digit right after it (`x-ghp_…`, `!sk-…`); not one
+/// inside a word (`desk-top`) or with nothing after it (`task-sk-`).
+fn prefix_anywhere(text: &str) -> bool {
+    TOKEN_PREFIXES.iter().any(|prefix| {
+        text.match_indices(prefix).any(|(at, _)| {
+            let starts = text[..at]
+                .chars()
+                .next_back()
+                .is_none_or(|before| !before.is_alphanumeric());
+            let goes_on = text[at + prefix.len()..]
+                .chars()
+                .next()
+                .is_some_and(|after| after.is_ascii_alphanumeric());
+            starts && goes_on
+        })
+    })
 }
 
 /// DECISIONS 80: `text` when a row may quote it, `None` when it [`looks_secret`].
