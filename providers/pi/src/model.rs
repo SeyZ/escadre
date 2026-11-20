@@ -128,6 +128,16 @@ fn pairs(value: &Value) -> Option<Vec<(&str, &str)>> {
         .collect()
 }
 
+/// ` (a, b)` for the `defaultTools` entries a row lists, each quoted only when it doesn't look
+/// like a secret (R10), then [`NOT_SHOWN`] when it left one out.
+fn in_parentheses(entries: &[&str]) -> String {
+    let (shown, hidden) = quotable(entries);
+    match shown.is_empty() {
+        true => hidden,
+        false => format!(" ({shown}){hidden}"),
+    }
+}
+
 /// `.pi/settings.json` (§7.3): the model from `defaultProvider` and `defaultModel`, and each
 /// built-in whose `+` entries of §7.4 are all in `defaultTools`.
 pub fn settings(text: &str) -> Read {
@@ -167,15 +177,12 @@ pub fn settings(text: &str) -> Read {
         .filter(|entry| !entry.starts_with(['+', '-']))
         .collect();
     if !plain.is_empty() {
-        // An entry is quoted only when it doesn't look like a secret (R10).
-        let (shown, hidden) = quotable(&plain);
-        let shown = match shown.is_empty() {
-            true => String::new(),
-            false => format!(" ({shown})"),
-        };
         read.rows.push(
-            Unsupported::new(SETTINGS, format!("replaces pi's tool list{shown}{hidden}"))
-                .with_fix(LEAVE_OUT),
+            Unsupported::new(
+                SETTINGS,
+                format!("replaces pi's tool list{}", in_parentheses(&plain)),
+            )
+            .with_fix(LEAVE_OUT),
         );
     }
     for entry in &tools {
@@ -191,10 +198,26 @@ pub fn settings(text: &str) -> Read {
             Unsupported::new(SETTINGS, message).with_fix(LEAVE_OUT),
         );
     }
-    // A `+` entry of no right, or some of a right's entries only, is outside the model.
-    let mut exact = tools
+    // A `+` entry of no right only adds a tool, so removing it narrows (DECISIONS 111).
+    let unwritten: Vec<&str> = tools
         .iter()
-        .all(|entry| !entry.starts_with('+') || ENTRIES.iter().any(|(_, e)| e.contains(entry)));
+        .copied()
+        .filter(|entry| entry.starts_with('+') && !ENTRIES.iter().any(|(_, e)| e.contains(entry)))
+        .collect();
+    if !unwritten.is_empty() {
+        read.rows.push(
+            Unsupported::new(
+                SETTINGS,
+                format!(
+                    "turns on tools Escadre doesn't write{}",
+                    in_parentheses(&unwritten)
+                ),
+            )
+            .with_fix(REMOVE_THEM),
+        );
+    }
+    // Some of a right's entries only is outside the model too; `check` says so (`pi/unlisted`).
+    let mut exact = true;
     for (right, entries) in ENTRIES {
         let found = entries.iter().filter(|e| tools.contains(*e)).count();
         if found == entries.len() {
@@ -213,6 +236,15 @@ pub fn settings(text: &str) -> Read {
         (Some(Value::String(p)), Some(Value::String(m))) => {
             let joined = format!("{p}/{m}");
             exact &= split(&joined) == Some((p.as_str(), m.as_str()));
+            if p.contains('/') {
+                read.rows.push(
+                    Unsupported::new(
+                        SETTINGS,
+                        "has a defaultProvider with a / in it, and Escadre splits a model at its first /",
+                    )
+                    .with_fix(LEAVE_OUT),
+                );
+            }
             read.model = Some(joined);
         }
         (Some(_), None) => read.rows.push(only_one("defaultProvider", "defaultModel")),
@@ -297,7 +329,7 @@ fn server(read: &mut Read, name: &str, value: &Value) {
             // It only changes `enabled`, `exposure` and `toolExposure` of a user server.
             read.rows.push(row(
                 format!(
-                    "{holder} sets neither command nor url, so it only changes pi's own server of that name"
+                    "{holder} sets neither command nor url, so it only changes a server of that name from your pi settings"
                 ),
                 LEAVE_OUT,
             ));

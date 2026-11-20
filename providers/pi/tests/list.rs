@@ -335,6 +335,10 @@ fn refuses_other_keys_and_leaves_out_an_agent_they_may_restrict() {
         settings(r#"["+bash"]"#),
         holds(".pi/settings.json", "the whole file", LEAVE_OUT)
     );
+    assert_eq!(
+        mcp(r#"["github"]"#),
+        holds(".pi/mcp.json", "the whole file", LEAVE_OUT)
+    );
 }
 
 #[test]
@@ -453,7 +457,7 @@ fn refuses_server_settings_escadre_doesn_t_manage_and_leaves_out_ones_that_restr
         server(r#""github": {"enabled": false}"#),
         [row(
             ".pi/mcp.json",
-            "server github sets neither command nor url, so it only changes pi's own server of that name",
+            "server github sets neither command nor url, so it only changes a server of that name from your pi settings",
             LEAVE_OUT
         )],
         "an entry that only overrides a user server's settings"
@@ -798,6 +802,8 @@ fn never_quotes_or_imports_server_text_that_looks_like_a_secret() {
             &servers(&format!(r#""github": {{"command": "/opt/{TOKEN}/npx"}}"#)),
         ),
     ]);
+    // DECISIONS 99's final-review item blocks a command the warning judged secret: this
+    // candidate must then get a row instead of `[]`.
     assert_eq!(found.unsupported, []);
     assert_eq!(
         found.warnings,
@@ -969,5 +975,58 @@ fn blocks_only_the_workspace_whose_files_it_can_t_read() {
             )]
         ),
         "a workspace whose .pi can't be checked is still listed, and blocked"
+    );
+}
+
+#[test]
+fn refuses_tools_turned_on_that_escadre_doesn_t_write() {
+    let tools = |entries: &str| {
+        let found = listed(&[(
+            ".pi/settings.json",
+            &format!(r#"{{"defaultTools": [{entries}]}}"#),
+        )]);
+        shows_no_token(&found);
+        found.unsupported
+    };
+    let on = |shown: &str| {
+        vec![row(
+            ".pi/settings.json",
+            &format!("turns on tools Escadre doesn't write{shown}"),
+            REMOVE,
+        )]
+    };
+    assert_eq!(
+        tools(r#""+bash", "+read", "+edit", "+write", "+grep""#),
+        on(" (+grep)")
+    );
+    assert_eq!(tools(r#""+grep", "+bash", "+find""#), on(" (+grep, +find)"));
+    assert_eq!(
+        tools(&format!(r#""+bash", "+grep", "+{TOKEN}""#)),
+        on(&format!(" (+grep) {NOT_SHOWN}"))
+    );
+    assert_eq!(
+        tools(&format!(r#""+bash", "+{TOKEN}""#)),
+        on(&format!(" {NOT_SHOWN}"))
+    );
+    assert_eq!(
+        tools(r#""+read", "+edit""#),
+        [],
+        "some of a right's entries only: check's pi/unlisted says it"
+    );
+}
+
+#[test]
+fn refuses_a_provider_with_a_slash_escadre_would_split_elsewhere() {
+    let found = listed(&[(
+        ".pi/settings.json",
+        r#"{"defaultProvider": "openrouter/anthropic", "defaultModel": "claude", "defaultTools": ["+bash", "+edit", "+write"]}"#,
+    )]);
+    assert_eq!(
+        found.unsupported,
+        [row(
+            ".pi/settings.json",
+            "has a defaultProvider with a / in it, and Escadre splits a model at its first /",
+            LEAVE_OUT
+        )]
     );
 }
