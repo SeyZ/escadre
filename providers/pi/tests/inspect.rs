@@ -537,7 +537,7 @@ fn names_an_extension_source_that_holds_a_credential_by_its_place_in_the_setting
         &format!(
             r#"{{
   "extensions": ["https://me:hunter2@git.example.com/me/tools.git", "./extensions/lint.ts"],
-  "packages": ["npm:@me/tools?token=s3cr3tvalue", "git:github.com/me/{TOKEN}", "npm:@scope/pi-tools"]
+  "packages": ["npm:@me/tools?token=s3cr3tvalue", "git:github.com/me/{TOKEN}", "npm:@scope/pi-tools", "git:me:hunter3@git.example.com/me/tools", "git:hunter9@git.example.com/me/tools", "git:git@github.com:me/tools"]
 }}
 "#
         ),
@@ -546,13 +546,15 @@ fn names_an_extension_source_that_holds_a_credential_by_its_place_in_the_setting
     assert_eq!(
         found,
         vec![not_shown(extensions(
-            "extensions[0], ./extensions/lint.ts, packages[0], packages[1], npm:@scope/pi-tools"
+            "extensions[0], ./extensions/lint.ts, packages[0], packages[1], npm:@scope/pi-tools, packages[3], packages[4], git:git@github.com:me/tools"
         ))]
     );
     shows_no_token(&found);
     let text = format!("{found:?}");
     assert!(
-        !text.contains("hunter2") && !text.contains("s3cr3tvalue"),
+        !["hunter2", "hunter3", "hunter9", "s3cr3tvalue"]
+            .iter()
+            .any(|secret| text.contains(secret)),
         "{text}"
     );
 }

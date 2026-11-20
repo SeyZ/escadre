@@ -426,11 +426,17 @@ fn user_tools(agent: &AgentSpec, labels: &Labels, a: &AgentDir) -> Option<Diagno
     ))
 }
 
-/// Whether a package or extension source can't be quoted (R13): it looks like a secret (which
-/// covers a url with a credential), or its query holds one. A source that isn't a url
+/// Whether a package or extension source can't be quoted (R13, DECISIONS 110): it looks like a
+/// secret (which covers a url with a credential), or holds a credential once read as a url. A
+/// `git:` source is read as `https://<rest>`, so a password or token before its `@` hides it, but
+/// the user `git` alone (`git:git@github.com:me/tools`) doesn't. Any other source
 /// (`npm:@me/tools?token=…`) is judged on its query only, since its `@` is no userinfo.
 fn hides(source: &str) -> bool {
-    looks_secret(source) || url_has_credential(&format!("pi://source/{source}"))
+    let url = match source.strip_prefix("git:") {
+        Some(rest) => format!("https://{}", rest.strip_prefix("git@").unwrap_or(rest)),
+        None => format!("pi://source/{source}"),
+    };
+    looks_secret(source) || url_has_credential(&url)
 }
 
 /// `pi/extensions`: the entries of `extensions`, then `packages`, of `A/settings.json` but
