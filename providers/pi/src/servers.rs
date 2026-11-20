@@ -4,15 +4,16 @@
 
 use escadre_provider::kit::diagnostics::{dotted, experimental};
 use escadre_provider::kit::grammar::{first_variable, is_variable_name};
-use escadre_provider::kit::import::{is_variable, looks_secret};
+use escadre_provider::kit::import::{NAME_NOT_SHOWN, NOT_SHOWN, is_variable, looks_secret};
 use escadre_provider::kit::workspace::json;
 use escadre_provider::{AgentSpec, Diagnostic, PathSegment, ToolSpec};
 use serde_json::{Map, Value};
 
 use crate::rights;
 
-/// Ends a row whose `env` key or header name is left out because it looks like a secret.
-const NAME_NOT_SHOWN: &str = "(its name looks like it holds a secret, so it isn't shown)";
+/// The fix for a variable or `$` name that looks like a secret (DECISIONS 97, 108 (a)).
+const SECRET_FIX: &str =
+    "make the whole value ${NAME} and set its value in your environment or .env";
 
 /// `{ "mcpServers": { ... } }`, one server per tool in agent order.
 pub fn render(agent: &AgentSpec) -> String {
@@ -122,7 +123,9 @@ fn literal(path: Vec<PathSegment>, text: &str, stdio: bool) -> Option<Diagnostic
     )
     .with_path(path);
     if !stdio {
-        return Some(found);
+        return Some(found.with_fix(
+            "write the URL out in full, or send the variable in a header as its whole value",
+        ));
     }
     let fix = match first_variable(text) {
         Some(var) if is_variable_name(var) && !looks_secret(var) => {
@@ -163,8 +166,9 @@ impl Entry {
 }
 
 /// An `env` or `headers` value: a whole `${NAME}` stays; `Bearer ${NAME}` in a header stays,
-/// with `pi/experimental` when the server is written; any other `${` is `pi/variable`, and a
-/// leading `!` is `pi/command-value`.
+/// with `pi/experimental` when the server is written; any other `${` is `pi/variable`, as is a
+/// bare `$` outside a command value, since how Pi reads one isn't verified (DECISIONS 108 (a)).
+/// A leading `!`, after any whitespace, is `pi/command-value` (108 (b)).
 fn value(agent: &str, entry: Entry, text: &str, header: bool, written: bool) -> Vec<Diagnostic> {
     let Entry {
         path,
@@ -172,6 +176,7 @@ fn value(agent: &str, entry: Entry, text: &str, header: bool, written: bool) -> 
         marker,
     } = entry;
     let mut found = Vec::new();
+    let command = text.trim_start().starts_with('!');
     let bearer = header && text.strip_prefix("Bearer ").is_some_and(is_variable);
     if bearer {
         if written {
@@ -190,11 +195,10 @@ fn value(agent: &str, entry: Entry, text: &str, header: bool, written: bool) -> 
         // look like a secret, since the text may be part of a password.
         let fix = match first_variable(text) {
             Some(var) if looks_secret(var) => {
-                "make the whole value ${NAME} and set its value in your environment or .env".into()
+                SECRET_FIX.into()
             }
             Some(var) if is_variable_name(var) => format!("make the whole value ${{{var}}}"),
-            _ => "make the whole value ${NAME}, with uppercase letters, digits and underscores"
-                .into(),
+            _ => "make the whole value ${NAME} with uppercase letters, digits and underscores if it's a variable, or remove the ${".into(),
         };
         found.push(
             Diagnostic::error(
@@ -204,8 +208,13 @@ fn value(agent: &str, entry: Entry, text: &str, header: bool, written: bool) -> 
             .with_fix(fix)
             .with_path(path.clone()),
         );
+    } else if !command
+        && !text.contains("${")
+        && let Some(dollar) = text.find('$')
+    {
+        found.push(bare_dollar(&text[dollar + 1..], &shown, &marker).with_path(path.clone()));
     }
-    if text.starts_with('!') {
+    if command {
         found.push(
             Diagnostic::error(
                 "pi/command-value",
@@ -216,4 +225,33 @@ fn value(agent: &str, entry: Entry, text: &str, header: bool, written: bool) -> 
         );
     }
     found
+}
+
+/// `pi/variable` for a bare `$` (DECISIONS 108 (a), the review's P9): the name after it is
+/// quoted only when it's an M1 variable name that doesn't look like a secret, which is checked
+/// first; otherwise the row names the field only, since the text may be part of a password.
+fn bare_dollar(after: &str, shown: &str, marker: &str) -> Diagnostic {
+    let end = after
+        .find(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
+        .unwrap_or(after.len());
+    let name = &after[..end];
+    let (message, fix) = if looks_secret(name) {
+        (
+            format!("pi may expand a $ in {shown} {NOT_SHOWN}{marker}"),
+            SECRET_FIX.into(),
+        )
+    } else if is_variable_name(name) {
+        (
+            format!(
+                "pi may expand ${name} in {shown}, and Escadre can't confirm how it reads a $ outside ${{NAME}}{marker}"
+            ),
+            format!("make the whole value ${{{name}}} if it's a variable, or remove the $"),
+        )
+    } else {
+        (
+            format!("pi may expand a $ in {shown}{marker}"),
+            "make the whole value ${NAME} with uppercase letters, digits and underscores if it's a variable, or remove the $".into(),
+        )
+    };
+    Diagnostic::error("pi/variable", message).with_fix(fix)
 }

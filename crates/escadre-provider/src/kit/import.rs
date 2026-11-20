@@ -185,6 +185,10 @@ pub fn secret_flag(args: &[String]) -> Option<&str> {
 /// What a row says instead of quoting tool text that [`looks_secret`] (DECISIONS 80).
 pub const NOT_SHOWN: &str = "(it looks like it holds a secret, so it isn't shown)";
 
+/// What ends a row that leaves out an `env` key or header name that [`looks_secret`] (DECISIONS
+/// 80, 108 (d)): the row points at `env` or `headers` and says `an entry of` it.
+pub const NAME_NOT_SHOWN: &str = "(its name looks like it holds a secret, so it isn't shown)";
+
 /// DECISIONS 80: whether quoting `text` from a tool file (a rule pattern, a mode, a command path)
 /// could show a secret. [`secret_flag`]'s check (DECISIONS 74: shapes and token prefixes) runs on
 /// the whole text, whose header and assignment shapes may span blanks (`-HCookie: session=…`);

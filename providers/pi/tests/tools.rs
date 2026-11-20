@@ -141,6 +141,9 @@ fn refuses_a_variable_in_command_args_and_url_which_pi_does_not_expand() {
                 "pi/variable",
                 "pi doesn't expand variables in tools.docs.url"
             )
+            .with_fix(
+                "write the URL out in full, or send the variable in a header as its whole value"
+            )
             .with_agent("reviewer")
             .with_path(path(&["tools", "docs", "url"]))
         ]
@@ -313,7 +316,7 @@ fn never_names_a_variable_that_looks_like_a_secret_or_isn_t_a_variable_name_in_a
             ),
             not_whole(
                 "LOG_DIR",
-                "make the whole value ${NAME}, with uppercase letters, digits and underscores"
+                "make the whole value ${NAME} with uppercase letters, digits and underscores if it's a variable, or remove the ${"
             ),
         ]
     );
@@ -369,4 +372,94 @@ fn leaves_an_env_key_or_header_name_that_looks_like_a_secret_out_of_every_row() 
         ]
     );
     assert!(!format!("{found:?}").contains("ghp_"));
+}
+
+fn dollar(key: &str, message: &str, fix: &str) -> Diagnostic {
+    Diagnostic::error("pi/variable", message)
+        .with_fix(fix)
+        .with_agent("reviewer")
+        .with_path(keys("github", "env", key))
+}
+
+#[test]
+fn refuses_a_bare_dollar_pi_may_expand_in_env_and_headers() {
+    let agent = with(stdio(
+        "github",
+        "npx",
+        &[],
+        &[
+            ("CACHE_DIR", "$HOME"),
+            ("PASSWORD", "pa$$word"),
+            ("USER_ID", "$(id)"),
+            ("AWS", "x$AKIAIOSFODNN7EXAMPLE"),
+            ("KEY", "$SECRET_KEY"),
+        ],
+    ));
+    let other = "make the whole value ${NAME} with uppercase letters, digits and underscores if it's a variable, or remove the $";
+    let found = Pi.check(&agent);
+    assert_eq!(
+        found,
+        vec![
+            dollar(
+                "CACHE_DIR",
+                "pi may expand $HOME in tools.github.env.CACHE_DIR, and Escadre can't confirm how it reads a $ outside ${NAME}",
+                "make the whole value ${HOME} if it's a variable, or remove the $",
+            ),
+            dollar(
+                "PASSWORD",
+                "pi may expand a $ in tools.github.env.PASSWORD",
+                other
+            ),
+            dollar(
+                "USER_ID",
+                "pi may expand a $ in tools.github.env.USER_ID",
+                other
+            ),
+            dollar(
+                "AWS",
+                "pi may expand a $ in tools.github.env.AWS (it looks like it holds a secret, so it isn't shown)",
+                "make the whole value ${NAME} and set its value in your environment or .env",
+            ),
+            dollar(
+                "KEY",
+                "pi may expand $SECRET_KEY in tools.github.env.KEY, and Escadre can't confirm how it reads a $ outside ${NAME}",
+                "make the whole value ${SECRET_KEY} if it's a variable, or remove the $",
+            ),
+        ]
+    );
+    let shown = format!("{found:?}");
+    assert!(!shown.contains("AKIA") && !shown.contains("word") && !shown.contains("id)"));
+    let header = with(http(
+        "docs",
+        "https://mcp.example.com/mcp",
+        &[("X-Key", "$SECRET_KEY"), (TOKEN, "$HOME")],
+    ));
+    assert_eq!(
+        Pi.check(&header),
+        vec![
+            Diagnostic::error(
+                "pi/variable",
+                "pi may expand $SECRET_KEY in tools.docs.headers.X-Key, and Escadre can't confirm how it reads a $ outside ${NAME}",
+            )
+            .with_fix("make the whole value ${SECRET_KEY} if it's a variable, or remove the $")
+            .with_agent("reviewer")
+            .with_path(keys("docs", "headers", "X-Key")),
+            Diagnostic::error(
+                "pi/variable",
+                "pi may expand $HOME in an entry of tools.docs.headers, and Escadre can't confirm how it reads a $ outside ${NAME} (its name looks like it holds a secret, so it isn't shown)",
+            )
+            .with_fix("make the whole value ${HOME} if it's a variable, or remove the $")
+            .with_agent("reviewer")
+            .with_path(path(&["tools", "docs", "headers"])),
+        ]
+    );
+}
+
+#[test]
+fn refuses_a_value_pi_would_run_as_a_command_after_leading_whitespace() {
+    let agent = with(stdio("github", "npx", &[], &[("GITHUB_TOKEN", " !id")]));
+    assert_eq!(
+        Pi.check(&agent),
+        vec![command_value("github", "env", "GITHUB_TOKEN")]
+    );
 }

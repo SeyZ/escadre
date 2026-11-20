@@ -4,7 +4,7 @@
 
 use escadre_provider::kit::diagnostics::{agent_path, dotted};
 use escadre_provider::kit::grammar::{is_variable_name, references};
-use escadre_provider::kit::import::{NOT_SHOWN, looks_secret};
+use escadre_provider::kit::import::{NAME_NOT_SHOWN, NOT_SHOWN, looks_secret};
 use escadre_provider::{AgentSpec, Diagnostic, PathSegment, ToolSpec};
 use serde_json::{Map, Value, json};
 
@@ -172,9 +172,7 @@ fn replaced(agent: &str, mut path: Vec<PathSegment>, found: Substitution) -> Dia
         };
         let shown = if quotable { found.text } else { &elided };
         let message = if hidden {
-            format!(
-                "opencode would replace {shown} in an entry of {at} (its name looks like it holds a secret, so it isn't shown)"
-            )
+            format!("opencode would replace {shown} in an entry of {at} {NAME_NOT_SHOWN}")
         } else {
             format!("opencode would replace {shown} in {at}")
         };
