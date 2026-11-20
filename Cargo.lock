@@ -369,6 +369,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "escadre-pi"
+version = "0.1.0"
+dependencies = [
+ "escadre-provider",
+ "indexmap",
+ "serde_json",
+]
+
+[[package]]
 name = "escadre-provider"
 version = "0.1.0"
 dependencies = [
