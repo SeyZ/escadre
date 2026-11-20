@@ -1,6 +1,8 @@
-//! The conformance suite, rules 1 to 6, 14 and 15 (M8 spec §11), over the cases §11 asks of
+//! The conformance suite, rules 1 to 6 and 12 to 15 (M8 spec §11), over the cases §11 asks of
 //! `pi`: §7.3's example, a minimal agent, each cell of §7.4 that isn't an error, every per-tool
-//! and `<tool>.*` combination it allows, and variables in every field Pi expands them in.
+//! and `<tool>.*` combination it allows, variables in every field Pi expands them in, and
+//! variants for every normal form of §7.9. Rule 13 lists each case's workspace with
+//! `paths = [W]`.
 
 mod common;
 
@@ -11,6 +13,30 @@ use escadre_provider::{AgentSpec, HostInfo, Rights, ToolSpec};
 
 fn case(name: &str, agent: AgentSpec) -> Case {
     Case::new(name, agent).on(host())
+}
+
+fn id(label: &str) -> String {
+    format!("file:{W}/{label}")
+}
+
+/// §7.3's example with a variant of each file it writes: `AGENTS.md` without its header or
+/// trailing newline, and the JSON files with their keys reordered, other indentation and no
+/// trailing newline.
+fn example_with_variants() -> Case {
+    case("section 7.3's example", example())
+        .with_variant(id("AGENTS.md"), "You review pull requests.")
+        .with_variant(
+            id("AGENTS.md"),
+            "<!-- Managed by Escadre. Edit escadre.yaml instead. -->\n\nYou review pull requests.\n\n\n",
+        )
+        .with_variant(
+            id(".pi/settings.json"),
+            "{\n    \"defaultTools\": [\"+write\", \"+edit\", \"+read\", \"+bash\"],\n    \"defaultModel\": \"claude-opus-4-6\",\n    \"defaultProvider\": \"anthropic\"\n}",
+        )
+        .with_variant(
+            id(".pi/mcp.json"),
+            r#"{"mcpServers":{"github":{"toolExposure":{"merge_pull_request":"hidden"},"env":{"GITHUB_PERSONAL_ACCESS_TOKEN":"${GITHUB_TOKEN}"},"args":["-y","@modelcontextprotocol/server-github"],"command":"npx"},"docs":{"headers":{"Authorization":"Bearer ${DOCS_TOKEN}"},"url":"https://mcp.example.com/mcp"}}}"#,
+        )
 }
 
 fn with_tools(tools: Vec<ToolSpec>, rights: Rights) -> AgentSpec {
@@ -34,7 +60,7 @@ fn passes_with_section_7_3_s_example_and_a_minimal_agent() {
     conformance_workspace(
         &Pi,
         &[
-            case("section 7.3's example", example()),
+            example_with_variants(),
             case(
                 "a minimal agent with the starter's rights, so web.fetch and web.search unlisted",
                 bare(starter.clone()),
@@ -116,6 +142,14 @@ fn passes_with_every_per_tool_and_server_combination_pi_allows() {
                     &["github.get_pull_request", "github.list_issues"],
                     &["github.*", "github.merge_pull_request"],
                 ),
+            )
+            .with_variant(
+                id(".pi/settings.json"),
+                r#"{"defaultTools":["+edit","+bash","+write"]}"#,
+            )
+            .with_variant(
+                id(".pi/mcp.json"),
+                "{\n \"mcpServers\": {\n  \"github\": {\n   \"toolExposure\": {\n    \"merge_pull_request\": \"hidden\",\n    \"get_pull_request\": \"codemode\",\n    \"list_issues\": \"codemode\"\n   },\n   \"exposure\": \"hidden\",\n   \"env\": {\"GITHUB_PERSONAL_ACCESS_TOKEN\": \"${GITHUB_TOKEN}\"},\n   \"args\": [\"-y\", \"@modelcontextprotocol/server-github\"],\n   \"command\": \"npx\"\n  }\n }\n}",
             ),
         ],
     );

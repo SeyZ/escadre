@@ -9,18 +9,22 @@ use escadre_provider::kit::diagnostics::{
 use escadre_provider::kit::rights::{self, Level, level, text};
 use escadre_provider::{AgentSpec, BuiltinRight, Diagnostic, Right, Rights};
 
-/// The `defaultTools` entries of the allowed built-ins, in the order `shell`, `files.read`,
-/// `files.write`. Only `+name` entries, which add to the tools Pi would load anyway.
+/// The `defaultTools` entries each built-in Pi can allow writes, in the order `shell`,
+/// `files.read`, `files.write`.
+pub const ENTRIES: [(BuiltinRight, &[&str]); 3] = [
+    (BuiltinRight::Shell, &["+bash"]),
+    (BuiltinRight::FilesRead, &["+read"]),
+    (BuiltinRight::FilesWrite, &["+edit", "+write"]),
+];
+
+/// The `defaultTools` entries of the allowed built-ins, in [`ENTRIES`] order. Only `+name`
+/// entries, which add to the tools Pi would load anyway.
 pub fn default_tools(rights: &Rights) -> Vec<&'static str> {
-    [
-        (BuiltinRight::Shell, &["+bash"][..]),
-        (BuiltinRight::FilesRead, &["+read"]),
-        (BuiltinRight::FilesWrite, &["+edit", "+write"]),
-    ]
-    .into_iter()
-    .filter(|(right, _)| level(rights, &Right::Builtin(*right)) == Level::Allow)
-    .flat_map(|(_, entries)| entries.iter().copied())
-    .collect()
+    ENTRIES
+        .into_iter()
+        .filter(|(right, _)| level(rights, &Right::Builtin(*right)) == Level::Allow)
+        .flat_map(|(_, entries)| entries.iter().copied())
+        .collect()
 }
 
 /// How a server's tools reach the model.
