@@ -45,6 +45,22 @@ pub fn join(dir: &str, name: &str) -> String {
     format!("{}/{name}", dir.trim_end_matches('/'))
 }
 
+/// The absolute `path` with its `.` and empty parts dropped and each `..` taking off the part
+/// before it, as a tool reads a relative home variable against the folder it runs in.
+pub fn lexical(path: &str) -> String {
+    let mut parts: Vec<&str> = Vec::new();
+    for part in path.split('/') {
+        match part {
+            "" | "." => {}
+            ".." => {
+                parts.pop();
+            }
+            part => parts.push(part),
+        }
+    }
+    format!("/{}", parts.join("/"))
+}
+
 /// The strict parents of `path`, nearest first, ending at `/`.
 pub fn ancestors(path: &str) -> Vec<String> {
     let mut found = Vec::new();

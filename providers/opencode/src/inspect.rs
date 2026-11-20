@@ -20,7 +20,7 @@ use escadre_provider::kit::import::{NOT_SHOWN, looks_secret, quotable};
 use escadre_provider::kit::inspect::{is_recorded, non_empty, other_skills};
 use escadre_provider::kit::json_keys::Syntax;
 use escadre_provider::kit::paths::{
-    HomeVar, ancestors, has_exact_name, home_var, join, shown, system, up_to,
+    HomeVar, ancestors, has_exact_name, home_var, join, lexical, shown, system, up_to,
 };
 use escadre_provider::kit::rights::Level;
 use escadre_provider::kit::skills::{FrontMatterProblem, front_matter};
@@ -728,22 +728,6 @@ impl<'a> Places<'a> {
         }
         dirs
     }
-}
-
-/// `path` with its `.` and empty parts dropped and each `..` taking off the part before it, as
-/// opencode's own path resolution reads a relative value against `W`.
-fn lexical(path: &str) -> String {
-    let mut parts: Vec<&str> = Vec::new();
-    for part in path.split('/') {
-        match part {
-            "" | "." => {}
-            ".." => {
-                parts.pop();
-            }
-            part => parts.push(part),
-        }
-    }
-    format!("/{}", parts.join("/"))
 }
 
 /// Adds `item` unless it's there already.

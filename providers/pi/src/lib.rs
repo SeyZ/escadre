@@ -4,6 +4,7 @@
 //! `W/.pi/`, which Pi loads only once you trust the workspace. Nothing is written outside `W`.
 #![forbid(unsafe_code)]
 
+mod inspect;
 mod rights;
 mod servers;
 mod settings;
@@ -78,6 +79,11 @@ impl Provider for Pi {
         }
         resources.extend(skill_files(w, ".pi/skills", &agent.skills));
         Ok(resources)
+    }
+
+    /// What Pi loads besides the files Escadre writes in `W` (§7.8), read through `ctx.fs`.
+    fn inspect(&self, agent: &AgentSpec, ctx: &ProviderContext) -> Result<Vec<Diagnostic>> {
+        Ok(inspect::inspect(agent, ctx))
     }
 
     fn read(&self, id: &str, ctx: &ProviderContext) -> Result<Option<String>> {
