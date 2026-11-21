@@ -76,6 +76,16 @@ writeFileSync(
   join(opencode, "escadre.yaml"),
   'agents:\n  reviewer:\n    provider: "@escadre/opencode"\n    workspace: ./ws\n    role: ./reviewer.md\n    rights:\n      deny: [shell]\n',
 );
+// A pi agent, named the long way, so the installed binary proves it ships the pi provider. Pi
+// never asks, so it allows what it runs, as its starter does. It's only validated too: validate
+// reads no Pi settings and never runs pi.
+const pi = join(temp, "pi");
+mkdirSync(pi);
+writeFileSync(join(pi, "reviewer.md"), "Review pull requests.\n");
+writeFileSync(
+  join(pi, "escadre.yaml"),
+  'agents:\n  reviewer:\n    provider: "@escadre/pi"\n    workspace: ./ws\n    role: ./reviewer.md\n    rights:\n      allow: [files.read, files.write, shell]\n',
+);
 
 function fail(message) {
   console.error(`package test failed: ${message}`);
@@ -117,6 +127,7 @@ function check(label, binary, extraEnv = {}) {
   delete env.OPENCODE_CONFIG_DIR;
   delete env.OPENCODE_CONFIG_CONTENT;
   delete env.OPENCODE_DISABLE_CLAUDE_CODE_PROMPT;
+  delete env.PI_CODING_AGENT_DIR;
   expect(`${label} --version`, run(binary, ["--version"], { env }), 0, `escadre ${launcher.version}\n`);
   expect(`${label} validate`, run(binary, ["validate", "--config", example], { env }), 0, "\n  ✓ escadre.yaml is valid (1 agent)\n");
   expect(`${label} validate (codex)`, run(binary, ["validate", "--config", join(codex, "escadre.yaml")], { env }), 0, "\n  ✓ escadre.yaml is valid (1 agent)\n");
@@ -126,6 +137,7 @@ function check(label, binary, extraEnv = {}) {
   expect(`${label} validate (gemini-cli)`, run(binary, ["validate", "--config", join(gemini, "escadre.yaml")], { env }), 0, "\n  ✓ escadre.yaml is valid (1 agent)\n");
   expect(`${label} validate (cursor)`, run(binary, ["validate", "--config", join(cursor, "escadre.yaml")], { env }), 0, "\n  ✓ escadre.yaml is valid (1 agent)\n");
   expect(`${label} validate (opencode)`, run(binary, ["validate", "--config", join(opencode, "escadre.yaml")], { env }), 0, "\n  ✓ escadre.yaml is valid (1 agent)\n");
+  expect(`${label} validate (pi)`, run(binary, ["validate", "--config", join(pi, "escadre.yaml")], { env }), 0, "\n  ✓ escadre.yaml is valid (1 agent)\n");
   expect(`${label} validate (missing config)`, run(binary, ["validate", "--config", join(temp, "missing.yaml")], { env }), 1);
 }
 

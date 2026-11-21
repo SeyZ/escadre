@@ -687,7 +687,7 @@ fn lists_cursor_as_an_experimental_provider() {
 fn lists_opencode_as_an_experimental_provider() {
     let readme = std::fs::read_to_string(repo().join("README.md")).unwrap();
     assert!(readme.contains(
-        "| Cursor | `@escadre/cursor` | Experimental |\n| OpenCode | `@escadre/opencode` | Experimental |\n\nExperimental providers"
+        "| Cursor | `@escadre/cursor` | Experimental |\n| OpenCode | `@escadre/opencode` | Experimental |\n"
     ));
     assert!(readme.contains("so review those yourself.\n\nOn OpenCode, an agent that asks before or denies anything can't hand work to subagents, so they can't get around its rules. Escadre writes `opencode.json` in the format OpenCode 1.x and 2.x both read, and `plan` warns you when a model names a variant (`#high`), which only 2.x supports. OpenCode pastes the variables your tools read into that file as text when it starts, so a value holding a `\"` can break it. When `doctor`, `init` or `import` looks for OpenCode, it runs `opencode --version`, which may update OpenCode's cache.\n\n"));
     let p = empty_project();
@@ -730,4 +730,81 @@ fn lists_opencode_as_an_experimental_provider() {
     let runs: Vec<String> = tools.runs().into_iter().map(|run| run.args).collect();
     assert_eq!(runs, ["--version"]);
     tools.assert_only_version();
+}
+
+/// The README lists Pi as experimental under the package name the binary takes, and each claim of
+/// its note holds: the first `plan` says to trust the workspace, a variable in a header or `env`
+/// is taken only whole or after `Bearer`, a value starting with `!` is refused, and `plan` names
+/// what Pi loads from your own settings without changing it.
+#[test]
+fn lists_pi_as_an_experimental_provider() {
+    let readme = std::fs::read_to_string(repo().join("README.md")).unwrap();
+    assert!(readme.contains(
+        "| OpenCode | `@escadre/opencode` | Experimental |\n| Pi | `@escadre/pi` | Experimental |\n\nExperimental providers"
+    ));
+    assert!(readme.contains("which may update OpenCode's cache.\n\nOn Pi, the `.pi` settings, tools and skills Escadre writes load only after you trust the workspace, so run `pi` there once after the first `apply` and trust it. In a tool's `env` and `headers`, `plan` accepts a variable only as the whole value (`${NAME}`) or after `Bearer`, and refuses any other `$` there and any value starting with `!`, which Pi runs as a command. `plan` also checks what Pi loads from outside the workspace, such as your `~/.pi/agent` settings, MCP servers, extensions and instructions, and the instructions in the folders above it, and tells you about them, but never changes them.\n\n"));
+    let p = empty_project();
+    std::fs::write(p.path("reviewer.md"), "Review pull requests.\n").unwrap();
+    let config = |headers: &str| {
+        format!(
+            "tools:\n  docs:\n    url: https://mcp.example.com/mcp\n    headers:\n{headers}agents:\n  reviewer:\n    provider: \"@escadre/pi\"\n    workspace: ~/ws\n    role: ./reviewer.md\n    tools: [docs]\n    rights:\n      allow: [files.read, files.write, shell, docs.*]\n"
+        )
+    };
+    let bearer = "  ! reviewer: pi support for a variable after Bearer in a header (tools.docs.headers.Authorization) is experimental  escadre.yaml:5:7\n    → check that the server accepts reviewer's calls after apply\n";
+    // A whole variable, or one after `Bearer`, is accepted.
+    std::fs::write(
+        p.path("escadre.yaml"),
+        config("      Authorization: Bearer ${DOCS_TOKEN}\n      X-Team: ${DOCS_TEAM}\n"),
+    )
+    .unwrap();
+    p.escadre()
+        .arg("validate")
+        .assert()
+        .code(0)
+        .stderr(bearer)
+        .stdout("\n  ✓ escadre.yaml is valid (1 agent)\n");
+    // Pi's own settings and the trust the first apply needs, which `plan` names and leaves alone.
+    let agent = p.home.path().join(".pi/agent");
+    std::fs::create_dir_all(&agent).unwrap();
+    std::fs::write(agent.join("AGENTS.md"), "Be terse.\n").unwrap();
+    let home = p.home_snapshot();
+    p.escadre()
+        .arg("plan")
+        .assert()
+        .code(0)
+        .stderr(format!("{bearer}  ! reviewer: pi loads reviewer's .pi settings, tools and skills only after you trust ~/ws, and pi -p skips them until then\n    → after apply, run pi in ~/ws once and trust the project\n  ! reviewer: ~/.pi/agent/AGENTS.md adds instructions to every agent on this machine\n    → empty it, or move its content into a role file\n"))
+        .stdout("\n  + reviewer  pi  create\n      + allow  files.read\n      + allow  files.write\n      + allow  shell\n      + allow  docs.*\n\n  1 to create\n");
+    assert_eq!(home.changed(&p.home_snapshot()), Vec::<PathBuf>::new());
+    // Any other `$`, and a value starting with `!`, is refused.
+    for (value, message, fix) in [
+        (
+            "Token ${DOCS_TOKEN}",
+            "pi reads a variable in tools.docs.headers.X-Team only as the whole value",
+            "make the whole value ${DOCS_TOKEN}",
+        ),
+        (
+            "Token $DOCS_TOKEN",
+            "pi may expand $DOCS_TOKEN in tools.docs.headers.X-Team, and Escadre can't confirm how it reads a $ outside ${NAME}",
+            "make the whole value ${DOCS_TOKEN} if it's a variable, or remove the $",
+        ),
+        (
+            "!cat ~/.docs-token",
+            "pi would run tools.docs.headers.X-Team as a command, since it starts with !",
+            "remove the leading !",
+        ),
+    ] {
+        std::fs::write(
+            p.path("escadre.yaml"),
+            config(&format!("      X-Team: \"{value}\"\n")),
+        )
+        .unwrap();
+        p.escadre()
+            .arg("validate")
+            .assert()
+            .code(1)
+            .stdout("")
+            .stderr(contains(format!(
+                "  ✕ reviewer: {message}  escadre.yaml:5:7\n    → {fix}\n"
+            )));
+    }
 }

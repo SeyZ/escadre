@@ -525,6 +525,28 @@ fn warns_about_variables_of_a_denied_server_opencode_keeps_for_a_tool_it_asks_be
 }
 
 #[test]
+fn warns_about_variables_pi_reads_in_every_field_when_it_runs() {
+    // M8 spec §3.5, §7.5: Pi expands a whole `${NAME}` in `env` and `headers`, and `Bearer
+    // ${NAME}` in a header. `jira.*` is denied and `wiki.*` unlisted, so both servers are written
+    // with `enabled: false` and no `env`, and read nothing (§2.4, §7.4). `notes.*` is denied too,
+    // but `notes.search` is allowed, so its server stays connected and reads its header.
+    let p = project_with(
+        "tools:\n  github:\n    command: npx\n    env:\n      GITHUB_PERSONAL_ACCESS_TOKEN: ${MY_GITHUB_TOKEN}\n  docs:\n    url: https://mcp.example.com/mcp\n    headers:\n      Authorization: Bearer ${MY_DOCS_TOKEN}\n  jira:\n    command: npx\n    env:\n      JIRA_API_TOKEN: ${MY_JIRA_TOKEN}\n  wiki:\n    command: npx\n    env:\n      WIKI_TOKEN: ${MY_WIKI_TOKEN}\n  notes:\n    url: https://mcp.example.com/notes\n    headers:\n      X-Api-Key: ${MY_NOTES_KEY}\nagents:\n  reviewer:\n    provider: pi\n    workspace: ~/agents/reviewer\n    role: ./reviewer.md\n    tools: [github, docs, jira, wiki, notes]\n    rights:\n      allow: [files.read, files.write, shell, github.*, docs.*, notes.search]\n      deny: [jira.*, notes.*]\n",
+    );
+    let tools = Tools::new(&["pi"]);
+    assert_eq!(
+        doctor(&p, &tools),
+        (
+            Some(0),
+            "\n  ✓ escadre.yaml is valid (1 agent)\n  ! reviewer: pi can't ask, so Escadre turns off what escadre.yaml doesn't allow: wiki.*  escadre.yaml:28:5\n    → allow the tools reviewer needs\n  ! reviewer: pi support for a variable after Bearer in a header (tools.docs.headers.Authorization) is experimental  escadre.yaml:9:7\n    → check that the server accepts reviewer's calls after apply\n  ✓ no state yet, nothing applied\n  ! MY_GITHUB_TOKEN isn't set here, and reviewer's tool github reads it when it runs  escadre.yaml:5:7\n    → export it where you run pi\n  ! MY_DOCS_TOKEN isn't set here, and reviewer's tool docs reads it when it runs  escadre.yaml:9:7\n    → export it where you run pi\n  ! MY_NOTES_KEY isn't set here, and reviewer's tool notes reads it when it runs  escadre.yaml:21:7\n    → export it where you run pi\n  ✓ pi 1.5.1 on this machine\n  ! reviewer: pi loads reviewer's .pi settings, tools and skills only after you trust ~/agents/reviewer, and pi -p skips them until then\n    → after apply, run pi in ~/agents/reviewer once and trust the project\n\n  All checks passed, 6 warnings.\n".to_string(),
+            String::new()
+        )
+    );
+    assert_eq!(tools.runs().len(), 1);
+    tools.assert_only_version();
+}
+
+#[test]
 fn prints_every_check_in_json() {
     let p = project_with(REVIEWER);
     let tools = Tools::new(&[]);

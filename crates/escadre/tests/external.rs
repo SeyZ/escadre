@@ -134,7 +134,7 @@ fn still_names_unknown_providers() {
         .arg("validate")
         .assert()
         .code(1)
-        .stderr("  ✕ a: unknown provider \"nope\"  escadre.yaml:3:5\n    → available providers: claude-code, codex, openclaw, hermes, claude-managed-agents, gemini-cli, cursor, opencode\n");
+        .stderr("  ✕ a: unknown provider \"nope\"  escadre.yaml:3:5\n    → available providers: claude-code, codex, openclaw, hermes, claude-managed-agents, gemini-cli, cursor, opencode, pi\n");
 }
 
 #[test]
@@ -151,7 +151,7 @@ fn rejects_names_longer_than_63_characters() {
         .arg("validate")
         .assert()
         .code(1)
-        .stderr(format!("  ✕ a: unknown provider \"{long}\"  escadre.yaml:3:5\n    → available providers: claude-code, codex, openclaw, hermes, claude-managed-agents, gemini-cli, cursor, opencode\n"));
+        .stderr(format!("  ✕ a: unknown provider \"{long}\"  escadre.yaml:3:5\n    → available providers: claude-code, codex, openclaw, hermes, claude-managed-agents, gemini-cli, cursor, opencode, pi\n"));
 }
 
 #[test]
@@ -168,7 +168,7 @@ fn ignores_relative_path_entries() {
         .arg("validate")
         .assert()
         .code(1)
-        .stderr("  ✕ a: unknown provider \"fake\"  escadre.yaml:3:5\n    → available providers: claude-code, codex, openclaw, hermes, claude-managed-agents, gemini-cli, cursor, opencode\n");
+        .stderr("  ✕ a: unknown provider \"fake\"  escadre.yaml:3:5\n    → available providers: claude-code, codex, openclaw, hermes, claude-managed-agents, gemini-cli, cursor, opencode, pi\n");
 }
 
 /// A community provider with Slack channels, in `sh`: it materializes both Slack secrets and
@@ -856,7 +856,7 @@ fn gives_community_providers_the_system_root_and_what_state_knows() {
         .assert()
         .code(1)
         .stdout("")
-        .stderr("  ✕ --path needs --provider set to claude-code, codex, gemini-cli, cursor or opencode\n");
+        .stderr("  ✕ --path needs --provider set to claude-code, codex, gemini-cli, cursor, opencode or pi\n");
 }
 
 #[cfg(unix)]

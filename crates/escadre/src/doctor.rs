@@ -540,26 +540,28 @@ struct Expansion {
     binary: &'static str,
     /// Only `env` values: Gemini CLI expands variables nowhere else (M8 spec §4.5).
     env_only: bool,
-    /// A `<tool>.*` deny turns the server off, so it reads none of its variables (M8 spec §2.4),
-    /// unless one of its tools is allowed or asked: `opencode` keeps the server for it (§6.4),
-    /// and the other providers reject such a right, so `doctor` never gets that far.
-    off_when_denied: bool,
+    /// The levels of `<tool>.*` that turn the server off, so it reads none of its variables
+    /// (M8 spec §2.4): a deny, and on `pi` an unlisted server too (§7.4). A server stays on while
+    /// one of its tools is allowed or asked: `opencode` and `pi` keep it for that tool (§6.4,
+    /// §7.4), and the other providers reject such a right, so `doctor` never gets that far.
+    off_at: &'static [Level],
 }
 
 /// The providers whose tools expand variables at run time (§9.1, M8 spec §3.5).
 fn expansion(provider: &str) -> Option<Expansion> {
-    let (binary, env_only, off_when_denied) = match provider {
-        "claude-code" => ("claude", false, false),
-        "codex" => ("codex", false, false),
-        "gemini-cli" => ("gemini", true, true),
-        "cursor" => ("agent", false, true),
-        "opencode" => ("opencode", false, true),
+    let (binary, env_only, off_at): (_, _, &[Level]) = match provider {
+        "claude-code" => ("claude", false, &[]),
+        "codex" => ("codex", false, &[]),
+        "gemini-cli" => ("gemini", true, &[Level::Deny]),
+        "cursor" => ("agent", false, &[Level::Deny]),
+        "opencode" => ("opencode", false, &[Level::Deny]),
+        "pi" => ("pi", false, &[Level::Deny, Level::Unlisted]),
         _ => return None,
     };
     Some(Expansion {
         binary,
         env_only,
-        off_when_denied,
+        off_at,
     })
 }
 
@@ -587,10 +589,7 @@ fn runtime_variables(
                 .iter()
                 .chain(&rights.ask)
                 .any(|right| matches!(right, Right::Mcp { tool, .. } if tool == name));
-            if expansion.off_when_denied
-                && level(rights, &all) == Level::Deny
-                && !kept_for_its_tools
-            {
+            if expansion.off_at.contains(&level(rights, &all)) && !kept_for_its_tools {
                 continue;
             }
             let at = |rest: &[&str]| {

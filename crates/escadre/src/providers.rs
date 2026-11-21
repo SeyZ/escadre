@@ -12,6 +12,7 @@ use escadre_gemini_cli::GeminiCli;
 use escadre_hermes::Hermes;
 use escadre_openclaw::OpenClaw;
 use escadre_opencode::Opencode;
+use escadre_pi::Pi;
 use escadre_provider::plugin::{ExternalProvider, SpawnError, StderrSink};
 use escadre_provider::{
     AgentSpec, Capabilities, ChangeAction, ChannelTypeSupport, DetectContext, Detection,
@@ -53,6 +54,7 @@ pub fn builtins() -> Vec<Arc<dyn Provider>> {
         Arc::new(GeminiCli),
         Arc::new(Cursor),
         Arc::new(Opencode),
+        Arc::new(Pi),
     ]
 }
 
