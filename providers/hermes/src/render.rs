@@ -3,6 +3,7 @@
 
 use std::collections::BTreeMap;
 
+use escadre_provider::kit::grammar::fill;
 use escadre_provider::kit::workspace::instruction;
 use escadre_provider::{
     AgentSpec, ChannelSpec, Error, HostInfo, Resource, Result, Secret, ToolSpec, block_id,
@@ -139,24 +140,6 @@ fn filled<'a>(
         .into_iter()
         .map(|(k, v)| (k.clone(), Yaml::Str(fill(v, vars))));
     Yaml::Map(entries.collect())
-}
-
-/// `value` with each `${NAME}` replaced by `vars[NAME]`: the value, or its placeholder.
-fn fill(value: &str, vars: &BTreeMap<String, Secret>) -> String {
-    let mut out = String::new();
-    let mut rest = value;
-    while let Some(start) = rest.find("${") {
-        let after = &rest[start + 2..];
-        let Some(end) = after.find('}') else { break };
-        out.push_str(&rest[..start]);
-        match vars.get(&after[..end]) {
-            Some(secret) => out.push_str(secret.expose()),
-            None => out.push_str(&rest[start..start + end + 3]),
-        }
-        rest = &after[end + 1..];
-    }
-    out.push_str(rest);
-    out
 }
 
 /// A channel's lines in the profile's `.env` (M5 spec §4.3), values unquoted.

@@ -1,0 +1,149 @@
+//! The agent's MCP servers in `W/.kimi-code/mcp.json` (M8 spec §8.5). Kimi takes literal
+//! strings and expands no `${VAR}`, so Escadre writes the values of `env` and `headers` in, and a
+//! variable anywhere else is `kimi/variable`.
+
+use std::collections::BTreeMap;
+
+use escadre_provider::kit::grammar::{fill, first_variable, references};
+use escadre_provider::kit::import::{NOT_SHOWN, looks_secret};
+use escadre_provider::kit::workspace::json;
+use escadre_provider::{AgentSpec, Diagnostic, PathSegment, Secret, ToolSpec};
+use serde_json::{Map, Value};
+
+use crate::rights::written;
+
+/// The tools whose server `mcp.json` starts, in agent order.
+fn servers(agent: &AgentSpec) -> impl Iterator<Item = &ToolSpec> {
+    agent
+        .tools
+        .iter()
+        .filter(|tool| written(&agent.rights, tool.name()))
+}
+
+/// `{ "mcpServers": { ... } }`, or `None` without a server to start.
+pub(crate) fn mcp_json(agent: &AgentSpec) -> Option<String> {
+    let servers: Map<String, Value> = servers(agent)
+        .map(|tool| (tool.name().to_string(), server(tool, &agent.vars)))
+        .collect();
+    if servers.is_empty() {
+        return None;
+    }
+    let mut root = Map::new();
+    root.insert("mcpServers".into(), Value::Object(servers));
+    Some(json(&Value::Object(root)))
+}
+
+/// stdio: `command`, `args` and `env` when not empty; http: `url`, `headers` when not empty. No
+/// `transport`: Kimi infers it from `command` or `url`.
+fn server(tool: &ToolSpec, vars: &BTreeMap<String, Secret>) -> Value {
+    let mut entries = Map::new();
+    match tool {
+        ToolSpec::Stdio {
+            command, args, env, ..
+        } => {
+            entries.insert("command".into(), Value::String(command.clone()));
+            if !args.is_empty() {
+                let args = args.iter().cloned().map(Value::String).collect();
+                entries.insert("args".into(), Value::Array(args));
+            }
+            if !env.is_empty() {
+                entries.insert("env".into(), filled(env, vars));
+            }
+        }
+        ToolSpec::Http { url, headers, .. } => {
+            entries.insert("url".into(), Value::String(url.clone()));
+            if !headers.is_empty() {
+                entries.insert("headers".into(), filled(headers, vars));
+            }
+        }
+    }
+    Value::Object(entries)
+}
+
+/// `values` as an object, with their variables written in.
+fn filled<'a>(
+    values: impl IntoIterator<Item = (&'a String, &'a String)>,
+    vars: &BTreeMap<String, Secret>,
+) -> Value {
+    let entries = values
+        .into_iter()
+        .map(|(key, value)| (key.clone(), Value::String(fill(value, vars))));
+    Value::Object(entries.collect())
+}
+
+/// The variables of the `env` and `headers` values of each server `mcp.json` starts, in agent
+/// order, each name once: what `apply` writes in.
+pub(crate) fn materialized(agent: &AgentSpec) -> Vec<String> {
+    let mut names: Vec<String> = Vec::new();
+    for tool in servers(agent) {
+        let values = match tool {
+            ToolSpec::Stdio { env, .. } => env.values(),
+            ToolSpec::Http { headers, .. } => headers.values(),
+        };
+        for name in values.flat_map(|value| references(value)) {
+            if !names.iter().any(|n| n == name) {
+                names.push(name.to_string());
+            }
+        }
+    }
+    names
+}
+
+/// `kimi/variable` for each `command`, `args` or `url` value holding a variable, every tool in
+/// agent order (a server left out included), at that value's path.
+pub(crate) fn check(agent: &AgentSpec) -> Vec<Diagnostic> {
+    let mut found = Vec::new();
+    for tool in &agent.tools {
+        let name = tool.name();
+        let path = |keys: &[PathSegment]| {
+            let mut path: Vec<PathSegment> = vec!["tools".into(), name.into()];
+            path.extend_from_slice(keys);
+            path
+        };
+        // Each value, its path, and the command-line field it fills; `None` for the URL.
+        let mut values: Vec<(&str, Vec<PathSegment>, Option<String>)> = Vec::new();
+        match tool {
+            ToolSpec::Stdio { command, args, .. } => {
+                values.push((command, path(&["command".into()]), Some("command".into())));
+                for (i, arg) in args.iter().enumerate() {
+                    let at = path(&["args".into(), i.into()]);
+                    values.push((arg, at, Some(format!("args[{i}]"))));
+                }
+            }
+            ToolSpec::Http { url, .. } => values.push((url, path(&["url".into()]), None)),
+        }
+        for (value, at, field) in values {
+            let Some(variable) = first_variable(value) else {
+                continue;
+            };
+            // DECISIONS 97: a name that looks like a secret is never quoted, in the message or
+            // in the fix.
+            let hidden = looks_secret(variable);
+            let (shown, marker) = match hidden {
+                true => ("a variable".to_string(), format!(" {NOT_SHOWN}")),
+                false => (format!("${{{variable}}}"), String::new()),
+            };
+            let d = match field {
+                Some(field) => Diagnostic::error(
+                    "kimi/variable",
+                    format!(
+                        "kimi would put {shown} on the command line of tools.{name} ({field}){marker}"
+                    ),
+                )
+                .with_fix(match hidden {
+                    true => "pass it through env instead, as a variable".to_string(),
+                    false => format!(
+                        "pass it through env instead, e.g. {variable}: ${{{variable}}}"
+                    ),
+                }),
+                None => Diagnostic::error(
+                    "kimi/variable",
+                    format!("kimi would put {shown} in the URL of tools.{name}{marker}"),
+                )
+                .with_fix("move it to a header"),
+            };
+            found.push(d.with_agent(&agent.name).with_path(at));
+        }
+    }
+    found
+}

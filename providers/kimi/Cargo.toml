@@ -1,0 +1,16 @@
+[package]
+name = "escadre-kimi"
+description = "The kimi provider for Escadre"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+escadre-provider.workspace = true
+serde_json.workspace = true
+
+[dev-dependencies]
+escadre-provider = { workspace = true, features = ["testing"] }
+indexmap.workspace = true

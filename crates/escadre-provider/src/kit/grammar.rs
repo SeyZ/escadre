@@ -1,5 +1,9 @@
 //! M1's and M4's small grammars, shared by the core and every provider, without a regex engine.
 
+use std::collections::BTreeMap;
+
+use crate::Secret;
+
 /// Tool names that would clash with built-in rights.
 pub const RESERVED_TOOL_NAMES: [&str; 3] = ["shell", "files", "web"];
 
@@ -62,6 +66,26 @@ pub fn references(value: &str) -> Vec<&str> {
         rest = &after[end + 1..];
     }
     names
+}
+
+/// `value` with each closed `${NAME}` replaced by `vars[NAME]` (its value, or its placeholder),
+/// and kept as written when `vars` doesn't hold it: how a provider that materializes values
+/// (`hermes`, `kimi`) writes them in. The text a value brings in is never read again.
+pub fn fill(value: &str, vars: &BTreeMap<String, Secret>) -> String {
+    let mut out = String::new();
+    let mut rest = value;
+    while let Some(start) = rest.find("${") {
+        let after = &rest[start + 2..];
+        let Some(end) = after.find('}') else { break };
+        out.push_str(&rest[..start]);
+        match vars.get(&after[..end]) {
+            Some(secret) => out.push_str(secret.expose()),
+            None => out.push_str(&rest[start..start + end + 3]),
+        }
+        rest = &after[end + 1..];
+    }
+    out.push_str(rest);
+    out
 }
 
 /// `first`, then at least six uppercase letters or digits.
