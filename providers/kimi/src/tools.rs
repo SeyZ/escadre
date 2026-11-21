@@ -23,15 +23,24 @@ fn servers(agent: &AgentSpec) -> impl Iterator<Item = &ToolSpec> {
 
 /// `{ "mcpServers": { ... } }`, or `None` without a server to start.
 pub(crate) fn mcp_json(agent: &AgentSpec) -> Option<String> {
-    let servers: Map<String, Value> = servers(agent)
-        .map(|tool| (tool.name().to_string(), server(tool, &agent.vars)))
+    let mut servers = servers(agent).peekable();
+    servers.peek()?;
+    Some(document(servers, &agent.vars))
+}
+
+/// `{ "mcpServers": { ... } }` for `servers`, in their order, with the values of `vars` written
+/// in.
+pub(crate) fn document<'a>(
+    servers: impl IntoIterator<Item = &'a ToolSpec>,
+    vars: &BTreeMap<String, Secret>,
+) -> String {
+    let servers: Map<String, Value> = servers
+        .into_iter()
+        .map(|tool| (tool.name().to_string(), server(tool, vars)))
         .collect();
-    if servers.is_empty() {
-        return None;
-    }
     let mut root = Map::new();
     root.insert("mcpServers".into(), Value::Object(servers));
-    Some(json(&Value::Object(root)))
+    json(&Value::Object(root))
 }
 
 /// stdio: `command`, `args` and `env` when not empty; http: `url`, `headers` when not empty. No

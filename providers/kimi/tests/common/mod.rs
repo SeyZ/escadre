@@ -17,6 +17,70 @@ pub const W: &str = "/home/me/agents/reviewer";
 /// `skills/code-review/SKILL.md` of §2.8.
 pub const SKILL_MD: &str = "---\nname: code-review\ndescription: Review a pull request for bugs and missing tests.\n---\n\nRead the diff, then list the bugs and the missing tests.\n";
 
+/// §8.3's `W/.kimi-code/agents/reviewer.md`, as `example()` renders it.
+pub const AGENT_FILE: &str = r#"---
+name: reviewer
+description: "Managed by Escadre. Edit escadre.yaml instead."
+tools: ["Read", "Grep", "Glob", "ReadMediaFile", "Write", "Edit", "mcp__github__*", "mcp__docs__*"]
+disallowedTools: ["Bash", "FetchURL", "WebSearch", "mcp__github__merge*pull*request"]
+subagents: []
+---
+
+You review pull requests.
+"#;
+
+/// Native texts of `AGENT_FILE` that normalize to it (§8.9's front matter model rule, M7's
+/// instruction rule for the body).
+pub const AGENT_FILE_VARIANTS: [&str; 3] = [
+    // Keys reordered, block lists indented two ways, plain scalars, no blank line before the
+    // body and no trailing newline.
+    "---\nsubagents: []\ndisallowedTools:\n    - Bash\n    - FetchURL\n    - WebSearch\n    - \"mcp__github__merge*pull*request\"\ntools:\n  - Read\n  - Grep\n  - Glob\n  - ReadMediaFile\n  - Write\n  - Edit\n  - mcp__github__*\n  - mcp__docs__*\ndescription: Managed by Escadre. Edit escadre.yaml instead.\nname: reviewer\n---\nYou review pull requests.",
+    // Comma-separated strings, single quotes, an empty flow list with a space, and the body
+    // with Escadre's instruction header and extra trailing newlines.
+    "---\nname: 'reviewer'\ndescription: 'Managed by Escadre. Edit escadre.yaml instead.'\ntools: Read, Grep, Glob, ReadMediaFile, Write, Edit, mcp__github__*, mcp__docs__*\ndisallowedTools: \"Bash,FetchURL,WebSearch,mcp__github__merge*pull*request\"\nsubagents: [ ]\n---\n\n<!-- Managed by Escadre. Edit escadre.yaml instead. -->\n\nYou review pull requests.\n\n\n",
+    // Flow lists spaced otherwise, partly unquoted.
+    "---\nname: reviewer\ndescription: \"Managed by Escadre. Edit escadre.yaml instead.\"\ntools: [Read,Grep,Glob,ReadMediaFile,Write,Edit,\"mcp__github__*\",\"mcp__docs__*\"]\ndisallowedTools: [ Bash , FetchURL , WebSearch , \"mcp__github__merge*pull*request\" ]\nsubagents: []\n---\n\nYou review pull requests.\n",
+];
+
+/// §8.3's `W/.kimi-code/mcp.json` as state hashes it: the placeholder render of `example()`.
+pub const MCP_JSON_PLACEHOLDERS: &str = r#"{
+  "mcpServers": {
+    "github": {
+      "command": "npx",
+      "args": [
+        "-y",
+        "@modelcontextprotocol/server-github"
+      ],
+      "env": {
+        "GITHUB_PERSONAL_ACCESS_TOKEN": "${GITHUB_TOKEN}"
+      }
+    },
+    "docs": {
+      "url": "https://mcp.example.com/mcp",
+      "headers": {
+        "Authorization": "Bearer ${DOCS_TOKEN}"
+      }
+    }
+  }
+}
+"#;
+
+/// Native texts of `MCP_JSON_PLACEHOLDERS` that normalize to it (§8.9's model rule).
+pub const MCP_JSON_VARIANTS: [&str; 2] = [
+    // Keys reordered, on one line, with the transport Kimi infers, and no trailing newline.
+    r#"{"mcpServers":{"github":{"env":{"GITHUB_PERSONAL_ACCESS_TOKEN":"${GITHUB_TOKEN}"},"transport":"stdio","args":["-y","@modelcontextprotocol/server-github"],"command":"npx"},"docs":{"headers":{"Authorization":"Bearer ${DOCS_TOKEN}"},"url":"https://mcp.example.com/mcp","transport":"http"}}}"#,
+    // Four spaces, and arrays and objects on one line.
+    "{\n    \"mcpServers\": {\n        \"github\": {\n            \"command\": \"npx\",\n            \"args\": [\"-y\", \"@modelcontextprotocol/server-github\"],\n            \"env\": {\"GITHUB_PERSONAL_ACCESS_TOKEN\": \"${GITHUB_TOKEN}\"}\n        },\n        \"docs\": {\n            \"url\": \"https://mcp.example.com/mcp\",\n            \"headers\": {\"Authorization\": \"Bearer ${DOCS_TOKEN}\"}\n        }\n    }\n}\n",
+];
+
+/// `.kimi-code/.gitignore`, which normalizes only to itself.
+pub const GITIGNORE: &str = "# Managed by Escadre. Edit escadre.yaml instead.\nmcp.json\n";
+
+/// The id of `label` in `W`.
+pub fn id(label: &str) -> String {
+    format!("file:{W}/{label}")
+}
+
 /// A right as `escadre.yaml` writes it.
 pub fn right(text: &str) -> Right {
     match BuiltinRight::from_name(text) {

@@ -5,7 +5,9 @@
 
 use crate::kit::grammar::is_tool_name;
 use crate::kit::walk;
-use crate::{Diagnostic, EntryKind, FileSystem, Unsupported};
+use crate::{
+    Diagnostic, EntryKind, FileSystem, ImportedAgent, ImportedSecret, Secret, Unsupported,
+};
 
 /// The first line of every instruction file Escadre writes (M1 §6), next to the writer.
 pub use crate::kit::workspace::HEADER;
@@ -441,6 +443,51 @@ pub fn read_or_row(
             None
         }
     }
+}
+
+/// `<label> <holder> has <what> that looks like it holds a secret, so it isn't shown`, for an
+/// `env` key or header name of a tool whose values the provider writes (hermes, kimi): such a
+/// key is never shown, and never goes to `escadre.yaml` (DECISIONS 80, 94).
+pub fn hidden_key(label: &str, holder: &str, what: &str) -> Unsupported {
+    Unsupported::new(
+        label,
+        format!("{holder} has {what} that looks like it holds a secret, so it isn't shown"),
+    )
+    .with_fix("rename it, then rerun escadre import")
+}
+
+/// `value` when a row may quote it as the reference it holds: one plain `${NAME}` whose name
+/// doesn't look like a secret (DECISIONS 80, M7 R6).
+pub fn plain_reference(value: &str) -> Option<&str> {
+    (is_variable(value) && !looks_secret(&value[2..value.len() - 1])).then_some(value)
+}
+
+/// For a provider that writes values (hermes, kimi): the variable `value`, found at `from`,
+/// moves to. That's the first name §7.4 proposes for `slot`, which never involves the agent's
+/// name, or that name with `_2`, `_3`, … when the agent already holds another value under it;
+/// a value already held under a name shares it. The core then picks each final name from
+/// `slot`.
+pub fn take_value(a: &mut ImportedAgent, slot: &SecretSlot, value: &str, from: String) -> String {
+    let first = variable_candidates("", slot)
+        .into_iter()
+        .next()
+        .unwrap_or_default();
+    let free = |name: &str| a.vars.get(name).is_none_or(|v| v.expose() == value);
+    let name = match free(&first) {
+        true => first,
+        false => (2..)
+            .map(|n| format!("{first}_{n}"))
+            .find(|name| free(name))
+            .unwrap_or_default(),
+    };
+    if !a.vars.contains_key(&name) {
+        a.vars.insert(name.clone(), Secret::new(value.to_string()));
+        a.secrets.push(ImportedSecret {
+            name: name.clone(),
+            from,
+        });
+    }
+    name
 }
 
 /// The label for a secret no name can be shown for.

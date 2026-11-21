@@ -9,13 +9,14 @@ use escadre_provider::kit::dotenv::{self, EnvLine};
 use escadre_provider::kit::grammar::{is_slack_user, is_telegram_user};
 use escadre_provider::kit::import::{
     NOT_SHOWN, SecretSlot, agent_name, args_secret, bad_server_name, command_warnings,
-    follows_value_rules, instruction_body, is_secret_name, is_variable, listed, literal_url,
-    literal_value, looks_secret, push_once, url_has_credential, variable_candidates,
+    follows_value_rules, hidden_key, instruction_body, is_secret_name, listed, literal_url,
+    literal_value, looks_secret, plain_reference, push_once, take_value as take,
+    url_has_credential,
 };
 use escadre_provider::kit::walk::{skills, unreadable};
 use escadre_provider::{
-    ChannelSpec, Diagnostic, EntryKind, Error, ImportedAgent, ImportedSecret, ListContext, Result,
-    Secret, ToolSpec, Unsupported, read_block,
+    ChannelSpec, Diagnostic, EntryKind, Error, ImportedAgent, ListContext, Result, ToolSpec,
+    Unsupported, read_block,
 };
 
 use crate::BLOCK;
@@ -348,11 +349,11 @@ impl<'a> Profile<'a> {
         // A value that reads a variable: Escadre writes values there (M5 §6). It's quoted only
         // when it's one plain `${NAME}` that doesn't look like a secret (R6, DECISIONS 80).
         let reads = |what: &str, key: &str, value: &str| {
-            let shown = match is_variable(value) && !looks_secret(&value[2..value.len() - 1]) {
-                true => {
+            let shown = match plain_reference(value) {
+                Some(value) => {
                     format!("{at} reads {what} {key} from {value}, and Escadre writes values there")
                 }
-                false => format!(
+                None => format!(
                     "{at} reads {what} {key} from a variable, and Escadre writes values there"
                 ),
             };
@@ -361,13 +362,7 @@ impl<'a> Profile<'a> {
             )
         };
         // A key that looks like a secret is never shown, and never goes to `escadre.yaml`.
-        let hidden_key = |what: &str| {
-            Unsupported::new(
-                IN_SETTINGS,
-                format!("{at} has {what} that looks like it holds a secret, so it isn't shown"),
-            )
-            .with_fix("rename it, then rerun escadre import")
-        };
+        let hidden_key = |what: &str| hidden_key(IN_SETTINGS, &at, what);
         match entry {
             Server::Stdio { command, args, env } => {
                 // R9: a secret in the args is refused, naming only what `secret_flag` names.
@@ -703,32 +698,6 @@ impl<'a> Profile<'a> {
 /// A profile name that isn't an agent name and looks like a secret is never shown (DECISIONS 80).
 fn hides(name: &str) -> bool {
     !is_name(name) && looks_secret(name)
-}
-
-/// The variable `value`, found at `from`, moves to: the first name §7.4 proposes for `slot`,
-/// which never involves the agent's name, or that name with `_2`, `_3`, … when the agent already
-/// holds another value under it. The core then picks each final name from `slot`.
-fn take(a: &mut ImportedAgent, slot: &SecretSlot, value: &str, from: String) -> String {
-    let first = variable_candidates("", slot)
-        .into_iter()
-        .next()
-        .unwrap_or_default();
-    let free = |name: &str| a.vars.get(name).is_none_or(|v| v.expose() == value);
-    let name = match free(&first) {
-        true => first,
-        false => (2..)
-            .map(|n| format!("{first}_{n}"))
-            .find(|name| free(name))
-            .unwrap_or_default(),
-    };
-    if !a.vars.contains_key(&name) {
-        a.vars.insert(name.clone(), Secret::new(value.to_string()));
-        a.secrets.push(ImportedSecret {
-            name: name.clone(),
-            from,
-        });
-    }
-    name
 }
 
 /// `hermes/duplicate-block`'s wording as a row: `file` opens Escadre's block `block` twice.

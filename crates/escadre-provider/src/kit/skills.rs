@@ -110,8 +110,10 @@ fn top_level(yaml: &str) -> Result<Vec<(String, Option<String>)>, FrontMatterPro
     Ok(pairs)
 }
 
-/// The index just past the node that starts at `start`.
-fn node_end(events: &[Event], start: usize) -> usize {
+/// The index just past the YAML node whose events start at `events[start]`, as `saphyr-parser`
+/// gives them: one event for a scalar or an alias, to the matching end for a sequence or a
+/// mapping.
+pub fn node_end(events: &[Event], start: usize) -> usize {
     let mut depth = 0usize;
     for (i, event) in events.iter().enumerate().skip(start) {
         match event {

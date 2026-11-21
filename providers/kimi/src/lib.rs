@@ -7,15 +7,18 @@
 
 mod agent_file;
 mod check;
+mod detect;
 mod inspect;
+mod list;
+mod model;
 mod rights;
 mod tools;
 
 use escadre_provider::kit::diagnostics::needs_workspace;
 use escadre_provider::kit::workspace::{Layout, Shape, file, skill_files};
 use escadre_provider::{
-    AgentSpec, Capabilities, ChangeAction, Diagnostic, Error, HostInfo, ListPaths, Provider,
-    ProviderContext, Resource, Result,
+    AgentSpec, Capabilities, ChangeAction, DetectContext, Detection, Diagnostic, Error, HostInfo,
+    ImportedAgent, ListContext, ListPaths, Provider, ProviderContext, Resource, Result,
 };
 
 pub struct Kimi;
@@ -58,6 +61,24 @@ impl Provider for Kimi {
             list_paths: ListPaths::Required,
             ..Capabilities::default()
         }
+    }
+
+    /// The binary `kimi` and its version; `K` as the exists check (§8.9). No starter: every agent
+    /// gets `kimi/experimental` (§3.5).
+    fn detect(&self, ctx: &DetectContext) -> Detection {
+        detect::detect(ctx)
+    }
+
+    /// The agent files of each `--path` directory (§8.9). Never fails: what can't be read is a
+    /// row on its candidate.
+    fn list(&self, ctx: &ListContext) -> Result<Vec<ImportedAgent>> {
+        Ok(list::list(ctx))
+    }
+
+    /// §8.9: the agent file by its front matter and body, `mcp.json` by its model, the rest as
+    /// it is.
+    fn normalize(&self, id: &str, text: &str) -> Result<String> {
+        Ok(model::normalize(id, text))
     }
 
     fn check(&self, agent: &AgentSpec) -> Vec<Diagnostic> {

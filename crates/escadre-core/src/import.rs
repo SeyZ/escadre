@@ -935,12 +935,15 @@ impl<'a> Engine<'a> {
         let config = inputs.config;
         let state = inputs.state;
         let workspace_identity = agent.workspace.as_deref() == Some(agent.identity.as_str());
-        // §7.5 rule 1: the same agent.
+        // §7.5 rule 1: the same agent. A workspace can hold several agents whose names come from
+        // their own files (kimi's agent files), so such a one is the same only by name too (R26).
         let home = self.home();
+        let by_name = workspace_identity && agent.name_is_native;
         let same = self.current.agents.iter().find(|a| {
             a.spec.provider == name_of
                 && a.target.as_ref().map(|t| t.name.clone()) == self.request.on
                 && identity_of(a, workspace_identity, &home) == agent.identity
+                && (!by_name || a.spec.name == agent.name)
         });
         if let Some(existing) = same {
             if state.agents.contains_key(&existing.spec.name) {
@@ -2331,6 +2334,8 @@ mod tests {
     ) -> (Preview, Arc<Seen>) {
         let dir = tempfile::TempDir::new().unwrap();
         let path = dir.path().join("escadre.yaml");
+        std::fs::create_dir_all(dir.path().join("roles")).unwrap();
+        std::fs::write(dir.path().join("roles/reviewer.md"), "Help.\n").unwrap();
         let config = load_config_source(text, &path, "escadre.yaml")
             .config
             .unwrap();
@@ -2409,6 +2414,29 @@ mod tests {
         let moved = (Field::Scalar("${T_K}".into()), vec!["T_K".to_string()]);
         assert_eq!(named(&[("K", "test-value-other-0006")]), moved);
         assert_eq!(named(&[]), moved);
+    }
+
+    /// R26 (§7.5 rule 1): an agent whose name comes from its own file is the configured agent of
+    /// its workspace only under that agent's name, since one workspace can hold several such
+    /// files (kimi's agent files); a name import picks itself still matches by workspace alone.
+    #[test]
+    fn matches_an_agent_with_a_native_name_in_a_workspace_by_its_name_too() {
+        let text = "agents:\n  reviewer:\n    provider: fake\n    workspace: /agents/reviewer\n    role: ./roles/reviewer.md\n";
+        let request = ImportRequest {
+            provider: Some("fake".into()),
+            ..ImportRequest::default()
+        };
+        let in_workspace = |name: &str, native: bool| {
+            let mut agent = listed(name, CANARY);
+            agent.identity = "/agents/reviewer".into();
+            agent.workspace = Some("/agents/reviewer".into());
+            agent.name_is_native = native;
+            let (preview, _) = preview_in(text, &BTreeMap::new(), vec![agent], true, &request);
+            preview.candidates[0].name.clone()
+        };
+        assert_eq!(in_workspace("helper", true), "helper");
+        assert_eq!(in_workspace("reviewer", true), "reviewer");
+        assert_eq!(in_workspace("helper", false), "reviewer");
     }
 
     /// DECISIONS 83 (e), (g): `--as` on an agent whose name is native, and names that all miss,

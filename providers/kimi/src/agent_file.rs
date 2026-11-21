@@ -6,7 +6,7 @@ use escadre_provider::AgentSpec;
 use crate::rights::Lists;
 
 /// The `description` Kimi requires.
-const DESCRIPTION: &str = "Managed by Escadre. Edit escadre.yaml instead.";
+pub(crate) const DESCRIPTION: &str = "Managed by Escadre. Edit escadre.yaml instead.";
 
 /// The agent file's label: `.kimi-code/agents/<name>.md`.
 pub(crate) fn label(name: &str) -> String {
@@ -27,7 +27,7 @@ pub(crate) fn render(agent: &AgentSpec, lists: &Lists) -> String {
 
 /// The agent's name as a YAML scalar: plain, or double-quoted when YAML would read the plain
 /// word as a boolean or a null (`true`, `no`, `null`, ...), so Kimi always reads a string.
-fn name(name: &str) -> String {
+pub(crate) fn name(name: &str) -> String {
     const NOT_STRINGS: [&str; 9] = ["null", "true", "false", "yes", "no", "on", "off", "y", "n"];
     match NOT_STRINGS.contains(&name) {
         true => format!("\"{name}\""),
@@ -35,11 +35,17 @@ fn name(name: &str) -> String {
     }
 }
 
-/// A flow list of double-quoted strings, `[]` when empty. Tool names and patterns hold only
-/// letters, digits, `_` and `*`, so nothing needs escaping.
-fn flow(items: &[String]) -> String {
-    let quoted: Vec<String> = items.iter().map(|item| format!("\"{item}\"")).collect();
+/// A flow list of double-quoted strings, `[]` when empty.
+pub(crate) fn flow(items: &[String]) -> String {
+    let quoted: Vec<String> = items.iter().map(|item| quote(item)).collect();
     format!("[{}]", quoted.join(", "))
+}
+
+/// `text` as a double-quoted YAML string: its JSON form, which escapes what YAML needs escaped.
+/// Tool names and patterns hold only letters, digits, `-`, `_` and `*`, so they're written as
+/// they are.
+pub(crate) fn quote(text: &str) -> String {
+    serde_json::Value::from(text).to_string()
 }
 
 /// Whether Kimi accepts `name` as an agent name: `/^[a-z0-9]+(?:-[a-z0-9]+)*$/`.
