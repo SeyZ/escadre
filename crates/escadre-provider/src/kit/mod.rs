@@ -13,5 +13,6 @@ pub mod paths;
 pub mod rights;
 pub mod skills;
 pub mod toml_write;
+pub mod values;
 pub mod walk;
 pub mod workspace;

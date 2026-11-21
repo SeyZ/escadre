@@ -7,6 +7,7 @@
 
 mod agent_file;
 mod check;
+mod inspect;
 mod rights;
 mod tools;
 
@@ -61,6 +62,13 @@ impl Provider for Kimi {
 
     fn check(&self, agent: &AgentSpec) -> Vec<Diagnostic> {
         check::check(agent)
+    }
+
+    /// What Kimi loads besides the agent's workspace: other MCP servers, agent files,
+    /// instructions and skills (§8.8). Never writes, and never fails: what it can't read is a
+    /// row.
+    fn inspect(&self, agent: &AgentSpec, ctx: &ProviderContext) -> Result<Vec<Diagnostic>> {
+        Ok(inspect::inspect(agent, ctx))
     }
 
     /// The agent file, then `mcp.json` and its `.gitignore` when a server is written, then the
