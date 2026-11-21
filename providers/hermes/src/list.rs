@@ -10,8 +10,8 @@ use escadre_provider::kit::grammar::{is_slack_user, is_telegram_user};
 use escadre_provider::kit::import::{
     NOT_SHOWN, SecretSlot, agent_name, args_secret, bad_server_name, command_warnings,
     follows_value_rules, hidden_key, instruction_body, is_secret_name, listed, literal_url,
-    literal_value, looks_secret, plain_reference, push_once, take_value as take,
-    url_has_credential,
+    literal_value, looks_secret, plain_reference, push_once, take_value as take, unusable_secret,
+    unusable_secret_row, url_has_credential,
 };
 use escadre_provider::kit::walk::{skills, unreadable};
 use escadre_provider::{
@@ -376,6 +376,9 @@ impl<'a> Profile<'a> {
                         rows.push(reads("env", key, value));
                     } else if value.is_empty() {
                         kept.insert(key.clone(), String::new());
+                    } else if unusable_secret(value) {
+                        // DECISIONS 115: it can't be a variable, and never stays as text.
+                        rows.push(unusable_secret_row(IN_SETTINGS, &at, "env", key));
                     } else if !is_secret_name(key) && !follows_value_rules(value) {
                         // DECISIONS 87: text no rule makes a secret stays text.
                         literals.push(literal_value(&format!("tools.{server}.env.{key}")));
@@ -423,14 +426,19 @@ impl<'a> Profile<'a> {
                         kept.insert(header.clone(), String::new());
                         continue;
                     }
+                    let token = value
+                        .strip_prefix("Bearer ")
+                        .filter(|t| !t.is_empty() && header.eq_ignore_ascii_case("authorization"));
+                    // DECISIONS 115: it can't be a variable, and never stays as text.
+                    if unusable_secret(token.unwrap_or(value)) {
+                        rows.push(unusable_secret_row(IN_SETTINGS, &at, "header", header));
+                        continue;
+                    }
                     if !is_secret_name(header) && !follows_value_rules(value) {
                         literals.push(literal_value(&format!("tools.{server}.headers.{header}")));
                         kept.insert(header.clone(), value.clone());
                         continue;
                     }
-                    let token = value
-                        .strip_prefix("Bearer ")
-                        .filter(|t| !t.is_empty() && header.eq_ignore_ascii_case("authorization"));
                     let written = match token {
                         Some(token) => {
                             let slot = SecretSlot::Bearer {

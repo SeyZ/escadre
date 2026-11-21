@@ -152,6 +152,8 @@ fn value(events: &[Event], at: usize) -> Value {
         {
             Value::Null
         }
+        // A boolean or a number to YAML's core schema, which Kimi wouldn't read as a string.
+        Some(Event::Scalar(text, ScalarStyle::Plain, ..)) if not_a_string(text) => Value::Other,
         Some(Event::Scalar(text, ..)) => Value::Text(text.to_string()),
         Some(Event::SequenceStart(..)) => {
             let items: Option<Vec<String>> = (at + 1..node_end(events, at) - 1)
@@ -164,6 +166,33 @@ fn value(events: &[Event], at: usize) -> Value {
         }
         _ => Value::Other,
     }
+}
+
+/// Whether YAML's core schema reads the plain scalar `text` as a boolean or a number:
+/// `true`/`false` in its three cases, an integer (decimal, `0o`, `0x`), a float, `.inf` or `.nan`.
+fn not_a_string(text: &str) -> bool {
+    let unsigned = text.strip_prefix(['+', '-']).unwrap_or(text);
+    let digits = |s: &str| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit());
+    let float = || {
+        let (mantissa, exponent) = match unsigned.split_once(['e', 'E']) {
+            Some((m, e)) => (m, Some(e.strip_prefix(['+', '-']).unwrap_or(e))),
+            None => (unsigned, None),
+        };
+        let (whole, fraction) = mantissa.split_once('.').unwrap_or((mantissa, ""));
+        let mantissa_ok = (digits(whole) && (fraction.is_empty() || digits(fraction)))
+            || (whole.is_empty() && digits(fraction));
+        mantissa_ok && exponent.is_none_or(digits)
+    };
+    matches!(text, "true" | "True" | "TRUE" | "false" | "False" | "FALSE")
+        || matches!(unsigned, ".inf" | ".Inf" | ".INF")
+        || matches!(text, ".nan" | ".NaN" | ".NAN")
+        || text
+            .strip_prefix("0o")
+            .is_some_and(|o| !o.is_empty() && o.bytes().all(|b| (b'0'..=b'7').contains(&b)))
+        || text
+            .strip_prefix("0x")
+            .is_some_and(|x| !x.is_empty() && x.bytes().all(|b| b.is_ascii_hexdigit()))
+        || float()
 }
 
 /// The front matter model rule: the keys of §8.3 in Escadre's order and form, then a blank line

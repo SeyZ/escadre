@@ -456,6 +456,26 @@ pub fn hidden_key(label: &str, holder: &str, what: &str) -> Unsupported {
     .with_fix("rename it, then rerun escadre import")
 }
 
+/// DECISIONS 115: whether a literal `env` or header value looks like a secret but fails M4's
+/// value rules, so it can't become a variable and must never stay as text in `escadre.yaml`.
+/// A bearer header is judged on its token.
+pub fn unusable_secret(value: &str) -> bool {
+    !follows_value_rules(value) && (looks_secret(value) || secret_beside_references(value))
+}
+
+/// DECISIONS 115: `<label> <holder> keeps text in <field> <key> that looks like a secret, and
+/// Escadre can't make it a variable (it isn't shown)`, for an [`unusable_secret`] value under a
+/// key that doesn't look like one.
+pub fn unusable_secret_row(label: &str, holder: &str, field: &str, key: &str) -> Unsupported {
+    Unsupported::new(
+        label,
+        format!(
+            "{holder} keeps text in {field} {key} that looks like a secret, and Escadre can't make it a variable (it isn't shown)"
+        ),
+    )
+    .with_fix(crate::kit::diagnostics::LEAVE_OUT)
+}
+
 /// `value` when a row may quote it as the reference it holds: one plain `${NAME}` whose name
 /// doesn't look like a secret (DECISIONS 80, M7 R6).
 pub fn plain_reference(value: &str) -> Option<&str> {

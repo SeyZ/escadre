@@ -13,7 +13,7 @@ use escadre_provider::kit::import::{
     NOT_SHOWN, SecretSlot, agent_name, args_secret, bad_server_name, command_warnings,
     credential_in_url, follows_value_rules, hidden_key, is_secret_name, listed, literal_url,
     literal_value, looks_secret, plain_reference, push_once, quotable, quoted, read_or_row,
-    secret_rule, take_value,
+    secret_rule, take_value, unusable_secret, unusable_secret_row,
 };
 use escadre_provider::kit::paths::join;
 use escadre_provider::kit::walk::{skills, unreadable};
@@ -163,7 +163,7 @@ fn agent(ctx: &ListContext, w: &str, file: &str, n: usize) -> ImportedAgent {
                     .with_fix(LEAVE_OUT),
             );
         } else {
-            rows.extend(name_row(named, hidden, stem, &a.name, &label));
+            rows.extend(name_rows(named, hidden, stem, &a.name, &label));
             a.rights = rights(file, known.as_ref(), &label, &mut rows);
             rows.extend(front_matter_rows(file, &label));
             if file.get("tools").and_then(Value::items).is_some() {
@@ -187,13 +187,7 @@ fn read_servers(
     text: &str,
     rows: &mut Vec<Unsupported>,
 ) -> Option<Vec<(String, Result<ToolSpec, Problem>)>> {
-    let whole = |what: &str| {
-        Unsupported::new(
-            MCP_JSON,
-            format!("holds settings Escadre doesn't manage: {what}"),
-        )
-        .with_fix(LEAVE_OUT)
-    };
+    let unread = |message: &str| Unsupported::new(MCP_JSON, message).with_fix(LEAVE_OUT);
     let root = match model::parse_json(text) {
         Err(at) => {
             rows.push(invalid_json(MCP_JSON, at.line, at.column));
@@ -201,7 +195,9 @@ fn read_servers(
         }
         Ok(Json::Object(root)) => root,
         Ok(_) => {
-            rows.push(whole("the whole file"));
+            rows.push(unread(
+                "isn't a JSON object, so Escadre can't read its servers",
+            ));
             return None;
         }
     };
@@ -213,22 +209,36 @@ fn read_servers(
         None => Some(Vec::new()),
         Some(Json::Object(servers)) => Some(model::servers(servers)),
         Some(_) => {
-            rows.push(whole("mcpServers"));
+            rows.push(unread(
+                "has an mcpServers that isn't an object, so Escadre can't read its servers",
+            ));
             None
         }
     }
 }
 
-/// The row for the agent's name: one Escadre can't use, or a file it would write under another
-/// name.
-fn name_row(
+/// The rows for the agent's name: none written (N1), one Escadre can't use, or a file it would
+/// write under another name.
+fn name_rows(
     named: Option<&Value>,
     hidden: bool,
     stem: &str,
     name: &str,
     label: &str,
-) -> Option<Unsupported> {
+) -> Vec<Unsupported> {
+    let mut rows = Vec::new();
     let message = match named.map(Value::text) {
+        // DECISIONS 115 (N1): Kimi takes the file's name, but render always writes `name`.
+        None => {
+            let fix = match hidden {
+                true => "set name to the agent's name, then rerun escadre import".to_string(),
+                false => format!("set name: {name}, then rerun escadre import"),
+            };
+            rows.push(
+                Unsupported::new(label, "has no name, and Escadre always writes one").with_fix(fix),
+            );
+            None
+        }
         _ if hidden => {
             Some("has a name that looks like it holds a secret, so it isn't shown".into())
         }
@@ -237,11 +247,11 @@ fn name_row(
             Json::from(text)
         )),
         Some(None) => Some("has a name Escadre can't use as an agent name".to_string()),
-        _ => None,
+        Some(Some(_)) => None,
     };
     match message {
-        Some(message) => Some(Unsupported::new(label, message).with_fix(RENAME)),
-        None => (stem != name).then(|| {
+        Some(message) => rows.push(Unsupported::new(label, message).with_fix(RENAME)),
+        None if !hidden && stem != name => rows.push(
             Unsupported::new(
                 label,
                 format!(
@@ -249,9 +259,11 @@ fn name_row(
                     agent_label(name)
                 ),
             )
-            .with_fix(format!("rename it to {name}.md, then rerun escadre import"))
-        }),
+            .with_fix(format!("rename it to {name}.md, then rerun escadre import")),
+        ),
+        None => {}
     }
+    rows
 }
 
 /// The rights the agent file's lists give (§8.9's mapping), and a row for each name or pattern
@@ -336,7 +348,7 @@ fn rights(
             Unsupported::new(
                 label,
                 format!(
-                    "lists {} in neither tools nor disallowedTools, and Escadre writes every built-in tool in one of them",
+                    "leaves {} out of both tools and disallowedTools, and Escadre writes every built-in tool in one of them",
                     neither.join(", ")
                 ),
             )
@@ -382,12 +394,16 @@ fn rights(
         } else if let Some(right) = allowed(item, names) {
             push_unique(&mut rights.allow, right);
         } else if !unread(item) {
+            // DECISIONS 103's allow side (K23): a pattern Escadre writes, for no server here.
+            let message = match allowed(item, &[server_of(item)]) {
+                Some(_) => format!(
+                    "lists {item} in tools, but .kimi-code/mcp.json has no server it matches"
+                ),
+                None => format!("lists {item} in tools, which no right covers"),
+            };
             rows.push(
-                Unsupported::new(
-                    label,
-                    format!("lists {item} in tools, which no right covers"),
-                )
-                .with_fix("remove it from tools, then rerun escadre import"),
+                Unsupported::new(label, message)
+                    .with_fix("remove it from tools, then rerun escadre import"),
             );
         }
     }
@@ -434,6 +450,25 @@ fn front_matter_rows(file: &AgentFile, label: &str) -> Vec<Unsupported> {
     if !other.is_empty() {
         rows.push(unmanaged(label, &other));
     }
+    // Which of two values Kimi reads isn't verified, so neither can be dropped (m6).
+    let keys: Vec<&str> = file
+        .keys
+        .iter()
+        .flatten()
+        .map(|(k, _)| k.as_str())
+        .collect();
+    for (i, key) in keys.iter().enumerate() {
+        if keys[..i].iter().filter(|k| *k == key).count() == 1 {
+            let message = match quoted(key) {
+                Some(key) => format!("has {key} twice"),
+                None => format!("has a key twice {NOT_SHOWN}"),
+            };
+            push_once(
+                &mut rows,
+                Unsupported::new(label, message).with_fix(LEAVE_OUT),
+            );
+        }
+    }
     let subagents = "set subagents: [], then rerun escadre import";
     match file.get("subagents").and_then(Value::items) {
         None => rows.push(
@@ -467,7 +502,7 @@ fn front_matter_rows(file: &AgentFile, label: &str) -> Vec<Unsupported> {
                 label,
                 "has no disallowedTools list, and Escadre always writes one",
             )
-            .with_fix("add a disallowedTools list, then rerun escadre import"),
+            .with_fix("add disallowedTools: [], then rerun escadre import"),
         );
     }
     rows
@@ -481,6 +516,13 @@ fn allowed(item: &str, servers: &[String]) -> Option<String> {
     let fits = tool == "*" || is_mcp_tool_name(tool);
     (fits && servers.iter().any(|s| s == server) && allow_pattern(server, tool) == item)
         .then(|| format!("{server}.{tool}"))
+}
+
+/// The server part of an MCP pattern `mcp__<server>__…`, or nothing.
+fn server_of(item: &str) -> String {
+    item.strip_prefix("mcp__")
+        .and_then(|rest| rest.split_once("__"))
+        .map_or(String::new(), |(server, _)| server.to_string())
 }
 
 /// What a deny pattern reads back as.
@@ -540,7 +582,7 @@ fn problem_rows(server: &str, problem: &Problem) -> Vec<Unsupported> {
         }
         Problem::Neither => {
             return row(
-                format!("server {server} has neither command nor url, so Escadre can't read it"),
+                format!("server {server} sets neither command nor url, so Escadre can't read it"),
                 LEAVE_OUT,
             );
         }
@@ -633,9 +675,19 @@ fn right_of(text: &str) -> Option<Right> {
     })
 }
 
+/// A value `take` moves to a variable once it knows the server has no row (m9).
+struct Pending {
+    slot: SecretSlot,
+    value: String,
+    from: String,
+    /// What the field holds around the variable: `Bearer ` or nothing.
+    prefix: &'static str,
+}
+
 /// Adds `tool` to the agent with its secret `env` and header values moved to variables, their
-/// values in `vars` (M7 §7.4, DECISIONS 87 (b), R23, R24: hermes's rules, since kimi writes the
-/// values itself too). A server with a row of its own isn't added.
+/// values in `vars` (M7 §7.4, DECISIONS 87 (b), 115, R23, R24: hermes's rules, since kimi writes
+/// the values itself too). A server with a row of its own isn't added, and none of its values
+/// is kept.
 fn take(a: &mut ImportedAgent, tool: ToolSpec, shown: &str, rows: &mut Vec<Unsupported>) {
     let before = rows.len();
     let name = tool.name().to_string();
@@ -649,102 +701,125 @@ fn take(a: &mut ImportedAgent, tool: ToolSpec, shown: &str, rows: &mut Vec<Unsup
             format!("{holder} reads {what} as text, since kimi doesn't expand it"),
         )
         .with_fix(
-            "put the value itself in its place (Escadre keeps .kimi-code/mcp.json at mode 600), then rerun escadre import",
+            "write the value itself there, then rerun escadre import, which moves it to a variable",
         )
     };
+    // Each entry of `env` or `headers`: kept as it is, or a variable to take.
+    let mut kept: Vec<(String, Result<String, Pending>)> = Vec::new();
     let mut literals = Vec::new();
-    match tool {
+    let (field, kind, entries, place) = match &tool {
         ToolSpec::Stdio {
             command, args, env, ..
         } => {
-            rows.extend(args_secret(MCP_JSON, &holder, &command, &args));
-            let mut kept = Vec::new();
-            for (key, value) in env {
-                if looks_secret(&key) {
-                    push_once(rows, hidden_key(MCP_JSON, &holder, "an env key"));
-                } else if value.contains("${") {
-                    rows.push(reads(&value));
-                } else if value.is_empty() {
-                    kept.push((key, value));
-                } else if !is_secret_name(&key) && !follows_value_rules(&value) {
-                    literals.push(literal_value(&format!("tools.{name}.env.{key}")));
-                    kept.push((key, value));
-                } else {
-                    let slot = SecretSlot::Env {
-                        tool: name.clone(),
-                        key: key.clone(),
-                    };
-                    let var = take_value(a, &slot, &value, from("env", &key));
-                    kept.push((key, format!("${{{var}}}")));
+            for value in std::iter::once(command).chain(args) {
+                if value.contains("${") {
+                    push_once(rows, reads(value));
                 }
             }
-            if rows.len() > before {
-                return;
+            rows.extend(args_secret(MCP_JSON, &holder, command, args));
+            ("env", "env", env, "an env key")
+        }
+        ToolSpec::Http { url, headers, .. } => {
+            if url.contains("${") {
+                rows.push(reads(url));
             }
-            a.warnings.extend(literals);
+            // A credential in the url would end up in escadre.yaml.
+            rows.extend(credential_in_url(
+                MCP_JSON,
+                &holder,
+                url,
+                "move it to a header, then rerun escadre import",
+            ));
+            ("headers", "header", headers, "a header name")
+        }
+    };
+    for (key, value) in entries {
+        if looks_secret(key) {
+            push_once(rows, hidden_key(MCP_JSON, &holder, place));
+            continue;
+        }
+        if value.contains("${") {
+            rows.push(reads(value));
+            continue;
+        }
+        if value.is_empty() {
+            kept.push((key.clone(), Ok(String::new())));
+            continue;
+        }
+        // Bearer only under `Authorization`, as hermes reads it.
+        let token = value.strip_prefix("Bearer ").filter(|t| {
+            field == "headers" && !t.is_empty() && key.eq_ignore_ascii_case("authorization")
+        });
+        // DECISIONS 115: it can't be a variable, and never stays as text.
+        if unusable_secret(token.unwrap_or(value)) {
+            rows.push(unusable_secret_row(MCP_JSON, &holder, kind, key));
+            continue;
+        }
+        if !is_secret_name(key) && !follows_value_rules(value) {
+            literals.push(literal_value(&format!("tools.{name}.{field}.{key}")));
+            kept.push((key.clone(), Ok(value.clone())));
+            continue;
+        }
+        let pending = match (field, token) {
+            ("env", _) => Pending {
+                slot: SecretSlot::Env {
+                    tool: name.clone(),
+                    key: key.clone(),
+                },
+                value: value.clone(),
+                from: from("env", key),
+                prefix: "",
+            },
+            (_, Some(token)) => Pending {
+                slot: SecretSlot::Bearer { tool: name.clone() },
+                value: token.to_string(),
+                from: from("headers", key),
+                prefix: "Bearer ",
+            },
+            (_, None) => Pending {
+                slot: SecretSlot::Header {
+                    tool: name.clone(),
+                    header: key.clone(),
+                },
+                value: value.clone(),
+                from: from("headers", key),
+                prefix: "",
+            },
+        };
+        kept.push((key.clone(), Err(pending)));
+    }
+    if rows.len() > before {
+        return;
+    }
+    let mut written = Vec::new();
+    for (key, entry) in kept {
+        let value = match entry {
+            Ok(value) => value,
+            Err(p) => format!(
+                "{}${{{}}}",
+                p.prefix,
+                take_value(a, &p.slot, &p.value, p.from)
+            ),
+        };
+        written.push((key, value));
+    }
+    a.warnings.extend(literals);
+    match tool {
+        ToolSpec::Stdio { command, args, .. } => {
             a.warnings.extend(command_warnings(&name, &command, &args));
             a.tools.push(ToolSpec::Stdio {
                 name,
                 command,
                 args,
-                env: kept.into_iter().collect(),
+                env: written.into_iter().collect(),
             });
         }
-        ToolSpec::Http { url, headers, .. } => {
-            // A credential in the url would end up in escadre.yaml.
-            rows.extend(credential_in_url(
-                MCP_JSON,
-                &holder,
-                &url,
-                "move it to a header, then rerun escadre import",
-            ));
-            let mut kept = Vec::new();
-            for (header, value) in headers {
-                if looks_secret(&header) {
-                    push_once(rows, hidden_key(MCP_JSON, &holder, "a header name"));
-                    continue;
-                }
-                if value.contains("${") {
-                    rows.push(reads(&value));
-                    continue;
-                }
-                if value.is_empty() {
-                    kept.push((header, value));
-                    continue;
-                }
-                if !is_secret_name(&header) && !follows_value_rules(&value) {
-                    literals.push(literal_value(&format!("tools.{name}.headers.{header}")));
-                    kept.push((header, value));
-                    continue;
-                }
-                let token = value
-                    .strip_prefix("Bearer ")
-                    .filter(|t| !t.is_empty() && header.eq_ignore_ascii_case("authorization"));
-                let at = from("headers", &header);
-                let written = match token {
-                    Some(token) => {
-                        let slot = SecretSlot::Bearer { tool: name.clone() };
-                        format!("Bearer ${{{}}}", take_value(a, &slot, token, at))
-                    }
-                    None => {
-                        let slot = SecretSlot::Header {
-                            tool: name.clone(),
-                            header: header.clone(),
-                        };
-                        format!("${{{}}}", take_value(a, &slot, &value, at))
-                    }
-                };
-                kept.push((header, written));
-            }
-            if rows.len() > before {
-                return;
-            }
-            a.warnings.extend(literals);
+        ToolSpec::Http { url, .. } => {
             a.warnings.extend(literal_url(&name, &url));
             a.tools.push(ToolSpec::Http {
                 name,
                 url,
-                headers: kept.into_iter().collect(),
+                headers: written.into_iter().collect(),
             });
         }
     }

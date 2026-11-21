@@ -221,6 +221,45 @@ fn says_a_literal_stays_as_text_only_for_a_server_it_imports() {
     }
 }
 
+/// DECISIONS 115: a literal value that looks like a secret but fails M4's value rules can't be a
+/// variable, so it gets a row and never stays as text in escadre.yaml.
+#[test]
+fn refuses_text_that_looks_like_a_secret_and_can_t_be_a_variable() {
+    let canary = "ghp_canaryAAAAAAAAAAAAAAAAAAAAAAAA";
+    let leave = "leave this agent out of Escadre for now";
+    let env = |value: &str| {
+        format!("mcp_servers:\n  jira:\n    command: npx\n    env:\n      MODE: \"{value}\"\n")
+    };
+    let header = format!(
+        "mcp_servers:\n  jira:\n    url: https://mcp.example.com\n    headers:\n      X-Note: \"a {canary}\"\n"
+    );
+    let in_env = row(
+        S,
+        "mcp_servers.jira keeps text in env MODE that looks like a secret, and Escadre can't make it a variable (it isn't shown)",
+        Some(leave),
+    );
+    let in_header = row(
+        S,
+        "mcp_servers.jira keeps text in header X-Note that looks like a secret, and Escadre can't make it a variable (it isn't shown)",
+        Some(leave),
+    );
+    for (block, expected) in [
+        (env(&format!("{canary}!")), in_env.clone()),
+        (env(&format!("x {canary}")), in_env),
+        (header, in_header),
+    ] {
+        let agent = list(&profile(&block, "")).remove(0);
+        assert_eq!(agent.unsupported, [expected], "{block}");
+        assert!(agent.tools.is_empty());
+        assert!(!format!("{agent:?}").contains(canary), "{block}");
+    }
+    // A bearer token is judged without its `Bearer `, so a real one still becomes a variable.
+    let bearer = "mcp_servers:\n  jira:\n    url: https://mcp.example.com\n    headers:\n      Authorization: \"Bearer ghp_example123\"\n";
+    let agent = list(&profile(bearer, "")).remove(0);
+    assert_eq!(agent.unsupported, []);
+    assert_eq!(agent.vars.len(), 1);
+}
+
 #[test]
 fn says_why_each_profile_cant_be_imported_as_it_is() {
     let cases: Vec<(String, String, Vec<Unsupported>)> = vec![

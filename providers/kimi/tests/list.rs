@@ -374,7 +374,7 @@ fn says_why_an_agent_file_can_t_be_imported_as_it_is() {
                 ),
                 row(
                     LABEL,
-                    "lists mcp__jira__* in tools, which no right covers",
+                    "lists mcp__jira__* in tools, but .kimi-code/mcp.json has no server it matches",
                     Some("remove it from tools, then rerun escadre import"),
                 ),
             ],
@@ -492,13 +492,13 @@ fn says_what_in_an_agent_file_escadre_would_write_otherwise() {
             vec![
                 row(
                     LABEL,
-                    "lists Bash, FetchURL, WebSearch in neither tools nor disallowedTools, and Escadre writes every built-in tool in one of them",
+                    "leaves Bash, FetchURL, WebSearch out of both tools and disallowedTools, and Escadre writes every built-in tool in one of them",
                     Some("add them to disallowedTools, then rerun escadre import"),
                 ),
                 row(
                     LABEL,
                     "has no disallowedTools list, and Escadre always writes one",
-                    Some("add a disallowedTools list, then rerun escadre import"),
+                    Some("add disallowedTools: [], then rerun escadre import"),
                 ),
             ],
         ),
@@ -508,6 +508,59 @@ fn says_what_in_an_agent_file_escadre_would_write_otherwise() {
                 LABEL,
                 "lists Bash in both tools and disallowedTools, so kimi turns it off",
                 Some("remove it from tools, then rerun escadre import"),
+            )],
+        ),
+        (
+            agent_file("name: reviewer\n", ""),
+            vec![row(
+                LABEL,
+                "has no name, and Escadre always writes one",
+                Some("set name: reviewer, then rerun escadre import"),
+            )],
+        ),
+        (
+            agent_file("name: reviewer", "name: [reviewer]"),
+            vec![row(
+                LABEL,
+                "has a name Escadre can't use as an agent name",
+                Some(rename),
+            )],
+        ),
+        // YAML reads these as a boolean and a number, not as a name (m5).
+        (
+            agent_file("name: reviewer", "name: true"),
+            vec![row(
+                LABEL,
+                "has a name Escadre can't use as an agent name",
+                Some(rename),
+            )],
+        ),
+        (
+            agent_file("name: reviewer", "name: 12"),
+            vec![row(
+                LABEL,
+                "has a name Escadre can't use as an agent name",
+                Some(rename),
+            )],
+        ),
+        (
+            agent_file("subagents: []\n", &format!("subagents: []\n{TOOLS}")),
+            vec![row(LABEL, "has tools twice", Some(LEAVE_OUT))],
+        ),
+        (
+            agent_file("[\"Bash\", ", "["),
+            vec![row(
+                LABEL,
+                "leaves Bash out of both tools and disallowedTools, and Escadre writes every built-in tool in one of them",
+                Some("add it to disallowedTools, then rerun escadre import"),
+            )],
+        ),
+        (
+            agent_file("[\"Read\", ", "[\"Bash\", \"FetchURL\", \"Read\", "),
+            vec![row(
+                LABEL,
+                "lists Bash, FetchURL in both tools and disallowedTools, so kimi turns them off",
+                Some("remove them from tools, then rerun escadre import"),
             )],
         ),
         (
@@ -568,7 +621,7 @@ fn leaves_a_built_in_in_neither_list_unlisted_and_says_why() {
             ),
             row(
                 LABEL,
-                "lists Bash, Glob, ReadMediaFile in neither tools nor disallowedTools, and Escadre writes every built-in tool in one of them",
+                "leaves Bash, Glob, ReadMediaFile out of both tools and disallowedTools, and Escadre writes every built-in tool in one of them",
                 Some("add them to disallowedTools, then rerun escadre import"),
             ),
         ]
@@ -634,6 +687,32 @@ fn never_quotes_or_imports_a_name_list_item_or_subagent_that_looks_like_a_secret
             )],
         ),
         (
+            agent_file("subagents: []", &format!("subagents: [{CANARY}]")),
+            vec![row(
+                LABEL,
+                &format!("lets the agent spawn subagents, and Escadre writes none {NOT_SHOWN}"),
+                Some("set subagents: [], then rerun escadre import"),
+            )],
+        ),
+        (
+            agent_file(
+                "subagents: []\n",
+                &format!("subagents: []\n{CANARY}: a\n{CANARY}: b\n"),
+            ),
+            vec![
+                row(
+                    LABEL,
+                    &format!("holds settings Escadre doesn't manage {NOT_SHOWN}"),
+                    Some(REMOVE),
+                ),
+                row(
+                    LABEL,
+                    &format!("has a key twice {NOT_SHOWN}"),
+                    Some(LEAVE_OUT),
+                ),
+            ],
+        ),
+        (
             agent_file("name: reviewer", &format!("name: {CANARY}")),
             vec![row(
                 LABEL,
@@ -655,6 +734,23 @@ fn never_quotes_or_imports_a_name_list_item_or_subagent_that_looks_like_a_secret
         &agent_file("name: reviewer", &format!("name: {CANARY}")),
     );
     assert_eq!(found.name, "agent-1", "a hidden name never names the agent");
+    // N1 with a file name that looks like a secret: the fix names no name.
+    let fs = applied(&with_values(example()));
+    fs.delete(&format!("{W}/{LABEL}"));
+    fs.set(
+        &format!("{W}/.kimi-code/agents/{CANARY}.md"),
+        &agent_file("name: reviewer\n", ""),
+    );
+    let found = list(&fs, &[W]).remove(0);
+    assert_eq!(found.name, "agent-1");
+    assert_eq!(
+        found.unsupported,
+        [row(
+            &format!(".kimi-code/agents/{CANARY}.md"),
+            "has no name, and Escadre always writes one",
+            Some("set name to the agent's name, then rerun escadre import"),
+        )]
+    );
 }
 
 #[test]
@@ -767,7 +863,7 @@ fn says_why_a_server_can_t_be_imported_as_it_is() {
             with_server("\"jira\": {\"args\": [\"x\"]}"),
             vec![row(
                 MCP,
-                "server jira has neither command nor url, so Escadre can't read it",
+                "server jira sets neither command nor url, so Escadre can't read it",
                 Some(LEAVE_OUT),
             )],
         ),
@@ -802,7 +898,7 @@ fn says_why_a_server_can_t_be_imported_as_it_is() {
             "[]".to_string(),
             vec![row(
                 MCP,
-                "holds settings Escadre doesn't manage: the whole file",
+                "isn't a JSON object, so Escadre can't read its servers",
                 Some(LEAVE_OUT),
             )],
         ),
@@ -810,7 +906,7 @@ fn says_why_a_server_can_t_be_imported_as_it_is() {
             "{\"mcpServers\": []}".to_string(),
             vec![row(
                 MCP,
-                "holds settings Escadre doesn't manage: mcpServers",
+                "has an mcpServers that isn't an object, so Escadre can't read its servers",
                 Some(LEAVE_OUT),
             )],
         ),
@@ -824,7 +920,8 @@ fn says_why_a_server_can_t_be_imported_as_it_is() {
 /// with a value: hermes's row, quoting the reference only when it's one plain name.
 #[test]
 fn says_kimi_reads_a_variable_as_text() {
-    let fix = "put the value itself in its place (Escadre keeps .kimi-code/mcp.json at mode 600), then rerun escadre import";
+    let fix =
+        "write the value itself there, then rerun escadre import, which moves it to a variable";
     let text =
         mcp_json("ghp_example123", "${GITHUB_TOKEN}").replace("docs-example-456", "${DOCS_TOKEN}");
     assert_eq!(
@@ -853,6 +950,81 @@ fn says_kimi_reads_a_variable_as_text() {
         )]
     );
     assert!(!format!("{found:?}").contains(CANARY));
+    // In args, command and url too (m2), quoted only when the field is one plain reference; a
+    // server with a row keeps no value (m9).
+    let text = mcp_json("\"-y\"", "\"${GITHUB_TOKEN}\"")
+        .replace("\"npx\"", "\"${NPX}\"")
+        .replace("mcp.example.com/mcp", "mcp.example.com/${DOCS_PATH}");
+    let found = listed_with(MCP, &text);
+    assert_eq!(
+        found.unsupported,
+        [
+            row(
+                MCP,
+                "server github reads ${NPX} as text, since kimi doesn't expand it",
+                Some(fix),
+            ),
+            row(
+                MCP,
+                "server github reads ${GITHUB_TOKEN} as text, since kimi doesn't expand it",
+                Some(fix),
+            ),
+            row(
+                MCP,
+                "server docs reads a variable as text, since kimi doesn't expand it",
+                Some(fix),
+            ),
+        ]
+    );
+    assert_eq!(
+        found.vars,
+        BTreeMap::new(),
+        "no value of a server it doesn't add"
+    );
+    assert_eq!(found.secrets, []);
+}
+
+/// DECISIONS 115: text that looks like a secret but fails M4's value rules can't become a
+/// variable, so it gets a row and never stays as text in escadre.yaml.
+#[test]
+fn refuses_text_that_looks_like_a_secret_and_can_t_be_a_variable() {
+    let in_env = row(
+        MCP,
+        "server github keeps text in env MODE that looks like a secret, and Escadre can't make it a variable (it isn't shown)",
+        Some(LEAVE_OUT),
+    );
+    let in_header = row(
+        MCP,
+        "server docs keeps text in header X-Note that looks like a secret, and Escadre can't make it a variable (it isn't shown)",
+        Some(LEAVE_OUT),
+    );
+    let env = |value: &str| {
+        mcp_json(
+            "\"GITHUB_PERSONAL_ACCESS_TOKEN\"",
+            &format!("\"MODE\": \"{value}\",\n        \"GITHUB_PERSONAL_ACCESS_TOKEN\""),
+        )
+    };
+    for (text, expected) in [
+        (env(&format!("{CANARY}!")), in_env.clone()),
+        (env(&format!("x {CANARY}")), in_env),
+        (
+            mcp_json(
+                "\"Authorization\"",
+                &format!("\"X-Note\": \"a {CANARY}\",\n        \"Authorization\""),
+            ),
+            in_header,
+        ),
+    ] {
+        let found = listed_with(MCP, &text);
+        assert_eq!(found.unsupported, [expected], "{text}");
+        let all = format!("{found:?}");
+        assert!(!all.contains(CANARY), "{all}");
+    }
+    // A bearer token is judged without its `Bearer `, so a real one still becomes a variable.
+    let token = "ghp_example123";
+    let found = listed_with(MCP, &mcp_json("docs-example-456", token));
+    assert_eq!(found.unsupported, []);
+    assert_eq!(found.vars["DOCS_TOKEN"], secret(token));
 }
 
 /// R24, DECISIONS 74, 80, 94: a key or header name that looks like a secret, a secret in the
