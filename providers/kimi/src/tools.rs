@@ -1,11 +1,12 @@
 //! The agent's MCP servers in `W/.kimi-code/mcp.json` (M8 spec §8.5). Kimi takes literal
 //! strings and expands no `${VAR}`, so Escadre writes the values of `env` and `headers` in, and a
-//! variable anywhere else is `kimi/variable`.
+//! variable anywhere else is `kimi/variable`, as is a `$` outside `${NAME}` in those values, since
+//! that Kimi expands nothing is verified only from its schema.
 
 use std::collections::BTreeMap;
 
-use escadre_provider::kit::grammar::{fill, first_variable, references};
-use escadre_provider::kit::import::{NOT_SHOWN, looks_secret};
+use escadre_provider::kit::grammar::{fill, first_variable, is_variable_name, references};
+use escadre_provider::kit::import::{NAME_NOT_SHOWN, NOT_SHOWN, looks_secret};
 use escadre_provider::kit::workspace::json;
 use escadre_provider::{AgentSpec, Diagnostic, PathSegment, Secret, ToolSpec};
 use serde_json::{Map, Value};
@@ -90,7 +91,8 @@ pub(crate) fn materialized(agent: &AgentSpec) -> Vec<String> {
 }
 
 /// `kimi/variable` for each `command`, `args` or `url` value holding a variable, every tool in
-/// agent order (a server left out included), at that value's path.
+/// agent order (a server left out included), at that value's path; then for each `env` or
+/// `headers` value holding a bare `$`.
 pub(crate) fn check(agent: &AgentSpec) -> Vec<Diagnostic> {
     let mut found = Vec::new();
     for tool in &agent.tools {
@@ -131,7 +133,7 @@ pub(crate) fn check(agent: &AgentSpec) -> Vec<Diagnostic> {
                     ),
                 )
                 .with_fix(match hidden {
-                    true => "pass it through env instead, as a variable".to_string(),
+                    true => "pass it through env instead, where Escadre writes its value in".to_string(),
                     false => format!(
                         "pass it through env instead, e.g. {variable}: ${{{variable}}}"
                     ),
@@ -144,6 +146,71 @@ pub(crate) fn check(agent: &AgentSpec) -> Vec<Diagnostic> {
             };
             found.push(d.with_agent(&agent.name).with_path(at));
         }
+        let (field, entries) = match tool {
+            ToolSpec::Stdio { env, .. } => ("env", env),
+            ToolSpec::Http { headers, .. } => ("headers", headers),
+        };
+        for (key, value) in entries {
+            if let Some(after) = bare_dollar(value) {
+                let d = dollar(&format!("tools.{name}.{field}"), key, after);
+                let mut at = path(&[field.into()]);
+                if !looks_secret(key) {
+                    at.push(key.as_str().into());
+                }
+                found.push(d.with_agent(&agent.name).with_path(at));
+            }
+        }
     }
     found
+}
+
+/// The text after the first `$` of `value` that doesn't start a closed `${...}`: Kimi's schema
+/// takes values literally, but that it expands nothing is verified only there (DECISIONS 112 (c)).
+fn bare_dollar(value: &str) -> Option<&str> {
+    let mut from = 0;
+    while let Some(found) = value[from..].find('$') {
+        let at = from + found;
+        let after = &value[at + 1..];
+        match after.strip_prefix('{').and_then(|rest| rest.find('}')) {
+            Some(end) => from = at + end + 3,
+            None => return Some(after),
+        }
+    }
+    None
+}
+
+/// `kimi/variable` for a bare `$` in the `env` or `headers` value `key` of `field`
+/// (`tools.github.env`): the name after it is quoted only when it's an M1 variable name that
+/// doesn't look like a secret, which is checked first (DECISIONS 97, 108 (a)); a key that looks
+/// like a secret is left out.
+fn dollar(field: &str, key: &str, after: &str) -> Diagnostic {
+    let (shown, marker) = match looks_secret(key) {
+        true => (format!("an entry of {field}"), format!(" {NAME_NOT_SHOWN}")),
+        false => (format!("{field}.{key}"), String::new()),
+    };
+    let end = after
+        .find(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
+        .unwrap_or(after.len());
+    let name = &after[..end];
+    let (message, fix) = if looks_secret(name) {
+        (
+            format!("kimi may expand a $ in {shown} {NOT_SHOWN}{marker}"),
+            "write ${NAME} and set its value in your environment or .env".to_string(),
+        )
+    } else if is_variable_name(name) {
+        (
+            format!(
+                "kimi may expand ${name} in {shown}, and Escadre can't confirm how it reads a $ outside ${{NAME}}{marker}"
+            ),
+            format!(
+                "write ${{{name}}} if it's a variable, so Escadre writes its value in, or remove the $"
+            ),
+        )
+    } else {
+        (
+            format!("kimi may expand a $ in {shown}{marker}"),
+            "write ${NAME} with uppercase letters, digits and underscores if it's a variable, or remove the $".to_string(),
+        )
+    };
+    Diagnostic::error("kimi/variable", message).with_fix(fix)
 }

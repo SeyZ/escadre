@@ -325,7 +325,7 @@ fn writes_each_pattern_once() {
     assert_eq!(
         lists(&agent),
         [
-            reads_and(&["mcp__github__a_b"]),
+            reads_and(&["mcp__github__a_b", "mcp__github__a-b"]),
             removed_and(&["mcp__github__c*d"])
         ]
     );
@@ -351,7 +351,7 @@ fn writes_every_run_of_other_characters_as_a_star_in_a_deny_pattern() {
 }
 
 #[test]
-fn writes_each_other_character_as_an_underscore_in_an_allow_pattern() {
+fn writes_an_allow_pattern_with_the_names_as_escadre_yaml_writes_them() {
     let agent = with_tools(
         vec![stdio("my-server"), stdio("a--b")],
         &["my-server.get__pull-request", "a--b.*"],
@@ -360,7 +360,7 @@ fn writes_each_other_character_as_an_underscore_in_an_allow_pattern() {
     );
     assert_eq!(
         lists(&agent)[0],
-        reads_and(&["mcp__my_server__get__pull_request", "mcp__a__b__*"])
+        reads_and(&["mcp__my-server__get__pull-request", "mcp__a--b__*"])
     );
 }
 
@@ -426,7 +426,7 @@ fn matches_the_qualified_name_with_deny_patterns_under_any_replacement_or_remova
 }
 
 #[test]
-fn matches_only_the_underscored_name_with_allow_patterns() {
+fn matches_only_the_name_as_written_with_allow_patterns() {
     for (server, tool) in NAMES {
         let agent = with_tools(
             vec![stdio(server), stdio("x")],
@@ -436,11 +436,41 @@ fn matches_only_the_underscored_name_with_allow_patterns() {
         );
         let [allowed, _] = lists(&agent);
         let (tool_pattern, server_pattern) = (&allowed[4], &allowed[5]);
-        assert!(glob(tool_pattern, &qualified(server, tool, "_")));
+        let written = format!("mcp__{server}__{tool}");
+        for replacement in REPLACEMENTS {
+            let name = qualified(server, tool, replacement);
+            assert_eq!(
+                glob(tool_pattern, &name),
+                name == written,
+                "{tool_pattern} {name}"
+            );
+            assert!(!glob(server_pattern, &name), "{server_pattern} {name}");
+        }
+        assert!(glob(tool_pattern, &written));
         assert!(!glob(tool_pattern, &qualified(server, "qqq", "_")));
-        assert!(!glob(tool_pattern, &qualified(server, tool, "-")));
         assert!(glob(server_pattern, "mcp__x__anything_at-all"));
-        assert!(!glob(server_pattern, &qualified(server, tool, "_")));
+    }
+}
+
+/// Whether any MCP pattern of the agent file's `tools` matches `name`.
+fn allowed(agent: &escadre_provider::AgentSpec, name: &str) -> bool {
+    lists(agent)[0]
+        .iter()
+        .filter(|pattern| pattern.starts_with("mcp__"))
+        .any(|pattern| glob(pattern, name))
+}
+
+#[test]
+fn never_allows_a_tool_or_a_server_escadre_yaml_does_not_allow() {
+    // `github.*` denied, `github.get-pr` allowed: a tool the server names `get_pr` stays off.
+    let agent = with_tools(vec![github()], &["github.get-pr"], &[], &["github.*"]);
+    assert!(allowed(&agent, "mcp__github__get-pr"));
+    assert!(!allowed(&agent, "mcp__github__get_pr"));
+    // `my-server.*` allowed: a server named `my_server` or `my.server` elsewhere stays off.
+    let agent = with_tools(vec![stdio("my-server")], &["my-server.*"], &[], &[]);
+    assert!(allowed(&agent, "mcp__my-server__x"));
+    for other in ["mcp__my_server__x", "mcp__my.server__x", "mcp__myserver__x"] {
+        assert!(!allowed(&agent, other), "{other}");
     }
 }
 

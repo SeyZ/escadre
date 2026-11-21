@@ -270,39 +270,199 @@ fn names_the_first_variable_of_each_value_in_tools_order() {
 
 #[test]
 fn never_quotes_a_variable_whose_name_looks_like_a_secret() {
-    let key = "AKIAIOSFODNN7EXAMPLE";
-    let tools = vec![
-        ToolSpec::Stdio {
-            name: "github".into(),
-            command: "npx".into(),
-            args: vec![format!("--token=${{{key}}}")],
-            env: map(&[]),
-        },
-        ToolSpec::Http {
-            name: "docs".into(),
-            url: format!("https://mcp.example.com/${{{key}}}/mcp"),
-            headers: map(&[]),
-        },
+    // A whole key, and one after a separator (DECISIONS 107).
+    for key in ["AKIAIOSFODNN7EXAMPLE", "X_AKIAIOSFODNN7EXAMPLE"] {
+        let tools = vec![
+            ToolSpec::Stdio {
+                name: "github".into(),
+                command: "npx".into(),
+                args: vec![format!("--token=${{{key}}}")],
+                env: map(&[]),
+            },
+            ToolSpec::Http {
+                name: "docs".into(),
+                url: format!("https://mcp.example.com/${{{key}}}/mcp"),
+                headers: map(&[]),
+            },
+        ];
+        let agent = with_tools(tools, &["github.*", "docs.*"], &[], &[]);
+        let found = Kimi.check(&agent);
+        assert_eq!(
+            found,
+            vec![
+                reviewer_started(),
+                variable(
+                    "kimi would put a variable on the command line of tools.github (args[0]) (it looks like it holds a secret, so it isn't shown)",
+                    "pass it through env instead, where Escadre writes its value in",
+                    &["tools".into(), "github".into(), "args".into(), 0.into()],
+                ),
+                variable(
+                    "kimi would put a variable in the URL of tools.docs (it looks like it holds a secret, so it isn't shown)",
+                    "move it to a header",
+                    &["tools".into(), "docs".into(), "url".into()],
+                ),
+            ],
+            "{key}"
+        );
+        for d in &found {
+            assert!(!format!("{d:?}").contains("AKIA"), "{d:?}");
+        }
+    }
+}
+
+const U4A_FIX_HOME: &str =
+    "write ${HOME} if it's a variable, so Escadre writes its value in, or remove the $";
+const U4B_FIX: &str = "write ${NAME} and set its value in your environment or .env";
+const U4C_FIX: &str = "write ${NAME} with uppercase letters, digits and underscores if it's a variable, or remove the $";
+const NAME_HIDDEN: &str = " (its name looks like it holds a secret, so it isn't shown)";
+
+/// `tools.github.env.<key>` holding `value`, written, with `$` rows only.
+fn dollar_rows(key: &str, value: &str) -> Vec<Diagnostic> {
+    let tool = ToolSpec::Stdio {
+        name: "github".into(),
+        command: "npx".into(),
+        args: vec![],
+        env: map(&[(key, value)]),
+    };
+    Kimi.check(&with_tools(vec![tool], &["github.*"], &[], &[]))
+        .into_iter()
+        .skip(1)
+        .collect()
+}
+
+fn env_at(key: &str) -> Vec<PathSegment> {
+    vec!["tools".into(), "github".into(), "env".into(), key.into()]
+}
+
+#[test]
+fn refuses_a_dollar_kimi_may_expand_with_an_m1_name_after_it() {
+    assert_eq!(
+        dollar_rows("CACHE_DIR", "$HOME/cache"),
+        vec![variable(
+            "kimi may expand $HOME in tools.github.env.CACHE_DIR, and Escadre can't confirm how it reads a $ outside ${NAME}",
+            U4A_FIX_HOME,
+            &env_at("CACHE_DIR"),
+        )]
+    );
+    assert_eq!(
+        dollar_rows("X_KEY", "$DOCS_KEY"),
+        vec![variable(
+            "kimi may expand $DOCS_KEY in tools.github.env.X_KEY, and Escadre can't confirm how it reads a $ outside ${NAME}",
+            "write ${DOCS_KEY} if it's a variable, so Escadre writes its value in, or remove the $",
+            &env_at("X_KEY"),
+        )]
+    );
+    // After a closed `${...}`, a later `$` still counts.
+    assert_eq!(
+        dollar_rows("CACHE_DIR", "${GITHUB_TOKEN}:$HOME")[0].message,
+        "kimi may expand $HOME in tools.github.env.CACHE_DIR, and Escadre can't confirm how it reads a $ outside ${NAME}"
+    );
+}
+
+#[test]
+fn names_only_the_field_for_any_other_dollar() {
+    for value in [
+        "pa$$word",
+        "$(id)",
+        "$",
+        "a$b",
+        "pa$sword",
+        "${GITHUB_TOKEN",
+    ] {
+        let found = dollar_rows("PASSWORD", value);
+        assert_eq!(
+            found,
+            vec![variable(
+                "kimi may expand a $ in tools.github.env.PASSWORD",
+                U4C_FIX,
+                &env_at("PASSWORD"),
+            )],
+            "{value}"
+        );
+        assert!(!format!("{found:?}").contains("sword"), "{value}");
+    }
+}
+
+#[test]
+fn hides_the_text_after_a_dollar_that_looks_like_a_secret() {
+    for value in [
+        "x$ghp_abcdefghijklmnopqrstuvwxyz0123456789",
+        "$AKIAIOSFODNN7EXAMPLE",
+        "$X_AKIAIOSFODNN7EXAMPLE",
+    ] {
+        let found = dollar_rows("CACHE_DIR", value);
+        assert_eq!(
+            found,
+            vec![variable(
+                "kimi may expand a $ in tools.github.env.CACHE_DIR (it looks like it holds a secret, so it isn't shown)",
+                U4B_FIX,
+                &env_at("CACHE_DIR"),
+            )],
+            "{value}"
+        );
+        let text = format!("{found:?}");
+        assert!(!text.contains("ghp_") && !text.contains("AKIA"), "{value}");
+    }
+}
+
+#[test]
+fn leaves_out_a_key_that_looks_like_a_secret() {
+    let key = "ghp_abcdefghijklmnopqrstuvwxyz0123456789";
+    let at = vec!["tools".into(), "github".into(), "env".into()];
+    let cases = [
+        (
+            "$HOME",
+            format!(
+                "kimi may expand $HOME in an entry of tools.github.env, and Escadre can't confirm how it reads a $ outside ${{NAME}}{NAME_HIDDEN}"
+            ),
+            U4A_FIX_HOME,
+        ),
+        (
+            "pa$$word",
+            format!("kimi may expand a $ in an entry of tools.github.env{NAME_HIDDEN}"),
+            U4C_FIX,
+        ),
+        (
+            "x$ghp_abcdefghijklmnopqrstuvwxyz0123456789",
+            format!(
+                "kimi may expand a $ in an entry of tools.github.env (it looks like it holds a secret, so it isn't shown){NAME_HIDDEN}"
+            ),
+            U4B_FIX,
+        ),
     ];
-    let agent = with_tools(tools, &["github.*", "docs.*"], &[], &[]);
-    let found = Kimi.check(&agent);
+    for (value, message, fix) in cases {
+        let found = dollar_rows(key, value);
+        assert_eq!(found, vec![variable(&message, fix, &at)], "{value}");
+        assert!(!format!("{found:?}").contains("ghp_"), "{value}");
+    }
+}
+
+#[test]
+fn refuses_a_dollar_in_headers_and_in_a_server_it_leaves_out() {
+    let tool = ToolSpec::Http {
+        name: "docs".into(),
+        url: "https://mcp.example.com/mcp".into(),
+        headers: map(&[
+            ("X-Api-Key", "$DOCS_KEY"),
+            ("Authorization", "Bearer ${DOCS_TOKEN}"),
+        ]),
+    };
+    // `docs.*` denied: the server is left out, and still checked.
+    let found = Kimi.check(&with_tools(vec![tool], &[], &[], &["docs.*"]));
     assert_eq!(
         found,
         vec![
             reviewer_started(),
             variable(
-                "kimi would put a variable on the command line of tools.github (args[0]) (it looks like it holds a secret, so it isn't shown)",
-                "pass it through env instead, as a variable",
-                &["tools".into(), "github".into(), "args".into(), 0.into()],
-            ),
-            variable(
-                "kimi would put a variable in the URL of tools.docs (it looks like it holds a secret, so it isn't shown)",
-                "move it to a header",
-                &["tools".into(), "docs".into(), "url".into()],
+                "kimi may expand $DOCS_KEY in tools.docs.headers.X-Api-Key, and Escadre can't confirm how it reads a $ outside ${NAME}",
+                "write ${DOCS_KEY} if it's a variable, so Escadre writes its value in, or remove the $",
+                &[
+                    "tools".into(),
+                    "docs".into(),
+                    "headers".into(),
+                    "X-Api-Key".into()
+                ],
             ),
         ]
     );
-    for d in &found {
-        assert!(!format!("{d:?}").contains("AKIA"), "{d:?}");
-    }
 }

@@ -417,20 +417,26 @@ fn gives_its_rows_in_the_order_of_section_8_7() {
 
 #[test]
 fn never_quotes_a_skill_type_that_looks_like_a_secret() {
-    let token = "ghp_abcdefghijklmnopqrstuvwxyz0123456789";
-    let found = Kimi.check(&with_skill(&format!(
-        "---\nname: code-review\ndescription: Review.\ntype: {token}\n---\n"
-    )));
-    assert_eq!(
-        found,
-        front_matter(error(
-            "kimi/skill-front-matter",
-            "./skills/code-review/SKILL.md has a type kimi doesn't accept (it looks like it holds a secret, so it isn't shown)",
-            "use prompt, inline or flow, or remove type",
-            skill_at(0),
-        ))
-    );
-    assert!(!format!("{found:?}").contains("ghp_"));
+    // A leading token, and one after a separator (DECISIONS 107).
+    for kind in [
+        "ghp_abcdefghijklmnopqrstuvwxyz0123456789",
+        "x-ghp_abcdefghijklmnopqrstuvwxyz0123456789",
+    ] {
+        let found = Kimi.check(&with_skill(&format!(
+            "---\nname: code-review\ndescription: Review.\ntype: {kind}\n---\n"
+        )));
+        assert_eq!(
+            found,
+            front_matter(error(
+                "kimi/skill-front-matter",
+                "./skills/code-review/SKILL.md has a type kimi doesn't accept (it looks like it holds a secret, so it isn't shown)",
+                "use prompt, inline or flow, or remove type",
+                skill_at(0),
+            )),
+            "{kind}"
+        );
+        assert!(!format!("{found:?}").contains("ghp_"));
+    }
 }
 
 #[test]

@@ -356,6 +356,11 @@ fn quotes_an_agent_name_yaml_would_read_as_something_else() {
         ("null", "name: \"null\"\n"),
         ("true", "name: \"true\"\n"),
         ("off", "name: \"off\"\n"),
+        ("no", "name: \"no\"\n"),
+        ("on", "name: \"on\"\n"),
+        ("false", "name: \"false\"\n"),
+        ("y", "name: \"y\"\n"),
+        ("n", "name: \"n\"\n"),
         ("yes-bot", "name: yes-bot\n"),
         ("n2", "name: n2\n"),
     ] {

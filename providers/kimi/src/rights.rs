@@ -44,16 +44,11 @@ pub(crate) fn deny_pattern(tool: &str, name: &str) -> String {
     format!("mcp__{}__{}", part(tool), part(name))
 }
 
-/// `mcp__` + server + `__` + tool, each character other than letters and digits written as `_`,
-/// so it never covers another tool. `*` stays `*`.
+/// `mcp__` + server + `__` + tool, as `escadre.yaml` writes them (DECISIONS 113). M1's tool
+/// names and MCP tool names hold no picomatch metacharacter, so the pattern matches only the name
+/// Kimi gives when it keeps every character; a name Kimi rewrites stays off, which only narrows.
 pub(crate) fn allow_pattern(tool: &str, name: &str) -> String {
-    let part = |text: &str| -> String {
-        text.chars()
-            .map(|c| if c.is_ascii_alphanumeric() { c } else { '_' })
-            .collect()
-    };
-    let name = if name == "*" { "*".into() } else { part(name) };
-    format!("mcp__{}__{name}", part(tool))
+    format!("mcp__{tool}__{name}")
 }
 
 fn server(tool: &str) -> Right {
@@ -189,8 +184,11 @@ pub(crate) fn long_denies(agent: &AgentSpec) -> Vec<Diagnostic> {
         .deny
         .iter()
         .filter_map(|right| match right {
-            Right::Mcp { tool, name } if name != "*" => {
-                let qualified = format!("mcp__{tool}__{name}").len();
+            Right::Mcp {
+                tool,
+                name: tool_name,
+            } if tool_name != "*" => {
+                let qualified = format!("mcp__{tool}__{tool_name}").len();
                 (qualified > MAX_QUALIFIED).then_some((tool.as_str(), right))
             }
             _ => None,
@@ -223,8 +221,9 @@ pub(crate) fn bypass(agent: &AgentSpec) -> Option<Diagnostic> {
         .then(|| shell_bypass("kimi", &agent.name, &around, "deny shell"))
 }
 
-/// `kimi/experimental` for the allowed MCP rights whose allow pattern replaces a character, in
-/// the order `tools` lists them.
+/// `kimi/experimental` for the allowed MCP rights whose names hold a character other than letters
+/// and digits, which Kimi may rewrite so the allow pattern misses it, in the order `tools` lists
+/// them.
 pub(crate) fn odd_names(agent: &AgentSpec) -> Option<Diagnostic> {
     let odd = |text: &str| text != "*" && !text.chars().all(|c| c.is_ascii_alphanumeric());
     let named: Vec<String> = allowed_mcp(agent)
