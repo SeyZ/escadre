@@ -734,27 +734,34 @@ fn lists_opencode_as_an_experimental_provider() {
 
 /// The README lists Pi as experimental under the package name the binary takes, and each claim of
 /// its note holds: the first `plan` says to trust the workspace, a variable in a header or `env`
-/// is taken only whole or after `Bearer`, a value starting with `!` is refused, and `plan` names
-/// what Pi loads from your own settings without changing it.
+/// is taken only whole or, in a header, after `Bearer`, a value starting with `!` is refused, and
+/// `plan` names what Pi loads from your own settings without changing it, and fails on the
+/// settings that would undo the agent's rules.
 #[test]
 fn lists_pi_as_an_experimental_provider() {
     let readme = std::fs::read_to_string(repo().join("README.md")).unwrap();
     assert!(readme.contains(
         "| OpenCode | `@escadre/opencode` | Experimental |\n| Pi | `@escadre/pi` | Experimental |\n\nExperimental providers"
     ));
-    assert!(readme.contains("which may update OpenCode's cache.\n\nOn Pi, the `.pi` settings, tools and skills Escadre writes load only after you trust the workspace, so run `pi` there once after the first `apply` and trust it. In a tool's `env` and `headers`, `plan` accepts a variable only as the whole value (`${NAME}`) or after `Bearer`, and refuses any other `$` there and any value starting with `!`, which Pi runs as a command. `plan` also checks what Pi loads from outside the workspace, such as your `~/.pi/agent` settings, MCP servers, extensions and instructions, and the instructions in the folders above it, and tells you about them, but never changes them.\n\n"));
+    assert!(readme.contains("which may update OpenCode's cache.\n\nOn Pi, the `.pi` settings, tools and skills Escadre writes load only after you trust the workspace, so run `pi` there once after the first `apply` and trust it. In a tool's `env` and `headers`, `plan` accepts a variable only as the whole value (`${NAME}`), or after `Bearer` in a header, and refuses any other `$` there and any value starting with `!`, which Pi runs as a command. `plan` also checks what Pi loads from outside the workspace, such as your `~/.pi/agent` settings, MCP servers, extensions and instructions, and the instructions in the folders above it. It tells you about them but never changes them, and it fails when your settings never trust projects, turn off Pi's MCP support, or define their own server for a tool the agent restricts.\n\n"));
     let p = empty_project();
     std::fs::write(p.path("reviewer.md"), "Review pull requests.\n").unwrap();
-    let config = |headers: &str| {
+    let config = |docs: &str| {
         format!(
-            "tools:\n  docs:\n    url: https://mcp.example.com/mcp\n    headers:\n{headers}agents:\n  reviewer:\n    provider: \"@escadre/pi\"\n    workspace: ~/ws\n    role: ./reviewer.md\n    tools: [docs]\n    rights:\n      allow: [files.read, files.write, shell, docs.*]\n"
+            "tools:\n  docs:\n{}agents:\n  reviewer:\n    provider: \"@escadre/pi\"\n    workspace: ~/ws\n    role: ./reviewer.md\n    tools: [docs]\n    rights:\n      allow: [files.read, files.write, shell, docs.*]\n",
+            docs
         )
     };
+    let headers = |lines: &str| {
+        config(&format!(
+            "    url: https://mcp.example.com/mcp\n    headers:\n{lines}"
+        ))
+    };
     let bearer = "  ! reviewer: pi support for a variable after Bearer in a header (tools.docs.headers.Authorization) is experimental  escadre.yaml:5:7\n    → check that the server accepts reviewer's calls after apply\n";
-    // A whole variable, or one after `Bearer`, is accepted.
+    // A whole variable, or one after `Bearer` in a header, is accepted.
     std::fs::write(
         p.path("escadre.yaml"),
-        config("      Authorization: Bearer ${DOCS_TOKEN}\n      X-Team: ${DOCS_TEAM}\n"),
+        headers("      Authorization: Bearer ${DOCS_TOKEN}\n      X-Team: ${DOCS_TEAM}\n"),
     )
     .unwrap();
     p.escadre()
@@ -775,29 +782,31 @@ fn lists_pi_as_an_experimental_provider() {
         .stderr(format!("{bearer}  ! reviewer: pi loads reviewer's .pi settings, tools and skills only after you trust ~/ws, and pi -p skips them until then\n    → after apply, run pi in ~/ws once and trust the project\n  ! reviewer: ~/.pi/agent/AGENTS.md adds instructions to every agent on this machine\n    → empty it, or move its content into a role file\n"))
         .stdout("\n  + reviewer  pi  create\n      + allow  files.read\n      + allow  files.write\n      + allow  shell\n      + allow  docs.*\n\n  1 to create\n");
     assert_eq!(home.changed(&p.home_snapshot()), Vec::<PathBuf>::new());
-    // Any other `$`, and a value starting with `!`, is refused.
-    for (value, message, fix) in [
+    // Any other `$`, `Bearer` outside a header, and a value starting with `!`, is refused.
+    let header = |value: &str| headers(&format!("      X-Team: \"{value}\"\n"));
+    for (config, message, fix) in [
         (
-            "Token ${DOCS_TOKEN}",
+            config("    command: npx\n    env:\n      TOKEN: \"Bearer ${DOCS_TOKEN}\"\n"),
+            "pi reads a variable in tools.docs.env.TOKEN only as the whole value",
+            "make the whole value ${DOCS_TOKEN}",
+        ),
+        (
+            header("Token ${DOCS_TOKEN}"),
             "pi reads a variable in tools.docs.headers.X-Team only as the whole value",
             "make the whole value ${DOCS_TOKEN}",
         ),
         (
-            "Token $DOCS_TOKEN",
+            header("Token $DOCS_TOKEN"),
             "pi may expand $DOCS_TOKEN in tools.docs.headers.X-Team, and Escadre can't confirm how it reads a $ outside ${NAME}",
             "make the whole value ${DOCS_TOKEN} if it's a variable, or remove the $",
         ),
         (
-            "!cat ~/.docs-token",
+            header("!cat ~/.docs-token"),
             "pi would run tools.docs.headers.X-Team as a command, since it starts with !",
             "remove the leading !",
         ),
     ] {
-        std::fs::write(
-            p.path("escadre.yaml"),
-            config(&format!("      X-Team: \"{value}\"\n")),
-        )
-        .unwrap();
+        std::fs::write(p.path("escadre.yaml"), config).unwrap();
         p.escadre()
             .arg("validate")
             .assert()
@@ -806,5 +815,45 @@ fn lists_pi_as_an_experimental_provider() {
             .stderr(contains(format!(
                 "  ✕ reviewer: {message}  escadre.yaml:5:7\n    → {fix}\n"
             )));
+    }
+    // Your settings that would undo the agent's rules stop `plan`, and stay as they are.
+    std::fs::write(
+        p.path("escadre.yaml"),
+        headers("      X-Team: ${DOCS_TEAM}\n"),
+    )
+    .unwrap();
+    for (file, content, row) in [
+        (
+            "settings.json",
+            "{\"defaultProjectTrust\": \"never\"}\n",
+            "  ✕ reviewer: ~/.pi/agent/settings.json never trusts projects (defaultProjectTrust \"never\"), so pi never loads reviewer's .pi settings, tools and skills\n    → set defaultProjectTrust to \"ask\" and trust ~/ws when pi asks\n",
+        ),
+        (
+            "settings.json",
+            "{\"extensions\": [\"-builtin:mcp\"]}\n",
+            "  ✕ reviewer: ~/.pi/agent/settings.json turns off pi's MCP support (-builtin:mcp), so reviewer's tools won't load\n    → remove -builtin:mcp there, or remove tools from reviewer\n",
+        ),
+        (
+            "mcp.json",
+            "{\"mcpServers\": {\"docs\": {\"command\": \"npx\"}}}\n",
+            "  ✕ reviewer: ~/.pi/agent/mcp.json also defines docs, and Escadre can't tell how pi combines it with reviewer's, so its rules on docs may not hold\n    → remove or rename docs in ~/.pi/agent/mcp.json\n",
+        ),
+    ] {
+        let mut config = std::fs::read_to_string(p.path("escadre.yaml")).unwrap();
+        if file == "mcp.json" {
+            // The agent restricts `docs.search`.
+            config = config.replace("docs.*]\n", "docs.*]\n      deny: [docs.search]\n");
+            std::fs::write(p.path("escadre.yaml"), &config).unwrap();
+        }
+        std::fs::write(agent.join(file), content).unwrap();
+        let home = p.home_snapshot();
+        p.escadre()
+            .arg("plan")
+            .assert()
+            .code(1)
+            .stdout("")
+            .stderr(contains(row));
+        assert_eq!(home.changed(&p.home_snapshot()), Vec::<PathBuf>::new());
+        std::fs::remove_file(agent.join(file)).unwrap();
     }
 }

@@ -413,7 +413,7 @@ fn refuses_tools_it_doesn_t_write_and_a_provider_holding_a_slash() {
             "leave this agent out of Escadre for now",
         ),
     ] {
-        let tools = Tools::new(&[]);
+        let tools = Tools::new(&["pi"]);
         let p = written_elsewhere(&config(), &tools);
         let w = p.home.path().join("agents/reviewer");
         assert!(SETTINGS.contains(from), "{from}");
@@ -511,11 +511,13 @@ fn hides_a_dotted_or_underscored_name_or_entry_that_looks_like_a_secret() {
                 .to_string(),
         ),
     ] {
-        let tools = Tools::new(&[]);
+        let tools = Tools::new(&["pi"]);
         let p = written_elsewhere(&config(), &tools);
         let w = p.home.path().join("agents/reviewer");
         assert!(original.contains(from), "{from}");
         write_files(&w, &[(file, &original.replace(from, &to))]);
+        let before = files_under(&w);
+        let home = p.home_snapshot();
         let (label, message) = row.split_once(' ').unwrap();
         let mut all = String::new();
         for args in [&[][..], &["--json"], &["--yes"]] {
@@ -550,6 +552,8 @@ fn hides_a_dotted_or_underscored_name_or_entry_that_looks_like_a_secret() {
             all += &stderr;
         }
         assert!(!p.path("escadre.yaml").exists(), "nothing was imported");
+        assert_eq!(files_under(&w), before, "not a byte of the agent changed");
+        assert_eq!(home.changed(&p.home_snapshot()), Vec::<PathBuf>::new());
         for part in [token.to_string(), token.to_uppercase()] {
             assert!(!all.contains(&part), "{all}");
         }
