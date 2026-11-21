@@ -349,7 +349,18 @@ fn follows_kimi_code_home() {
         [other_tools("/opt/kimi/mcp.json", "jira")]
     );
     assert_eq!(at("~/kimi"), [other_tools("~/kimi/mcp.json", "jira")]);
-    assert_eq!(at(""), [other_tools("~/.kimi-code/mcp.json", "slack")]);
+    // Kimi reads an empty value as the folder it runs in (`??` only skips an unset one).
+    fs.set(&in_w("mcp.json"), JIRA);
+    for blank in ["", "  "] {
+        assert_eq!(
+            at(blank),
+            [
+                relative_home(),
+                other_tools("~/agents/reviewer/mcp.json", "jira")
+            ],
+            "{blank:?}"
+        );
+    }
     // Kimi doesn't expand `~` itself, so a `~` that reaches it is also a folder in `W`.
     fs.set(
         &in_w("~/kimi/mcp.json"),
@@ -395,7 +406,7 @@ fn warns_about_a_relative_kimi_code_home_and_reads_it_in_the_workspace() {
                 ),
                 user_instructions("~/agents/reviewer/kimi-home/AGENTS.md"),
                 user_instructions("~/.agents/AGENTS.md"),
-                other_skills("kimi-home/skills in reviewer's workspace", "fmt"),
+                other_skills("~/agents/reviewer/kimi-home/skills", "fmt"),
             ],
             "{value}"
         );
@@ -483,6 +494,60 @@ fn warns_that_mcp_json_stores_the_secrets_it_materializes_in_plaintext() {
     assert_eq!(look(&fs, &reviewer()), [], "no server is written");
     let no_values = with_tools(vec![stdio("github")], &["github.*"], &[], &[]);
     assert_eq!(look(&fs, &no_values), [], "no value is materialized");
+    // DECISIONS 114 (a): a name that looks like a secret is left out.
+    let some_hidden = on_env(&[("A", "${X_AKIAIOSFODNN7EXAMPLE}"), ("B", "${DOCS_TOKEN}")]);
+    let found = look(&fs, &some_hidden);
+    assert_eq!(
+        found,
+        [warning(
+            "kimi/plaintext-secrets",
+            &format!(
+                ".kimi-code/mcp.json in reviewer's workspace stores secrets in plaintext: DOCS_TOKEN, and reviewer can read it with its own file tools {NOT_SHOWN}"
+            ),
+            "keep the workspace private (Escadre writes the file with mode 600 and lists it in .kimi-code/.gitignore)",
+        )]
+    );
+    let all_hidden = on_env(&[
+        ("A", "${X_AKIAIOSFODNN7EXAMPLE}"),
+        ("B", &format!("${{X_{TOKEN}}}")),
+    ]);
+    let hidden_found = look(&fs, &all_hidden);
+    assert_eq!(
+        hidden_found,
+        [warning(
+            "kimi/plaintext-secrets",
+            &format!(
+                ".kimi-code/mcp.json in reviewer's workspace stores secrets in plaintext, and reviewer can read it with its own file tools {NOT_SHOWN}"
+            ),
+            "keep the workspace private (Escadre writes the file with mode 600 and lists it in .kimi-code/.gitignore)",
+        )]
+    );
+    for found in [&found, &hidden_found] {
+        shows_no(found, "AKIAIOSFODNN7EXAMPLE");
+        shows_no(found, TOKEN);
+    }
+}
+
+/// `minimal()` with one written stdio server `github` whose `env` is `env`.
+fn on_env(env: &[(&str, &str)]) -> AgentSpec {
+    let tool = escadre_provider::ToolSpec::Stdio {
+        name: "github".into(),
+        command: "npx".into(),
+        args: vec![],
+        env: map(env),
+    };
+    with_tools(vec![tool], &["github.*"], &[], &[])
+}
+
+/// `agent` with each of `names` set to `value`.
+fn valued(agent: AgentSpec, names: &[&str], value: &str) -> AgentSpec {
+    AgentSpec {
+        vars: names
+            .iter()
+            .map(|name| (name.to_string(), Secret::new(value.into())))
+            .collect(),
+        ..agent
+    }
 }
 
 #[test]
@@ -527,6 +592,34 @@ fn refuses_one_value_under_two_variables_it_writes_into_mcp_json() {
         [plaintext("GITHUB_TOKEN")],
         "DOCS_TOKEN isn't written"
     );
+    // DECISIONS 114 (a): either name looking like a secret hides both.
+    let embedded = format!("X_{TOKEN}");
+    for hidden in ["X_AKIAIOSFODNN7EXAMPLE", embedded.as_str()] {
+        for env in [
+            [("A", format!("${{{hidden}}}")), ("B", "${B_TOKEN}".into())],
+            [("A", "${B_TOKEN}".into()), ("B", format!("${{{hidden}}}"))],
+        ] {
+            let env: Vec<(&str, &str)> = env.iter().map(|(k, v)| (*k, v.as_str())).collect();
+            let agent = valued(on_env(&env), &[hidden, "B_TOKEN"], "same-value-1");
+            let found = look(&fs, &agent);
+            assert_eq!(
+                found[1..],
+                [Diagnostic::error(
+                    "kimi/shared-value",
+                    format!(
+                        "reviewer's tools use one value twice (two of their variables have the same value) {NOT_SHOWN}"
+                    ),
+                )
+                .with_fix("give each variable its own value, or use one variable for both")
+                .with_agent("reviewer")
+                .with_path(vec!["agents".into(), "reviewer".into()])],
+                "{env:?}"
+            );
+            shows_no(&found, "AKIAIOSFODNN7EXAMPLE");
+            shows_no(&found, TOKEN);
+            shows_no(&found, "same-value-1");
+        }
+    }
 }
 
 #[test]
@@ -585,6 +678,86 @@ fn finds_agent_files_in_folders_below_each_agent_folder_without_following_links(
             other_agents(".kimi-code/agents", "team/reviewer.md"),
             other_agents(".agents/agents", "a/b/helper.md"),
         ]
+    );
+}
+
+/// `fs`, but listing or reading through a folder link gives what its target holds, as `LocalFs`
+/// does, and a walk that lists more than 64 folders panics.
+struct Following<'a> {
+    fs: &'a MemoryFs,
+    links: Vec<(String, String)>,
+    listed: std::sync::atomic::AtomicUsize,
+}
+
+impl Following<'_> {
+    fn through(&self, path: &str) -> String {
+        for (link, target) in &self.links {
+            if let Some(rest) = path.strip_prefix(link.as_str())
+                && (rest.is_empty() || rest.starts_with('/'))
+            {
+                return self.through(&format!("{target}{rest}"));
+            }
+        }
+        path.to_string()
+    }
+}
+
+impl FileSystem for Following<'_> {
+    fn read(&self, path: &str) -> Result<Option<String>> {
+        self.fs.read(&self.through(path))
+    }
+    fn write(&self, path: &str, content: &str) -> Result<()> {
+        self.fs.write(path, content)
+    }
+    fn remove(&self, path: &str, prune_up_to: Option<&str>) -> Result<()> {
+        self.fs.remove(path, prune_up_to)
+    }
+    fn exists(&self, path: &str) -> Result<bool> {
+        self.fs.exists(&self.through(path))
+    }
+    fn list_dir(&self, path: &str) -> Result<Option<Vec<String>>> {
+        self.fs.list_dir(&self.through(path))
+    }
+    fn entries(&self, path: &str) -> Result<Option<Vec<DirEntry>>> {
+        let listed = self
+            .listed
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        assert!(listed < 64, "inspect keeps listing through links");
+        self.fs.entries(&self.through(path))
+    }
+}
+
+#[test]
+fn never_walks_through_a_folder_link_on_a_disk_that_follows_them() {
+    let fs = MemoryFs::new();
+    fs.set("/elsewhere/coder.md", CODER);
+    fs.set(&format!("{K}/agents/own.md"), HELPER);
+    fs.set_symlink(&format!("{K}/agents/linked"), "/elsewhere");
+    fs.set_symlink(&format!("{K}/agents/loop"), K);
+    let reader = Following {
+        fs: &fs,
+        links: vec![
+            (format!("{K}/agents/linked"), "/elsewhere".into()),
+            (format!("{K}/agents/loop"), K.into()),
+        ],
+        listed: Default::default(),
+    };
+    assert_eq!(inspect_on(&reader, &fs, &minimal(), &[], managed()), []);
+}
+
+#[test]
+fn names_only_paths_inside_a_hidden_home_through_its_variable() {
+    let fs = MemoryFs::new();
+    let w = format!("/home/me/{TOKEN}x");
+    fs.set(&format!("{w}/.mcp.json"), JIRA);
+    let next_to_it = AgentSpec {
+        workspace: Some(w.clone()),
+        ..minimal()
+    };
+    let home = format!("/home/me/{TOKEN}");
+    assert_eq!(
+        inspect_with(&fs, &next_to_it, &[("KIMI_CODE_HOME", &home)], managed()),
+        [other_tools(&format!("~/{TOKEN}x/.mcp.json"), "jira")]
     );
 }
 

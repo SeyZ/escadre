@@ -128,15 +128,25 @@ impl Look<'_> {
     }
 
     /// Where `K` is (§8.1): `KIMI_CODE_HOME`, or `<home>/.kimi-code`. Kimi takes the variable as
-    /// it is (`bootstrap.ts` L168-174), so a value that isn't absolute warns `kimi/relative-home`
-    /// and is read in `W`, where Kimi runs and opens it, with its `.` and `..` resolved
-    /// (DECISIONS 105 (b), 109); one that starts with `~` is read against your home and, since
-    /// Kimi doesn't expand it, as the folder `~` in `W` too.
+    /// it is (`bootstrap.ts` L168-174), so a value that isn't absolute, a blank one included,
+    /// warns `kimi/relative-home` and is read in `W`, where Kimi runs and opens it, with its `.`
+    /// and `..` resolved (DECISIONS 105 (b), 109, 114 (c)); one that starts with `~` is read
+    /// against your home and, since Kimi doesn't expand it, as the folder `~` in `W` too.
     fn kimi_homes(&mut self) -> Vec<Home> {
         let ctx = self.ctx;
         let raw = ctx.env.get(VAR).map_or("", |value| value.trim());
         let in_w = lexical(&join(self.w, raw));
-        let places = match home_var(ctx, VAR) {
+        // Kimi reads a set but blank value as the folder it runs in: `??` only skips an unset
+        // one (DECISIONS 114 (c)).
+        let blank = ctx
+            .env
+            .get(VAR)
+            .is_some_and(|value| value.trim().is_empty());
+        let home = match blank {
+            true => HomeVar::Relative,
+            false => home_var(ctx, VAR),
+        };
+        let places = match home {
             HomeVar::Unset => vec![(join(&ctx.home, ".kimi-code"), false)],
             HomeVar::Path(path) if raw.starts_with('~') => vec![(path, false), (in_w, true)],
             HomeVar::Path(path) => vec![(path, false)],
@@ -291,11 +301,7 @@ impl Look<'_> {
         if servers.is_empty() {
             return;
         }
-        let (listed, hidden) = quotable(&servers);
-        let listed = match listed.is_empty() {
-            true => String::new(),
-            false => format!(": {listed}"),
-        };
+        let (listed, hidden) = names(&servers);
         let file = self.named(path, false);
         let message = format!(
             "{} also starts MCP servers for {}{listed} (their tools stay off unless escadre.yaml allows them){hidden}",
@@ -317,11 +323,12 @@ impl Look<'_> {
             return;
         }
         let name = self.name().to_string();
+        // DECISIONS 114 (a): a name that looks like a secret is left out.
+        let (listed, hidden) = names(&written);
         self.warn(
             "kimi/plaintext-secrets",
             format!(
-                "{MCP_JSON} in {name}'s workspace stores secrets in plaintext: {}, and {name} can read it with its own file tools",
-                written.join(", ")
+                "{MCP_JSON} in {name}'s workspace stores secrets in plaintext{listed}, and {name} can read it with its own file tools{hidden}"
             ),
             "keep the workspace private (Escadre writes the file with mode 600 and lists it in .kimi-code/.gitignore)",
         );
@@ -564,9 +571,14 @@ impl Look<'_> {
                 continue;
             }
             let named = self.named(&dir, true);
+            // `K/skills` is named like `K`'s other files, even when `K` is in `W`.
+            let in_home = self
+                .homes
+                .iter()
+                .any(|home| join(&home.path, "skills") == dir);
             match other_skills("kimi/other-skills", self.ctx, self.agent, &dir, &[]) {
                 Ok(None) => {}
-                Ok(Some(row)) if !named.hidden => self.found.push(row),
+                Ok(Some(row)) if !named.hidden && !in_home => self.found.push(row),
                 Ok(Some(row)) => {
                     let skills = row
                         .message
@@ -585,5 +597,15 @@ impl Look<'_> {
             }
             seen.push(dir);
         }
+    }
+}
+
+/// `: a, b`, the names of `texts` a row may quote (empty when none can be), and ` NOT_SHOWN`
+/// when [`quotable`] left one out, for a row that ends with it after more text.
+fn names<S: AsRef<str>>(texts: &[S]) -> (String, String) {
+    let (listed, hidden) = quotable(texts);
+    match listed.is_empty() {
+        true => (String::new(), hidden),
+        false => (format!(": {listed}"), hidden),
     }
 }

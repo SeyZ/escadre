@@ -1,11 +1,13 @@
 //! The resolved values a provider writes into a tool's files.
 
+use crate::kit::import::{NOT_SHOWN, looks_secret};
 use crate::{AgentSpec, Diagnostic};
 
 /// `<provider>/shared-value` for each of `variables` whose resolved value an earlier one has
 /// (DECISIONS 55, 56). A provider that writes them all into one file can't have masking tell
 /// them apart, so the host's copy would never match the placeholder render. Only `inspect` sees
-/// values, so it runs there; placeholders are skipped, and no value is ever reported.
+/// values, so it runs there; placeholders are skipped, no value is ever reported, and a name
+/// that looks like a secret is never quoted.
 pub fn shared<'a>(
     provider: &str,
     agent: &AgentSpec,
@@ -34,9 +36,15 @@ pub fn shared<'a>(
             Some((first, _)) => found.push(
                 Diagnostic::error(
                     format!("{provider}/shared-value"),
-                    format!(
-                        "{name}'s tools use one value twice ({first} and {variable} have the same value)"
-                    ),
+                    // DECISIONS 114 (a): a name that looks like a secret hides both.
+                    match looks_secret(first) || looks_secret(variable) {
+                        true => format!(
+                            "{name}'s tools use one value twice (two of their variables have the same value) {NOT_SHOWN}"
+                        ),
+                        false => format!(
+                            "{name}'s tools use one value twice ({first} and {variable} have the same value)"
+                        ),
+                    },
                 )
                 .with_fix("give each variable its own value, or use one variable for both")
                 .with_agent(name)
