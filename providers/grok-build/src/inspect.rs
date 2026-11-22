@@ -58,12 +58,26 @@ const FIX_LINE: &str = "fix that line, then rerun";
 /// The fix of every row for something `inspect` couldn't open.
 const READABLE: &str = "make it readable, then rerun escadre plan";
 
-/// Grok Build's home `H`: `GROK_HOME`, or `<home>/.grok` (M8 spec §9.1), as §2.5 reads a home
-/// variable.
+/// Grok Build's home `H`: `GROK_HOME`, or `<home>/.grok` (M8 spec §9.1). Grok Build reads a
+/// non-empty `GROK_HOME` as written (`xai-dirs`, `resolve_grok_home_from`; DECISIONS 118, 119
+/// (b)), so it isn't trimmed: only an absolute value, or one whose `~` expands to one, is a
+/// path; anything else is `Relative`. `Unset` never comes back.
 pub(crate) fn grok_home(ctx: &ProviderContext) -> HomeVar {
-    match paths::home_var(ctx, VAR) {
-        HomeVar::Unset => HomeVar::Path(join(&ctx.home, ".grok")),
-        found => found,
+    let value = ctx.env.get(VAR).map_or("", String::as_str);
+    if value.is_empty() {
+        return HomeVar::Path(join(&ctx.home, ".grok"));
+    }
+    // Without a home, `~` can't be expanded: fail closed.
+    if value.starts_with('~') && ctx.home.trim_end_matches('/').is_empty() {
+        return HomeVar::Relative;
+    }
+    let expanded = paths::expand(value, &ctx.home);
+    if !expanded.starts_with('/') {
+        return HomeVar::Relative;
+    }
+    match expanded.trim_end_matches('/') {
+        "" => HomeVar::Path("/".into()),
+        trimmed => HomeVar::Path(trimmed.to_string()),
     }
 }
 
@@ -272,7 +286,7 @@ impl<'a> Look<'a> {
     /// and, since Grok Build doesn't expand it, as the folder `~` in `W` too (DECISIONS 114 (b)).
     fn grok_homes(&mut self) -> Vec<Home> {
         let ctx = self.ctx;
-        let raw = ctx.env.get(VAR).map_or("", |value| value.trim());
+        let raw = ctx.env.get(VAR).map_or("", String::as_str);
         let in_w = || lexical(&join(self.w, raw));
         let places = match grok_home(ctx) {
             HomeVar::Path(path) if raw.starts_with('~') => vec![(path, false), (in_w(), true)],
@@ -842,7 +856,11 @@ impl<'a> Look<'a> {
         if rule.starts_with("WebFetch") && self.leaves(BuiltinRight::WebFetch) {
             return Some(Widens::WebFetch);
         }
-        let inside = rule.strip_prefix("MCPTool(")?;
+        // A bare `MCPTool` is a tool-wide wildcard (DECISIONS 119 (a)).
+        let inside = match rule {
+            "MCPTool" => "*",
+            _ => rule.strip_prefix("MCPTool(")?,
+        };
         let inside = inside.strip_suffix(')').unwrap_or(inside);
         let (server, tool) = inside.split_once("__").unwrap_or((inside, "*"));
         let glob = |text: &str| text.is_empty() || text.contains(['*', '?', '[']);
@@ -905,12 +923,14 @@ impl<'a> Look<'a> {
                 continue;
             }
             let (listed, hidden) = names(&others);
+            let named = self.named(&file.path, false);
+            let message = format!("your grok-build config also loads MCP servers{listed}{hidden}");
             report.push(self.warning(
                 "user-tools",
-                format!("your grok-build config also loads MCP servers{listed}{hidden}"),
+                named.says(message),
                 format!(
                     "remove them from {}, or add them to escadre.yaml",
-                    self.named(&file.path, false).label
+                    named.label
                 ),
             ));
         }
@@ -1112,7 +1132,7 @@ impl<'a> Look<'a> {
         // A user's folder name could look like a secret.
         let (file, hidden) = match looks_secret(&shown) {
             true => (
-                format!("an {PLIST} in {PREFERENCES}"),
+                format!("a user's {PLIST} in {PREFERENCES}"),
                 format!(" {NOT_SHOWN}"),
             ),
             false => (shown, String::new()),
@@ -1120,7 +1140,7 @@ impl<'a> Look<'a> {
         report.push(self.warning(
             "managed",
             format!(
-                "{file} holds your organization's managed preferences for grok-build, which can pin its permission mode or sandbox, and Escadre can't read them{hidden}"
+                "{file} holds managed settings that can override what Escadre writes, and Escadre can't read them{hidden}"
             ),
             "review them with whoever manages this machine",
         ));

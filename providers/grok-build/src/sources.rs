@@ -114,10 +114,14 @@ fn json(text: &str) -> Result<serde_json::Value, At> {
     value_at(text, Syntax::Json).map_err(|(line, column)| At { line, column })
 }
 
-/// A value as `Settings` keeps it: a string's text, anything else as TOML writes it.
+/// A value as `Settings` keeps it: a string's text, anything else as TOML writes the value alone,
+/// without the comment or blanks around it.
 fn written(item: &Item) -> String {
-    item.as_str()
-        .map_or_else(|| item.to_string().trim().to_string(), String::from)
+    match (item.as_str(), item.as_value()) {
+        (Some(text), _) => text.to_string(),
+        (None, Some(value)) => value.clone().decorated("", "").to_string(),
+        (None, None) => item.to_string().trim().to_string(),
+    }
 }
 
 /// Every `permission_mode` in `table` and the tables inside it, in file order.

@@ -24,6 +24,7 @@ const USER: &str = "/home/me/.grok/config.toml";
 /// The host `inspect` looks at.
 struct Host {
     fs: MemoryFs,
+    home: String,
     env: BTreeMap<String, String>,
     present: BTreeSet<String>,
     state: Option<InspectState>,
@@ -38,6 +39,7 @@ impl Host {
     fn on(fs: MemoryFs) -> Host {
         Host {
             fs,
+            home: "/home/me".into(),
             env: BTreeMap::new(),
             present: BTreeSet::new(),
             state: Some(managed(&[])),
@@ -64,6 +66,11 @@ impl Host {
         self
     }
 
+    fn home(mut self, home: &str) -> Host {
+        self.home = home.into();
+        self
+    }
+
     fn present(mut self, name: &str) -> Host {
         self.present.insert(name.into());
         self
@@ -83,7 +90,7 @@ impl Host {
     fn inspect_through(&self, fs: &dyn FileSystem, agent: &AgentSpec) -> Vec<Diagnostic> {
         let ctx = ProviderContext {
             fs,
-            home: "/home/me".into(),
+            home: self.home.clone(),
             env: self.env.clone(),
             env_present: self.present.clone(),
             http: None,
@@ -351,7 +358,11 @@ fn counts_a_permission_mode_key_in_any_table() {
 
 #[test]
 fn names_a_mode_it_does_not_know_as_written() {
-    for (text, shown) in [("\"yolo\"", "yolo"), ("true", "true")] {
+    for (text, shown) in [
+        ("\"yolo\"", "yolo"),
+        ("true", "true"),
+        ("1 # my note here", "1"),
+    ] {
         let host = Host::new().file(USER, &format!("permission_mode = {text}\n"));
         assert_eq!(
             host.inspect(&asking()),
@@ -603,6 +614,23 @@ fn matches_mcp_rules_against_the_tools_the_agent_relies_on_asking_for() {
                 "MCPTool(github__get_pull_request), MCPTool(jira__*), MCPTool(github__add_issue_comment)"
             ),
         ]
+    );
+    // A bare `MCPTool` is a tool-wide wildcard (DECISIONS 119 (a)), compact or structured.
+    let bare = user_rights(
+        "MCPTool",
+        "uses github's tools",
+        "remove it there, or allow github.* in escadre.yaml",
+    );
+    let compact = Host::new().file(USER, "[permission]\nallow = [\"MCPTool\"]\n");
+    assert_eq!(compact.inspect(&agent), vec![bare.clone()]);
+    let structured = Host::new().file(
+        USER,
+        "[[permission.rules]]\naction = \"allow\"\ntool = \"mcptool\"\n",
+    );
+    assert_eq!(structured.inspect(&agent), vec![bare]);
+    assert_eq!(
+        compact.inspect(&settled_with_github(&["github.*"], &[], &[])),
+        vec![also_allows("MCPTool")]
     );
 }
 
@@ -1153,21 +1181,49 @@ fn reads_a_relative_grok_home_in_the_workspace_with_a_warning() {
 }
 
 #[test]
-fn reads_grok_home_with_its_tilde_expanded() {
+fn reads_grok_home_as_written_with_blanks_around_it() {
+    // Grok Build reads a non-empty `GROK_HOME` verbatim (DECISIONS 119 (b)): ` ~/grok-home/ `
+    // is a relative path, a folder of `W`, and `~/grok-home` isn't read.
     let host = Host::new()
         .env("GROK_HOME", " ~/grok-home/ ")
-        .file(USER, "permission_mode = \"auto\"\n")
         .file(
             "/home/me/grok-home/config.toml",
+            "permission_mode = \"auto\"\n",
+        )
+        .file(
+            &format!("{W}/ ~/grok-home/ /config.toml"),
             "permission_mode = \"acceptEdits\"\n",
         );
+    let relative = warn(
+        "relative-home",
+        "GROK_HOME on this host isn't an absolute path, so Escadre can't check grok-build's own settings",
+        "set it to an absolute path",
+    );
     assert_eq!(
         host.inspect(&asking()),
-        vec![mode(
-            "~/grok-home/config.toml",
-            "acceptEdits",
-            "edits run without asking"
-        )]
+        vec![
+            mode(
+                "~/agents/reviewer/ ~/grok-home/ /config.toml",
+                "acceptEdits",
+                "edits run without asking"
+            ),
+            relative.clone(),
+        ]
+    );
+    let blanks = Host::new().env("GROK_HOME", "  ").file(
+        &format!("{W}/  /config.toml"),
+        "permission_mode = \"acceptEdits\"\n",
+    );
+    assert_eq!(
+        blanks.inspect(&asking()),
+        vec![
+            mode(
+                "~/agents/reviewer/  /config.toml",
+                "acceptEdits",
+                "edits run without asking"
+            ),
+            relative,
+        ]
     );
 }
 
@@ -1241,6 +1297,17 @@ fn reads_a_tilde_grok_home_in_the_home_and_as_a_folder_of_the_workspace() {
             ),
         ]
     );
+    // A sandbox only the copy in `W` turns on still skips bash prompts there.
+    let sandbox = Host::new().env("GROK_HOME", "~/grok-home").file(
+        &format!("{W}/~/grok-home/config.toml"),
+        "[sandbox]\nprofile = \"workspace\"\n",
+    );
+    let mut skips = sandbox_bash();
+    skips.fix = Some(
+        "set auto_allow_bash = false under [sandbox] in ~/grok-home/config.toml, or allow shell in escadre.yaml"
+            .into(),
+    );
+    assert_eq!(sandbox.inspect(&asking()), vec![skips]);
 }
 
 #[test]
@@ -1429,6 +1496,20 @@ fn names_a_grok_home_that_looks_like_a_secret_through_its_variable() {
         ))
     );
     shows_no(&unparsed, TOKEN);
+    let tools = Host::new().env("GROK_HOME", &h).file(
+        &format!("{h}/config.toml"),
+        "[mcp_servers.jira]\ncommand = \"jira-mcp\"\n",
+    );
+    let found = tools.inspect(&settled());
+    assert_eq!(
+        found,
+        vec![warn(
+            "user-tools",
+            &format!("your grok-build config also loads MCP servers: jira {NOT_SHOWN}"),
+            "remove them from the config.toml in GROK_HOME, or add them to escadre.yaml",
+        )]
+    );
+    shows_no(&found, TOKEN);
     // A sibling of the hidden home keeps its own path.
     let next_to_it = Host::new()
         .env("GROK_HOME", &h)
@@ -1459,12 +1540,12 @@ fn warns_about_macos_managed_preferences_it_cannot_read() {
         warn(
             "managed",
             &format!(
-                "{file} holds your organization's managed preferences for grok-build, which can pin its permission mode or sandbox, and Escadre can't read them"
+                "{file} holds managed settings that can override what Escadre writes, and Escadre can't read them"
             ),
             "review them with whoever manages this machine",
         )
     };
-    let mut hidden = holds("an ai.x.grok.plist in /Library/Managed Preferences");
+    let mut hidden = holds("a user's ai.x.grok.plist in /Library/Managed Preferences");
     hidden.message = format!("{} {NOT_SHOWN}", hidden.message);
     let found = host.inspect(&settled());
     assert_eq!(
@@ -1636,7 +1717,7 @@ fn turns_files_and_folders_it_cannot_read_list_or_check_into_rows() {
             ),
             warn(
                 "managed",
-                "/Library/Managed Preferences/ai.x.grok.plist holds your organization's managed preferences for grok-build, which can pin its permission mode or sandbox, and Escadre can't read them",
+                "/Library/Managed Preferences/ai.x.grok.plist holds managed settings that can override what Escadre writes, and Escadre can't read them",
                 "review them with whoever manages this machine",
             ),
             skipped("list /Library/Managed Preferences"),
@@ -1744,4 +1825,49 @@ fn reads_a_blank_json_file_as_holding_nothing() {
         .file(&format!("{W}/.mcp.json"), " \n")
         .file(&format!("{W}/.claude/settings.local.json"), "\n");
     assert_eq!(host.inspect(&example()), Vec::new());
+}
+
+#[test]
+fn checks_a_managed_preferences_user_folder_that_is_a_link() {
+    let prefs = "/sys-root/Library/Managed Preferences";
+    let host = Host::new().file("/elsewhere/carol/ai.x.grok.plist", "bplist00");
+    host.fs
+        .set_symlink(&format!("{prefs}/carol"), "/elsewhere/carol");
+    let reader = Following {
+        fs: &host.fs,
+        links: vec![(format!("{prefs}/carol"), "/elsewhere/carol".into())],
+        listed: AtomicUsize::new(0),
+    };
+    assert_eq!(
+        host.inspect_through(&reader, &settled()),
+        vec![warn(
+            "managed",
+            "/Library/Managed Preferences/carol/ai.x.grok.plist holds managed settings that can override what Escadre writes, and Escadre can't read them",
+            "review them with whoever manages this machine",
+        )]
+    );
+}
+
+#[test]
+fn reads_a_tilde_grok_home_only_in_the_workspace_without_a_home() {
+    // With no home, `~` can't be expanded, so the folder `~` in `W` is all Grok Build can mean.
+    let host = Host::new().home("").env("GROK_HOME", "~/grok").file(
+        &format!("{W}/~/grok/config.toml"),
+        "permission_mode = \"acceptEdits\"\n",
+    );
+    assert_eq!(
+        host.inspect(&asking()),
+        vec![
+            mode(
+                "/home/me/agents/reviewer/~/grok/config.toml",
+                "acceptEdits",
+                "edits run without asking"
+            ),
+            warn(
+                "relative-home",
+                "GROK_HOME on this host isn't an absolute path, so Escadre can't check grok-build's own settings",
+                "set it to an absolute path",
+            ),
+        ]
+    );
 }
