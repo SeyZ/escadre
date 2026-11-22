@@ -240,37 +240,37 @@ fn refuses_a_dollar_outside_a_closed_variable_in_every_tool_value() {
         GrokBuild.check(&agent),
         vec![
             variable(
-                "grok-build may expand $HOME in tools.api.command, and Escadre can't confirm how it reads a $ outside ${NAME}",
+                "grok-build would expand $HOME in tools.api.command",
                 NAMED_FIX,
                 &["api", "command"],
             ),
             variable(
-                "grok-build may expand a $ in tools.api.args[1]",
+                "grok-build would expand a $ in tools.api.args[1]",
                 OTHER_FIX,
                 &["api", "args", "1"],
             ),
             variable(
-                "grok-build may expand $HOME in tools.api.env.CACHE_DIR, and Escadre can't confirm how it reads a $ outside ${NAME}",
+                "grok-build would expand $HOME in tools.api.env.CACHE_DIR",
                 NAMED_FIX,
                 &["api", "env", "CACHE_DIR"],
             ),
             variable(
-                "grok-build may expand a $ in tools.api.env.PASSWORD",
+                "grok-build would expand a $ in tools.api.env.PASSWORD",
                 OTHER_FIX,
                 &["api", "env", "PASSWORD"],
             ),
             variable(
-                "grok-build may expand $HOME in tools.docs.url, and Escadre can't confirm how it reads a $ outside ${NAME}",
+                "grok-build would expand $HOME in tools.docs.url",
                 NAMED_FIX,
                 &["docs", "url"],
             ),
             variable(
-                "grok-build may expand a $ in tools.docs.headers.X-Key (it looks like it holds a secret, so it isn't shown)",
+                "grok-build would expand a $ in tools.docs.headers.X-Key (it looks like it holds a secret, so it isn't shown)",
                 HIDDEN_FIX,
                 &["docs", "headers", "X-Key"],
             ),
             variable(
-                "grok-build may expand a $ in tools.docs.headers.X-Open",
+                "grok-build would expand a $ in tools.docs.headers.X-Open",
                 OTHER_FIX,
                 &["docs", "headers", "X-Open"],
             ),
@@ -290,7 +290,7 @@ fn names_only_the_field_for_any_other_dollar() {
         assert_eq!(
             GrokBuild.check(&agent),
             vec![variable(
-                "grok-build may expand a $ in tools.api.env.PASSWORD",
+                "grok-build would expand a $ in tools.api.env.PASSWORD",
                 OTHER_FIX,
                 &["api", "env", "PASSWORD"],
             )],
@@ -342,7 +342,7 @@ fn hides_an_env_key_or_header_that_looks_like_a_secret() {
                 "remove the braces",
             ),
             at(
-                "grok-build may expand $HOME in an entry of tools.docs.headers, and Escadre can't confirm how it reads a $ outside ${NAME} (its name looks like it holds a secret, so it isn't shown)",
+                "grok-build would expand $HOME in an entry of tools.docs.headers (its name looks like it holds a secret, so it isn't shown)",
                 "grok-build/variable",
                 NAMED_FIX,
             ),

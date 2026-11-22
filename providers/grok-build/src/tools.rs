@@ -1,7 +1,7 @@
 //! Each of the agent's tools as an `[mcp_servers.<tool>]` table (M8 spec §9.3, §9.5). Grok Build
 //! expands `${VAR}` in every field Escadre writes, so values stay as written. It also fills
-//! `{{…}}` templates, so a literal `{{` in a tool value is an error, and how it reads a `$` outside
-//! `${VAR}` isn't verified, so that is an error too.
+//! `{{…}}` templates and expands a bare `$NAME` too, so a literal `{{` or a `$` outside `${VAR}` in
+//! a tool value is an error.
 
 use escadre_provider::kit::diagnostics::dotted;
 use escadre_provider::kit::grammar::is_variable_name;
@@ -183,9 +183,9 @@ fn bare_dollar(value: &str) -> Option<&str> {
     None
 }
 
-/// `grok-build/variable` for a `$` outside a closed `${…}`: Grok Build expands `${VAR}` in every
-/// field Escadre writes, but how it reads any other `$` isn't verified (DECISIONS 108 (a), 112
-/// (c)). The name after it is quoted only when it's an M1 variable name that doesn't look like a
+/// `grok-build/variable` for a `$` outside a closed `${…}`: Grok Build expands `$NAME` as well as
+/// `${NAME}` in every value Escadre writes, with shellexpand (DECISIONS 117 c), so the value would
+/// change. The name after it is quoted only when it's an M1 variable name that doesn't look like a
 /// secret, which is checked first (DECISIONS 97).
 fn dollar(field: &Field) -> Option<Diagnostic> {
     let after = bare_dollar(field.text)?;
@@ -196,19 +196,17 @@ fn dollar(field: &Field) -> Option<Diagnostic> {
     let name = &after[..end];
     let (message, fix) = if looks_secret(name) {
         (
-            format!("{NAME} may expand a $ in {shown} {NOT_SHOWN}{marker}"),
+            format!("{NAME} would expand a $ in {shown} {NOT_SHOWN}{marker}"),
             "write ${NAME} and export that variable where you run grok".to_string(),
         )
     } else if is_variable_name(name) {
         (
-            format!(
-                "{NAME} may expand ${name} in {shown}, and Escadre can't confirm how it reads a $ outside ${{NAME}}{marker}"
-            ),
+            format!("{NAME} would expand ${name} in {shown}{marker}"),
             format!("write ${{{name}}} if it's a variable, or remove the $"),
         )
     } else {
         (
-            format!("{NAME} may expand a $ in {shown}{marker}"),
+            format!("{NAME} would expand a $ in {shown}{marker}"),
             "write ${NAME} with uppercase letters, digits and underscores if it's a variable, or remove the $".to_string(),
         )
     };

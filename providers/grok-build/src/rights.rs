@@ -4,7 +4,7 @@
 //! error, and nothing is written for it.
 
 use escadre_provider::kit::diagnostics::{self, ToolDefault, agent_path};
-use escadre_provider::kit::rights::{Level, level, text};
+use escadre_provider::kit::rights::{Level, level};
 use escadre_provider::kit::toml_write::Value;
 use escadre_provider::{AgentSpec, BuiltinRight, Diagnostic, Right, Rights};
 
@@ -54,8 +54,7 @@ pub fn check(agent: &AgentSpec) -> Vec<Diagnostic> {
         for right in list {
             found.extend(match right {
                 Right::Builtin(builtin) => builtin_problem(name, *builtin, at),
-                Right::Mcp { .. } => override_problem(name, rights, right, at)
-                    .or_else(|| long_name_problem(name, rights, right, at)),
+                Right::Mcp { .. } => override_problem(name, rights, right, at),
             });
         }
     }
@@ -141,57 +140,6 @@ fn override_problem(agent: &str, rights: &Rights, right: &Right, at: Level) -> O
     };
     let server = server_level(rights, tool);
     (name != "*" && at < server).then(|| diagnostics::tool_override(NAME, agent, right, at, server))
-}
-
-/// The longest `<server>__<tool>` Escadre trusts Grok Build to keep whole. The note doesn't say
-/// whether Grok Build shortens longer MCP tool names, as model APIs that cap tool names at 64
-/// characters would need, and an `MCPTool` rule naming a shortened tool would match nothing.
-const MAX_QUALIFIED: usize = 64;
-
-/// `grok-build/long-tool-name` for a per-tool ask or deny on a tool whose `<tool>__<name>` is
-/// longer than [`MAX_QUALIFIED`], when only its own rule holds it: a deny while `<tool>.*` isn't
-/// denied (`enabled = false` turns the whole server off), an ask while `<tool>.*` is allowed (when
-/// it's unlisted or asked, Grok Build's default mode asks anyway). A long allow that matches
-/// nothing only makes Grok Build ask.
-fn long_name_problem(agent: &str, rights: &Rights, right: &Right, at: Level) -> Option<Diagnostic> {
-    let Right::Mcp { tool, name } = right else {
-        return None;
-    };
-    if name == "*" || format!("{tool}__{name}").len() <= MAX_QUALIFIED {
-        return None;
-    }
-    let server = server_level(rights, tool);
-    let r = text(right);
-    let (done, fix) = match (at, server) {
-        (Level::Deny, Level::Allow | Level::Ask | Level::Unlisted) => (
-            format!("deny {r}"),
-            format!(
-                "deny {tool}.* if {agent} doesn't need it, or move {agent} to a provider that can deny it"
-            ),
-        ),
-        (Level::Ask, Level::Allow) => (
-            format!("make it ask before {r}"),
-            format!("list {tool}'s tools one by one instead of {tool}.*"),
-        ),
-        _ => return None,
-    };
-    let list = at.list().unwrap_or_default();
-    let server = match server {
-        Level::Allow => "allowed",
-        Level::Ask => "asked",
-        _ => "unlisted",
-    };
-    Some(
-        Diagnostic::error(
-            format!("{NAME}/long-tool-name"),
-            format!(
-                "{NAME} may rename MCP tool names longer than {MAX_QUALIFIED} characters, so Escadre can't {done} while {tool}.* is {server}"
-            ),
-        )
-        .with_fix(fix)
-        .with_agent(agent)
-        .with_path(agent_path(agent, &["rights", list])),
-    )
 }
 
 /// The level of `<tool>.*`.

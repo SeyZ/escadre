@@ -402,77 +402,19 @@ fn reports_rights_in_list_order_then_the_unlisted_web_search() {
     );
 }
 
-fn long_tool_name(message: &str, fix: &str, list: &str) -> Diagnostic {
-    error("grok-build/long-tool-name", message, fix, &["rights", list])
-}
-
 #[test]
-fn cant_ask_or_deny_a_tool_grok_build_may_rename_unless_its_server_holds_the_rule() {
-    // `github__` and 56 characters make 64; one more may be renamed.
-    let fits = format!("github.{}", "a".repeat(56));
-    let long = format!("github.{}", "b".repeat(57));
-    let deny = |server: &str| {
-        long_tool_name(
-            &format!(
-                "grok-build may rename MCP tool names longer than 64 characters, so Escadre can't deny {long} while github.* is {server}"
-            ),
-            "deny github.* if reviewer doesn't need it, or move reviewer to a provider that can deny it",
-            "deny",
-        )
-    };
-    let ask = long_tool_name(
-        &format!(
-            "grok-build may rename MCP tool names longer than 64 characters, so Escadre can't make it ask before {long} while github.* is allowed"
-        ),
-        "list github's tools one by one instead of github.*",
-        "ask",
+fn writes_server_and_tool_names_verbatim_in_mcptool_rules() {
+    let agent = with_tools(
+        agent(&["web.search", "my-server.*"], &["my-server.get-pr"], &[]),
+        vec![stdio("my-server", "my-server-bin", &[], &[])],
     );
-    for (allow, asked, denied, expected) in [
-        (vec!["web.search"], vec![], vec![fits.as_str()], vec![]),
+    assert_eq!(
+        checked(&agent),
         (
-            vec!["web.search"],
             vec![],
-            vec![long.as_str()],
-            vec![deny("unlisted")],
-        ),
-        (
-            vec!["web.search", "github.*"],
-            vec![],
-            vec![fits.as_str(), long.as_str()],
-            vec![deny("allowed")],
-        ),
-        (
-            vec!["web.search"],
-            vec!["github.*"],
-            vec![long.as_str()],
-            vec![deny("asked")],
-        ),
-        (
-            vec!["web.search"],
-            vec![],
-            vec!["github.*", long.as_str()],
-            vec![],
-        ),
-        (
-            vec!["web.search", "github.*"],
-            vec![fits.as_str(), long.as_str()],
-            vec![],
-            vec![ask],
-        ),
-        (vec!["web.search"], vec![long.as_str()], vec![], vec![]),
-        (
-            vec!["web.search"],
-            vec!["github.*", long.as_str()],
-            vec![],
-            vec![],
-        ),
-        (vec!["web.search", long.as_str()], vec![], vec![], vec![]),
-    ] {
-        let agent = on_github(&allow, &asked, &denied);
-        assert_eq!(
-            GrokBuild.check(&agent),
-            expected,
-            "{allow:?} {asked:?} {denied:?}"
-        );
-    }
+            Some(
+                "[permission]\nallow = [\"MCPTool(my-server__*)\"]\nask = [\"MCPTool(my-server__get-pr)\"]\n\n[mcp_servers.my-server]\ncommand = \"my-server-bin\"\n".into()
+            )
+        )
+    );
 }
