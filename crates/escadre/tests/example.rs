@@ -741,7 +741,7 @@ fn lists_opencode_as_an_experimental_provider() {
 fn lists_pi_as_an_experimental_provider() {
     let readme = std::fs::read_to_string(repo().join("README.md")).unwrap();
     assert!(readme.contains(
-        "| OpenCode | `@escadre/opencode` | Experimental |\n| Pi | `@escadre/pi` | Experimental |\n\nExperimental providers"
+        "| OpenCode | `@escadre/opencode` | Experimental |\n| Pi | `@escadre/pi` | Experimental |\n"
     ));
     assert!(readme.contains("which may update OpenCode's cache.\n\nOn Pi, the `.pi` settings, tools and skills Escadre writes load only after you trust the workspace, so run `pi` there once after the first `apply` and trust it. In a tool's `env` and `headers`, `plan` accepts a variable only as the whole value (`${NAME}`), or after `Bearer` in a header, and refuses any other `$` there and any value starting with `!`, which Pi runs as a command. `plan` also checks what Pi loads from outside the workspace, such as your `~/.pi/agent` settings, MCP servers, extensions and instructions, and the instructions in the folders above it. It tells you about them but never changes them, and it fails when your settings never trust projects, turn off Pi's MCP support, or define their own server for a tool the agent restricts.\n\n"));
     let p = empty_project();
@@ -857,3 +857,156 @@ fn lists_pi_as_an_experimental_provider() {
         std::fs::remove_file(agent.join(file)).unwrap();
     }
 }
+
+/// The README lists Kimi Code as experimental under the package name the binary takes, and each
+/// claim of its note holds: `apply` prints the `kimi --agent-file` command, the values go into a
+/// private `.kimi-code/mcp.json` that `.kimi-code/.gitignore` lists and `plan` names, a variable
+/// works only in `env` and `headers` and a `$` there must start one, an allowed tool name with
+/// other characters warns, and a long denied tool name under an allowed server is refused.
+#[test]
+fn lists_kimi_as_an_experimental_provider() {
+    let readme = std::fs::read_to_string(repo().join("README.md")).unwrap();
+    assert!(readme.contains(
+        "| Pi | `@escadre/pi` | Experimental |\n| Kimi Code | `@escadre/kimi` | Experimental |\n\nExperimental providers"
+    ));
+    assert!(readme.contains(KIMI_NOTE), "{KIMI_NOTE}");
+    let p = empty_project();
+    std::fs::write(p.path("reviewer.md"), "Review pull requests.\n").unwrap();
+    let config = |tool: &str, rights: &str| {
+        format!(
+            "tools:\n  docs:\n{tool}agents:\n  reviewer:\n    provider: \"@escadre/kimi\"\n    workspace: ~/ws\n    role: ./reviewer.md\n    tools: [docs]\n    rights:\n{rights}"
+        )
+    };
+    let http = |value: &str| {
+        format!(
+            "    url: https://mcp.example.com/mcp\n    headers:\n      Authorization: \"{value}\"\n"
+        )
+    };
+    let started = "  ! reviewer: kimi support for agents started with kimi --agent-file is experimental  escadre.yaml:7:3\n    → start reviewer in ~/ws with kimi --agent-file .kimi-code/agents/reviewer.md; plain kimi doesn't load its rights\n";
+    // The values go into `mcp.json`, mode 600 and git-ignored, and `plan` says the agent can read
+    // them; `apply` prints the command to start the agent with.
+    std::fs::write(
+        p.path("escadre.yaml"),
+        config(&http("Bearer ${DOCS_TOKEN}"), "      allow: [docs.*]\n"),
+    )
+    .unwrap();
+    let plaintext = "  ! reviewer: .kimi-code/mcp.json in reviewer's workspace stores secrets in plaintext: DOCS_TOKEN, and reviewer can read it with its own file tools\n    → keep the workspace private (Escadre writes the file with mode 600 and lists it in .kimi-code/.gitignore)\n";
+    let untrusted = "  ! reviewer: kimi support for workspaces it hasn't been asked to trust is experimental\n    → after apply, start reviewer as kimi --agent-file shows, trust the folder if it asks, and check its tools\n";
+    let out = p
+        .escadre()
+        .env("DOCS_TOKEN", "docs-example-456")
+        .args(["apply", "--yes"])
+        .output()
+        .unwrap();
+    assert_eq!(
+        (
+            out.status.code(),
+            String::from_utf8(out.stdout).unwrap(),
+            String::from_utf8(out.stderr).unwrap()
+        ),
+        (
+            Some(0),
+            "\n  + reviewer  kimi  create\n      + allow  docs.*\n\n  1 to create\n\n  ✓ reviewer  kimi  created\n      → start it in its workspace with kimi --agent-file .kimi-code/agents/reviewer.md\n\n  Done. 1 created.\n".to_string(),
+            format!("{started}{plaintext}{untrusted}")
+        )
+    );
+    let ws = p.home.path().join("ws/.kimi-code");
+    let mcp = ws.join("mcp.json");
+    assert!(
+        std::fs::read_to_string(&mcp)
+            .unwrap()
+            .contains("\"Bearer docs-example-456\"")
+    );
+    assert_eq!(
+        std::fs::metadata(&mcp).unwrap().permissions().mode() & 0o777,
+        0o600
+    );
+    assert!(
+        std::fs::read_to_string(ws.join(".gitignore"))
+            .unwrap()
+            .lines()
+            .any(|line| line == "mcp.json")
+    );
+    // A variable works only in `env` and `headers`, and a `$` there must start one.
+    let stdio = |line: &str| format!("    command: npx\n{line}");
+    for (tool, message, fix) in [
+        (
+            stdio("    args: [\"--token\", \"${DOCS_TOKEN}\"]\n"),
+            "kimi would put ${DOCS_TOKEN} on the command line of tools.docs (args[1])  escadre.yaml:4:23",
+            "pass it through env instead, e.g. DOCS_TOKEN: ${DOCS_TOKEN}",
+        ),
+        (
+            "    url: https://mcp.example.com/${DOCS_TOKEN}\n".to_string(),
+            "kimi would put ${DOCS_TOKEN} in the URL of tools.docs  escadre.yaml:3:5",
+            "move it to a header",
+        ),
+        (
+            http("Bearer $DOCS_TOKEN"),
+            "kimi may expand $DOCS_TOKEN in tools.docs.headers.Authorization, and Escadre can't confirm how it reads a $ outside ${NAME}  escadre.yaml:5:7",
+            "write ${DOCS_TOKEN} if it's a variable, so Escadre writes its value in, or remove the $",
+        ),
+        (
+            stdio("    env:\n      DOCS_TOKEN: \"$DOCS_TOKEN\"\n"),
+            "kimi may expand $DOCS_TOKEN in tools.docs.env.DOCS_TOKEN, and Escadre can't confirm how it reads a $ outside ${NAME}  escadre.yaml:5:7",
+            "write ${DOCS_TOKEN} if it's a variable, so Escadre writes its value in, or remove the $",
+        ),
+    ] {
+        std::fs::write(
+            p.path("escadre.yaml"),
+            config(&tool, "      allow: [docs.*]\n"),
+        )
+        .unwrap();
+        p.escadre()
+            .arg("validate")
+            .assert()
+            .code(1)
+            .stdout("")
+            .stderr(contains(format!("  ✕ reviewer: {message}\n    → {fix}\n")));
+    }
+    // An allowed tool is named as escadre.yaml writes it, and one with other characters warns.
+    std::fs::write(
+        p.path("escadre.yaml"),
+        config(
+            &http("Bearer ${DOCS_TOKEN}"),
+            "      allow: [docs.get_page]\n",
+        ),
+    )
+    .unwrap();
+    p.escadre()
+        .arg("validate")
+        .assert()
+        .code(0)
+        .stdout("\n  ✓ escadre.yaml is valid (1 agent)\n")
+        .stderr(format!("{started}  ! reviewer: kimi support for allowing MCP tools whose names hold characters other than letters and digits is experimental (docs.get_page)  escadre.yaml:13:7\n    → check after apply that kimi offers the tool\n"));
+    let out = p
+        .escadre()
+        .env("DOCS_TOKEN", "docs-example-456")
+        .args(["apply", "--yes"])
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(0));
+    let agent_file = std::fs::read_to_string(ws.join("agents/reviewer.md")).unwrap();
+    assert!(
+        agent_file.contains("\"mcp__docs__get_page\""),
+        "{agent_file}"
+    );
+    // A denied tool whose full name runs past 64 characters under an allowed server is refused.
+    let long = "a".repeat(56);
+    std::fs::write(
+        p.path("escadre.yaml"),
+        config(
+            &http("Bearer ${DOCS_TOKEN}"),
+            &format!("      allow: [docs.*]\n      deny: [docs.{long}]\n"),
+        ),
+    )
+    .unwrap();
+    p.escadre()
+        .arg("validate")
+        .assert()
+        .code(1)
+        .stdout("")
+        .stderr(contains(format!("  ✕ reviewer: kimi shortens MCP tool names longer than 64 characters, so it can't deny docs.{long} while docs.* is allowed  escadre.yaml:14:7\n    → deny docs.* and allow the tools reviewer needs one by one\n")));
+}
+
+/// The README's Kimi Code note, after the Pi one.
+const KIMI_NOTE: &str = "or define their own server for a tool the agent restricts.\n\nOn Kimi Code, start each agent in its workspace with the `kimi --agent-file` command `apply` prints: plain `kimi` doesn't load the agent's rights. Escadre writes your tools' values into `.kimi-code/mcp.json` with mode 600 and lists that file in `.kimi-code/.gitignore`, and `plan` reminds you that the agent can read it. Variables work only in a tool's `env` and `headers`, and `plan` refuses a `$` there that doesn't start a `${NAME}`. Allowed MCP tools are matched by their names exactly as `escadre.yaml` writes them, so if Kimi Code renames a tool whose name holds characters other than letters and digits, it stays off, and `plan` warns you about those names. `plan` also refuses to deny a single tool whose full name runs past 64 characters while you allow its server as a whole, since Kimi Code may shorten that name.\n\n";

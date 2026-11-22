@@ -258,6 +258,7 @@ dependencies = [
  "escadre-cursor",
  "escadre-gemini-cli",
  "escadre-hermes",
+ "escadre-kimi",
  "escadre-openclaw",
  "escadre-opencode",
  "escadre-pi",

@@ -547,6 +547,49 @@ fn warns_about_variables_pi_reads_in_every_field_when_it_runs() {
 }
 
 #[test]
+fn checks_kimi_s_values_as_variables_apply_needs_and_never_as_runtime_variables() {
+    // M8 spec §3.5, §8.5: kimi writes its tools' values into `mcp.json` at apply, as hermes
+    // does (M7 spec §9.1 check 3), so an unset one is `secret/missing`, not something kimi reads
+    // when it runs. `jira.*` is unlisted, so its server isn't written and needs no value (§8.4).
+    let p = project_with(
+        "tools:\n  github:\n    command: npx\n    env:\n      GITHUB_PERSONAL_ACCESS_TOKEN: ${GITHUB_TOKEN}\n  docs:\n    url: https://mcp.example.com/mcp\n    headers:\n      Authorization: Bearer ${DOCS_TOKEN}\n  jira:\n    command: npx\n    env:\n      JIRA_API_TOKEN: ${MY_JIRA_TOKEN}\nagents:\n  reviewer:\n    provider: kimi\n    workspace: ~/agents/reviewer\n    role: ./reviewer.md\n    tools: [github, docs, jira]\n    rights:\n      allow: [github.*, docs.*]\n",
+    );
+    let tools = Tools::new(&["kimi"]);
+    let doctor = |args: &[&str]| {
+        p.escadre_with(&tools)
+            .env_remove("GITHUB_TOKEN")
+            .env("DOCS_TOKEN", "docs-example-456")
+            .arg("doctor")
+            .args(args)
+            .output()
+            .unwrap()
+    };
+    let out = doctor(&[]);
+    assert_eq!(
+        (
+            out.status.code(),
+            String::from_utf8(out.stdout).unwrap(),
+            String::from_utf8(out.stderr).unwrap()
+        ),
+        (
+            Some(1),
+            "\n  ✓ escadre.yaml is valid (1 agent)\n  ! reviewer: kimi support for agents started with kimi --agent-file is experimental  escadre.yaml:15:3\n    → start reviewer in ~/agents/reviewer with kimi --agent-file .kimi-code/agents/reviewer.md; plain kimi doesn't load its rights\n  ✓ no state yet, nothing applied\n  ✓ variables are set: DOCS_TOKEN\n  ✕ reviewer: GITHUB_TOKEN isn't set  escadre.yaml:2:3\n    → export it, or add it to .env next to escadre.yaml\n  ✓ kimi 2.5.2 on this machine\n\n  1 check failed, 1 warning.\n".to_string(),
+            String::new()
+        )
+    );
+    let document: Value = serde_json::from_slice(&doctor(&["--json"]).stdout).unwrap();
+    let codes: Vec<&str> = document["diagnostics"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|d| d["code"].as_str().unwrap())
+        .collect();
+    assert_eq!(codes, ["kimi/experimental", "secret/missing"]);
+    assert_eq!(tools.runs().len(), 2);
+    tools.assert_only_version();
+}
+
+#[test]
 fn prints_every_check_in_json() {
     let p = project_with(REVIEWER);
     let tools = Tools::new(&[]);

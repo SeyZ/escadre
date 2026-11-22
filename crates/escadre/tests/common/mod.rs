@@ -597,12 +597,43 @@ pub fn written_elsewhere(config: &str, tools: &Tools) -> Project {
 /// `written_elsewhere`, with `home` written into the home before `apply` (`write_files`): the
 /// settings of your own that the provider needs for `apply` to pass, which stay there.
 pub fn written_elsewhere_with(config: &str, tools: &Tools, home: &[(&str, &str)]) -> Project {
+    left_after_apply(config, tools, home, &[])
+}
+
+/// `written_elsewhere`, its `apply` run with `values` in the environment: the tool values a
+/// provider that writes them (`kimi`, M8 spec §8.5) puts into the workspace, which nothing in
+/// the project keeps afterwards.
+pub fn written_elsewhere_with_values(
+    config: &str,
+    tools: &Tools,
+    values: &[(&str, &str)],
+) -> Project {
+    left_after_apply(config, tools, &[], values)
+}
+
+/// `example_project(config)` applied with `home` written first and `values` set, then left
+/// without `escadre.yaml`, its state, roles and skills. The apply's output is checked through
+/// `output()`, so a failure never prints the values in its environment.
+fn left_after_apply(
+    config: &str,
+    tools: &Tools,
+    home: &[(&str, &str)],
+    values: &[(&str, &str)],
+) -> Project {
     let p = example_project(config);
     write_files(p.home.path(), home);
-    p.escadre_with(tools)
+    let out = p
+        .escadre_with(tools)
+        .envs(values.iter().copied())
         .args(["apply", "--yes"])
-        .assert()
-        .code(0);
+        .output()
+        .unwrap();
+    assert_eq!(
+        out.status.code(),
+        Some(0),
+        "apply failed:\n{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
     std::fs::remove_file(p.path("escadre.yaml")).unwrap();
     for dir in [".escadre", "roles", "skills"] {
         std::fs::remove_dir_all(p.path(dir)).unwrap();
