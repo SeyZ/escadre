@@ -18,6 +18,8 @@ use std::collections::BTreeMap;
 
 use escadre_provider::kit::import::instruction_normal_form;
 use escadre_provider::kit::paths::tilde;
+/// The kit's TOML position, which `list` and `model` also use.
+pub(crate) use escadre_provider::kit::toml_write::position as line_and_column;
 use escadre_provider::kit::workspace::instruction;
 use escadre_provider::{
     AgentSpec, Capabilities, DetectContext, Detection, Diagnostic, Error, HostInfo, ImportedAgent,
@@ -314,16 +316,6 @@ fn parse(text: &str, shown: &str) -> Result<DocumentMut> {
         });
         Error::Message(format!("{shown} isn't valid TOML{at}"))
     })
-}
-
-/// The 1-based line and column (in characters) of byte `offset` in `text`, as toml_edit counts them.
-pub(crate) fn line_and_column(text: &str, offset: usize) -> (usize, usize) {
-    let before = text.get(..offset).unwrap_or(text);
-    let line_start = before.rfind('\n').map_or(0, |i| i + 1);
-    (
-        before.matches('\n').count() + 1,
-        before[line_start..].chars().count() + 1,
-    )
 }
 
 /// Whether Codex trusts `workspace`, however its entry is written.

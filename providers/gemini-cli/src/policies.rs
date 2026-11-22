@@ -5,6 +5,7 @@
 
 use escadre_provider::kit::paths::join;
 use escadre_provider::kit::rights::text;
+use escadre_provider::kit::toml_write::position;
 use escadre_provider::{EntryKind, FileSystem, Result, Right};
 use toml_edit::{DocumentMut, Item, TableLike};
 
@@ -163,22 +164,4 @@ fn findings(rule: &dyn TableLike, reliance: &Reliance) -> Vec<Finding> {
         .then(|| tools(Target::EveryServer, reliance.denied(|_| true)))
         .flatten();
     edits.into_iter().chain(servers).collect()
-}
-
-/// The 1-based line and column of byte `at` in `text`.
-fn position(text: &str, at: usize) -> (usize, usize) {
-    let mut at = at.min(text.len());
-    while !text.is_char_boundary(at) {
-        at -= 1;
-    }
-    let before = &text[..at];
-    let line = before.matches('\n').count() + 1;
-    let column = before
-        .rsplit('\n')
-        .next()
-        .unwrap_or_default()
-        .chars()
-        .count()
-        + 1;
-    (line, column)
 }

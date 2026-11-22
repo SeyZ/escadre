@@ -101,6 +101,22 @@ pub fn document(comment: &str, top: &[(String, Value)], tables: &[Table]) -> Str
     sections.join("\n")
 }
 
+/// The 1-based line and column (in characters) of byte `offset` in `text`, as a TOML parse
+/// error's span gives it. Rows give only this, never the parser's message, which quotes the
+/// line (M4 spec §5).
+pub fn position(text: &str, offset: usize) -> (usize, usize) {
+    let mut offset = offset.min(text.len());
+    while !text.is_char_boundary(offset) {
+        offset -= 1;
+    }
+    let before = &text[..offset];
+    let line_start = before.rfind('\n').map_or(0, |i| i + 1);
+    (
+        before.matches('\n').count() + 1,
+        before[line_start..].chars().count() + 1,
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -154,5 +170,14 @@ mod tests {
             "# Managed.\n\nmodel = \"o3\"\n\n[mcp_servers.github]\nargs = [\"-y\", \"x\"]\nenv = { A = \"1\", \"B C\" = \"2\" }\nenv_vars = []\n\n[features]\nshell_tool = false\n"
         );
         assert_eq!(document("Managed.", &[], &[]), "# Managed.\n");
+    }
+
+    #[test]
+    fn gives_a_line_and_a_column_in_characters() {
+        let text = "a = 1\nb = \"é\" x\n";
+        assert_eq!(position(text, 0), (1, 1));
+        assert_eq!(position(text, 6), (2, 1));
+        assert_eq!(position(text, text.find(" x").unwrap()), (2, 8));
+        assert_eq!(position(text, text.len() + 5), (3, 1));
     }
 }

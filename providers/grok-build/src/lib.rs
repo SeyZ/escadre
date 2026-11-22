@@ -5,7 +5,9 @@
 #![forbid(unsafe_code)]
 
 mod config;
+mod inspect;
 mod rights;
+mod sources;
 mod tools;
 
 use escadre_provider::kit::diagnostics;
@@ -93,6 +95,12 @@ impl Provider for GrokBuild {
         }
         resources.extend(workspace::skill_files(w, ".grok/skills", &agent.skills));
         Ok(resources)
+    }
+
+    /// What Grok Build loads besides `W`, and the settings that would run asked rights without
+    /// asking (M8 spec §9.8). Reads only, through `ctx.fs`; what it can't read is a row.
+    fn inspect(&self, agent: &AgentSpec, ctx: &ProviderContext) -> Result<Vec<Diagnostic>> {
+        Ok(inspect::inspect(agent, ctx))
     }
 
     fn owns(&self, id: &str) -> bool {
