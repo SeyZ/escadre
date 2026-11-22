@@ -1,6 +1,9 @@
 //! The small part of TOML Escadre writes (M3 spec §3): basic strings, booleans, inline arrays of
 //! strings and inline tables of strings, under top-level keys and `[tables]`.
 
+/// The first line of every TOML file Escadre writes, after `# ` (M3 spec §3, M8 spec §2.2).
+pub const HEADER: &str = "Managed by Escadre. Edit escadre.yaml instead.";
+
 #[derive(Clone, Debug, PartialEq)]
 pub enum Value {
     Str(String),

@@ -344,6 +344,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "escadre-grok-build"
+version = "0.1.0"
+dependencies = [
+ "escadre-provider",
+ "indexmap",
+]
+
+[[package]]
 name = "escadre-hermes"
 version = "0.1.0"
 dependencies = [
