@@ -10,6 +10,7 @@ use escadre_provider::kit::import::{
     NOT_SHOWN, SecretSlot, agent_name, args_secret, bad_server_name, command_warnings,
     credential_in_url, instruction_body, is_literal, is_secret_name, listed, literal_url,
     literal_value, looks_secret, push_once, read_or_row, secret_rule, variable_candidates,
+    with_default,
 };
 use escadre_provider::kit::walk::skills;
 use escadre_provider::{
@@ -382,24 +383,6 @@ fn tool(name: &str, server: Server, a: &mut ImportedAgent, rows: &mut Vec<Unsupp
             });
         }
     }
-}
-
-/// The first `${NAME:-default}` in `value`, shown as `${NAME:-…}`: a default is often a literal
-/// token no masker knows, so it never prints (DECISIONS 73, R6).
-fn with_default(value: &str) -> Option<String> {
-    let mut rest = value;
-    while let Some(start) = rest.find("${") {
-        let inner = &rest[start + 2..];
-        let end = inner.find('}')?;
-        if let Some((name, _)) = inner[..end].split_once(":-") {
-            let plain = !name.is_empty()
-                && name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
-                && !looks_secret(name);
-            return Some(format!("${{{}:-…}}", if plain { name } else { "…" }));
-        }
-        rest = &inner[end + 1..];
-    }
-    None
 }
 
 /// `.claude/settings.json`: the model, the rights, and what Escadre can't write.

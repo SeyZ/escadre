@@ -1,7 +1,8 @@
-//! `grok-build` through the conformance suite, rules 1 to 6, 14 and 15 (M8 spec §11, which numbers
-//! the last two 13 and 14), over §11's cases: the §2.8 agent, the minimal agent, each cell of §9.4
-//! that isn't an error on its own, every per-tool and `<tool>.*` combination it allows, and
-//! variables in every field.
+//! `grok-build` through the whole conformance suite (M8 spec §11, which numbers the rules
+//! differently): rules 1 to 6, 12 and 13 (with `variants` for every normal form row of §9.9, and
+//! `list` given the case's workspace), 14 and 15, over §11's cases: the §2.8 agent, the minimal
+//! agent, each cell of §9.4 that isn't an error on its own, every per-tool and `<tool>.*`
+//! combination it allows, and variables in every field.
 
 mod common;
 
@@ -9,6 +10,14 @@ use escadre_grok_build::GrokBuild;
 use escadre_provider::testing::{Case, conformance_workspace};
 
 use common::*;
+
+/// The `github.* denied` case's `.grok/config.toml`, its keys and tables reordered, without the
+/// header and the trailing newline.
+const OFF_VARIANT: &str = "[mcp_servers.github]\nenabled = false\nargs = [\"-y\", \"@modelcontextprotocol/server-github\"]\ncommand = \"npx\"\n\n[permission]\ndeny = [\"MCPTool(github__*)\"]";
+
+fn id(label: &str) -> String {
+    format!("file:{W}/{label}")
+}
 
 /// A case for `reviewer` with `rights`, on `home` `/home/me`.
 fn case(name: &str, allow: &[&str], ask: &[&str], deny: &[&str]) -> Case {
@@ -45,6 +54,12 @@ fn passes_the_workspace_conformance_suite() {
             Case::new(
                 "the section example: github and docs, a skill, allowed, asked and denied tools",
                 example(),
+            )
+            .with_variant(id("AGENTS.md"), ROLE_VARIANT)
+            .with_variant(id(".grok/config.toml"), CONFIG_VARIANT)
+            .with_variant(
+                id(".grok/config.toml"),
+                config(&example()).unwrap().strip_prefix(HEADER).unwrap(),
             )
             .on(host()),
             case(
@@ -102,7 +117,8 @@ fn passes_the_workspace_conformance_suite() {
                 &["web.search"],
                 &[],
                 &["github.*"],
-            ),
+            )
+            .with_variant(id(".grok/config.toml"), OFF_VARIANT),
             github_case("github.* unlisted", &["web.search"], &[], &[]),
             github_case(
                 "github.get_pull_request allowed, github.* unlisted",

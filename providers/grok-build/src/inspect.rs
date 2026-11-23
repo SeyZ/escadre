@@ -24,7 +24,7 @@ use crate::NAME;
 use crate::sources::{self, At, Settings};
 
 /// The variable that moves Grok Build's home `H`.
-const VAR: &str = "GROK_HOME";
+pub(crate) const VAR: &str = "GROK_HOME";
 
 /// The instruction files Grok Build reads in a directory, in its order (UG-RULES L17-26).
 const INSTRUCTIONS: [&str; 6] = [

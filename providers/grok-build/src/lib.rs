@@ -5,16 +5,20 @@
 #![forbid(unsafe_code)]
 
 mod config;
+mod detect;
 mod inspect;
+mod list;
+mod model;
 mod rights;
 mod sources;
 mod tools;
 
 use escadre_provider::kit::diagnostics;
+use escadre_provider::kit::import::instruction_normal_form;
 use escadre_provider::kit::workspace::{self, Layout, Shape};
 use escadre_provider::{
-    AgentSpec, Capabilities, Diagnostic, Error, HostInfo, ListPaths, Provider, ProviderContext,
-    Resource, Result,
+    AgentSpec, Capabilities, DetectContext, Detection, Diagnostic, Error, HostInfo, ImportedAgent,
+    ListContext, ListPaths, Provider, ProviderContext, Resource, Result, Starter,
 };
 
 pub struct GrokBuild;
@@ -47,12 +51,50 @@ impl Provider for GrokBuild {
         vec!["GROK_CONFIG".into(), "GROK_CONFIG_PATH".into()]
     }
 
+    /// `grok` on `PATH`, its version, and whether Grok Build's home exists without it (M8 spec
+    /// §9.9).
+    fn detect(&self, ctx: &DetectContext) -> Detection {
+        detect::detect(ctx)
+    }
+
     /// Grok Build keeps no list of its workspaces, so `list` needs `--path` (M8 spec §3.1).
     fn capabilities(&self) -> Capabilities {
         Capabilities {
             list_paths: ListPaths::Required,
             ..Capabilities::default()
         }
+    }
+
+    /// The `--path` directories holding Escadre's files, as agents (M8 spec §9.9). Never fails:
+    /// what can't be read is a row on its workspace.
+    fn list(&self, ctx: &ListContext) -> Result<Vec<ImportedAgent>> {
+        Ok(list::list(ctx))
+    }
+
+    /// The instruction rule for `AGENTS.md`, the model rule for `.grok/config.toml`, and skill
+    /// files as they are, whatever their names (M8 spec §9.9).
+    fn normalize(&self, id: &str, text: &str) -> Result<String> {
+        let path = id.strip_prefix("file:").unwrap_or(id);
+        Ok(if path.contains("/.grok/skills/") {
+            text.to_string()
+        } else if path.ends_with("/AGENTS.md") {
+            instruction_normal_form(text)
+        } else if path.ends_with("/.grok/config.toml") {
+            model::normalize(text)
+        } else {
+            text.to_string()
+        })
+    }
+
+    /// Reads and web searches allowed, and nothing else listed: Grok Build runs web searches
+    /// without asking and Escadre can't turn them off, while shell commands and edits ask (M8
+    /// spec §3.5). It passes `check` with no diagnostic.
+    fn starter(&self) -> Option<Starter> {
+        Some(Starter {
+            workspace: true,
+            allow: vec!["files.read".into(), "web.search".into()],
+            ..Starter::default()
+        })
     }
 
     /// M8 spec §9.7: the workspace, budget and model, then the rights, then the tools.

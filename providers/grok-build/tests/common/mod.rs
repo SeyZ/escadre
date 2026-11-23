@@ -17,6 +17,32 @@ pub const HEADER: &str = "# Managed by Escadre. Edit escadre.yaml instead.\n\n";
 /// `skills/code-review/SKILL.md`.
 pub const SKILL_MD: &str = "---\nname: code-review\ndescription: Review a pull request for bugs and missing tests.\n---\n\nRead the diff, then list each bug and each missing test.\n";
 
+/// `example()`'s `AGENTS.md` as you might write it by hand: no header, no trailing newline.
+pub const ROLE_VARIANT: &str = "You review pull requests.";
+
+/// `example()`'s `.grok/config.toml` (M8 spec §9.3) as you might write it by hand: no header,
+/// tables and keys in another order, other quoting, indentation and comments, dotted keys and
+/// a sub-table, and no trailing newline.
+pub const CONFIG_VARIANT: &str = r#"# reviewer's servers
+[mcp_servers.github]
+  args = [
+    '-y',
+    "@modelcontextprotocol/server-github",
+  ]
+  command = 'npx'   # from npm
+
+  [mcp_servers.github.env]
+  GITHUB_PERSONAL_ACCESS_TOKEN = "${GITHUB_TOKEN}"
+
+[permission]
+deny = [ "MCPTool(github__merge_pull_request)" ]
+ask=["MCPTool(github__add_issue_comment)"]
+allow = ["MCPTool(github__get_pull_request)",]
+
+[mcp_servers.docs]
+headers.Authorization = "Bearer ${DOCS_TOKEN}"
+url = "https://mcp.example.com/mcp""#;
+
 /// `name` as a right: a built-in, or `<tool>.<name>`.
 pub fn right(name: &str) -> Right {
     BuiltinRight::from_name(name)
