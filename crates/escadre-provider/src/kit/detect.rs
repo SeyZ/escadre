@@ -1,6 +1,7 @@
 //! What every provider's `detect` shares (M7 spec §5): find the binary, run `--version` through
 //! the probe, and the warnings for a home without a binary or a binary without a version.
 
+use crate::kit::import::looks_secret;
 pub use crate::kit::paths::tilde;
 use crate::{DetectContext, Detection, Diagnostic, Error, Severity, VersionOutput};
 
@@ -21,9 +22,15 @@ pub struct Tool<'a> {
 impl Tool<'_> {
     /// `installed` when the binary is found; the version only from an exit-0 line.
     pub fn detect(&self, ctx: &DetectContext) -> Detection {
+        self.detect_naming(ctx, None)
+    }
+
+    /// [`Tool::detect`] for a home the variable `var` locates: [`Tool::missing`] names it
+    /// through `var` when its path looks like it holds a secret (DECISIONS 118, 120 (a)).
+    pub fn detect_naming(&self, ctx: &DetectContext, var: Option<&str>) -> Detection {
         match ctx.probe.which(self.binary) {
             Ok(Some(path)) => self.run(ctx, &path),
-            Ok(None) => self.missing(ctx),
+            Ok(None) => self.missing(ctx, var),
             Err(error) => failed(error),
         }
     }
@@ -39,21 +46,26 @@ impl Tool<'_> {
         }
     }
 
-    /// No binary: a warning when its home exists.
-    pub fn missing(&self, ctx: &DetectContext) -> Detection {
+    /// No binary: a warning when its home exists. With `var`, the variable that locates the
+    /// home, a path that looks like it holds a secret reads `the folder <var> names` instead
+    /// (DECISIONS 118, 120 (a)); without one, the path is shown as it is.
+    pub fn missing(&self, ctx: &DetectContext, var: Option<&str>) -> Detection {
         let Some(home) = self.home.filter(|home| home.starts_with('/')) else {
             return Detection::default();
+        };
+        let shown = |home: &str| {
+            let path = tilde(home, &ctx.host.home);
+            match var {
+                Some(var) if looks_secret(&path) => format!("the folder {var} names"),
+                _ => path,
+            }
         };
         match ctx.host.fs.exists(home) {
             Ok(true) => Detection {
                 diagnostics: vec![
                     Diagnostic::warning(
                         format!("{}/not-on-path", self.provider),
-                        format!(
-                            "{} exists, but {} isn't on PATH",
-                            tilde(home, &ctx.host.home),
-                            self.binary
-                        ),
+                        format!("{} exists, but {} isn't on PATH", shown(home), self.binary),
                     )
                     .with_fix("add its directory to PATH"),
                 ],

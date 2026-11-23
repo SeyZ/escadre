@@ -24,7 +24,7 @@ pub fn detect(ctx: &DetectContext) -> Detection {
         version,
     };
     match home {
-        Some(_) => tool.detect(ctx),
+        Some(_) => tool.detect_naming(ctx, Some(VAR)),
         None => tool.detect_with_relative_home(ctx, relative_home_var(NAME, VAR)),
     }
 }

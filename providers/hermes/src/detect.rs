@@ -23,7 +23,7 @@ pub fn detect(ctx: &DetectContext) -> Detection {
     };
     let path = match ctx.probe.which("hermes") {
         Ok(Some(path)) => path,
-        Ok(None) => return tool.missing(ctx),
+        Ok(None) => return tool.missing(ctx, None),
         Err(error) => return failed(error),
     };
     let config = format!("{}/config.yaml", root.trim_end_matches('/'));

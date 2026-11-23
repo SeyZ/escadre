@@ -53,8 +53,9 @@ pub struct Config {
     pub other: Vec<String>,
     /// One of `other` can restrict the agent, so removing it could let the agent do more.
     pub restricts: bool,
-    /// `[mcp_servers]` names that aren't M1 tool names or look like a secret, in file order.
-    pub bad_names: Vec<String>,
+    /// `[mcp_servers]` names that aren't M1 tool names or look like a secret, in file order,
+    /// each with whether its table sets `enabled = false`.
+    pub bad_names: Vec<(String, bool)>,
 }
 
 impl Config {
@@ -118,7 +119,12 @@ impl Config {
     fn server(&mut self, name: &str, item: &Item) {
         // DECISIONS 87 R2, 94: the one gate on server names, before anything else is read.
         if !is_tool_name(name) || looks_secret(name) {
-            self.bad_names.push(name.to_string());
+            let off = item
+                .as_table_like()
+                .and_then(|table| table.get("enabled"))
+                .and_then(Item::as_bool)
+                == Some(false);
+            self.bad_names.push((name.to_string(), off));
             return;
         }
         let at = format!("mcp_servers.{name}");

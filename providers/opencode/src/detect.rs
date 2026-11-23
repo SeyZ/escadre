@@ -39,7 +39,7 @@ pub fn detect(ctx: &DetectContext) -> Detection {
     // The first `G` that exists gets the warning.
     let found = globals
         .iter()
-        .map(|g| tool(Some(g)).missing(ctx))
+        .map(|g| tool(Some(g)).missing(ctx, None))
         .find(|detection| !detection.diagnostics.is_empty());
     diagnostics.extend(
         found

@@ -431,3 +431,45 @@ fn turns_a_probe_error_into_a_warning_with_its_code() {
         ["which x", "version /opt/bin/x"]
     );
 }
+
+#[test]
+fn names_a_home_that_looks_like_a_secret_through_its_variable_only_when_given_one() {
+    use escadre_provider::kit::detect::Tool;
+    let fs = MemoryFs::new();
+    let home = "/srv/ghp_canaryAAAAAAAAAAAAAAAAAAAAAAAA";
+    fs.set_dir(home);
+    let tool = Tool {
+        provider: "x",
+        binary: "x",
+        home: Some(home),
+        version: |_| None,
+    };
+    let probe = FakeProbe::new();
+    let warning = |message: &str| Detection {
+        installed: false,
+        version: None,
+        diagnostics: vec![
+            Diagnostic::warning("x/not-on-path", message).with_fix("add its directory to PATH"),
+        ],
+    };
+    assert_eq!(
+        tool.detect_naming(&DetectContext::new(ctx(&fs), &probe), Some("X_HOME")),
+        warning("the folder X_HOME names exists, but x isn't on PATH"),
+        "DECISIONS 118, 120 (a)"
+    );
+    assert_eq!(
+        tool.detect(&DetectContext::new(ctx(&fs), &probe)),
+        warning(&format!("{home} exists, but x isn't on PATH")),
+        "without a variable, the providers that pass none print as before"
+    );
+    fs.set_dir("/srv/plain");
+    let plain = Tool {
+        home: Some("/srv/plain"),
+        ..tool
+    };
+    assert_eq!(
+        plain.detect_naming(&DetectContext::new(ctx(&fs), &probe), Some("X_HOME")),
+        warning("/srv/plain exists, but x isn't on PATH"),
+        "a path that doesn't look secret is shown"
+    );
+}

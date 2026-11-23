@@ -222,6 +222,28 @@ fn warns_that_a_relative_grok_home_isn_t_checked_when_grok_isn_t_on_path() {
 }
 
 #[test]
+fn names_a_grok_home_that_looks_like_a_secret_through_its_variable() {
+    let fs = MemoryFs::new();
+    let home = "/srv/ghp_canaryAAAAAAAAAAAAAAAAAAAAAAAA";
+    fs.set_dir(home);
+    assert_eq!(
+        detect(&fs, &FakeProbe::new(), &[("GROK_HOME", home)]),
+        Detection {
+            installed: false,
+            version: None,
+            diagnostics: vec![
+                Diagnostic::warning(
+                    "grok-build/not-on-path",
+                    "the folder GROK_HOME names exists, but grok isn't on PATH",
+                )
+                .with_fix("add its directory to PATH"),
+            ],
+        },
+        "DECISIONS 118, 120 (a)"
+    );
+}
+
+#[test]
 fn starts_with_reads_and_web_searches_allowed() {
     let starter = GrokBuild.starter().unwrap();
     assert_eq!(

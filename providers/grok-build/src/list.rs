@@ -144,8 +144,14 @@ fn settings(config: &Config, a: &mut ImportedAgent) -> Vec<Unsupported> {
             false => row,
         });
     }
-    for name in &config.bad_names {
-        rows.extend(bad_server_name(LABEL, name, toml::string));
+    for (name, off) in &config.bad_names {
+        // Turned off, it overrides a server of that name elsewhere, which renaming would turn
+        // back on (DECISIONS 120 (d)).
+        let row = bad_server_name(LABEL, name, toml::string);
+        rows.extend(row.map(|row| match off {
+            true => row.with_fix(LEAVE_OUT),
+            false => row,
+        }));
     }
     let mut values = Vec::new();
     for server in &config.servers {
@@ -160,10 +166,13 @@ fn settings(config: &Config, a: &mut ImportedAgent) -> Vec<Unsupported> {
                 .with_fix("drop the :- part"),
             );
         }
-        values.extend(literal(&server.tool, &mut a.warnings));
-        // A server with a row is never a tool, so nothing it holds is kept.
+        let mut warnings = Vec::new();
+        values.extend(literal(&server.tool, &mut warnings));
+        // A server with a row is never a tool, so nothing it holds is kept, and nothing warns
+        // about its values (DECISIONS 120 (c)).
         if rows.len() + values.len() == before {
             a.tools.push(server.tool.clone());
+            a.warnings.extend(warnings);
         }
     }
     rows.extend(values);
@@ -308,7 +317,8 @@ fn literal(tool: &ToolSpec, warnings: &mut Vec<Diagnostic>) -> Vec<Unsupported> 
 /// never a right: escadre.yaml can't hold a right for a tool it doesn't define, and another
 /// config may define it, so dropping an ask or a deny would let the agent do more (DECISIONS
 /// 103). A server turned off is a denied `<tool>.*`; one turned off without that deny rule, or
-/// with values Escadre leaves out, gets a row, since Escadre would write the file otherwise.
+/// with values Escadre leaves out, gets a row, as does one denied whole but left on, since
+/// Escadre would write the file otherwise.
 fn rights(config: &Config, rows: &mut Vec<Unsupported>) -> ImportedRights {
     let file = &config.rights;
     let defined = |tool: &str| config.servers.iter().any(|s| s.tool.name() == tool);
@@ -329,7 +339,7 @@ fn rights(config: &Config, rows: &mut Vec<Unsupported>) -> ImportedRights {
             rows.push(
                 Unsupported::new(
                     LABEL,
-                    format!("{verb} MCPTool({tool}__{name}), but defines no server {tool}"),
+                    format!("{verb} MCPTool({tool}__{name}), but has no server {tool}"),
                 )
                 .with_fix(fix),
             );
@@ -347,9 +357,26 @@ fn rights(config: &Config, rows: &mut Vec<Unsupported>) -> ImportedRights {
     allow.extend(mcp(&file.allow, Level::Allow));
     let ask = mcp(&file.ask, Level::Ask);
     let mut deny = mcp(&file.deny, Level::Deny);
-    for server in config.servers.iter().filter(|s| s.off) {
+    for server in &config.servers {
         let name = server.tool.name();
         let off = all(name);
+        if !server.off {
+            // Render turns a server denied whole off: never a bare `differs` (DECISIONS 120 (b)).
+            if file.deny.contains(&off) {
+                rows.push(
+                    Unsupported::new(
+                        LABEL,
+                        format!(
+                            "denies MCPTool({name}__*) but leaves server {name} on, and Escadre turns it off"
+                        ),
+                    )
+                    .with_fix(format!(
+                        "add enabled = false to [mcp_servers.{name}], then rerun escadre import"
+                    )),
+                );
+            }
+            continue;
+        }
         if !file.deny.contains(&off) {
             deny.push(text(&off));
             rows.push(
@@ -380,7 +407,7 @@ fn off_with_values(server: &Server) -> Unsupported {
     Unsupported::new(
         LABEL,
         format!(
-            "turns server {} off and still sets its {field}, which Escadre leaves out of a server turned off",
+            "turns server {} off but still sets its {field}, which Escadre leaves out",
             server.tool.name()
         ),
     )

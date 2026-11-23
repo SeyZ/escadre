@@ -39,7 +39,7 @@ pub fn detect(ctx: &DetectContext) -> Detection {
                 &replayed(ctx, &Replay::NotFound),
                 relative_home_var(NAME, CONFIG_DIR),
             ),
-            Some(_) if !elsewhere => tool.missing(ctx),
+            Some(_) if !elsewhere => tool.missing(ctx, None),
             Some(dir) => match ctx.host.fs.exists(dir) {
                 Ok(installed) => Detection {
                     installed,

@@ -172,14 +172,33 @@ fn asks_for_the_deny_rule_and_no_env_of_a_server_turned_off() {
         rows(&off("env = { LOG_LEVEL = \"debug\" }\n")),
         [
             row(
-                "turns server github off and still sets its env, which Escadre leaves out of a server turned off",
+                "turns server github off but still sets its env, which Escadre leaves out",
                 "remove its env, then rerun escadre import"
             ),
             row(
-                "turns server docs off and still sets its headers, which Escadre leaves out of a server turned off",
+                "turns server docs off but still sets its headers, which Escadre leaves out",
                 "remove its headers, then rerun escadre import"
             ),
         ]
+    );
+}
+
+#[test]
+fn asks_to_turn_off_a_server_denied_whole() {
+    let found = listed(
+        "[permission]\ndeny = [\"MCPTool(github__*)\"]\n\n[mcp_servers.github]\ncommand = \"npx\"\n",
+    );
+    assert_eq!(
+        found.unsupported,
+        [row(
+            "denies MCPTool(github__*) but leaves server github on, and Escadre turns it off",
+            "add enabled = false to [mcp_servers.github], then rerun escadre import"
+        )],
+        "never a bare differs (DECISIONS 120 b)"
+    );
+    assert_eq!(
+        found.rights,
+        imported(&["files.read", "web.search"], &[], &["github.*"])
     );
 }
 
@@ -522,17 +541,14 @@ fn refuses_rules_for_a_server_the_file_doesnt_define() {
         found.unsupported,
         [
             row(
-                "allows MCPTool(jira__get_issue), but defines no server jira",
+                "allows MCPTool(jira__get_issue), but has no server jira",
                 "remove it, then rerun escadre import"
             ),
             row(
-                "asks before MCPTool(jira__add_comment), but defines no server jira",
+                "asks before MCPTool(jira__add_comment), but has no server jira",
                 LEAVE_OUT
             ),
-            row(
-                "denies MCPTool(jira__*), but defines no server jira",
-                LEAVE_OUT
-            ),
+            row("denies MCPTool(jira__*), but has no server jira", LEAVE_OUT),
         ],
         "another config may define jira, so dropping an ask or a deny would let the agent do more"
     );
@@ -597,13 +613,14 @@ fn leaves_out_an_agent_whose_other_settings_can_restrict_it() {
 #[test]
 fn never_imports_a_server_whose_name_escadre_cant_use() {
     let found = listed(
-        "[mcp_servers.My_Server]\ncommand = \"x\"\n\n[mcp_servers.shell]\ncommand = \"x\"\n\n[mcp_servers.sk-canaryaaaaaaaaaaaaaaaaaaaaaaaa]\ncommand = \"x\"\n\n[mcp_servers.github]\ncommand = \"npx\"\n",
+        "[mcp_servers.My_Server]\ncommand = \"x\"\n\n[mcp_servers.My_Off]\nenabled = false\n\n[mcp_servers.shell]\ncommand = \"x\"\n\n[mcp_servers.sk-canaryaaaaaaaaaaaaaaaaaaaaaaaa]\ncommand = \"x\"\n\n[mcp_servers.github]\ncommand = \"npx\"\n",
     );
     let fix = "rename it with lowercase letters, digits and dashes (not shell, files or web)";
     assert_eq!(
         found.unsupported,
         [
             row("has a server name Escadre can't use: \"My_Server\"", fix),
+            row("has a server name Escadre can't use: \"My_Off\"", LEAVE_OUT),
             row("has a server name Escadre can't use: \"shell\"", fix),
             row(
                 &format!("has a server name Escadre can't use {NOT_SHOWN}"),
@@ -654,6 +671,16 @@ fn blocks_a_literal_secret_until_it_reads_a_variable() {
         )]
     );
     assert_eq!(
+        (found.tools, found.warnings),
+        (vec![], vec![]),
+        "a server with a row is never a tool, so nothing warns about its values (DECISIONS 120 c)"
+    );
+
+    let found = listed(
+        "[mcp_servers.github]\ncommand = \"/opt/homebrew/bin/npx\"\nenv = { LOG_LEVEL = \"debug\" }\n",
+    );
+    assert_eq!(found.unsupported, []);
+    assert_eq!(
         found.warnings,
         [
             Diagnostic::warning(
@@ -668,7 +695,6 @@ fn blocks_a_literal_secret_until_it_reads_a_variable() {
             .with_fix("use the command's name if it's on PATH"),
         ]
     );
-    assert_eq!(found.tools, [], "a server with a row is never a tool");
 
     let found = listed(
         "[mcp_servers.github]\ncommand = \"npx\"\nenv = { GITHUB_PERSONAL_ACCESS_TOKEN = \"${GITHUB_PERSONAL_ACCESS_TOKEN}\" }\n",
