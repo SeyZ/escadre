@@ -232,6 +232,7 @@ $ npx escadre status
 | OpenCode | `@escadre/opencode` | Experimental |
 | Pi | `@escadre/pi` | Experimental |
 | Kimi Code | `@escadre/kimi` | Experimental |
+| Grok Build | `@escadre/grok-build` | Experimental |
 
 Experimental providers can't enforce every right yet. `plan` fails for each right a provider can't enforce, including the ones you leave out of `rights`, and tells you which levels work there. When something Escadre writes relies on behavior we haven't confirmed, `plan` warns you.
 
@@ -242,6 +243,8 @@ On OpenCode, an agent that asks before or denies anything can't hand work to sub
 On Pi, the `.pi` settings, tools and skills Escadre writes load only after you trust the workspace, so run `pi` there once after the first `apply` and trust it. In a tool's `env` and `headers`, `plan` accepts a variable only as the whole value (`${NAME}`), or after `Bearer` in a header, and refuses any other `$` there and any value starting with `!`, which Pi runs as a command. `plan` also checks what Pi loads from outside the workspace, such as your `~/.pi/agent` settings, MCP servers, extensions and instructions, and the instructions in the folders above it. It tells you about them but never changes them, and it fails when your settings never trust projects, turn off Pi's MCP support, or define their own server for a tool the agent restricts.
 
 On Kimi Code, start each agent in its workspace with the `kimi --agent-file` command `apply` prints: plain `kimi` doesn't load the agent's rights. Escadre writes your tools' values into `.kimi-code/mcp.json` with mode 600 and lists that file in `.kimi-code/.gitignore`, and `plan` reminds you that the agent can read it. Variables work only in a tool's `env` and `headers`, and `plan` refuses a `$` there that doesn't start a `${NAME}`. Allowed MCP tools are matched by their names exactly as `escadre.yaml` writes them, so if Kimi Code renames a tool whose name holds characters other than letters and digits, it stays off, and `plan` warns you about those names. `plan` also refuses to deny a single tool whose full name runs past 64 characters while you allow its server as a whole, since Kimi Code may shorten that name.
+
+On Grok Build, the `AGENTS.md`, skills and MCP servers Escadre writes load only once you trust the workspace, so trust it when `grok` asks, or start it with `grok --trust`. Grok Build expands `$NAME` as well as `${NAME}` in your tools' values, so `plan` refuses a `$` that doesn't start a `${NAME}`. It runs web searches without asking, so list `web.search` in `allow`. `plan` also fails when your own Grok Build settings, or `GROK_CONFIG`, could let the agent act without asking where `escadre.yaml` says it should ask, and it warns you about managed settings that can override what Escadre writes, including a macOS managed preferences profile, which Escadre can't read.
 
 OpenClaw agents live in your existing `openclaw.json`. Escadre adds each agent's entry, its channel accounts and their bindings, keeps the rest of the file (rewritten as plain JSON, as OpenClaw does), and tells you when to restart the gateway. Agents that listen to channels need every channel routed through a binding:
 

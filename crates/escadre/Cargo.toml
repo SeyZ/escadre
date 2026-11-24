@@ -19,6 +19,7 @@ escadre-cursor.workspace = true
 escadre-opencode.workspace = true
 escadre-pi.workspace = true
 escadre-kimi.workspace = true
+escadre-grok-build.workspace = true
 escadre-core.workspace = true
 escadre-provider.workspace = true
 serde.workspace = true

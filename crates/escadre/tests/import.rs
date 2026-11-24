@@ -375,7 +375,7 @@ fn looks_where_you_point_it_and_says_when_it_finds_nothing() {
         (Some(1), String::new(), missed.into())
     );
     // M8: the built-ins whose `list` takes paths, in built-in order.
-    let needs = "  ✕ --path needs --provider set to claude-code, codex, gemini-cli, cursor, opencode, pi or kimi\n";
+    let needs = "  ✕ --path needs --provider set to claude-code, codex, gemini-cli, cursor, opencode, pi, kimi or grok-build\n";
     assert_eq!(import(&p, &tools, &["--path", "./ws"]).2, needs);
     assert_eq!(
         import(&p, &tools, &["--provider", "openclaw", "--path", "./ws"]).2,

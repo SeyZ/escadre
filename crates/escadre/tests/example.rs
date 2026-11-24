@@ -867,7 +867,7 @@ fn lists_pi_as_an_experimental_provider() {
 fn lists_kimi_as_an_experimental_provider() {
     let readme = std::fs::read_to_string(repo().join("README.md")).unwrap();
     assert!(readme.contains(
-        "| Pi | `@escadre/pi` | Experimental |\n| Kimi Code | `@escadre/kimi` | Experimental |\n\nExperimental providers"
+        "| Pi | `@escadre/pi` | Experimental |\n| Kimi Code | `@escadre/kimi` | Experimental |\n"
     ));
     assert!(readme.contains(KIMI_NOTE), "{KIMI_NOTE}");
     let p = empty_project();
@@ -1007,6 +1007,112 @@ fn lists_kimi_as_an_experimental_provider() {
         .stdout("")
         .stderr(contains(format!("  ✕ reviewer: kimi shortens MCP tool names longer than 64 characters, so it can't deny docs.{long} while docs.* is allowed  escadre.yaml:14:7\n    → deny docs.* and allow the tools reviewer needs one by one\n")));
 }
+
+/// The README lists Grok Build as experimental under the package name the binary takes, and each
+/// claim of its note holds: the first `plan` says to trust the workspace, a `$` that doesn't start
+/// a `${NAME}` is refused, `web.search` must be allowed, your own settings and `GROK_CONFIG` stop
+/// `plan` when they could run an asked right without asking, and managed settings warn, a macOS
+/// managed preferences profile with `Escadre can't read them`.
+#[test]
+fn lists_grok_build_as_an_experimental_provider() {
+    let readme = std::fs::read_to_string(repo().join("README.md")).unwrap();
+    assert!(readme.contains(
+        "| Kimi Code | `@escadre/kimi` | Experimental |\n| Grok Build | `@escadre/grok-build` | Experimental |\n\nExperimental providers"
+    ));
+    assert!(readme.contains(GROK_BUILD_NOTE), "{GROK_BUILD_NOTE}");
+    let p = empty_project();
+    std::fs::write(p.path("reviewer.md"), "Review pull requests.\n").unwrap();
+    let config = |authorization: &str, allow: &str| {
+        format!(
+            "tools:\n  docs:\n    url: https://mcp.example.com/mcp\n    headers:\n      Authorization: \"{authorization}\"\nagents:\n  reviewer:\n    provider: \"@escadre/grok-build\"\n    workspace: ~/ws\n    role: ./reviewer.md\n    tools: [docs]\n    rights:\n      allow: [{allow}]\n"
+        )
+    };
+    let plan = "\n  + reviewer  grok-build  create\n      + allow  files.read\n      + allow  web.search\n\n  1 to create\n";
+    let trust = "  ! reviewer: grok-build loads reviewer's AGENTS.md, skills and MCP servers only once you trust ~/ws\n    → trust the folder when grok asks, or start it with grok --trust\n";
+    // The first `plan` says to trust the workspace.
+    std::fs::write(
+        p.path("escadre.yaml"),
+        config("Bearer ${DOCS_TOKEN}", "files.read, web.search"),
+    )
+    .unwrap();
+    let home = p.home_snapshot();
+    p.escadre()
+        .arg("plan")
+        .assert()
+        .code(0)
+        .stderr(trust)
+        .stdout(plan);
+    // A `$` that doesn't start a `${NAME}` is refused, since Grok Build expands `$NAME` too.
+    std::fs::write(
+        p.path("escadre.yaml"),
+        config("Bearer $DOCS_TOKEN", "files.read, web.search"),
+    )
+    .unwrap();
+    p.escadre()
+        .arg("plan")
+        .assert()
+        .code(1)
+        .stdout("")
+        .stderr("  ✕ reviewer: grok-build would expand $DOCS_TOKEN in tools.docs.headers.Authorization  escadre.yaml:5:7\n    → write ${DOCS_TOKEN} if it's a variable, or remove the $\n");
+    // Web searches run without asking, so `web.search` must be allowed.
+    std::fs::write(
+        p.path("escadre.yaml"),
+        config("Bearer ${DOCS_TOKEN}", "files.read"),
+    )
+    .unwrap();
+    p.escadre()
+        .arg("plan")
+        .assert()
+        .code(1)
+        .stdout("")
+        .stderr("  ✕ reviewer: escadre.yaml doesn't list web.search for reviewer, and grok-build would run it without asking  escadre.yaml:12:5\n    → add web.search to allow, or move reviewer to a provider that can turn it off\n");
+    // Your own settings, and `GROK_CONFIG`, stop `plan` when they could run what the agent asks
+    // before without asking.
+    std::fs::write(
+        p.path("escadre.yaml"),
+        config("Bearer ${DOCS_TOKEN}", "files.read, web.search"),
+    )
+    .unwrap();
+    let grok = p.home.path().join(".grok");
+    std::fs::create_dir_all(&grok).unwrap();
+    std::fs::write(
+        grok.join("config.toml"),
+        "permission_mode = \"acceptEdits\"\n",
+    )
+    .unwrap();
+    p.escadre()
+        .arg("plan")
+        .assert()
+        .code(1)
+        .stdout("")
+        .stderr(contains("  ✕ reviewer: ~/.grok/config.toml starts grok-build in acceptEdits mode, where edits run without asking, so reviewer may change files without asking\n    → remove permission_mode from ~/.grok/config.toml, or allow those rights in escadre.yaml\n"));
+    std::fs::remove_file(grok.join("config.toml")).unwrap();
+    p.escadre()
+        .env("GROK_CONFIG", "/elsewhere/config.toml")
+        .arg("plan")
+        .assert()
+        .code(1)
+        .stdout("")
+        .stderr(contains("  ✕ reviewer: GROK_CONFIG is set on this host, and it can change grok-build's settings in ways Escadre can't check\n    → unset it where you run grok\n"));
+    // Managed settings warn, and a macOS managed preferences profile is one Escadre can't read.
+    let preferences = p.system_path("Library/Managed Preferences");
+    std::fs::create_dir_all(&preferences).unwrap();
+    std::fs::write(preferences.join("ai.x.grok.plist"), "bplist00").unwrap();
+    let etc = p.system_path("etc/grok");
+    std::fs::create_dir_all(&etc).unwrap();
+    std::fs::write(etc.join("requirements.toml"), "").unwrap();
+    p.escadre()
+        .arg("plan")
+        .assert()
+        .code(0)
+        .stdout(plan)
+        .stderr(format!("{trust}  ! reviewer: /etc/grok/requirements.toml holds managed settings that can override what Escadre writes\n    → review them with whoever manages this machine\n  ! reviewer: /Library/Managed Preferences/ai.x.grok.plist holds managed settings that can override what Escadre writes, and Escadre can't read them\n    → review them with whoever manages this machine\n"));
+    std::fs::remove_dir_all(&grok).unwrap();
+    assert_eq!(home.changed(&p.home_snapshot()), Vec::<PathBuf>::new());
+}
+
+/// The README's Grok Build note, after the Kimi Code one.
+const GROK_BUILD_NOTE: &str = "since Kimi Code may shorten that name.\n\nOn Grok Build, the `AGENTS.md`, skills and MCP servers Escadre writes load only once you trust the workspace, so trust it when `grok` asks, or start it with `grok --trust`. Grok Build expands `$NAME` as well as `${NAME}` in your tools' values, so `plan` refuses a `$` that doesn't start a `${NAME}`. It runs web searches without asking, so list `web.search` in `allow`. `plan` also fails when your own Grok Build settings, or `GROK_CONFIG`, could let the agent act without asking where `escadre.yaml` says it should ask, and it warns you about managed settings that can override what Escadre writes, including a macOS managed preferences profile, which Escadre can't read.\n\n";
 
 /// The README's Kimi Code note, after the Pi one.
 const KIMI_NOTE: &str = "or define their own server for a tool the agent restricts.\n\nOn Kimi Code, start each agent in its workspace with the `kimi --agent-file` command `apply` prints: plain `kimi` doesn't load the agent's rights. Escadre writes your tools' values into `.kimi-code/mcp.json` with mode 600 and lists that file in `.kimi-code/.gitignore`, and `plan` reminds you that the agent can read it. Variables work only in a tool's `env` and `headers`, and `plan` refuses a `$` there that doesn't start a `${NAME}`. Allowed MCP tools are matched by their names exactly as `escadre.yaml` writes them, so if Kimi Code renames a tool whose name holds characters other than letters and digits, it stays off, and `plan` warns you about those names. `plan` also refuses to deny a single tool whose full name runs past 64 characters while you allow its server as a whole, since Kimi Code may shorten that name.\n\n";

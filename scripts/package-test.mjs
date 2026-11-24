@@ -96,6 +96,17 @@ writeFileSync(
   join(kimi, "escadre.yaml"),
   'agents:\n  reviewer:\n    provider: "@escadre/kimi"\n    workspace: ./ws\n    role: ./reviewer.md\n    rights:\n      deny: [shell]\n',
 );
+// A grok-build agent, named the long way, so the installed binary proves it ships the grok-build
+// provider. It allows reads and web searches, as its starter does: Grok Build runs web searches
+// without asking. It's only validated too: validate reads no Grok Build settings and never runs
+// grok.
+const grok = join(temp, "grok-build");
+mkdirSync(grok);
+writeFileSync(join(grok, "reviewer.md"), "Review pull requests.\n");
+writeFileSync(
+  join(grok, "escadre.yaml"),
+  'agents:\n  reviewer:\n    provider: "@escadre/grok-build"\n    workspace: ./ws\n    role: ./reviewer.md\n    rights:\n      allow: [files.read, web.search]\n',
+);
 
 function fail(message) {
   console.error(`package test failed: ${message}`);
@@ -139,6 +150,10 @@ function check(label, binary, extraEnv = {}) {
   delete env.OPENCODE_DISABLE_CLAUDE_CODE_PROMPT;
   delete env.PI_CODING_AGENT_DIR;
   delete env.KIMI_CODE_HOME;
+  delete env.GROK_HOME;
+  delete env.GROK_CONFIG;
+  delete env.GROK_CONFIG_PATH;
+  delete env.GROK_SANDBOX;
   expect(`${label} --version`, run(binary, ["--version"], { env }), 0, `escadre ${launcher.version}\n`);
   expect(`${label} validate`, run(binary, ["validate", "--config", example], { env }), 0, "\n  ✓ escadre.yaml is valid (1 agent)\n");
   expect(`${label} validate (codex)`, run(binary, ["validate", "--config", join(codex, "escadre.yaml")], { env }), 0, "\n  ✓ escadre.yaml is valid (1 agent)\n");
@@ -150,6 +165,7 @@ function check(label, binary, extraEnv = {}) {
   expect(`${label} validate (opencode)`, run(binary, ["validate", "--config", join(opencode, "escadre.yaml")], { env }), 0, "\n  ✓ escadre.yaml is valid (1 agent)\n");
   expect(`${label} validate (pi)`, run(binary, ["validate", "--config", join(pi, "escadre.yaml")], { env }), 0, "\n  ✓ escadre.yaml is valid (1 agent)\n");
   expect(`${label} validate (kimi)`, run(binary, ["validate", "--config", join(kimi, "escadre.yaml")], { env }), 0, "\n  ✓ escadre.yaml is valid (1 agent)\n");
+  expect(`${label} validate (grok-build)`, run(binary, ["validate", "--config", join(grok, "escadre.yaml")], { env }), 0, "\n  ✓ escadre.yaml is valid (1 agent)\n");
   expect(`${label} validate (missing config)`, run(binary, ["validate", "--config", join(temp, "missing.yaml")], { env }), 1);
 }
 

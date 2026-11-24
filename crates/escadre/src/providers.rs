@@ -9,6 +9,7 @@ use escadre_codex::Codex;
 use escadre_core::{ApiAuth, ApiService, ProviderResolver, Registry, is_name};
 use escadre_cursor::Cursor;
 use escadre_gemini_cli::GeminiCli;
+use escadre_grok_build::GrokBuild;
 use escadre_hermes::Hermes;
 use escadre_kimi::Kimi;
 use escadre_openclaw::OpenClaw;
@@ -57,6 +58,7 @@ pub fn builtins() -> Vec<Arc<dyn Provider>> {
         Arc::new(Opencode),
         Arc::new(Pi),
         Arc::new(Kimi),
+        Arc::new(GrokBuild),
     ]
 }
 

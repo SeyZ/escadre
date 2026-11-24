@@ -401,7 +401,8 @@ fn prints_one_json_document() {
                 { "provider": "openclaw", "installed": false, "ready": false },
                 { "provider": "hermes", "installed": true, "ready": true },
                 { "provider": "opencode", "installed": false, "ready": false },
-                { "provider": "pi", "installed": false, "ready": false }
+                { "provider": "pi", "installed": false, "ready": false },
+                { "provider": "grok-build", "installed": false, "ready": false }
             ]
         })
     );

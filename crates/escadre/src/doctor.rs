@@ -556,6 +556,7 @@ fn expansion(provider: &str) -> Option<Expansion> {
         "cursor" => ("agent", false, &[Level::Deny]),
         "opencode" => ("opencode", false, &[Level::Deny]),
         "pi" => ("pi", false, &[Level::Deny, Level::Unlisted]),
+        "grok-build" => ("grok", false, &[Level::Deny]),
         _ => return None,
     };
     Some(Expansion {
