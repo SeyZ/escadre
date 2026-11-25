@@ -227,8 +227,8 @@ pub fn parse(text: &str) -> Result<Config, At> {
                 }
             }
             ("permission", None) => config.other(key.into(), true),
-            // DECISIONS 123: a project plugin switch that turns something off may override your
-            // user config, so it restricts until spec §14's check says otherwise.
+            // DECISIONS 123, 127 (a): a project plugin switch that may turn something off may
+            // override your user config, so it restricts unless it only enables.
             ("plugins", _) => config.other(key.into(), turns_off(item)),
             _ => config.other(key.into(), false),
         }
@@ -278,23 +278,24 @@ fn pairs(item: &Item) -> Option<IndexMap<String, String>> {
         .collect()
 }
 
-/// `item` holds a `false` at any depth (`lint = false`, `[plugins.lint] enabled = false`).
-fn turns_off(item: &Item) -> bool {
-    match item {
-        Item::Value(value) => value_turns_off(value),
-        Item::Table(table) => table.iter().any(|(_, item)| turns_off(item)),
-        Item::ArrayOfTables(tables) => tables
-            .iter()
-            .any(|table| table.iter().any(|(_, item)| turns_off(item))),
-        Item::None => false,
-    }
+/// `plugins` holds anything but enables: each entry must be `<plugin> = true` or a
+/// `[plugins.<plugin>]` table of `enabled = true`. Anything else (`lint = false`,
+/// `disabled = ["lint"]`, `[plugins.lint] disabled = true`, `enabled = "false"`) may turn
+/// something off; only enables are safe to remove, as that narrows the agent (DECISIONS 127 a).
+fn turns_off(plugins: &Item) -> bool {
+    let Some(plugins) = plugins.as_table_like() else {
+        return true;
+    };
+    !plugins.iter().all(|(_, plugin)| {
+        is_true(plugin)
+            || plugin.as_table_like().is_some_and(|switches| {
+                switches
+                    .iter()
+                    .all(|(key, value)| key == "enabled" && is_true(value))
+            })
+    })
 }
 
-fn value_turns_off(value: &toml_edit::Value) -> bool {
-    match value {
-        toml_edit::Value::Boolean(b) => !*b.value(),
-        toml_edit::Value::Array(array) => array.iter().any(value_turns_off),
-        toml_edit::Value::InlineTable(table) => table.iter().any(|(_, v)| value_turns_off(v)),
-        _ => false,
-    }
+fn is_true(item: &Item) -> bool {
+    item.as_bool() == Some(true)
 }

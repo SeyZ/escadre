@@ -569,6 +569,11 @@ fn asks_to_remove_settings_escadre_does_not_manage() {
         )]
     );
     assert_eq!(
+        rows("[plugins.lint]\nenabled = true\n\n[plugins.audit]\nenabled = true\n"),
+        [row("holds settings Escadre doesn't manage: plugins", remove)],
+        "only enables, so removing them narrows the agent (DECISIONS 127 a)"
+    );
+    assert_eq!(
         rows(
             "[mcp_servers.github]\ncommand = \"npx\"\ncwd = \"/tmp\"\nenabled = true\nstartup_timeout_sec = 30\n"
         ),
@@ -603,6 +608,11 @@ fn leaves_out_an_agent_whose_other_settings_can_restrict_it() {
         ("[plugins]\nlint = false\n", "plugins"),
         ("[plugins.lint]\nenabled = false\n", "plugins"),
         ("plugins = { lint = true, audit = false }\n", "plugins"),
+        // DECISIONS 127 (a): anything but an all-`true` table restricts.
+        ("[plugins]\ndisabled = [\"lint\"]\n", "plugins"),
+        ("[plugins.lint]\ndisabled = true\n", "plugins"),
+        ("[plugins.lint]\nenabled = \"false\"\n", "plugins"),
+        ("plugins = [\"lint\"]\n", "plugins"),
     ] {
         assert_eq!(
             rows(config),
