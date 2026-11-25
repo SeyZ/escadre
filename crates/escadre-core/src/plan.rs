@@ -821,12 +821,14 @@ pub fn compute_plan_with(
                 let recorded = same_provider.and_then(|r| r.resources.get(&id));
                 // A file the record a switch leaves holds at this id is taken over, so it
                 // compares with that record's hash. A channel resource is released and bound
-                // again instead (M4 spec §6.4), and an account holds no shared file.
+                // again instead (M4 spec §6.4), and an account holds no shared file, on either
+                // side: the old entry must be a plain file too.
                 let taken = old
                     .filter(|_| {
                         recorded.is_none() && resource.channel.is_none() && account.is_none()
                     })
-                    .and_then(|r| r.resources.get(&id));
+                    .and_then(|r| r.resources.get(&id))
+                    .filter(|e| e.channel.is_none() && e.account.is_none());
                 // The materialized variables it holds, and those of them that aren't set.
                 let vars: Vec<String> = agent
                     .materialized

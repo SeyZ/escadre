@@ -1324,6 +1324,20 @@ fn takes_nothing_over_switching_between_an_account_and_this_machine() {
     assert_eq!(plan(&cloud, dir.path()), switch("fake", ROLE, "cloud", ID));
     apply_with(&on(&cloud), &all, &hosts, dir.path(), &values);
     assert_eq!(fs.files().keys().collect::<Vec<_>>(), Vec::<&String>::new());
+    // Nor is the account's document taken over by a file recorded at its id (final review
+    // m7): the file is a create, never an update compared with the document's hash.
+    assert_eq!(
+        plan(&mimic, dir.path()),
+        vec![
+            (
+                "mimic".into(),
+                AgentAction::Create,
+                false,
+                vec![(ID.into(), ResourceAction::Create)]
+            ),
+            ("cloud".into(), AgentAction::Destroy, true, vec![]),
+        ]
+    );
 
     // Even a file recorded at the document's id isn't taken over by the account.
     let elsewhere = write_fixture(&[]);

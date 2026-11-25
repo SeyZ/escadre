@@ -706,3 +706,72 @@ fn compares_a_shared_file_through_a_read_that_can_t_write() {
     );
     assert_eq!(fleet.fs.files().get("mem:/scribbled"), None);
 }
+
+#[test]
+fn never_takes_over_a_channel_entry_of_the_old_record_with_a_plain_file() {
+    // The old provider's channel resource is at the id the new one writes as a plain file
+    // (a plugin's file, say): the old entry is released, never taken over (final review m7).
+    let plain = fake()
+        .named("fake2")
+        .with_render(|a| {
+            vec![
+                file(format!("mem:/{}/role", a.name), "role", a.role.clone()),
+                file(
+                    format!("mem:/{}/channels/support", a.name),
+                    "channels/support",
+                    "plain\n".into(),
+                ),
+            ]
+        })
+        .arc();
+    let fleet = Fleet::with(listener().arc(), plain);
+    std::fs::write(
+        config_path(&fleet.dir),
+        LISTENING.replace("PROVIDER", "fake"),
+    )
+    .unwrap();
+    let loaded = load_config(&config_path(&fleet.dir), "escadre.yaml")
+        .config
+        .unwrap();
+    let out = resolve_config(&loaded, &fleet.providers(), &test_host());
+    assert_eq!(out.all_diagnostics(), vec![]);
+    let first = fleet.plan_with(&out.agents, &State::empty(), TOKENS);
+    let state = fleet.apply(&first, &State::empty()).0.unwrap();
+
+    let mut agent = spec("reviewer");
+    agent.provider = "fake2".into();
+    agent.role = "Answer.\n".into();
+    let agent = resolved(agent, &fleet.fake2);
+    let plan = fleet.plan(&[agent], &state);
+    // A create, not an update of a file "changed outside Escadre" since the old record.
+    let mut create = change(
+        "fake2",
+        "create",
+        false,
+        json!([{ "id": "mem:/reviewer/channels/support", "label": "channels/support", "action": "create" }]),
+    );
+    create["listens"] = json!([{ "sign": "-", "channel": "support" }]);
+    let released = json!({
+        "id": "mem:/reviewer/channels/support", "label": "channels/support",
+        "action": "delete", "channel": "support"
+    });
+    assert_eq!(
+        changes(&plan),
+        json!([create, change("fake", "destroy", true, json!([released]))])
+    );
+    let (next, ops) = fleet.apply(&plan, &state);
+    assert_eq!(ops, ["write mem:/reviewer/channels/support"]);
+    let next = next.unwrap();
+    assert_eq!(
+        next.agents["reviewer"].resources.keys().collect::<Vec<_>>(),
+        ["mem:/reviewer/role", "mem:/reviewer/channels/support"]
+    );
+    // The bot the old record held gets its tombstone.
+    assert_eq!(
+        next.released
+            .iter()
+            .map(|r| (r.bot.as_str(), r.channel.as_str()))
+            .collect::<Vec<_>>(),
+        [("SLACK_BOT_TOKEN", "support")]
+    );
+}
