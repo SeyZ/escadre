@@ -305,3 +305,32 @@ fn starts_with_reads_allowed_and_writes_shell_and_fetches_asked() {
 fn strs(list: &[String]) -> Vec<&str> {
     list.iter().map(String::as_str).collect()
 }
+
+#[test]
+fn names_a_secret_looking_xdg_config_home_through_the_variable() {
+    // DECISIONS 120 (a): a home path that looks like a secret prints as the folder its
+    // variable names, never as itself.
+    let fs = MemoryFs::new();
+    let probe = FakeProbe::new();
+    fs.set_dir("/srv/ghp_canaryAAAAAAAAAAAAAAAAAAAAAAAA/opencode");
+    let found = detect_with(
+        &fs,
+        &probe,
+        &[("XDG_CONFIG_HOME", "/srv/ghp_canaryAAAAAAAAAAAAAAAAAAAAAAAA")],
+    );
+    assert_eq!(
+        found,
+        Detection {
+            installed: false,
+            version: None,
+            diagnostics: vec![
+                Diagnostic::warning(
+                    "opencode/not-on-path",
+                    "the folder XDG_CONFIG_HOME names exists, but opencode isn't on PATH",
+                )
+                .with_fix("add its directory to PATH"),
+            ],
+        }
+    );
+    assert!(!format!("{found:?}").contains("ghp_canary"));
+}

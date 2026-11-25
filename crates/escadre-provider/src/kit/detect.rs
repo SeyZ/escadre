@@ -53,27 +53,49 @@ impl Tool<'_> {
         let Some(home) = self.home.filter(|home| home.starts_with('/')) else {
             return Detection::default();
         };
-        let shown = |home: &str| {
-            let path = tilde(home, &ctx.host.home);
-            match var {
-                Some(var) if looks_secret(&path) => format!("the folder {var} names"),
-                _ => path,
-            }
-        };
-        match ctx.host.fs.exists(home) {
+        match self.home_exists(ctx, var) {
             Ok(true) => Detection {
                 diagnostics: vec![
                     Diagnostic::warning(
                         format!("{}/not-on-path", self.provider),
-                        format!("{} exists, but {} isn't on PATH", shown(home), self.binary),
+                        format!(
+                            "{} exists, but {} isn't on PATH",
+                            shown(ctx, home, var),
+                            self.binary
+                        ),
                     )
                     .with_fix("add its directory to PATH"),
                 ],
                 ..Detection::default()
             },
             Ok(false) => Detection::default(),
-            Err(error) => failed(error),
+            Err(failed) => failed,
         }
+    }
+
+    /// Whether the home exists (false without one). A failed check is [`failed`]'s warning,
+    /// or `can't check the folder <var> names` when `var` locates a home whose path looks like
+    /// it holds a secret, since the error quotes the path (DECISIONS 120 (a)).
+    pub fn home_exists(
+        &self,
+        ctx: &DetectContext,
+        var: Option<&str>,
+    ) -> std::result::Result<bool, Detection> {
+        let Some(home) = self.home else {
+            return Ok(false);
+        };
+        ctx.host.fs.exists(home).map_err(|error| {
+            let diagnostic = error.into_diagnostic("provider/failed");
+            match var {
+                Some(var) if looks_secret(&tilde(home, &ctx.host.home)) => {
+                    warned(Diagnostic::warning(
+                        diagnostic.code,
+                        format!("can't check the folder {var} names"),
+                    ))
+                }
+                _ => warned(diagnostic),
+            }
+        })
     }
 
     /// Installed at `path`: its version, or `<p>/version`. The line is cleaned again first
@@ -114,6 +136,16 @@ impl Tool<'_> {
                 ),
             ],
         }
+    }
+}
+
+/// `home` as a row shows it: through `var`, the variable that locates it, when its path looks
+/// like it holds a secret (DECISIONS 118, 120 (a)); else as it is, `~` for the home.
+fn shown(ctx: &DetectContext, home: &str, var: Option<&str>) -> String {
+    let path = tilde(home, &ctx.host.home);
+    match var {
+        Some(var) if looks_secret(&path) => format!("the folder {var} names"),
+        _ => path,
     }
 }
 

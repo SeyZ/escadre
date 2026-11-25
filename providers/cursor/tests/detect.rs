@@ -330,3 +330,35 @@ fn turns_a_probe_failure_into_a_warning() {
 fn has_no_starter_since_none_passes_plan_without_a_warning() {
     assert_eq!(Cursor.starter(), None);
 }
+
+#[test]
+fn names_a_secret_looking_cursor_config_dir_through_the_variable() {
+    // DECISIONS 120 (a): a home path that looks like a secret prints as the folder its
+    // variable names, never as itself.
+    let fs = MemoryFs::new();
+    let probe = FakeProbe::new();
+    fs.set_dir("/srv/ghp_canaryAAAAAAAAAAAAAAAAAAAAAAAA");
+    let found = detect_with(
+        &fs,
+        &probe,
+        &[(
+            "CURSOR_CONFIG_DIR",
+            "/srv/ghp_canaryAAAAAAAAAAAAAAAAAAAAAAAA",
+        )],
+    );
+    assert_eq!(
+        found,
+        Detection {
+            installed: false,
+            version: None,
+            diagnostics: vec![
+                Diagnostic::warning(
+                    "cursor/not-on-path",
+                    "the folder CURSOR_CONFIG_DIR names exists, but agent isn't on PATH",
+                )
+                .with_fix("add its directory to PATH"),
+            ],
+        }
+    );
+    assert!(!format!("{found:?}").contains("ghp_canary"));
+}

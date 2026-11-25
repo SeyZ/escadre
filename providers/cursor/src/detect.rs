@@ -16,10 +16,10 @@ const CONFIG_DIR: &str = "CURSOR_CONFIG_DIR";
 pub fn detect(ctx: &DetectContext) -> Detection {
     let home = &ctx.host.home;
     // `$CURSOR_CONFIG_DIR` if set, else `~/.cursor`; a relative one is never looked at.
-    let dir = match paths::home_var(&ctx.host, CONFIG_DIR) {
-        HomeVar::Unset => Some(join(home, ".cursor")),
-        HomeVar::Path(dir) => Some(dir),
-        HomeVar::Relative => None,
+    let (dir, var) = match paths::home_var(&ctx.host, CONFIG_DIR) {
+        HomeVar::Unset => (Some(join(home, ".cursor")), None),
+        HomeVar::Path(dir) => (Some(dir), Some(CONFIG_DIR)),
+        HomeVar::Relative => (None, None),
     };
     let tool = Tool {
         provider: NAME,
@@ -39,13 +39,13 @@ pub fn detect(ctx: &DetectContext) -> Detection {
                 &replayed(ctx, &Replay::NotFound),
                 relative_home_var(NAME, CONFIG_DIR),
             ),
-            Some(_) if !elsewhere => tool.missing(ctx, None),
-            Some(dir) => match ctx.host.fs.exists(dir) {
+            Some(_) if !elsewhere => tool.missing(ctx, var),
+            Some(_) => match tool.home_exists(ctx, var) {
                 Ok(installed) => Detection {
                     installed,
                     ..Detection::default()
                 },
-                Err(error) => failed(error),
+                Err(warning) => warning,
             },
         };
     };

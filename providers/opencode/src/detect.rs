@@ -31,15 +31,15 @@ pub fn detect(ctx: &DetectContext) -> Detection {
     let mut diagnostics = Vec::new();
     let mut globals = Vec::new();
     match home_var(&ctx.host, XDG) {
-        HomeVar::Path(xdg) => globals.push(join(&xdg, "opencode")),
+        HomeVar::Path(xdg) => globals.push((join(&xdg, "opencode"), Some(XDG))),
         HomeVar::Relative => diagnostics.push(relative_home_var(NAME, XDG)),
         HomeVar::Unset => {}
     }
-    globals.push(join(&ctx.host.home, ".config/opencode"));
+    globals.push((join(&ctx.host.home, ".config/opencode"), None));
     // The first `G` that exists gets the warning.
     let found = globals
         .iter()
-        .map(|g| tool(Some(g)).missing(ctx, None))
+        .map(|(g, var)| tool(Some(g)).missing(ctx, *var))
         .find(|detection| !detection.diagnostics.is_empty());
     diagnostics.extend(
         found

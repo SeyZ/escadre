@@ -184,3 +184,32 @@ fn has_no_starter() {
         "kimi can't avoid kimi/experimental, so init warns init/no-starter instead"
     );
 }
+
+#[test]
+fn names_a_secret_looking_kimi_code_home_through_the_variable() {
+    // DECISIONS 120 (a): a home path that looks like a secret prints as the folder its
+    // variable names, never as itself.
+    let fs = MemoryFs::new();
+    let probe = FakeProbe::new();
+    fs.set_dir("/srv/ghp_canaryAAAAAAAAAAAAAAAAAAAAAAAA");
+    let found = detect(
+        &fs,
+        &probe,
+        &[("KIMI_CODE_HOME", "/srv/ghp_canaryAAAAAAAAAAAAAAAAAAAAAAAA")],
+    );
+    assert_eq!(
+        found,
+        Detection {
+            installed: false,
+            version: None,
+            diagnostics: vec![
+                Diagnostic::warning(
+                    "kimi/not-on-path",
+                    "the folder KIMI_CODE_HOME names exists, but kimi isn't on PATH",
+                )
+                .with_fix("add its directory to PATH"),
+            ],
+        }
+    );
+    assert!(!format!("{found:?}").contains("ghp_canary"));
+}

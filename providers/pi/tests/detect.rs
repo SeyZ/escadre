@@ -188,3 +188,35 @@ fn starts_with_reads_edits_and_shell_allowed_and_passes_check_with_no_diagnostic
     };
     assert_eq!(Pi.check(&spec), vec![]);
 }
+
+#[test]
+fn names_a_secret_looking_agent_directory_through_the_variable() {
+    // DECISIONS 120 (a): a home path that looks like a secret prints as the folder its
+    // variable names, never as itself.
+    let fs = MemoryFs::new();
+    let probe = FakeProbe::new();
+    fs.set_dir("/srv/ghp_canaryAAAAAAAAAAAAAAAAAAAAAAAA");
+    let found = detect(
+        &fs,
+        &probe,
+        &[(
+            "PI_CODING_AGENT_DIR",
+            "/srv/ghp_canaryAAAAAAAAAAAAAAAAAAAAAAAA",
+        )],
+    );
+    assert_eq!(
+        found,
+        Detection {
+            installed: false,
+            version: None,
+            diagnostics: vec![
+                Diagnostic::warning(
+                    "pi/not-on-path",
+                    "the folder PI_CODING_AGENT_DIR names exists, but pi isn't on PATH",
+                )
+                .with_fix("add its directory to PATH"),
+            ],
+        }
+    );
+    assert!(!format!("{found:?}").contains("ghp_canary"));
+}

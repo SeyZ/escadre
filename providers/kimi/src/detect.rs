@@ -19,11 +19,11 @@ pub(crate) fn detect(ctx: &DetectContext) -> Detection {
         .env
         .get(VAR)
         .is_some_and(|value| value.trim().is_empty());
-    let home = match home_var(&ctx.host, VAR) {
-        _ if blank => None,
-        HomeVar::Unset => Some(join(&ctx.host.home, ".kimi-code")),
-        HomeVar::Path(path) => Some(path),
-        HomeVar::Relative => None,
+    let (home, var) = match home_var(&ctx.host, VAR) {
+        _ if blank => (None, None),
+        HomeVar::Unset => (Some(join(&ctx.host.home, ".kimi-code")), None),
+        HomeVar::Path(path) => (Some(path), Some(VAR)),
+        HomeVar::Relative => (None, None),
     };
     let tool = Tool {
         provider: "kimi",
@@ -32,7 +32,7 @@ pub(crate) fn detect(ctx: &DetectContext) -> Detection {
         version: dotted_version,
     };
     match home {
-        Some(_) => tool.detect(ctx),
+        Some(_) => tool.detect_naming(ctx, var),
         None => tool.detect_with_relative_home(ctx, relative_home_var("kimi", VAR)),
     }
 }

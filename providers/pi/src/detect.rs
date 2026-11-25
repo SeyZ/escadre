@@ -16,10 +16,10 @@ const VAR: &str = "PI_CODING_AGENT_DIR";
 
 pub fn detect(ctx: &DetectContext) -> Detection {
     // `$PI_CODING_AGENT_DIR` if set, else `~/.pi/agent`; a relative one is never looked at.
-    let a = match home_var(&ctx.host, VAR) {
-        HomeVar::Unset => Some(join(&ctx.host.home, ".pi/agent")),
-        HomeVar::Path(path) => Some(path),
-        HomeVar::Relative => None,
+    let (a, var) = match home_var(&ctx.host, VAR) {
+        HomeVar::Unset => (Some(join(&ctx.host.home, ".pi/agent")), None),
+        HomeVar::Path(path) => (Some(path), Some(VAR)),
+        HomeVar::Relative => (None, None),
     };
     let tool = Tool {
         provider: "pi",
@@ -33,7 +33,7 @@ pub fn detect(ctx: &DetectContext) -> Detection {
     };
     let recorded = DetectContext::new(ctx.host.with_fs(ctx.host.fs), &probe);
     let mut detection = match a {
-        Some(_) => tool.detect(&recorded),
+        Some(_) => tool.detect_naming(&recorded, var),
         None => tool.detect_with_relative_home(&recorded, relative_home_var("pi", VAR)),
     };
     let printed_nothing = match probe.output.get() {
