@@ -38,7 +38,8 @@ pub struct Detected {
     pub found: Vec<Found>,
     /// The agents to write, in built-in order.
     pub agents: Vec<StarterAgent>,
-    /// `detect`'s warnings, then `init/not-ready` and `init/none-detected`, in that order.
+    /// `detect`'s warnings, then `init/not-ready`, `init/no-starter` and `init/none-detected`, in
+    /// that order.
     pub diagnostics: Vec<Diagnostic>,
 }
 
@@ -83,9 +84,11 @@ pub(crate) fn starter_spec(name: &str, provider: &str, starter: &Starter, dir: &
     }
 }
 
-/// Runs `detect` on this machine for every built-in provider with a starter (§6.1), then `inspect`
-/// on each installed one's starter, read-only: an error leaves it out with `init/not-ready`. With
-/// nothing left, the `claude-code` starter and `init/none-detected`, naming `config_name`.
+/// Runs `detect` on this machine for every built-in provider but the API ones, in built-in order
+/// (§6.1, M8 spec §3.5), then `inspect` on each installed one's starter, read-only: an error
+/// leaves it out with `init/not-ready`. An installed one without a starter gets
+/// `init/no-starter`. With nothing left, the `claude-code` starter and `init/none-detected`,
+/// naming `config_name`.
 pub fn detect_starters(
     providers: &dyn ProviderResolver,
     hosts: &dyn Hosts,
@@ -94,15 +97,23 @@ pub fn detect_starters(
 ) -> Detected {
     let mut detected = Detected::default();
     let mut not_ready = Vec::new();
+    let mut no_starter = Vec::new();
     for name in providers.builtins() {
-        let Ok(Some(provider)) = providers.resolve(&name) else {
+        // A key for an account doesn't mean you want agents there (§6.1).
+        if providers.api_service(&name).is_some() {
             continue;
-        };
-        let Some(starter) = provider.starter() else {
+        }
+        let Ok(Some(provider)) = providers.resolve(&name) else {
             continue;
         };
         let detection = detect_on(provider.as_ref(), hosts, None);
         detected.diagnostics.extend(detection.diagnostics);
+        let Some(starter) = provider.starter() else {
+            if detection.installed {
+                no_starter.push(no_starter_warning(&name));
+            }
+            continue;
+        };
         let ready = detection.installed
             && match first_error(provider.as_ref(), hosts, &starter, dir) {
                 None => true,
@@ -132,6 +143,7 @@ pub fn detect_starters(
         });
     }
     detected.diagnostics.extend(not_ready);
+    detected.diagnostics.extend(no_starter);
     if detected.agents.is_empty() {
         let starter = providers
             .resolve("claude-code")
@@ -157,6 +169,19 @@ pub fn detect_starters(
     }
     names(&mut detected.agents);
     detected
+}
+
+/// `init/no-starter` (M8 spec §3.5) for an installed `provider` without a starter.
+fn no_starter_warning(provider: &str) -> Diagnostic {
+    Diagnostic::warning(
+        "init/no-starter",
+        format!(
+            "{provider} is installed, but no starter agent for it passes plan without a warning yet"
+        ),
+    )
+    .with_fix(format!(
+        "add one by hand: escadre plan tells you which rights {provider} can enforce"
+    ))
 }
 
 /// The first error `inspect` gives the starter, as `<provider>-assistant` (the name it gets when
@@ -475,5 +500,102 @@ mod tests {
             )
         );
         assert!(file.is_file());
+    }
+
+    /// A provider without a starter whose `detect` always finds it installed.
+    struct Installed;
+
+    impl Provider for Installed {
+        fn name(&self) -> &str {
+            "api"
+        }
+        fn check(&self, _agent: &AgentSpec) -> Vec<Diagnostic> {
+            Vec::new()
+        }
+        fn render(
+            &self,
+            _agent: &AgentSpec,
+            _host: &escadre_provider::HostInfo,
+        ) -> escadre_provider::Result<Vec<escadre_provider::Resource>> {
+            Ok(Vec::new())
+        }
+        fn read(
+            &self,
+            _id: &str,
+            _ctx: &escadre_provider::ProviderContext,
+        ) -> escadre_provider::Result<Option<String>> {
+            Ok(None)
+        }
+        fn write(
+            &self,
+            _resource: &escadre_provider::Resource,
+            _ctx: &escadre_provider::ProviderContext,
+        ) -> escadre_provider::Result<()> {
+            unreachable!("init's detection never writes")
+        }
+        fn remove(
+            &self,
+            _id: &str,
+            _ctx: &escadre_provider::ProviderContext,
+        ) -> escadre_provider::Result<()> {
+            unreachable!("init's detection never removes")
+        }
+        fn detect(&self, _ctx: &escadre_provider::DetectContext) -> escadre_provider::Detection {
+            escadre_provider::Detection {
+                installed: true,
+                ..Default::default()
+            }
+        }
+    }
+
+    /// `Installed` as the one built-in, with an API service.
+    struct ApiOnly;
+
+    impl ProviderResolver for ApiOnly {
+        fn builtins(&self) -> Vec<String> {
+            vec!["api".into()]
+        }
+        fn resolve(
+            &self,
+            name: &str,
+        ) -> escadre_provider::Result<Option<std::sync::Arc<dyn Provider>>> {
+            let api: std::sync::Arc<dyn Provider> = std::sync::Arc::new(Installed);
+            Ok((name == "api").then_some(api))
+        }
+        fn api_service(&self, provider: &str) -> Option<crate::api::ApiService> {
+            (provider == "api").then_some(crate::api::ApiService {
+                provider: "api",
+                base_url: "http://127.0.0.1:9",
+                base_url_env: "ESCADRE_TEST_BASE_URL",
+                key_env: "ESCADRE_TEST_KEY",
+                auth: crate::api::ApiAuth::Bearer,
+                routes: &["/v1/agents"],
+            })
+        }
+    }
+
+    /// §6.1: a key for an account doesn't mean you want agents there, so a provider with an API
+    /// service is never detected, even when its `detect` would say installed.
+    #[test]
+    fn never_detects_a_provider_with_an_api_service() {
+        let fs = escadre_provider::testing::MemoryFs::new();
+        let hosts = escadre_provider::ProviderContext {
+            fs: &fs,
+            home: "/home/test".into(),
+            env: Default::default(),
+            env_present: Default::default(),
+            http: None,
+            account: None,
+            system_root: "/".into(),
+            state: None,
+        };
+        let detected = detect_starters(&ApiOnly, &hosts, Path::new("/project"), "escadre.yaml");
+        let codes: Vec<&str> = detected
+            .diagnostics
+            .iter()
+            .map(|d| d.code.as_str())
+            .collect();
+        assert_eq!(codes, ["init/none-detected"]);
+        assert!(detected.found.is_empty(), "{:?}", detected.found);
     }
 }
