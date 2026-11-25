@@ -639,14 +639,15 @@ fn lists_gemini_cli_as_an_experimental_provider() {
 }
 
 /// The README lists Cursor as experimental under the package name the binary takes, and its note
-/// says what `plan` holds a Cursor agent to and what it doesn't check.
+/// says what `plan` holds a Cursor agent to, what Escadre hasn't confirmed about trust
+/// (DECISIONS 124), and what it doesn't check.
 #[test]
 fn lists_cursor_as_an_experimental_provider() {
     let readme = std::fs::read_to_string(repo().join("README.md")).unwrap();
     assert!(readme.contains(
         "| Gemini CLI | `@escadre/gemini-cli` | Experimental |\n| Cursor | `@escadre/cursor` | Experimental |\n"
     ));
-    assert!(readme.contains("\n\nOn Cursor, rights apply to the `agent` command, not the editor, and asking needs `\"approvalMode\": \"allowlist\"` in your Cursor CLI config. Escadre doesn't read the `AGENTS.md` files, rules, MCP servers or skills in the workspace's subfolders or the folders above it, any subagent folder, or the MCP tool allowlist of Cursor's Enterprise dashboard, so review those yourself.\n\n"));
+    assert!(readme.contains("\n\nOn Cursor, rights apply to the `agent` command, not the editor, and asking needs `\"approvalMode\": \"allowlist\"` in your Cursor CLI config. Escadre hasn't confirmed whether `agent` reads `.cursor/cli.json` in a folder you haven't trusted, so trust the workspace when `agent` asks. Escadre doesn't read the `AGENTS.md` files, rules, MCP servers or skills in the workspace's subfolders or the folders above it, any subagent folder, or the MCP tool allowlist of Cursor's Enterprise dashboard, so review those yourself.\n\n"));
     let p = empty_project();
     std::fs::write(p.path("reviewer.md"), "Review pull requests.\n").unwrap();
     std::fs::write(
