@@ -91,6 +91,8 @@ struct PolicyFile {
     hidden: bool,
     /// In `W/.gemini/policies/`, which applies to this workspace only.
     workspace: bool,
+    /// A directory that couldn't be listed, which could hold any policy (DECISIONS 98 (d)).
+    unlisted: bool,
 }
 
 impl PolicyFile {
@@ -230,11 +232,12 @@ pub fn inspect(agent: &AgentSpec, ctx: &ProviderContext) -> Result<Vec<Diagnosti
     // The policy files that apply to every agent and hold nothing that can undo its rights.
     let mut other_policies = Vec::new();
     for file in policy_files(ctx, w, &user_dir, user.as_ref(), &systems, reliance.any())? {
-        let findings = match fs.read(&file.path) {
-            Ok(None) => continue,
-            Ok(Some(text)) if reliance.any() => policies::check(&text, &reliance),
-            // A file that can't be read could hold any rule (DECISIONS 98 (d)).
-            Err(_) if reliance.any() => vec![Finding::Unopened],
+        let read = (!file.unlisted).then(|| fs.read(&file.path));
+        let findings = match read {
+            Some(Ok(None)) => continue,
+            Some(Ok(Some(text))) if reliance.any() => policies::check(&text, &reliance),
+            // A file or a directory that can't be read could hold any rule (DECISIONS 98 (d)).
+            None | Some(Err(_)) if reliance.any() => vec![Finding::Unopened],
             _ => Vec::new(),
         };
         if findings.is_empty() {
@@ -494,7 +497,12 @@ fn policy_files(
     }
     let mut files: Vec<PolicyFile> = Vec::new();
     for (source, hidden, workspace) in sources {
-        for path in policies::files(ctx.fs, &source)? {
+        // A listing that fails is a row, and its error, which quotes the path, never prints.
+        let (paths, unlisted) = match policies::files(ctx.fs, &source) {
+            Ok(paths) => (paths, false),
+            Err(_) => (vec![source], true),
+        };
+        for path in paths {
             if files.iter().any(|file| file.path == path) {
                 continue;
             }
@@ -503,6 +511,7 @@ fn policy_files(
                 hidden: hidden.is_some(),
                 path,
                 workspace,
+                unlisted,
             });
         }
     }
@@ -555,6 +564,8 @@ fn policy(agent: &str, file: &PolicyFile, finding: Finding) -> Diagnostic {
         Finding::Tools { target, rights } => {
             let target = match target {
                 Target::EveryTool => "every tool".to_string(),
+                Target::Wildcard => "the tools a wildcard matches".to_string(),
+                Target::McpNames => "MCP tools by their mcp_ names".to_string(),
                 Target::EveryServer => "every MCP server's tools".to_string(),
                 Target::Server(server) => format!("{server}'s tools"),
             };

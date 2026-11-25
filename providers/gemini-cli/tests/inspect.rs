@@ -580,6 +580,7 @@ fn treats_a_missing_or_wildcard_tool_name_and_replace_as_allowing_edits() {
             "replace",
         ),
         (Some("[\"read_file\", \"*\"]"), "every tool"),
+        (Some("\"*_file\""), "the tools a wildcard matches"),
     ] {
         let fs = MemoryFs::new();
         fs.set(
@@ -1393,7 +1394,7 @@ fn inspects_through_a_file_system_that_refuses_writes() {
 }
 
 #[test]
-fn counts_a_partial_wildcard_tool_name_as_every_tool() {
+fn counts_a_partial_wildcard_tool_name_as_the_tools_it_matches() {
     let fs = MemoryFs::new();
     fs.set(
         &format!("{U}/policies/dev.toml"),
@@ -1402,20 +1403,20 @@ fn counts_a_partial_wildcard_tool_name_as_every_tool() {
     let file = "~/.gemini/policies/dev.toml";
     assert_eq!(
         inspect(&relies_on_asking(), &fs),
-        vec![policy_edits(file, "every tool", EDIT_FIX)]
+        vec![policy_edits(file, "the tools a wildcard matches", EDIT_FIX)]
     );
     assert_eq!(
         inspect(&relies_on_a_deny(), &fs),
         vec![policy_tools(
             file,
-            "every tool",
+            "the tools a wildcard matches",
             "github.merge_pull_request"
         )]
     );
 }
 
 #[test]
-fn counts_a_wildcard_in_a_tool_name_array_as_every_tool() {
+fn counts_a_wildcard_in_a_tool_name_array_as_the_tools_it_matches() {
     let fs = MemoryFs::new();
     fs.set(
         &format!("{U}/policies/dev.toml"),
@@ -1425,14 +1426,14 @@ fn counts_a_wildcard_in_a_tool_name_array_as_every_tool() {
         inspect(&relies_on_asking(), &fs),
         vec![policy_edits(
             "~/.gemini/policies/dev.toml",
-            "every tool",
+            "the tools a wildcard matches",
             EDIT_FIX
         )]
     );
 }
 
 #[test]
-fn counts_an_mcp_tool_name_as_every_mcp_server_s_tools() {
+fn counts_an_mcp_tool_name_as_mcp_tools_by_their_names() {
     let fs = MemoryFs::new();
     let file = "~/.gemini/policies/dev.toml";
     fs.set(
@@ -1443,7 +1444,7 @@ fn counts_an_mcp_tool_name_as_every_mcp_server_s_tools() {
         inspect(&relies_on_a_deny(), &fs),
         vec![policy_tools(
             file,
-            "every MCP server's tools",
+            "MCP tools by their mcp_ names",
             "github.merge_pull_request"
         )]
     );
@@ -1466,7 +1467,7 @@ fn counts_an_mcp_tool_name_as_every_mcp_server_s_tools() {
             policy_edits(file, "write_file", EDIT_FIX),
             policy_tools(
                 file,
-                "every MCP server's tools",
+                "MCP tools by their mcp_ names",
                 "github.merge_pull_request"
             ),
         ]
@@ -1474,7 +1475,7 @@ fn counts_an_mcp_tool_name_as_every_mcp_server_s_tools() {
 }
 
 #[test]
-fn counts_an_mcp_tool_name_wildcard_as_every_mcp_server_s_tools() {
+fn counts_an_mcp_tool_name_wildcard_as_mcp_tools_by_their_names() {
     let fs = MemoryFs::new();
     fs.set(
         &format!("{U}/policies/dev.toml"),
@@ -1485,7 +1486,7 @@ fn counts_an_mcp_tool_name_wildcard_as_every_mcp_server_s_tools() {
         inspect(&example(), &fs),
         vec![policy_tools(
             "~/.gemini/policies/dev.toml",
-            "every MCP server's tools",
+            "MCP tools by their mcp_ names",
             "github.merge_pull_request"
         )]
     );
@@ -1674,4 +1675,85 @@ fn never_names_a_system_settings_path_that_looks_like_a_secret() {
         )
     );
     shows_no_token(&found);
+}
+
+/// `MemoryFs`, except that listing `dir` fails with an error that quotes it, as a real one does.
+struct Unlistable<'a> {
+    fs: &'a MemoryFs,
+    dir: String,
+}
+
+impl FileSystem for Unlistable<'_> {
+    fn read(&self, path: &str) -> escadre_provider::Result<Option<String>> {
+        self.fs.read(path)
+    }
+    fn write(&self, path: &str, content: &str) -> escadre_provider::Result<()> {
+        self.fs.write(path, content)
+    }
+    fn remove(&self, path: &str, prune_up_to: Option<&str>) -> escadre_provider::Result<()> {
+        self.fs.remove(path, prune_up_to)
+    }
+    fn exists(&self, path: &str) -> escadre_provider::Result<bool> {
+        self.fs.exists(path)
+    }
+    fn list_dir(&self, path: &str) -> escadre_provider::Result<Option<Vec<String>>> {
+        match path == self.dir {
+            true => Err(escadre_provider::Error::Message(format!(
+                "permission denied: {path}"
+            ))),
+            false => self.fs.list_dir(path),
+        }
+    }
+    fn entries(
+        &self,
+        path: &str,
+    ) -> escadre_provider::Result<Option<Vec<escadre_provider::DirEntry>>> {
+        match path == self.dir {
+            true => Err(escadre_provider::Error::Message(format!(
+                "permission denied: {path}"
+            ))),
+            false => self.fs.entries(path),
+        }
+    }
+}
+
+#[test]
+fn refuses_a_policy_directory_it_cannot_list_and_never_shows_a_hidden_one() {
+    // DECISIONS 98 (d), (f): a listing that fails is a row like an unreadable file, under the
+    // label of the settings file that names it when its path looks like a secret.
+    let fs = MemoryFs::new();
+    fs.set(
+        &format!("{U}/settings.json"),
+        &format!(r#"{{"policyPaths": ["/opt/{SECRET_SERVER}"]}}"#),
+    );
+    fs.set(
+        &format!("{ETC}/settings.json"),
+        r#"{"adminPolicyPaths": ["/opt/team"]}"#,
+    );
+    let run = |agent: &AgentSpec, dir: &str| {
+        let unlistable = Unlistable {
+            fs: &fs,
+            dir: dir.to_string(),
+        };
+        let ctx = context(&fs, managed(&[]), &[]);
+        GeminiCli
+            .inspect(agent, &ctx.with_fs(&unlistable))
+            .expect("a listing that fails is a row, never an error")
+    };
+    let found = run(&relies_on_asking(), "/sys-root/opt/team");
+    assert!(found.contains(&policy_cant_read("/opt/team")), "{found:?}");
+    let hidden = format!("/sys-root/opt/{SECRET_SERVER}");
+    let found = run(&relies_on_nothing(), &hidden);
+    assert!(
+        found.contains(&on_agent(
+            Diagnostic::warning(
+                "gemini-cli/system-settings",
+                "a policy file from the policyPaths of ~/.gemini/settings.json applies to every agent on this machine (it looks like it holds a secret, so it isn't shown)",
+            )
+            .with_fix("review it with whoever manages this machine"),
+        )),
+        "{found:?}"
+    );
+    shows_no_token(&found);
+    assert!(!format!("{found:?}").contains("permission denied"));
 }
