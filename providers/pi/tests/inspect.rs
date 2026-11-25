@@ -276,7 +276,7 @@ fn skipped(verb: &str, label: &str) -> Diagnostic {
 fn relative_home() -> Diagnostic {
     warning(
         "pi/relative-home",
-        "PI_CODING_AGENT_DIR on this host isn't an absolute path, so Escadre can't check pi's own settings",
+        "PI_CODING_AGENT_DIR on this host isn't an absolute path, so Escadre reads it in reviewer's workspace, where pi opens it",
         "set it to an absolute path",
     )
 }

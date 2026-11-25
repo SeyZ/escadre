@@ -1157,7 +1157,7 @@ fn reads_a_relative_grok_home_in_the_workspace_with_a_warning() {
         );
     let relative = warn(
         "relative-home",
-        "GROK_HOME on this host isn't an absolute path, so Escadre can't check grok-build's own settings",
+        "GROK_HOME on this host isn't an absolute path, so Escadre reads it in reviewer's workspace, where grok-build opens it",
         "set it to an absolute path",
     );
     let accepts = mode(
@@ -1196,7 +1196,7 @@ fn reads_grok_home_as_written_with_blanks_around_it() {
         );
     let relative = warn(
         "relative-home",
-        "GROK_HOME on this host isn't an absolute path, so Escadre can't check grok-build's own settings",
+        "GROK_HOME on this host isn't an absolute path, so Escadre reads it in reviewer's workspace, where grok-build opens it",
         "set it to an absolute path",
     );
     assert_eq!(
@@ -1865,7 +1865,7 @@ fn reads_a_tilde_grok_home_only_in_the_workspace_without_a_home() {
             ),
             warn(
                 "relative-home",
-                "GROK_HOME on this host isn't an absolute path, so Escadre can't check grok-build's own settings",
+                "GROK_HOME on this host isn't an absolute path, so Escadre reads it in reviewer's workspace, where grok-build opens it",
                 "set it to an absolute path",
             ),
         ]

@@ -105,7 +105,7 @@ pub fn inspect(agent: &AgentSpec, ctx: &ProviderContext) -> Vec<Diagnostic> {
     look.other_skills(&mut report);
     look.unreadable(&mut report);
     if look.relative {
-        report.push(diagnostics::relative_home(NAME, &agent.name, VAR));
+        report.push(diagnostics::relative_home_read(NAME, &agent.name, VAR));
     }
     report.found
 }

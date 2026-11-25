@@ -8,7 +8,9 @@
 //! secret check first, a `K` whose path looks like a secret is named by its variable, and a
 //! relative `KIMI_CODE_HOME` is read in `W`, where Kimi opens it.
 
-use escadre_provider::kit::diagnostics::{agent_path, experimental, relative_home, unreadable};
+use escadre_provider::kit::diagnostics::{
+    agent_path, experimental, relative_home_read, unreadable,
+};
 use escadre_provider::kit::import::{NOT_SHOWN, looks_secret, quotable};
 use escadre_provider::kit::inspect::{first_apply, is_recorded, other_skills};
 use escadre_provider::kit::json_keys::{Syntax, value_at};
@@ -151,7 +153,7 @@ impl Look<'_> {
             HomeVar::Path(path) if raw.starts_with('~') => vec![(path, false), (in_w, true)],
             HomeVar::Path(path) => vec![(path, false)],
             HomeVar::Relative => {
-                let row = relative_home("kimi", self.name(), VAR);
+                let row = relative_home_read("kimi", self.name(), VAR);
                 self.found.push(row);
                 vec![(in_w, true)]
             }

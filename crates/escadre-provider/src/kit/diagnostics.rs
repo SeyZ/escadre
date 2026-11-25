@@ -288,6 +288,18 @@ pub fn relative_home(provider: &str, agent: &str, var: &str) -> Diagnostic {
     .with_path(agent_path(agent, &[]))
 }
 
+/// `<p>/relative-home` as `inspect` gives it for a provider that opens a relative home in the
+/// agent's workspace, as Escadre then reads it (DECISIONS 122): pi, opencode, kimi, grok-build.
+pub fn relative_home_read(provider: &str, agent: &str, var: &str) -> Diagnostic {
+    let skipped = relative_home(provider, agent, var);
+    Diagnostic {
+        message: format!(
+            "{var} on this host isn't an absolute path, so Escadre reads it in {agent}'s workspace, where {provider} opens it"
+        ),
+        ..skipped
+    }
+}
+
 /// The fix of every import row where importing would drop a restriction (M8 spec §3.5).
 pub const LEAVE_OUT: &str = "leave this agent out of Escadre for now";
 

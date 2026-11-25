@@ -9,7 +9,7 @@
 //! relative `PI_CODING_AGENT_DIR` is read where Pi reads it, in `W`.
 
 use escadre_provider::kit::diagnostics::{
-    agent_path, relative_home, tool_defined_twice, unreadable,
+    agent_path, relative_home_read, tool_defined_twice, unreadable,
 };
 use escadre_provider::kit::import::{NOT_SHOWN, listed, looks_secret, url_has_credential};
 use escadre_provider::kit::inspect::{first_apply, is_recorded, other_skills, recorded_under};
@@ -154,7 +154,7 @@ fn agent_dir(
         HomeVar::Unset => (join(&ctx.home, ".pi/agent"), false),
         HomeVar::Path(path) => (path, false),
         HomeVar::Relative => {
-            found.push(relative_home("pi", agent, VAR));
+            found.push(relative_home_read("pi", agent, VAR));
             let raw = ctx.env.get(VAR).map_or("", |value| value.trim());
             (lexical(&join(w, raw)), true)
         }

@@ -202,7 +202,7 @@ fn skipped(verb: &str, what: &str) -> Diagnostic {
 fn relative_home() -> Diagnostic {
     warning(
         "kimi/relative-home",
-        "KIMI_CODE_HOME on this host isn't an absolute path, so Escadre can't check kimi's own settings",
+        "KIMI_CODE_HOME on this host isn't an absolute path, so Escadre reads it in reviewer's workspace, where kimi opens it",
         "set it to an absolute path",
     )
 }

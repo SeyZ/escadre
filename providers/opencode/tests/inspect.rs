@@ -253,7 +253,7 @@ fn relative_home(var: &str) -> Diagnostic {
     warning(
         "opencode/relative-home",
         &format!(
-            "{var} on this host isn't an absolute path, so Escadre can't check opencode's own settings"
+            "{var} on this host isn't an absolute path, so Escadre reads it in reviewer's workspace, where opencode opens it"
         ),
         "set it to an absolute path",
     )

@@ -15,7 +15,7 @@
 
 use std::collections::VecDeque;
 
-use escadre_provider::kit::diagnostics::{agent_path, relative_home};
+use escadre_provider::kit::diagnostics::{agent_path, relative_home_read};
 use escadre_provider::kit::import::{NOT_SHOWN, looks_secret, quotable};
 use escadre_provider::kit::inspect::{is_recorded, non_empty, other_skills};
 use escadre_provider::kit::json_keys::Syntax;
@@ -554,7 +554,7 @@ impl<'a> Places<'a> {
             let path = match home_var(ctx, var) {
                 HomeVar::Path(path) => path,
                 HomeVar::Relative => {
-                    found.push(relative_home(NAME, agent, var));
+                    found.push(relative_home_read(NAME, agent, var));
                     // Opencode resolves it against its cwd, `W` (DECISIONS 105 (b)).
                     let raw = ctx.env.get(var).map_or("", |value| value.trim());
                     let path = lexical(&join(w, raw));

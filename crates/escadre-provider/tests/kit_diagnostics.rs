@@ -353,6 +353,21 @@ fn says_a_home_variable_isn_t_absolute() {
 }
 
 #[test]
+fn says_a_home_variable_isn_t_absolute_and_where_it_reads_it_instead() {
+    // DECISIONS 122: pi, opencode, kimi and grok-build open a relative home in the workspace,
+    // and so does Escadre.
+    assert_eq!(
+        diagnostics::relative_home_read("pi", "reviewer", "PI_CODING_AGENT_DIR"),
+        warning(
+            "pi/relative-home",
+            "PI_CODING_AGENT_DIR on this host isn't an absolute path, so Escadre reads it in reviewer's workspace, where pi opens it",
+            "set it to an absolute path",
+            &[]
+        )
+    );
+}
+
+#[test]
 fn blocks_import_of_a_workspace_without_the_file_escadre_writes_the_role_or_settings_to() {
     assert_eq!(
         missing_role("AGENTS.md"),
