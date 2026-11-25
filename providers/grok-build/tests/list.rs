@@ -570,7 +570,10 @@ fn asks_to_remove_settings_escadre_does_not_manage() {
     );
     assert_eq!(
         rows("[plugins.lint]\nenabled = true\n\n[plugins.audit]\nenabled = true\n"),
-        [row("holds settings Escadre doesn't manage: plugins", remove)],
+        [row(
+            "holds settings Escadre doesn't manage: plugins",
+            remove
+        )],
         "only enables, so removing them narrows the agent (DECISIONS 127 a)"
     );
     assert_eq!(
@@ -766,6 +769,30 @@ fn blocks_literal_headers_and_url_credentials() {
         )
         .with_fix("make it a variable if it's a secret")]
     );
+}
+
+#[test]
+fn judges_a_command_and_args_percent_decoded() {
+    // DECISIONS 127 (b): `%2F` is a `/`, so the token after it starts a word.
+    let found = listed(&format!(
+        "[mcp_servers.api]\ncommand = \"/opt/x%2F{CANARY}\"\nargs = [\"x%3A{CANARY}\"]\n"
+    ));
+    let pass = "pass it through an environment variable, then rerun escadre import";
+    assert_eq!(
+        found.unsupported,
+        [
+            row(
+                "mcp_servers.api has a command that looks like it holds a secret, so it isn't shown",
+                pass
+            ),
+            row(
+                "mcp_servers.api keeps a secret in its args: an argument",
+                pass
+            ),
+        ]
+    );
+    let all = format!("{found:?}");
+    assert!(!all.contains("canary"), "{all}");
 }
 
 #[test]

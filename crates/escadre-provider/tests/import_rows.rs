@@ -174,6 +174,7 @@ fn refuses_a_secret_in_a_command() {
         format!("run-{TOKEN}"),
         format!("{{{TOKEN}}}"),
         format!("/opt/${{BIN}}/{TOKEN}"),
+        format!("/opt/x%2F{TOKEN}"),
     ];
     for (i, command) in commands.iter().enumerate() {
         assert_eq!(
@@ -183,7 +184,13 @@ fn refuses_a_secret_in_a_command() {
         );
         assert_eq!(command_warnings("github", command, &[]), [], "case {i}");
     }
-    for command in ["npx", "/opt/homebrew/bin/npx", "${HOME}/bin/npx", "uvx"] {
+    for command in [
+        "npx",
+        "/opt/homebrew/bin/npx",
+        "${HOME}/bin/npx",
+        "uvx",
+        "/opt/my%20tools/npx",
+    ] {
         assert_eq!(
             command_secret(".mcp.json", "server github", command),
             None,
@@ -200,6 +207,10 @@ fn refuses_a_token_anywhere_in_an_argument() {
         format!("--opt=x.{TOKEN}"),
         format!("{{{TOKEN}}}"),
         format!("--opt=${{X}}x.{TOKEN}"),
+        // DECISIONS 127 (b): judged percent-decoded too.
+        format!("x%3A{TOKEN}"),
+        format!("x%2F{TOKEN}"),
+        format!("x%252F{TOKEN}"),
     ];
     for (i, form) in forms.iter().enumerate() {
         let found = args_secret(
@@ -220,6 +231,8 @@ fn refuses_a_token_anywhere_in_an_argument() {
         "--token=${GITHUB_TOKEN}",
         "https://api.githubcopilot.com/mcp/",
         "--log-level=debug",
+        "--name=a%20b",
+        "100%",
     ]
     .map(String::from);
     assert_eq!(
@@ -237,6 +250,13 @@ fn finds_a_token_in_a_url_s_path_query_or_fragment() {
         format!("https://h.example.com/mcp?{TOKEN}"),
         format!("https://h.example.com/mcp?page=${{PAGE}}{TOKEN}"),
         format!("https://h.example.com/a-{TOKEN}"),
+        // DECISIONS 127 (b): the host, and every part percent-decoded.
+        format!("https://{TOKEN}.example.com/mcp"),
+        format!("https://${{U}}@{TOKEN}.example.com/"),
+        TOKEN.to_string(),
+        format!("https://h.example.com/x%2F{TOKEN}"),
+        format!("https://h.example.com/mcp?q=a%3D{TOKEN}"),
+        format!("https://h.example.com/mcp#x%2F{TOKEN}"),
     ];
     for (i, url) in urls.iter().enumerate() {
         assert!(url_has_credential(url), "case {i}");
@@ -252,6 +272,9 @@ fn finds_a_token_in_a_url_s_path_query_or_fragment() {
         "https://${DOCS_HOST}/api/v3?team=${TEAM}",
         "https://mcp.example.com/v1/sse",
         "http://localhost:8080/mcp",
+        "https://${DOCS_USER}@mcp.example.com:8443/mcp",
+        "https://mcp.example.com/search?q=a%20b%3Dc&next=%2Fhome",
+        "https://mcp.example.com/100%/mcp",
     ] {
         assert!(!url_has_credential(url), "{url}");
     }

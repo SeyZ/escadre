@@ -11,8 +11,8 @@ use escadre_provider::kit::diagnostics::{
 use escadre_provider::kit::import::{
     SecretSlot, agent_name, args_secret, bad_server_name, command_warnings, credential_in_url,
     hidden_key, instruction_body, is_literal, is_secret_name, literal_url, literal_value,
-    looks_secret, push_once, read_or_row, secret_beside_references, secret_rule,
-    variable_candidates, with_default,
+    looks_secret, push_once, read_or_row, secret_beside_references, secret_even_decoded,
+    secret_rule, variable_candidates, with_default,
 };
 use escadre_provider::kit::paths::{has_exact_name, join, tilde};
 use escadre_provider::kit::rights::{Level, text};
@@ -225,7 +225,7 @@ fn literal(tool: &ToolSpec, warnings: &mut Vec<Diagnostic>) -> Vec<Unsupported> 
         ToolSpec::Stdio {
             command, args, env, ..
         } => {
-            if hides(command) {
+            if with_default(command).is_none() && secret_even_decoded(command) {
                 rows.push(
                     Unsupported::new(
                         LABEL,

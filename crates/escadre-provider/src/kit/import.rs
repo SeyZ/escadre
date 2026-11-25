@@ -96,8 +96,17 @@ pub fn is_secret_name(name: &str) -> bool {
 /// user or password isn't only `${NAME}` references, a query parameter whose name passes
 /// [`is_secret_name`] (`?api_key=…`) and whose value isn't one `${NAME}`, or a path, query
 /// parameter or fragment that holds a secret beside its references
-/// ([`secret_beside_references`]: `/ghp_…/mcp`, `?q=x.ghp_…`, `#ghp_…`, DECISIONS 121).
+/// ([`secret_beside_references`]: `/ghp_…/mcp`, `?q=x.ghp_…`, `#ghp_…`, DECISIONS 121), or a
+/// host that does (`ghp_….example.com`). The url is judged as written and percent-decoded
+/// (`/x%2Fghp_…`, `?q=a%3Dghp_…`, DECISIONS 127 b).
 pub fn url_has_credential(url: &str) -> bool {
+    std::iter::once(url.to_string())
+        .chain(decodings(url))
+        .any(|url| url_holds_credential(&url))
+}
+
+/// [`url_has_credential`] for `url` as written.
+fn url_holds_credential(url: &str) -> bool {
     let rest = url.split_once("://").map_or(url, |(_, rest)| rest);
     let authority = rest.split(['/', '?', '#']).next().unwrap_or_default();
     if let Some((userinfo, _)) = authority.rsplit_once('@')
@@ -107,6 +116,9 @@ pub fn url_has_credential(url: &str) -> bool {
     {
         return true;
     }
+    let host = authority
+        .rsplit_once('@')
+        .map_or(authority, |(_, host)| host);
     let (before, fragment) = rest.split_once('#').unwrap_or((rest, ""));
     let path = before[authority.len()..]
         .split('?')
@@ -116,10 +128,49 @@ pub fn url_has_credential(url: &str) -> bool {
     pairs.clone().any(|pair| {
         let (name, value) = pair.split_once('=').unwrap_or((pair, ""));
         is_secret_name(name) && !value.is_empty() && !is_variable(value)
-    }) || [path, fragment]
+    }) || [host, path, fragment]
         .into_iter()
         .chain(pairs)
         .any(secret_beside_references)
+}
+
+/// `text` percent-decoded (`%2F` is `/`), again and again while that changes it
+/// (`%252F`, `%2F`, `/`). Only judged, never shown: the decoded text is no safer to print.
+fn decodings(text: &str) -> impl Iterator<Item = String> {
+    std::iter::successors(Some(text.to_string()), |text| {
+        let decoded = percent_decoded(text);
+        (decoded != *text).then_some(decoded)
+    })
+    .skip(1)
+}
+
+/// Each `%` and two hex digits in `text` as the byte they stand for; invalid UTF-8 is replaced.
+fn percent_decoded(text: &str) -> String {
+    let bytes = text.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        let hex = |at: usize| bytes.get(at).and_then(|b| (*b as char).to_digit(16));
+        match (bytes[i], hex(i + 1), hex(i + 2)) {
+            (b'%', Some(high), Some(low)) => {
+                out.push((high * 16 + low) as u8);
+                i += 3;
+            }
+            (byte, _, _) => {
+                out.push(byte);
+                i += 1;
+            }
+        }
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+/// [`secret_beside_references`] on `text` as written and percent-decoded (`x%2Fghp_…`,
+/// DECISIONS 127 b), for a command or an arg.
+pub fn secret_even_decoded(text: &str) -> bool {
+    std::iter::once(text.to_string())
+        .chain(decodings(text))
+        .any(|text| secret_beside_references(&text))
 }
 
 /// The query string of `url`: after its first `?`, up to a `#`.
@@ -397,8 +448,8 @@ pub fn secret_rule(label: &str) -> Unsupported {
 
 /// R9 (DECISIONS 73, 74): `<label> <holder> keeps a secret in its args: <what>` when the command
 /// line passes a literal secret, naming only what [`secret_flag`] names, or `an argument` when an
-/// arg holds a secret beside its references ([`secret_beside_references`]: `x-ghp_…`,
-/// `--opt=x.ghp_…`, DECISIONS 121). Args are in Escadre's `${NAME}` syntax.
+/// arg holds a secret beside its references, even percent-decoded ([`secret_even_decoded`]:
+/// `x-ghp_…`, `--opt=x.ghp_…`, `x%2Fghp_…`, DECISIONS 121, 127 b). Args are in Escadre's `${NAME}` syntax.
 pub fn args_secret(
     label: &str,
     holder: &str,
@@ -410,7 +461,7 @@ pub fn args_secret(
         .collect();
     let what = secret_flag(&line).or_else(|| {
         args.iter()
-            .any(|arg| secret_beside_references(arg))
+            .any(|arg| secret_even_decoded(arg))
             .then_some(AN_ARGUMENT)
     })?;
     Some(
@@ -423,10 +474,10 @@ pub fn args_secret(
 }
 
 /// DECISIONS 121: `<label> <holder> keeps a secret in its command` when `command` (in Escadre's
-/// `${NAME}` syntax) holds a secret beside its references ([`secret_beside_references`]), so it
-/// never reaches `escadre.yaml`; [`command_warnings`] then gives it no warning.
+/// `${NAME}` syntax) holds a secret beside its references, even percent-decoded
+/// ([`secret_even_decoded`]), so it never reaches `escadre.yaml`; [`command_warnings`] then gives it no warning.
 pub fn command_secret(label: &str, holder: &str, command: &str) -> Option<Unsupported> {
-    secret_beside_references(command).then(|| {
+    secret_even_decoded(command).then(|| {
         Unsupported::new(label, format!("{holder} keeps a secret in its command"))
             .with_fix(PASS_THROUGH_VARIABLE)
     })
@@ -446,7 +497,7 @@ pub fn command_warnings(tool: &str, command: &str, args: &[String]) -> Vec<Diagn
     if args.iter().any(|arg| is_literal(arg)) {
         found.push(literal_value(&format!("tools.{tool}.args")));
     }
-    if command.starts_with('/') && !secret_beside_references(command) {
+    if command.starts_with('/') && !secret_even_decoded(command) {
         let message = match quoted(command) {
             None => format!("tools.{tool}.command runs a command by absolute path {NOT_SHOWN}"),
             Some(command) => format!(
