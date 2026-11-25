@@ -534,6 +534,31 @@ impl<'a> Resolver<'a> {
     }
 
     fn check_tool_variables(&mut self, name: &str, tool: &RawTool) -> bool {
+        let mut ok = true;
+        // DECISIONS 104 (e): variables expand only in values, so one in an env key or a header
+        // name would reach the tool as written. One error per tool and field.
+        let keys = [
+            (&tool.env, "env", "a key"),
+            (&tool.headers, "headers", "a header name"),
+        ];
+        for (map, field, what) in keys {
+            if map
+                .as_ref()
+                .is_some_and(|map| map.keys().any(|key| key.contains("${")))
+            {
+                self.push(
+                    Diagnostic::error(
+                        "tool/variable-in-name",
+                        format!(
+                            "tools.{name}.{field} has a variable in {what}, and Escadre expands variables only in values"
+                        ),
+                    )
+                    .with_fix("write that key out"),
+                    vec!["tools".into(), name.into(), field.into()],
+                );
+                ok = false;
+            }
+        }
         let mut check = |value: &str, path: Vec<PathSegment>| -> bool {
             if let Some(bad) = malformed_variable(value) {
                 // DECISIONS 95 (b): import copies tool text here, so a secret is never quoted; the
@@ -551,7 +576,6 @@ impl<'a> Resolver<'a> {
             }
             true
         };
-        let mut ok = true;
         if let Some(command) = &tool.command {
             ok &= check(command, vec!["tools".into(), name.into(), "command".into()]);
         }

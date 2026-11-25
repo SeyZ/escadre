@@ -272,6 +272,13 @@ rejects! {
     rejects_a_malformed_variable: tool("{command: x, env: {TOKEN: \"${github token}\"}}"), &[]
         => "tool/bad-variable", "malformed variable \"${github token}\" in tools.github.env.TOKEN",
         Some("use ${NAME} with uppercase letters, digits and underscores");
+    // DECISIONS 104 (e): one error per tool and field, however many keys hold a variable.
+    rejects_a_variable_in_an_env_key: tool("{command: x, env: {\"${PREFIX}_TOKEN\": \"${T}\", \"A_${B}\": c, LOG: d}}"), &[]
+        => "tool/variable-in-name", "tools.github.env has a variable in a key, and Escadre expands variables only in values",
+        Some("write that key out");
+    rejects_a_variable_in_a_header_name: tool("{url: \"https://x\", headers: {\"X-${TEAM}\": v, Accept: \"${T}\"}}"), &[]
+        => "tool/variable-in-name", "tools.github.headers has a variable in a header name, and Escadre expands variables only in values",
+        Some("write that key out");
     rejects_an_unknown_provider: agents("    provider: nope\n    role: ./roles/reviewer.md\n"), &[]
         => "provider/unknown", "unknown provider \"nope\"", Some("available providers: fake");
     rejects_another_official_name: agents("    provider: \"@escadre/nope\"\n    role: ./roles/reviewer.md\n"), &[]
