@@ -160,6 +160,22 @@ fn refuses_a_literal_substitution_in_every_field_opencode_would_replace() {
             ),
         ),
         (
+            stdio("github", "npx", &["{file:/etc/token}"], &[]),
+            substitution(
+                "{file:/etc/token}",
+                "tools.github.args[0]",
+                vec!["tools".into(), "github".into(), "args".into(), 0.into()],
+            ),
+        ),
+        (
+            stdio("github", "npx", &["{file:../token}"], &[]),
+            substitution(
+                "{file:../token}",
+                "tools.github.args[0]",
+                vec!["tools".into(), "github".into(), "args".into(), 0.into()],
+            ),
+        ),
+        (
             stdio("github", "{file:~/bin/github}", &[], &[]),
             substitution(
                 "{file:~/bin/github}",

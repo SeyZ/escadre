@@ -492,34 +492,52 @@ fn lists_agents_md_as_an_update_under_the_create_when_the_role_changes_in_the_sa
         .stdout(NO_CHANGES);
 }
 
-/// The `changes` of the switch from `codex` to `gemini-cli` in `--json`, from the project `p`
-/// applied on `codex`, with `created` under the `create`. `AGENTS.md` is `codex`'s alone, so
-/// the `destroy (after create)` lists it.
-fn gemini_cli_switch(p: &Project, created: Vec<Value>) -> Value {
+/// The switch from `codex` to `gemini-cli` in `--json`, from the project `p` applied on `codex`,
+/// with `created` under the `create`. `AGENTS.md` is `codex`'s alone, so the
+/// `destroy (after create)` lists it.
+fn gemini_cli_switch(p: &Project, created: Vec<Value>) -> String {
     let home = p.home.path().display().to_string();
     let w = format!("{home}/agents/reviewer");
-    json!([
-        {
-            "agent": "reviewer", "provider": "gemini-cli", "action": "create",
-            "afterCreate": false, "rights": [], "resources": created
-        },
-        {
-            "agent": "reviewer", "provider": "codex", "action": "destroy",
-            "afterCreate": true, "rights": [],
-            "resources": [
-                in_workspace(&w, "AGENTS.md", "delete"),
-                in_workspace(&w, ".codex/config.toml", "delete"),
-                trust_table(&home, "delete"),
-            ]
-        }
-    ])
-}
-
-/// What `plan --json` lists as `changes` in `p`.
-fn json_changes(p: &Project) -> Value {
-    let out = p.escadre().args(["plan", "--json"]).assert().code(0);
-    let plan: Value = serde_json::from_slice(&out.get_output().stdout).unwrap();
-    plan["changes"].clone()
+    document(json!({
+        "version": 1,
+        "command": "plan",
+        "ok": true,
+        "diagnostics": [
+            {
+                "severity": "warning",
+                "code": "gemini-cli/unlisted-unverified",
+                "message": "gemini-cli may not ask before shell, web.fetch, web.search when escadre.yaml doesn't list them",
+                "fix": "list them where gemini-cli can enforce them, or check its behavior after apply",
+                "agent": "reviewer",
+                "path": ["agents", "reviewer", "rights"],
+                "location": { "file": "escadre.yaml", "line": 19, "col": 5 }
+            },
+            {
+                "severity": "warning",
+                "code": "gemini-cli/experimental",
+                "message": "gemini-cli support for workspace settings in folders it hasn't trusted is experimental",
+                "fix": "after apply, run gemini in ~/agents/reviewer, trust the folder if it asks, and check /settings",
+                "agent": "reviewer",
+                "path": ["agents", "reviewer"]
+            }
+        ],
+        "changes": [
+            {
+                "agent": "reviewer", "provider": "gemini-cli", "action": "create",
+                "afterCreate": false, "rights": [], "resources": created
+            },
+            {
+                "agent": "reviewer", "provider": "codex", "action": "destroy",
+                "afterCreate": true, "rights": [],
+                "resources": [
+                    in_workspace(&w, "AGENTS.md", "delete"),
+                    in_workspace(&w, ".codex/config.toml", "delete"),
+                    trust_table(&home, "delete"),
+                ]
+            }
+        ],
+        "summary": { "create": 1, "update": 0, "destroy": 1 }
+    }))
 }
 
 #[test]
@@ -534,27 +552,31 @@ fn lists_the_skill_gemini_cli_takes_over_from_codex_only_when_it_changes() {
     .unwrap();
     let created = |label| in_workspace(&w, label, "create");
     // The same skill: `.agents/skills/` is taken over as it is, so it shows nowhere.
-    assert_eq!(
-        json_changes(&p),
-        gemini_cli_switch(
+    p.escadre()
+        .args(["plan", "--json"])
+        .assert()
+        .code(0)
+        .stderr("")
+        .stdout(gemini_cli_switch(
             &p,
-            vec![created("GEMINI.md"), created(".gemini/settings.json")]
-        )
-    );
+            vec![created("GEMINI.md"), created(".gemini/settings.json")],
+        ));
     // Another skill text: the shared file is an update under the `create`.
     let skill = EXAMPLE_SKILL.replace("Read the diff", "Read the whole diff");
     std::fs::write(p.path("skills/code-review/SKILL.md"), &skill).unwrap();
-    assert_eq!(
-        json_changes(&p),
-        gemini_cli_switch(
+    p.escadre()
+        .args(["plan", "--json"])
+        .assert()
+        .code(0)
+        .stderr("")
+        .stdout(gemini_cli_switch(
             &p,
             vec![
                 created("GEMINI.md"),
                 created(".gemini/settings.json"),
                 in_workspace(&w, ".agents/skills/code-review/SKILL.md", "update"),
-            ]
-        )
-    );
+            ],
+        ));
     p.escadre()
         .args(["apply", "--yes"])
         .assert()
@@ -885,6 +907,11 @@ fn recovers_from_a_failure_after_the_new_record_is_saved(pair: &Pair) {
     let after = read_state(switch.dir.path()).unwrap();
     let record = &after.agents["reviewer"];
     let retiring = record.retiring.as_ref().unwrap();
+    assert_eq!(
+        (record.provider.as_str(), retiring.provider.as_str()),
+        (pair.provider, "codex"),
+        "the record is the new provider's, and codex is the one retiring"
+    );
     for path in &shared {
         let id = format!("file:{W}/{path}");
         assert!(record.resources.contains_key(&id) && retiring.resources.contains_key(&id));
@@ -1200,10 +1227,11 @@ fn never_widens_an_unlisted_right_silently(case: &Unlisted) {
         .stderr(checked)
         .stdout(switched_with_note(case.provider, "claude-code", case.note));
     let written = files_under(&w);
-    assert!(
-        !written.contains_key("CLAUDE.md"),
-        "claude-code's files are gone"
-    );
+    let left: Vec<&String> = written
+        .keys()
+        .filter(|k| *k == "CLAUDE.md" || *k == ".mcp.json" || k.starts_with(".claude/"))
+        .collect();
+    assert_eq!(left, Vec::<&String>::new(), "claude-code's files are gone");
     for (path, content) in case.narrowest {
         assert_eq!(
             written.get(*path).map(String::as_str),

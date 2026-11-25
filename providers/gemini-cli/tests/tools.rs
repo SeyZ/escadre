@@ -268,6 +268,10 @@ fn names_only_the_field_of_a_literal_dollar_that_looks_like_a_secret() {
         &[
             ("GITHUB_PERSONAL_ACCESS_TOKEN", &format!("${TOKEN}")),
             ("BACKUP", &format!("${{{TOKEN}")),
+            // An all-uppercase key id is also a valid variable name: the secret check must come
+            // first, so it is never quoted.
+            ("AWS", "$AKIAIOSFODNN7EXAMPLE"),
+            ("AWS_OPEN", "${AKIAIOSFODNN7EXAMPLE"),
         ],
     )]);
     let hidden = |key: &str| {
@@ -288,10 +292,13 @@ fn names_only_the_field_of_a_literal_dollar_that_looks_like_a_secret() {
             unverified("shell, web.fetch, web.search, github.*"),
             hidden("GITHUB_PERSONAL_ACCESS_TOKEN"),
             hidden("BACKUP"),
+            hidden("AWS"),
+            hidden("AWS_OPEN"),
         ]
     );
     let shown = format!("{found:?}");
     assert!(!shown.contains("abcdefghijklmnop"), "{shown}");
+    assert!(!shown.contains("AKIA"), "{shown}");
 }
 
 #[test]

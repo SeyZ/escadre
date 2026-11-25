@@ -326,6 +326,9 @@ fn leaves_no_temp_file_when_write_fails() {
 
 /// M8 spec §2.5: an ancestor walk ends at `/`, so a host reads it as any directory, while a
 /// write or a remove there is still refused before anything runs.
+///
+/// The fake ssh runs `sh` on this machine, so `list_dir("/")` and `entries("/")` list the real
+/// `/` by name. They read no file content and never the real `HOME` (DECISIONS 96).
 #[test]
 fn reads_the_root_an_ancestor_walk_ends_at() {
     let (_root, _home, fs) = remote();
@@ -342,6 +345,15 @@ fn reads_the_root_an_ancestor_walk_ends_at() {
     assert_eq!(fs.exists("/"), Ok(true));
     assert!(fs.list_dir("/").unwrap().is_some());
     assert!(fs.entries("/").unwrap().is_some());
+    // Only `/` itself: other spellings of the root stay refused before anything runs.
+    let (_root, _home, fs) = remote();
+    for path in ["//", "/.", "/.."] {
+        let refused = Error::Message(format!("{path} isn't a normalized path"));
+        assert_eq!(fs.read(path), Err(refused.clone()), "{path}");
+        assert_eq!(fs.list_dir(path).err(), Some(refused.clone()), "{path}");
+        assert_eq!(fs.entries(path).err(), Some(refused), "{path}");
+    }
+    assert!(!fs.contacted());
 }
 
 #[test]

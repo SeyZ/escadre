@@ -192,6 +192,9 @@ fn applies_section_4_3_s_example_and_destroys_it() {
     assert_eq!(tools.runs(), [], "Escadre never runs gemini");
 }
 
+/// The fake ssh runs `sh` on this machine, so inspect's `parent-instructions` walk checks
+/// `GEMINI.md` in the temp workspace's real ancestors up to `/`, by name. It never reads the real
+/// `HOME` (DECISIONS 96).
 #[test]
 fn applies_section_4_3_s_example_on_a_host_and_destroys_it() {
     let f = Fleet::new(&on_one_host(&config()));
@@ -471,11 +474,30 @@ fn hides_a_dotted_settings_name_that_looks_like_a_secret() {
         let mut all = String::new();
         for args in [&[][..], &["--json"], &["--yes"]] {
             let out = import(&p, &tools, args).output().unwrap();
-            all += &String::from_utf8(out.stdout).unwrap();
-            all += &String::from_utf8(out.stderr).unwrap();
+            assert_eq!(out.status.code(), Some(0), "{args:?}");
+            let printed = String::from_utf8(out.stdout.clone()).unwrap()
+                + &String::from_utf8(out.stderr).unwrap();
+            // Each run shows the row in its own output: `--json` gives the label and the
+            // message apart.
+            if args == ["--json"] {
+                let document: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+                let rows = &document["candidates"][0]["reasons"];
+                assert!(
+                    rows.as_array()
+                        .unwrap()
+                        .iter()
+                        .any(|r| r["label"] == ".gemini/settings.json" && r["message"] == row),
+                    "{document}"
+                );
+            } else {
+                assert!(
+                    printed.contains(&format!("      .gemini/settings.json {row}\n")),
+                    "{printed}"
+                );
+            }
+            all += &printed;
         }
         all += &std::fs::read_to_string(p.path("escadre.yaml")).unwrap_or_default();
-        assert!(all.contains(&row), "{all}");
         for part in [token.to_string(), token.to_uppercase()] {
             assert!(!all.contains(&part), "{all}");
         }

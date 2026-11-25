@@ -1064,8 +1064,14 @@ fn reads_a_second_agent_file_beside_a_managed_one_as_another_agent() {
     for output in &outputs {
         assert_eq!(output, &(Some(0), refused.to_string(), String::new()));
     }
-    let document: serde_json::Value =
-        serde_json::from_slice(&importing(&["--json"]).output().unwrap().stdout).unwrap();
+    let out = importing(&["--json"]).output().unwrap();
+    assert_eq!(out.status.code(), Some(0));
+    assert!(
+        out.stderr.is_empty(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let document: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
     assert_eq!(
         document["candidates"],
         serde_json::json!([

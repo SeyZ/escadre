@@ -144,7 +144,16 @@ fn leaves_text_that_isn_t_a_variable_as_it_is() {
     let agent = agent(vec![stdio(
         "github",
         "npx",
-        &["$HOME/bin", "costs $5", "${UNCLOSED"],
+        &[
+            "$HOME/bin",
+            "costs $5",
+            "${UNCLOSED",
+            // Edge cases around a reference: only each whole `${NAME}` changes.
+            "${A}${B}",
+            "$${A}",
+            "${A}}",
+            "${A}${UNCLOSED",
+        ],
         &[("PATH_HINT", "$PATH")],
     )]);
     let text = mcp_json(&agent).unwrap();
@@ -152,7 +161,15 @@ fn leaves_text_that_isn_t_a_variable_as_it_is() {
     let github = &json["mcpServers"]["github"];
     assert_eq!(
         github["args"],
-        serde_json::json!(["$HOME/bin", "costs $5", "${UNCLOSED"])
+        serde_json::json!([
+            "$HOME/bin",
+            "costs $5",
+            "${UNCLOSED",
+            "${env:A}${env:B}",
+            "$${env:A}",
+            "${env:A}}",
+            "${env:A}${UNCLOSED",
+        ])
     );
     assert_eq!(github["env"], serde_json::json!({ "PATH_HINT": "$PATH" }));
 }

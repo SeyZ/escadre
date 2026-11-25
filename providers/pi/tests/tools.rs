@@ -393,6 +393,8 @@ fn refuses_a_bare_dollar_pi_may_expand_in_env_and_headers() {
             ("USER_ID", "$(id)"),
             ("AWS", "x$AKIAIOSFODNN7EXAMPLE"),
             ("KEY", "$SECRET_KEY"),
+            // Lowercase after the `$` isn't an M1 variable name, so nothing after it is quoted.
+            ("PASS", "pa$sword"),
         ],
     ));
     let other = "make the whole value ${NAME} with uppercase letters, digits and underscores if it's a variable, or remove the $";
@@ -425,10 +427,12 @@ fn refuses_a_bare_dollar_pi_may_expand_in_env_and_headers() {
                 "pi may expand $SECRET_KEY in tools.github.env.KEY, and Escadre can't confirm how it reads a $ outside ${NAME}",
                 "make the whole value ${SECRET_KEY} if it's a variable, or remove the $",
             ),
+            dollar("PASS", "pi may expand a $ in tools.github.env.PASS", other),
         ]
     );
     let shown = format!("{found:?}");
     assert!(!shown.contains("AKIA") && !shown.contains("word") && !shown.contains("id)"));
+    assert!(!shown.contains("sword"), "{shown}");
     let header = with(http(
         "docs",
         "https://mcp.example.com/mcp",

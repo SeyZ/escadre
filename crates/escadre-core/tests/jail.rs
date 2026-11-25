@@ -299,12 +299,7 @@ fn refuses_everything_when_a_root_holds_the_home() {
     let t = Tree::new();
     let home = t.path("fakeuser");
     std::fs::create_dir_all(t.path("fakeuser/.ssh")).unwrap();
-    std::fs::write(
-        t.path("fakeuser/.ssh/id"),
-        "not yours
-",
-    )
-    .unwrap();
+    std::fs::write(t.path("fakeuser/.ssh/id"), "not yours\n").unwrap();
     let key = t.path("fakeuser/.ssh/id");
     for wide in [t.base.path().to_string_lossy().into_owned(), "/".into()] {
         let fs = JailedFs::new(&[wide.as_str(), &t.path("root")], Some(&home));

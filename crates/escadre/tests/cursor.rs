@@ -236,6 +236,9 @@ fn applies_section_5_3_s_example_and_destroys_it() {
     assert_eq!(tools.runs(), [], "Escadre never runs agent");
 }
 
+/// The fake ssh runs `sh` on this machine, so inspect's ancestor walk checks `.cursor/cli.json`,
+/// `.cursor/hooks.json` and `.git` in the temp workspace's real ancestors up to `/`, by name.
+/// It never reads the real `HOME` (DECISIONS 96).
 #[test]
 fn applies_section_5_3_s_example_on_a_host_and_destroys_it() {
     let f = Fleet::new(&on_one_host(&config()));
@@ -503,6 +506,11 @@ fn refuses_a_deny_rule_whose_server_mcp_json_leaves_out() {
         .output()
         .unwrap();
     assert_eq!(out.status.code(), Some(0));
+    assert!(
+        out.stderr.is_empty(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
     let document: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
     let candidates = document["candidates"].as_array().unwrap();
     assert_eq!(candidates.len(), 1, "{document}");
