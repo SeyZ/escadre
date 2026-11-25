@@ -255,8 +255,14 @@ dependencies = [
  "escadre-claude-managed-agents",
  "escadre-codex",
  "escadre-core",
+ "escadre-cursor",
+ "escadre-gemini-cli",
+ "escadre-grok-build",
  "escadre-hermes",
+ "escadre-kimi",
  "escadre-openclaw",
+ "escadre-opencode",
+ "escadre-pi",
  "escadre-provider",
  "predicates",
  "serde",
@@ -310,6 +316,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "escadre-cursor"
+version = "0.1.0"
+dependencies = [
+ "escadre-provider",
+ "indexmap",
+ "serde_json",
+]
+
+[[package]]
 name = "escadre-fake-tool"
 version = "0.1.0"
 dependencies = [
@@ -319,7 +334,38 @@ dependencies = [
 ]
 
 [[package]]
+name = "escadre-gemini-cli"
+version = "0.1.0"
+dependencies = [
+ "escadre-provider",
+ "indexmap",
+ "json5",
+ "serde_json",
+ "toml_edit",
+]
+
+[[package]]
+name = "escadre-grok-build"
+version = "0.1.0"
+dependencies = [
+ "escadre-provider",
+ "indexmap",
+ "serde_json",
+ "toml_edit",
+]
+
+[[package]]
 name = "escadre-hermes"
+version = "0.1.0"
+dependencies = [
+ "escadre-provider",
+ "indexmap",
+ "saphyr-parser",
+ "serde_json",
+]
+
+[[package]]
+name = "escadre-kimi"
 version = "0.1.0"
 dependencies = [
  "escadre-provider",
@@ -337,14 +383,34 @@ dependencies = [
 ]
 
 [[package]]
+name = "escadre-opencode"
+version = "0.1.0"
+dependencies = [
+ "escadre-provider",
+ "indexmap",
+ "serde_json",
+]
+
+[[package]]
+name = "escadre-pi"
+version = "0.1.0"
+dependencies = [
+ "escadre-provider",
+ "indexmap",
+ "serde_json",
+]
+
+[[package]]
 name = "escadre-provider"
 version = "0.1.0"
 dependencies = [
  "escadre-provider",
  "indexmap",
  "json5",
+ "saphyr-parser",
  "serde",
  "serde_json",
+ "toml_edit",
 ]
 
 [[package]]

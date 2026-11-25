@@ -71,6 +71,8 @@ fn ctx_on<'a>(fs: &'a dyn FileSystem, env: &[(&str, &str)]) -> ProviderContext<'
         env: host.env,
         http: None,
         account: None,
+        system_root: "/".into(),
+        state: None,
     }
 }
 

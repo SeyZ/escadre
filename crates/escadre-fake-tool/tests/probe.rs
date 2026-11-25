@@ -457,6 +457,8 @@ fn gives_each_detect_a_fresh_probe() {
         env_present: BTreeSet::new(),
         http: None,
         account: None,
+        system_root: "/".into(),
+        state: None,
     };
     let pool = HostPool::new(
         local,
@@ -488,4 +490,67 @@ fn gives_each_detect_a_fresh_probe() {
     assert!(pool.probe(Some("ci-2.internal")).is_err());
     assert_eq!(tools.runs().len(), 1);
     tools.assert_only_version();
+}
+
+#[test]
+fn answers_version_as_each_of_the_six_m8_tools_and_exits_64_on_anything_else() {
+    let tools = Tools::new(&["gemini", "agent", "opencode", "pi", "kimi", "grok"]);
+    let probe = LocalProbe::new(Some(tools.search_path(""))).with_timeout(ANSWERS);
+    for (name, line) in [
+        ("gemini", "0.67.0"),
+        ("agent", "2026.11.06-1a2b3c4"),
+        ("opencode", "1.1.53"),
+        ("pi", "1.5.1"),
+        ("kimi", "2.5.2"),
+        ("grok", "grok 1.0.77 (50ca579fa996)"),
+    ] {
+        let path = probe.which(name).unwrap().unwrap();
+        assert_eq!(
+            probe.version(&path).unwrap(),
+            VersionOutput::Line(line.into()),
+            "{name}"
+        );
+        let out = std::process::Command::new(&path)
+            .args(["mcp", "list"])
+            .output()
+            .unwrap();
+        assert_eq!(out.status.code(), Some(64), "{name}");
+        assert!(out.stdout.is_empty(), "{name}");
+    }
+    let runs: Vec<(String, String)> = tools.runs().into_iter().map(|r| (r.0, r.1)).collect();
+    let mut expected = Vec::new();
+    for name in ["gemini", "agent", "opencode", "pi", "kimi", "grok"] {
+        expected.push((name.to_string(), "--version".to_string()));
+        expected.push((name.to_string(), "mcp list".to_string()));
+    }
+    assert_eq!(runs, expected);
+}
+
+#[test]
+fn gives_an_agent_that_answers_as_grok_and_a_pi_that_prints_nothing() {
+    let tools = Tools::new(&["agent", "pi"]);
+    tools.mode("agent", "as:grok");
+    tools.mode("pi", "silent");
+    let probe = LocalProbe::new(Some(tools.search_path(""))).with_timeout(ANSWERS);
+    let agent = probe.which("agent").unwrap().unwrap();
+    assert_eq!(
+        probe.version(&agent).unwrap(),
+        VersionOutput::Line("grok 1.0.77 (50ca579fa996)".into())
+    );
+    let pi = probe.which("pi").unwrap().unwrap();
+    assert_eq!(probe.version(&pi).unwrap(), VersionOutput::Exited(0));
+    tools.assert_only_version();
+    let names: Vec<String> = tools.runs().into_iter().map(|r| r.0).collect();
+    assert_eq!(names, ["agent", "pi"], "each logs its own name");
+    // The grok variant still answers nothing but --version, and works next to another variant.
+    let out = std::process::Command::new(&agent)
+        .arg("-p")
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(64));
+    tools.mode("agent", "group as:grok");
+    assert_eq!(
+        probe.version(&agent).unwrap(),
+        VersionOutput::Line("grok 1.0.77 (50ca579fa996)".into())
+    );
 }

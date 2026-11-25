@@ -28,6 +28,8 @@ fn context<'a>(fs: &'a dyn FileSystem, paths: &[&str]) -> ListContext<'a> {
             env_present: BTreeSet::new(),
             http: None,
             account: None,
+            system_root: "/".into(),
+            state: None,
         },
         paths: paths.iter().map(|p| p.to_string()).collect(),
     }
@@ -675,6 +677,8 @@ fn adopts_the_trust_table_codex_wrote_and_leaves_other_forms_to_inspect() {
         env_present: BTreeSet::new(),
         http: None,
         account: None,
+        system_root: "/".into(),
+        state: None,
     };
     assert_eq!(
         Codex.read(&trust_id(), &host).unwrap().as_deref(),
@@ -723,7 +727,7 @@ fn adopts_the_trust_table_codex_wrote_and_leaves_other_forms_to_inspect() {
 fn never_quotes_tool_text_that_looks_like_a_secret() {
     let secret_rule = row(
         "mcp_servers.github lists a tool that looks like it holds a secret, so it isn't shown",
-        "remove it from the tool's settings, then add it to escadre.yaml as a variable",
+        "if it holds a secret, remove it from the tool's settings and add it to escadre.yaml as a variable; otherwise leave this agent out of Escadre for now",
     );
     let cases: Vec<(String, Vec<Unsupported>)> = vec![
         (
@@ -741,6 +745,14 @@ fn never_quotes_tool_text_that_looks_like_a_secret() {
         ),
         (
             format!("{BASE}[mcp_servers.ghp_testtoken1234]\ncommand = \"npx\"\n"),
+            vec![row(
+                "has a server name Escadre can't use (it looks like it holds a secret, so it isn't shown)",
+                "rename it with lowercase letters, digits and dashes (not shell, files or web)",
+            )],
+        ),
+        // A valid tool name that looks like a secret goes through the same gate (DECISIONS 94).
+        (
+            format!("{BASE}[mcp_servers.sk-testtoken1234567890]\ncommand = \"npx\"\n"),
             vec![row(
                 "has a server name Escadre can't use (it looks like it holds a secret, so it isn't shown)",
                 "rename it with lowercase letters, digits and dashes (not shell, files or web)",
@@ -767,7 +779,15 @@ fn never_quotes_tool_text_that_looks_like_a_secret() {
         "{BASE}[mcp_servers.github]\ncommand = \"/opt/sk-testtoken1234/bin/server\"\nargs = [\"--verbose\"]\ndefault_tools_approval_mode = \"prompt\"\n\n[mcp_servers.docs]\ncommand = \"/opt/homebrew/bin/npx\"\ndefault_tools_approval_mode = \"prompt\"\n\n[mcp_servers.api]\nurl = \"https://api.example.com/mcp?region=eu\"\ndefault_tools_approval_mode = \"prompt\"\n"
     )))
     .remove(0);
-    assert_eq!(agent.unsupported, []);
+    // DECISIONS 121: a command that looks secret is a row, never a warning.
+    assert_eq!(
+        agent.unsupported,
+        [Unsupported::new(
+            ".codex/config.toml",
+            "mcp_servers.github keeps a secret in its command"
+        )
+        .with_fix("pass it through an environment variable, then rerun escadre import")]
+    );
     let warning =
         |code: &str, message: &str, fix: &str| Diagnostic::warning(code, message).with_fix(fix);
     let literal = "make it a variable if it's a secret";
@@ -779,11 +799,6 @@ fn never_quotes_tool_text_that_looks_like_a_secret() {
                 "import/literal-value",
                 "tools.github.args stays as text in escadre.yaml",
                 literal
-            ),
-            warning(
-                "import/absolute-command",
-                "tools.github.command runs a command by absolute path (it looks like it holds a secret, so it isn't shown)",
-                named
             ),
             warning(
                 "import/absolute-command",

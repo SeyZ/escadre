@@ -7,12 +7,13 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use escadre_provider::kit::detect::tilde;
+use escadre_provider::kit::grammar::references;
 use escadre_provider::kit::import::{
     SecretSlot, follows_value_rules, looks_secret, role_file, variable_candidates,
 };
 use escadre_provider::{
-    ChannelSpec, Diagnostic, HostInfo, ImportedAgent, ImportedSecret, ListContext, Provider,
-    ReadOnlyFs, Resource, Secret, ToolSpec, Unsupported, values_of,
+    ChannelSpec, Diagnostic, HostInfo, ImportedAgent, ImportedSecret, ListContext, ListPaths,
+    Provider, ReadOnlyFs, Resource, Secret, ToolSpec, Unsupported, values_of,
 };
 
 use crate::ansi::{cyan, dim, green, red, yellow};
@@ -485,13 +486,7 @@ fn rename_var(agent: &mut ImportedAgent, from: &str, to: &str) {
 fn used_variables(raw: &RawConfig) -> BTreeSet<String> {
     let mut names = BTreeSet::new();
     let mut add = |value: &str| {
-        let mut rest = value;
-        while let Some(start) = rest.find("${") {
-            let after = &rest[start + 2..];
-            let Some(end) = after.find('}') else { break };
-            names.insert(after[..end].to_string());
-            rest = &after[end + 1..];
-        }
+        names.extend(references(value).into_iter().map(String::from));
     };
     for tool in raw.tools.values() {
         tool.command.iter().chain(&tool.url).for_each(|v| add(v));
@@ -634,6 +629,19 @@ pub fn preview_import(inputs: &ImportInputs, request: &ImportRequest) -> Preview
                 continue;
             }
         };
+        // M8 spec §3.5: a provider that keeps no list of its workspaces finds none without them.
+        if request.paths.is_empty() && provider.capabilities().list_paths == ListPaths::Required {
+            let warning = Diagnostic::warning(
+                "import/needs-path",
+                format!(
+                    "{name} keeps no list of its workspaces, so import can't find them on its own"
+                ),
+            )
+            .with_fix(format!(
+                "run escadre import --provider {name} --path <workspace>"
+            ));
+            preview.diagnostics.push(on_host(warning, host_key));
+        }
         let ctx = match &placement {
             Placement::Account(var) => inputs.hosts.account(name, var),
             _ => inputs
@@ -927,12 +935,15 @@ impl<'a> Engine<'a> {
         let config = inputs.config;
         let state = inputs.state;
         let workspace_identity = agent.workspace.as_deref() == Some(agent.identity.as_str());
-        // §7.5 rule 1: the same agent.
+        // §7.5 rule 1: the same agent. A workspace can hold several agents whose names come from
+        // their own files (kimi's agent files), so such a one is the same only by name too (R26).
         let home = self.home();
+        let by_name = workspace_identity && agent.name_is_native;
         let same = self.current.agents.iter().find(|a| {
             a.spec.provider == name_of
                 && a.target.as_ref().map(|t| t.name.clone()) == self.request.on
                 && identity_of(a, workspace_identity, &home) == agent.identity
+                && (!by_name || a.spec.name == agent.name)
         });
         if let Some(existing) = same {
             if state.agents.contains_key(&existing.spec.name) {
@@ -1675,7 +1686,8 @@ impl<'a> Engine<'a> {
                 Placement::Account(var) => (None, Some(var.as_str())),
             };
             // Located in the config that holds the new entry, as `plan` will locate them.
-            for d in inspect_on(resolved, place, vars, inputs.hosts, Some(merged)) {
+            let state = inputs.state;
+            for d in inspect_on(resolved, place, vars, inputs.hosts, state, Some(merged)) {
                 if d.is_error() {
                     let row = Unsupported::new("", d.message.clone());
                     reasons.push(match &d.fix {
@@ -2322,6 +2334,8 @@ mod tests {
     ) -> (Preview, Arc<Seen>) {
         let dir = tempfile::TempDir::new().unwrap();
         let path = dir.path().join("escadre.yaml");
+        std::fs::create_dir_all(dir.path().join("roles")).unwrap();
+        std::fs::write(dir.path().join("roles/reviewer.md"), "Help.\n").unwrap();
         let config = load_config_source(text, &path, "escadre.yaml")
             .config
             .unwrap();
@@ -2340,6 +2354,8 @@ mod tests {
             env_present: Default::default(),
             http: None,
             account: None,
+            system_root: "/".into(),
+            state: None,
         };
         let found = |values: &[(String, String)]| {
             seen.found.lock().unwrap().extend_from_slice(values);
@@ -2398,6 +2414,29 @@ mod tests {
         let moved = (Field::Scalar("${T_K}".into()), vec!["T_K".to_string()]);
         assert_eq!(named(&[("K", "test-value-other-0006")]), moved);
         assert_eq!(named(&[]), moved);
+    }
+
+    /// R26 (§7.5 rule 1): an agent whose name comes from its own file is the configured agent of
+    /// its workspace only under that agent's name, since one workspace can hold several such
+    /// files (kimi's agent files); a name import picks itself still matches by workspace alone.
+    #[test]
+    fn matches_an_agent_with_a_native_name_in_a_workspace_by_its_name_too() {
+        let text = "agents:\n  reviewer:\n    provider: fake\n    workspace: /agents/reviewer\n    role: ./roles/reviewer.md\n";
+        let request = ImportRequest {
+            provider: Some("fake".into()),
+            ..ImportRequest::default()
+        };
+        let in_workspace = |name: &str, native: bool| {
+            let mut agent = listed(name, CANARY);
+            agent.identity = "/agents/reviewer".into();
+            agent.workspace = Some("/agents/reviewer".into());
+            agent.name_is_native = native;
+            let (preview, _) = preview_in(text, &BTreeMap::new(), vec![agent], true, &request);
+            preview.candidates[0].name.clone()
+        };
+        assert_eq!(in_workspace("helper", true), "helper");
+        assert_eq!(in_workspace("reviewer", true), "reviewer");
+        assert_eq!(in_workspace("helper", false), "reviewer");
     }
 
     /// DECISIONS 83 (e), (g): `--as` on an agent whose name is native, and names that all miss,

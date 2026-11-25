@@ -2,6 +2,8 @@
 //! doesn't expand `${VAR}`, so variables become the keys Codex reads from its environment, and
 //! anything else holding a variable is an error.
 
+use escadre_provider::kit::diagnostics::dotted;
+use escadre_provider::kit::grammar::first_variable;
 use escadre_provider::{AgentSpec, Diagnostic, PathSegment, Right, ToolSpec};
 
 use crate::rights::{Level, level};
@@ -41,33 +43,10 @@ fn whole_variable(value: &str) -> Option<&str> {
     }
 }
 
-/// The first variable name in `value`, if any.
-fn first_variable(value: &str) -> Option<&str> {
-    let start = value.find("${")? + 2;
-    let len = value[start..].find('}')?;
-    Some(&value[start..start + len])
-}
-
 fn at(tool: &str, segments: &[PathSegment]) -> Vec<PathSegment> {
     let mut path = vec!["tools".into(), tool.into()];
     path.extend_from_slice(segments);
     path
-}
-
-/// `tools.github.args[1]`.
-fn dotted(path: &[PathSegment]) -> String {
-    let mut out = String::new();
-    for segment in path {
-        match segment {
-            PathSegment::Key(key) if out.is_empty() => out.push_str(key),
-            PathSegment::Key(key) => {
-                out.push('.');
-                out.push_str(key);
-            }
-            PathSegment::Index(i) => out.push_str(&format!("[{i}]")),
-        }
-    }
-    out
 }
 
 /// `codex/variable` for a value Codex would read literally. Values of a stdio server can come

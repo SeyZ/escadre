@@ -9,23 +9,27 @@ mod inspect;
 mod list;
 pub mod model;
 mod rights;
-mod toml;
 mod tools;
+
+/// M3's TOML writer, now in the kit (M8 spec §3.3), under the name the modules here use.
+use escadre_provider::kit::toml_write as toml;
 
 use std::collections::BTreeMap;
 
 use escadre_provider::kit::import::instruction_normal_form;
+use escadre_provider::kit::paths::tilde;
+/// The kit's TOML position, which `list` and `model` also use.
+pub(crate) use escadre_provider::kit::toml_write::position as line_and_column;
+use escadre_provider::kit::workspace::instruction;
 use escadre_provider::{
-    AgentSpec, DetectContext, Detection, Diagnostic, Error, HostInfo, ImportedAgent, ListContext,
-    Provider, ProviderContext, Resource, Result, Starter,
+    AgentSpec, Capabilities, DetectContext, Detection, Diagnostic, Error, HostInfo, ImportedAgent,
+    ListContext, ListPaths, Provider, ProviderContext, Resource, Result, Starter,
 };
 use toml_edit::{Decor, DocumentMut, Item, RawString, Table};
 
 pub use detect::version as codex_version;
 
 pub struct Codex;
-
-const AGENTS_MD_HEADER: &str = "<!-- Managed by Escadre. Edit escadre.yaml instead. -->\n\n";
 
 impl Provider for Codex {
     fn name(&self) -> &str {
@@ -38,6 +42,14 @@ impl Provider for Codex {
 
     fn detect(&self, ctx: &DetectContext) -> Detection {
         detect::detect(ctx)
+    }
+
+    /// `list` finds trusted workspaces, and `--path` adds others (M8 spec §3.1).
+    fn capabilities(&self) -> Capabilities {
+        Capabilities {
+            list_paths: ListPaths::Optional,
+            ..Capabilities::default()
+        }
     }
 
     /// The workspaces `~/.codex/config.toml` trusts, and `--path` (M7 spec §7.3).
@@ -155,10 +167,7 @@ impl Provider for Codex {
             uploads: Vec::new(),
         };
         let mut resources = vec![
-            file(
-                "AGENTS.md".into(),
-                format!("{AGENTS_MD_HEADER}{}\n", agent.role.trim_end_matches('\n')),
-            ),
+            file("AGENTS.md".into(), instruction(&agent.role)),
             file(".codex/config.toml".into(), config::render(agent)),
         ];
         for skill in &agent.skills {
@@ -307,16 +316,6 @@ fn parse(text: &str, shown: &str) -> Result<DocumentMut> {
         });
         Error::Message(format!("{shown} isn't valid TOML{at}"))
     })
-}
-
-/// The 1-based line and column (in characters) of byte `offset` in `text`, as toml_edit counts them.
-pub(crate) fn line_and_column(text: &str, offset: usize) -> (usize, usize) {
-    let before = text.get(..offset).unwrap_or(text);
-    let line_start = before.rfind('\n').map_or(0, |i| i + 1);
-    (
-        before.matches('\n').count() + 1,
-        before[line_start..].chars().count() + 1,
-    )
 }
 
 /// Whether Codex trusts `workspace`, however its entry is written.
@@ -589,16 +588,6 @@ pub(crate) fn codex_home(home: &str, env: &BTreeMap<String, String>) -> String {
     match env.get("CODEX_HOME").filter(|dir| !dir.is_empty()) {
         Some(dir) => normalize_path(dir.trim_end_matches('/')),
         None => format!("{}/.codex", home.trim_end_matches('/')),
-    }
-}
-
-/// `path` with a leading `home` written as `~`.
-fn tilde(path: &str, home: &str) -> String {
-    let home = home.trim_end_matches('/');
-    match path.strip_prefix(home) {
-        Some("") if !home.is_empty() => "~".into(),
-        Some(rest) if !home.is_empty() && rest.starts_with('/') => format!("~{rest}"),
-        _ => path.to_string(),
     }
 }
 

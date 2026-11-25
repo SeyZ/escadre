@@ -167,6 +167,8 @@ pub fn ctx<'a>(account: &'a FakeAccount, var: &str) -> ProviderContext<'a> {
             key_var: var.into(),
             base_url: "http://127.0.0.1:9".into(),
         }),
+        system_root: "/".into(),
+        state: None,
     }
 }
 

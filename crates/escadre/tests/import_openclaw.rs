@@ -375,3 +375,38 @@ fn masks_a_value_the_listing_found_in_a_host_error_that_follows() {
     );
     tools.assert_only_version();
 }
+
+/// DECISIONS 95 (c): an entry id that is a valid name but looks like a secret takes the hidden
+/// form: it becomes neither the agent's name, its label nor a fix, and never reaches escadre.yaml.
+#[test]
+fn never_shows_an_agent_id_that_looks_like_a_secret() {
+    let tools = Tools::new(&["openclaw"]);
+    let id = "sk-abcdefghijklmnopqrstu";
+    let p = project_with("agents: {}\n");
+    let oc = p.home.path().join(".openclaw");
+    std::fs::create_dir_all(&oc).unwrap();
+    let workspace = p.home.path().join("agents/x");
+    std::fs::create_dir_all(&workspace).unwrap();
+    std::fs::write(
+        oc.join("openclaw.json"),
+        json!({ "agents": { "ownership": "explicit", "entries": { id: {
+            "contextInjection": "always",
+            "workspace": workspace.to_string_lossy(),
+            "model": "anthropic/claude-opus-4-6"
+        } } } })
+        .to_string(),
+    )
+    .unwrap();
+    let (_, stdout, stderr) = run(&p, &tools, false, &["import"]);
+    assert!(
+        stdout.contains("agents.entries has an id Escadre can't use as an agent name (it looks like it holds a secret, so it isn't shown)"),
+        "{stdout}"
+    );
+    let (_, json, json_err) = run(&p, &tools, false, &["import", "--json"]);
+    let (_, yes, yes_err) = run(&p, &tools, false, &["import", "--yes"]);
+    let yaml = std::fs::read_to_string(p.path("escadre.yaml")).unwrap_or_default();
+    for text in [&stdout, &stderr, &json, &json_err, &yes, &yes_err, &yaml] {
+        assert!(!text.contains("abcdefghijklmnop"), "{text}");
+    }
+    tools.assert_only_version();
+}

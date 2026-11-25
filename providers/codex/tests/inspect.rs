@@ -35,6 +35,8 @@ fn inspect(fs: &dyn FileSystem, env: &[(&str, &str)]) -> Result<Vec<Diagnostic>>
             .collect::<BTreeMap<_, _>>(),
         http: None,
         account: None,
+        system_root: "/".into(),
+        state: None,
     };
     Codex.inspect(&agent(), &ctx)
 }
@@ -301,6 +303,8 @@ fn combines_task_5_errors_with_task_8_warnings() {
                             .collect(),
                         http: None,
                         account: None,
+                        system_root: "/".into(),
+                        state: None,
                     }
                 )
                 .unwrap()

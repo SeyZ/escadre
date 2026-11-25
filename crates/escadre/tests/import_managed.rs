@@ -304,7 +304,7 @@ fn lists_the_account_of_the_target_you_name() {
         (
             Some(1),
             String::new(),
-            "  ✕ unknown provider \"bogus\"\n    → available providers: claude-code, codex, openclaw, hermes, claude-managed-agents\n".into()
+            "  ✕ unknown provider \"bogus\"\n    → available providers: claude-code, codex, openclaw, hermes, claude-managed-agents, gemini-cli, cursor, opencode, pi, kimi, grok-build\n".into()
         )
     );
     assert_eq!(server.account().requests().len(), before, "nothing sent");

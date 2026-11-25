@@ -5,17 +5,18 @@
 
 use std::collections::BTreeMap;
 use std::path::PathBuf;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
 use escadre_core::{
-    Host, HostPool, LoadedConfig, LocalFs, ProviderResolver, Registry, Resolution, Secrets,
-    SpawnSsh, SshRunner, State, VERSION_TIMEOUT, key_variables, known_values, ssh_exit_args,
-    values_of_names, written_names,
+    Host, HostPool, LoadedConfig, ProviderResolver, Registry, Resolution, Secrets, SpawnSsh,
+    SshRunner, State, VERSION_TIMEOUT, key_variables, known_values, ssh_exit_args, values_of_names,
+    written_names,
 };
-use escadre_provider::{Diagnostic, ProviderContext};
+use escadre_provider::{Diagnostic, FileSystem, ProviderContext};
 
 use crate::mask::Masker;
+use crate::paths::{local_fs, system_root};
 use crate::providers::{Providers, registry};
 use crate::report::Report;
 
@@ -42,14 +43,19 @@ pub(crate) fn home_dir() -> Result<PathBuf, Box<Diagnostic>> {
     })
 }
 
-/// This machine as providers see it: `home`, `env`, and the name of every variable set here
-/// (`env_present` reports names only, values ignored).
+/// This machine as providers see it: its file system (in a debug build, jailed by
+/// `ESCADRE_TEST_FS_ROOTS`), `home`, `env`, the name of every variable set here (`env_present`
+/// reports names only, values ignored), and the system root `env` gives, which `HostPool` hands
+/// every placement (M8 spec §3.2).
 pub(crate) fn local_context(
     home: String,
     env: BTreeMap<String, String>,
 ) -> ProviderContext<'static> {
+    // Chosen once per process: every command builds this context from the same environment.
+    static FS: OnceLock<Box<dyn FileSystem>> = OnceLock::new();
+    let system_root = system_root(&env);
     ProviderContext {
-        fs: &LocalFs,
+        fs: FS.get_or_init(|| local_fs(&env)).as_ref(),
         home,
         env,
         env_present: std::env::vars_os()
@@ -57,6 +63,8 @@ pub(crate) fn local_context(
             .collect(),
         http: None,
         account: None,
+        system_root,
+        state: None,
     }
 }
 

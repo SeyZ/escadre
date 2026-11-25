@@ -6,7 +6,7 @@ mod common;
 use std::collections::BTreeMap;
 use std::path::Path;
 
-use common::{Fleet, Project, Tools, project_with};
+use common::{Fleet, Project, Tools, project_with, write_files};
 use escadre_claude_managed_agents::testing::{FakeAccount, serve};
 use escadre_provider::http::Method;
 use serde_json::{Value, json};
@@ -424,6 +424,190 @@ fn warns_about_variables_a_tool_reads_when_it_runs() {
         .unwrap();
     let stdout = String::from_utf8(out.stdout).unwrap();
     assert!(stdout.ends_with("\n  All checks passed.\n"), "{stdout}");
+}
+
+#[test]
+fn warns_about_variables_gemini_cli_reads_from_env_values_when_it_runs() {
+    // M8 spec §3.5, §2.4: `jira.*` is denied, so its server isn't written and reads nothing.
+    let p = project_with(
+        "tools:\n  github:\n    command: npx\n    env:\n      GITHUB_PERSONAL_ACCESS_TOKEN: ${MY_GITHUB_TOKEN}\n  jira:\n    command: npx\n    env:\n      JIRA_API_TOKEN: ${MY_JIRA_TOKEN}\nagents:\n  reviewer:\n    provider: gemini-cli\n    workspace: ~/agents/reviewer\n    role: ./reviewer.md\n    tools: [github, jira]\n    rights:\n      deny: [jira.*]\n",
+    );
+    let tools = Tools::new(&["gemini"]);
+    assert_eq!(
+        doctor(&p, &tools),
+        (
+            Some(0),
+            "\n  ✓ escadre.yaml is valid (1 agent)\n  ! reviewer: gemini-cli may not ask before shell, web.fetch, web.search, github.* when escadre.yaml doesn't list them  escadre.yaml:16:5\n    → list them where gemini-cli can enforce them, or check its behavior after apply\n  ✓ no state yet, nothing applied\n  ! MY_GITHUB_TOKEN isn't set here, and reviewer's tool github reads it when it runs  escadre.yaml:5:7\n    → export it where you run gemini\n  ✓ gemini-cli 0.67.0 on this machine\n  ! reviewer: gemini-cli support for workspace settings in folders it hasn't trusted is experimental\n    → after apply, run gemini in ~/agents/reviewer, trust the folder if it asks, and check /settings\n\n  All checks passed, 3 warnings.\n".to_string(),
+            String::new()
+        )
+    );
+    assert_eq!(tools.runs().len(), 1);
+    tools.assert_only_version();
+}
+
+#[test]
+fn warns_about_variables_cursor_reads_in_every_field_when_it_runs() {
+    // M8 spec §3.5, §5.5: Cursor expands variables in every field of a server. `jira.*` is
+    // denied, so its server is left out of `mcp.json` and reads nothing (§2.4, §5.4).
+    let p = project_with(
+        "tools:\n  github:\n    command: npx\n    args: [\"${MY_GITHUB_SERVER}\"]\n    env:\n      GITHUB_PERSONAL_ACCESS_TOKEN: ${MY_GITHUB_TOKEN}\n  docs:\n    url: https://mcp.example.com/mcp\n    headers:\n      Authorization: Bearer ${MY_DOCS_TOKEN}\n  jira:\n    command: npx\n    env:\n      JIRA_API_TOKEN: ${MY_JIRA_TOKEN}\nagents:\n  reviewer:\n    provider: cursor\n    workspace: ~/agents/reviewer\n    role: ./reviewer.md\n    tools: [github, docs, jira]\n    rights:\n      deny: [jira.*]\n",
+    );
+    // Cursor's agent where `detect` runs it, and your CLI config in allowlist mode (§5.8, §5.9).
+    let tools = Tools::new(&[]);
+    tools.install_local_bin(p.home.path(), "agent");
+    write_files(
+        p.home.path(),
+        &[(
+            ".cursor/cli-config.json",
+            "{\"approvalMode\": \"allowlist\"}\n",
+        )],
+    );
+    let out = p
+        .escadre_with_local_bin(&tools)
+        .arg("doctor")
+        .output()
+        .unwrap();
+    assert_eq!(
+        (
+            out.status.code(),
+            String::from_utf8(out.stdout).unwrap(),
+            String::from_utf8(out.stderr).unwrap()
+        ),
+        (
+            Some(0),
+            "\n  ✓ escadre.yaml is valid (1 agent)\n  ! reviewer: cursor may not ask before files.write, web.search when escadre.yaml doesn't list them  escadre.yaml:21:5\n    → list them where cursor can enforce them, or check its behavior after apply\n  ✓ no state yet, nothing applied\n  ! MY_GITHUB_SERVER isn't set here, and reviewer's tool github reads it when it runs  escadre.yaml:4:12\n    → export it where you run agent\n  ! MY_GITHUB_TOKEN isn't set here, and reviewer's tool github reads it when it runs  escadre.yaml:6:7\n    → export it where you run agent\n  ! MY_DOCS_TOKEN isn't set here, and reviewer's tool docs reads it when it runs  escadre.yaml:10:7\n    → export it where you run agent\n  ✓ cursor 2026.11.06 on this machine\n  ! reviewer: Cursor's editor loads reviewer's MCP servers but not its rules, so they apply only to the agent command\n    → use reviewer with agent, not in the editor\n\n  All checks passed, 5 warnings.\n".to_string(),
+            String::new()
+        )
+    );
+    assert_eq!(tools.runs().len(), 1);
+    tools.assert_only_version();
+}
+
+#[test]
+fn warns_about_variables_opencode_reads_in_every_field_when_it_runs() {
+    // M8 spec §3.5, §6.5: OpenCode substitutes `{env:NAME}` in every string of a server.
+    // `jira.*` is denied, so its server is left out of `mcp` and reads nothing (§2.4). `notes.*`
+    // is denied too, but `notes.search` is allowed, so its server stays and reads its host (§6.4).
+    let p = project_with(
+        "tools:\n  github:\n    command: npx\n    args: [\"${MY_GITHUB_SERVER}\"]\n    env:\n      GITHUB_PERSONAL_ACCESS_TOKEN: ${MY_GITHUB_TOKEN}\n  docs:\n    url: https://mcp.example.com/mcp\n    headers:\n      Authorization: Bearer ${MY_DOCS_TOKEN}\n  jira:\n    command: npx\n    env:\n      JIRA_API_TOKEN: ${MY_JIRA_TOKEN}\n  notes:\n    url: https://${MY_NOTES_HOST}/mcp\nagents:\n  reviewer:\n    provider: opencode\n    workspace: ~/agents/reviewer\n    role: ./reviewer.md\n    tools: [github, docs, jira, notes]\n    rights:\n      allow: [notes.search]\n      deny: [jira.*, notes.*]\n",
+    );
+    let tools = Tools::new(&["opencode"]);
+    assert_eq!(
+        doctor(&p, &tools),
+        (
+            Some(0),
+            "\n  ✓ escadre.yaml is valid (1 agent)\n  ✓ no state yet, nothing applied\n  ! MY_GITHUB_SERVER isn't set here, and reviewer's tool github reads it when it runs  escadre.yaml:4:12\n    → export it where you run opencode\n  ! MY_GITHUB_TOKEN isn't set here, and reviewer's tool github reads it when it runs  escadre.yaml:6:7\n    → export it where you run opencode\n  ! MY_DOCS_TOKEN isn't set here, and reviewer's tool docs reads it when it runs  escadre.yaml:10:7\n    → export it where you run opencode\n  ! MY_NOTES_HOST isn't set here, and reviewer's tool notes reads it when it runs  escadre.yaml:16:5\n    → export it where you run opencode\n  ✓ opencode 1.1.53 on this machine\n  ✓ 1 agent checked where it runs, nothing to report\n\n  All checks passed, 4 warnings.\n".to_string(),
+            String::new()
+        )
+    );
+    assert_eq!(tools.runs().len(), 1);
+    tools.assert_only_version();
+}
+
+#[test]
+fn warns_about_variables_of_a_denied_server_opencode_keeps_for_a_tool_it_asks_before() {
+    // M8 spec §6.4: asking before one of a server's tools keeps it in `mcp` too, so it reads
+    // its variables although its `<tool>.*` is denied.
+    let p = project_with(
+        "tools:\n  notes:\n    url: https://${MY_NOTES_HOST}/mcp\nagents:\n  reviewer:\n    provider: opencode\n    workspace: ~/agents/reviewer\n    role: ./reviewer.md\n    tools: [notes]\n    rights:\n      ask: [notes.search]\n      deny: [notes.*]\n",
+    );
+    let tools = Tools::new(&["opencode"]);
+    assert_eq!(
+        doctor(&p, &tools),
+        (
+            Some(0),
+            "\n  ✓ escadre.yaml is valid (1 agent)\n  ✓ no state yet, nothing applied\n  ! MY_NOTES_HOST isn't set here, and reviewer's tool notes reads it when it runs  escadre.yaml:3:5\n    → export it where you run opencode\n  ✓ opencode 1.1.53 on this machine\n  ✓ 1 agent checked where it runs, nothing to report\n\n  All checks passed, 1 warning.\n".to_string(),
+            String::new()
+        )
+    );
+    assert_eq!(tools.runs().len(), 1);
+    tools.assert_only_version();
+}
+
+#[test]
+fn warns_about_variables_pi_reads_in_every_field_when_it_runs() {
+    // M8 spec §3.5, §7.5: Pi expands a whole `${NAME}` in `env` and `headers`, and `Bearer
+    // ${NAME}` in a header. `jira.*` is denied and `wiki.*` unlisted, so both servers are written
+    // with `enabled: false` and no `env`, and read nothing (§2.4, §7.4). `notes.*` is denied too,
+    // but `notes.search` is allowed, so its server stays connected and reads its header.
+    let p = project_with(
+        "tools:\n  github:\n    command: npx\n    env:\n      GITHUB_PERSONAL_ACCESS_TOKEN: ${MY_GITHUB_TOKEN}\n  docs:\n    url: https://mcp.example.com/mcp\n    headers:\n      Authorization: Bearer ${MY_DOCS_TOKEN}\n  jira:\n    command: npx\n    env:\n      JIRA_API_TOKEN: ${MY_JIRA_TOKEN}\n  wiki:\n    command: npx\n    env:\n      WIKI_TOKEN: ${MY_WIKI_TOKEN}\n  notes:\n    url: https://mcp.example.com/notes\n    headers:\n      X-Api-Key: ${MY_NOTES_KEY}\nagents:\n  reviewer:\n    provider: pi\n    workspace: ~/agents/reviewer\n    role: ./reviewer.md\n    tools: [github, docs, jira, wiki, notes]\n    rights:\n      allow: [files.read, files.write, shell, github.*, docs.*, notes.search]\n      deny: [jira.*, notes.*]\n",
+    );
+    let tools = Tools::new(&["pi"]);
+    assert_eq!(
+        doctor(&p, &tools),
+        (
+            Some(0),
+            "\n  ✓ escadre.yaml is valid (1 agent)\n  ! reviewer: pi can't ask, so Escadre turns off what escadre.yaml doesn't allow: wiki.*  escadre.yaml:28:5\n    → allow the tools reviewer needs\n  ! reviewer: pi support for a variable after Bearer in a header (tools.docs.headers.Authorization) is experimental  escadre.yaml:9:7\n    → check that the server accepts reviewer's calls after apply\n  ✓ no state yet, nothing applied\n  ! MY_GITHUB_TOKEN isn't set here, and reviewer's tool github reads it when it runs  escadre.yaml:5:7\n    → export it where you run pi\n  ! MY_DOCS_TOKEN isn't set here, and reviewer's tool docs reads it when it runs  escadre.yaml:9:7\n    → export it where you run pi\n  ! MY_NOTES_KEY isn't set here, and reviewer's tool notes reads it when it runs  escadre.yaml:21:7\n    → export it where you run pi\n  ✓ pi 1.5.1 on this machine\n  ! reviewer: pi loads reviewer's .pi settings, tools and skills only after you trust ~/agents/reviewer, and pi -p skips them until then\n    → after apply, run pi in ~/agents/reviewer once and trust the project\n\n  All checks passed, 6 warnings.\n".to_string(),
+            String::new()
+        )
+    );
+    assert_eq!(tools.runs().len(), 1);
+    tools.assert_only_version();
+}
+
+#[test]
+fn checks_kimi_s_values_as_variables_apply_needs_and_never_as_runtime_variables() {
+    // M8 spec §3.5, §8.5: kimi writes its tools' values into `mcp.json` at apply, as hermes
+    // does (M7 spec §9.1 check 3), so an unset one is `secret/missing`, not something kimi reads
+    // when it runs. `jira.*` is unlisted, so its server isn't written and needs no value (§8.4).
+    let p = project_with(
+        "tools:\n  github:\n    command: npx\n    env:\n      GITHUB_PERSONAL_ACCESS_TOKEN: ${GITHUB_TOKEN}\n  docs:\n    url: https://mcp.example.com/mcp\n    headers:\n      Authorization: Bearer ${DOCS_TOKEN}\n  jira:\n    command: npx\n    env:\n      JIRA_API_TOKEN: ${MY_JIRA_TOKEN}\nagents:\n  reviewer:\n    provider: kimi\n    workspace: ~/agents/reviewer\n    role: ./reviewer.md\n    tools: [github, docs, jira]\n    rights:\n      allow: [github.*, docs.*]\n",
+    );
+    let tools = Tools::new(&["kimi"]);
+    let doctor = |args: &[&str]| {
+        p.escadre_with(&tools)
+            .env_remove("GITHUB_TOKEN")
+            .env("DOCS_TOKEN", "docs-example-456")
+            .arg("doctor")
+            .args(args)
+            .output()
+            .unwrap()
+    };
+    let out = doctor(&[]);
+    assert_eq!(
+        (
+            out.status.code(),
+            String::from_utf8(out.stdout).unwrap(),
+            String::from_utf8(out.stderr).unwrap()
+        ),
+        (
+            Some(1),
+            "\n  ✓ escadre.yaml is valid (1 agent)\n  ! reviewer: kimi support for agents started with kimi --agent-file is experimental  escadre.yaml:15:3\n    → start reviewer in ~/agents/reviewer with kimi --agent-file .kimi-code/agents/reviewer.md; plain kimi doesn't load its rights\n  ✓ no state yet, nothing applied\n  ✓ variables are set: DOCS_TOKEN\n  ✕ reviewer: GITHUB_TOKEN isn't set  escadre.yaml:2:3\n    → export it, or add it to .env next to escadre.yaml\n  ✓ kimi 2.5.2 on this machine\n\n  1 check failed, 1 warning.\n".to_string(),
+            String::new()
+        )
+    );
+    let document: Value = serde_json::from_slice(&doctor(&["--json"]).stdout).unwrap();
+    let codes: Vec<&str> = document["diagnostics"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|d| d["code"].as_str().unwrap())
+        .collect();
+    assert_eq!(codes, ["kimi/experimental", "secret/missing"]);
+    assert_eq!(tools.runs().len(), 2);
+    tools.assert_only_version();
+}
+
+#[test]
+fn warns_about_variables_grok_build_reads_in_every_field_when_it_runs() {
+    // M8 spec §3.5, §9.5: Grok Build expands `${VAR}` in `url`, `command`, `args`, `env` and
+    // `headers` when it loads a server. `jira.*` is denied, so its server is written with
+    // `enabled = false` and no `env`, and reads nothing (§2.4, §9.3).
+    let p = project_with(
+        "tools:\n  github:\n    command: npx\n    args: [\"${MY_GITHUB_SERVER}\"]\n    env:\n      GITHUB_PERSONAL_ACCESS_TOKEN: ${MY_GITHUB_TOKEN}\n  docs:\n    url: https://mcp.example.com/mcp\n    headers:\n      Authorization: Bearer ${MY_DOCS_TOKEN}\n  jira:\n    command: npx\n    env:\n      JIRA_API_TOKEN: ${MY_JIRA_TOKEN}\n  notes:\n    url: https://${MY_NOTES_HOST}/mcp\nagents:\n  reviewer:\n    provider: grok-build\n    workspace: ~/agents/reviewer\n    role: ./reviewer.md\n    tools: [github, docs, jira, notes]\n    rights:\n      allow: [web.search]\n      deny: [jira.*]\n",
+    );
+    let tools = Tools::new(&["grok"]);
+    assert_eq!(
+        doctor(&p, &tools),
+        (
+            Some(0),
+            "\n  ✓ escadre.yaml is valid (1 agent)\n  ✓ no state yet, nothing applied\n  ! MY_GITHUB_SERVER isn't set here, and reviewer's tool github reads it when it runs  escadre.yaml:4:12\n    → export it where you run grok\n  ! MY_GITHUB_TOKEN isn't set here, and reviewer's tool github reads it when it runs  escadre.yaml:6:7\n    → export it where you run grok\n  ! MY_DOCS_TOKEN isn't set here, and reviewer's tool docs reads it when it runs  escadre.yaml:10:7\n    → export it where you run grok\n  ! MY_NOTES_HOST isn't set here, and reviewer's tool notes reads it when it runs  escadre.yaml:16:5\n    → export it where you run grok\n  ✓ grok-build 1.0.77 on this machine\n  ! reviewer: grok-build loads reviewer's AGENTS.md, skills and MCP servers only once you trust ~/agents/reviewer\n    → trust the folder when grok asks, or start it with grok --trust\n\n  All checks passed, 5 warnings.\n".to_string(),
+            String::new()
+        )
+    );
+    assert_eq!(tools.runs().len(), 1);
+    tools.assert_only_version();
 }
 
 #[test]

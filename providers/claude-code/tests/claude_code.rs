@@ -50,6 +50,8 @@ fn ctx<'a>(fs: &'a dyn FileSystem, env: &[(&str, &str)]) -> ProviderContext<'a> 
         env,
         http: None,
         account: None,
+        system_root: "/".into(),
+        state: None,
     }
 }
 

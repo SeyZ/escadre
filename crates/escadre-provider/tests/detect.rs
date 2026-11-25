@@ -43,6 +43,8 @@ fn ctx(fs: &dyn FileSystem) -> ProviderContext<'_> {
         env_present: BTreeSet::new(),
         http: None,
         account: None,
+        system_root: "/".into(),
+        state: None,
     }
 }
 
@@ -427,5 +429,103 @@ fn turns_a_probe_error_into_a_warning_with_its_code() {
     assert_eq!(
         *broken.calls.lock().unwrap(),
         ["which x", "version /opt/bin/x"]
+    );
+}
+
+#[test]
+fn names_a_home_that_looks_like_a_secret_through_its_variable_only_when_given_one() {
+    use escadre_provider::kit::detect::Tool;
+    let fs = MemoryFs::new();
+    let home = "/srv/ghp_canaryAAAAAAAAAAAAAAAAAAAAAAAA";
+    fs.set_dir(home);
+    let tool = Tool {
+        provider: "x",
+        binary: "x",
+        home: Some(home),
+        version: |_| None,
+    };
+    let probe = FakeProbe::new();
+    let warning = |message: &str| Detection {
+        installed: false,
+        version: None,
+        diagnostics: vec![
+            Diagnostic::warning("x/not-on-path", message).with_fix("add its directory to PATH"),
+        ],
+    };
+    assert_eq!(
+        tool.detect_naming(&DetectContext::new(ctx(&fs), &probe), Some("X_HOME")),
+        warning("the folder X_HOME names exists, but x isn't on PATH"),
+        "DECISIONS 118, 120 (a)"
+    );
+    assert_eq!(
+        tool.detect(&DetectContext::new(ctx(&fs), &probe)),
+        warning(&format!("{home} exists, but x isn't on PATH")),
+        "without a variable, the providers that pass none print as before"
+    );
+    fs.set_dir("/srv/plain");
+    let plain = Tool {
+        home: Some("/srv/plain"),
+        ..tool
+    };
+    assert_eq!(
+        plain.detect_naming(&DetectContext::new(ctx(&fs), &probe), Some("X_HOME")),
+        warning("/srv/plain exists, but x isn't on PATH"),
+        "a path that doesn't look secret is shown"
+    );
+}
+
+/// A file system whose `exists` fails with an error that quotes the path, as a real one does.
+struct Unstatable;
+
+impl FileSystem for Unstatable {
+    fn read(&self, _path: &str) -> Result<Option<String>> {
+        Ok(None)
+    }
+    fn write(&self, _path: &str, _content: &str) -> Result<()> {
+        Ok(())
+    }
+    fn remove(&self, _path: &str, _prune_up_to: Option<&str>) -> Result<()> {
+        Ok(())
+    }
+    fn exists(&self, path: &str) -> Result<bool> {
+        Err(Error::Message(format!("permission denied: {path}")))
+    }
+}
+
+#[test]
+fn names_a_home_it_cant_check_through_its_variable_when_its_path_looks_like_a_secret() {
+    use escadre_provider::kit::detect::Tool;
+    let home = "/srv/ghp_canaryAAAAAAAAAAAAAAAAAAAAAAAA";
+    let tool = Tool {
+        provider: "x",
+        binary: "x",
+        home: Some(home),
+        version: |_| None,
+    };
+    let probe = FakeProbe::new();
+    let warning = |message: &str| Detection {
+        installed: false,
+        version: None,
+        diagnostics: vec![Diagnostic::warning("provider/failed", message)],
+    };
+    assert_eq!(
+        tool.detect_naming(
+            &DetectContext::new(ctx(&Unstatable), &probe),
+            Some("X_HOME")
+        ),
+        warning("can't check the folder X_HOME names"),
+        "DECISIONS 120 (a): the fs error, which quotes the path, never prints"
+    );
+    let plain = Tool {
+        home: Some("/srv/plain"),
+        ..tool
+    };
+    assert_eq!(
+        plain.detect_naming(
+            &DetectContext::new(ctx(&Unstatable), &probe),
+            Some("X_HOME")
+        ),
+        warning("permission denied: /srv/plain"),
+        "a path that doesn't look secret keeps the fs error"
     );
 }

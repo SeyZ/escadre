@@ -374,9 +374,12 @@ fn looks_where_you_point_it_and_says_when_it_finds_nothing() {
         import(&p, &tools, &["nope"]),
         (Some(1), String::new(), missed.into())
     );
+    // M8: the built-ins whose `list` takes paths, in built-in order.
+    let needs = "  ✕ --path needs --provider set to claude-code, codex, gemini-cli, cursor, opencode, pi, kimi or grok-build\n";
+    assert_eq!(import(&p, &tools, &["--path", "./ws"]).2, needs);
     assert_eq!(
-        import(&p, &tools, &["--path", "./ws"]).2,
-        "  ✕ --path needs --provider claude-code or --provider codex\n"
+        import(&p, &tools, &["--provider", "openclaw", "--path", "./ws"]).2,
+        needs
     );
     std::fs::create_dir_all(p.path("ws")).unwrap();
     std::fs::write(p.path("ws/CLAUDE.md"), format!("{HEADER}Work.\n")).unwrap();

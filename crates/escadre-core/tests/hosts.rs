@@ -3,12 +3,16 @@ mod common;
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
-use common::{FakeSsh, MemoryFs, ctx_for, home_of};
+use common::{CLOUD, FakeSsh, MemoryFs, ctx_for, home_of};
 use escadre_core::{
-    AgentState, Host, HostPool, Hosts, ResolvedTarget, ResourceState, RetiringState, RightsState,
-    State, known_hosts, located_id, provider_id,
+    AccountUse, Accounts, AgentState, ApiClient, Connector, Host, HostPool, Hosts, ResolvedTarget,
+    ResourceState, RetiringState, RightsState, State, ThreadSleeper, detect_account, detect_on,
+    known_hosts, located_id, provider_id,
 };
-use escadre_provider::{Diagnostic, Error, ProviderContext};
+use escadre_provider::{
+    AgentSpec, DetectContext, Detection, Diagnostic, Error, HostInfo, Provider, ProviderContext,
+    Resource, Result,
+};
 use indexmap::IndexMap;
 use tempfile::TempDir;
 
@@ -25,6 +29,8 @@ fn pool<'a>(fs: &'a MemoryFs, run: Arc<FakeSsh>, hosts: &[&str]) -> HostPool<'a>
         env_present: ["ODD_VALUE".to_string()].into(),
         http: None,
         account: None,
+        system_root: "/".into(),
+        state: None,
     };
     let hosts = hosts
         .iter()
@@ -259,6 +265,107 @@ fn knows_the_hosts_of_targets_then_the_hosts_in_state() {
                 ..Host::new("gone.internal", Some("deploy"), Some(2222), None)
             },
         ]
+    );
+}
+
+/// The `cloud` provider, detecting nothing but the system root and state its context has.
+struct Rooted;
+
+impl Provider for Rooted {
+    fn name(&self) -> &str {
+        "cloud"
+    }
+    fn check(&self, _agent: &AgentSpec) -> Vec<Diagnostic> {
+        Vec::new()
+    }
+    fn render(&self, _agent: &AgentSpec, _host: &HostInfo) -> Result<Vec<Resource>> {
+        Ok(Vec::new())
+    }
+    fn read(&self, _id: &str, _ctx: &ProviderContext) -> Result<Option<String>> {
+        Ok(None)
+    }
+    fn write(&self, _resource: &Resource, _ctx: &ProviderContext) -> Result<()> {
+        Ok(())
+    }
+    fn remove(&self, _id: &str, _ctx: &ProviderContext) -> Result<()> {
+        Ok(())
+    }
+    fn detect(&self, ctx: &DetectContext) -> Detection {
+        Detection {
+            installed: false,
+            version: Some(format!("{} {:?}", ctx.host.system_root, ctx.host.state)),
+            diagnostics: Vec::new(),
+        }
+    }
+}
+
+/// An account no request ever reaches: its key is never known here.
+struct NoClient;
+
+impl Connector for NoClient {
+    fn connect(&self, _base_url: &str) -> Result<Box<dyn ApiClient>> {
+        Err(Error::Message("no client".into()))
+    }
+}
+
+#[test]
+fn gives_this_machine_every_host_and_every_account_the_same_system_root_and_no_state() {
+    let (fs, root) = (MemoryFs::new(), TempDir::new().unwrap());
+    let run = Arc::new(FakeSsh::new(root.path()));
+    let local = ProviderContext {
+        system_root: "/sys-root/m8".into(),
+        ..ctx_for(&fs)
+    };
+    let accounts = Accounts::new(
+        vec![AccountUse {
+            service: CLOUD,
+            key_var: "CLOUD_API_KEY".into(),
+            target: None,
+        }],
+        &BTreeMap::new(),
+        Arc::new(NoClient),
+        Arc::new(ThreadSleeper),
+    );
+    let hosts = HostPool::new(
+        local,
+        vec![Host::new("ci-1.internal", None, None, None)],
+        run.clone(),
+        None,
+    )
+    .with_accounts(accounts);
+    let here = hosts.context(None, &[], &[]).unwrap();
+    let there = hosts.context(Some("ci-1.internal"), &[], &[]).unwrap();
+    let account = hosts.account("cloud", "CLOUD_API_KEY").unwrap();
+    for ctx in [&here, &there, &account] {
+        assert_eq!(
+            (ctx.system_root.as_str(), &ctx.state),
+            ("/sys-root/m8", &None)
+        );
+    }
+    assert_eq!(
+        there.home,
+        home_of(root.path(), "ci-1.internal").to_string_lossy()
+    );
+    // What `detect` sees, on each placement.
+    let seen = Some("/sys-root/m8 None".to_string());
+    assert_eq!(detect_on(&Rooted, &hosts, None).version, seen);
+    assert_eq!(
+        detect_on(&Rooted, &hosts, Some("ci-1.internal")).version,
+        seen
+    );
+    assert_eq!(
+        detect_account(&Rooted, &CLOUD, &hosts, "CLOUD_API_KEY").version,
+        seen
+    );
+    // A bare context passes its own on.
+    let bare = ProviderContext {
+        system_root: "/sys-root/bare".into(),
+        ..ctx_for(&fs)
+    };
+    let local = bare.context(None, &[], &[]).unwrap();
+    assert_eq!(
+        (local.system_root.as_str(), local.state),
+        ("/sys-root/bare", None)
     );
 }
 

@@ -12,12 +12,13 @@ use escadre_core::{
     known_hosts, load_config, load_config_source, load_import_config, preview_import,
     read_state_text, resolve_config, system_processes,
 };
-use escadre_provider::{Diagnostic, HostInfo};
+use escadre_provider::{Diagnostic, HostInfo, Provider};
 
 use crate::api::UreqConnector;
 use crate::cli::Cli;
 use crate::mask::Masker;
 use crate::paths::{absolutize, display_path};
+use crate::providers::builtins;
 use crate::report::Report;
 use crate::setup::{Session, current_dir, home_dir, local_context, probing};
 
@@ -37,11 +38,16 @@ pub fn run(
     report: &Report,
     masker: &Masker,
 ) -> u8 {
-    if !args.paths.is_empty() && !matches!(args.provider, Some("claude-code" | "codex")) {
-        return report.fail(Diagnostic::error(
-            "import/path-needs-provider",
-            "--path needs --provider claude-code or --provider codex",
-        ));
+    // M8 spec §3.5: `--path` goes to a provider whose `list` takes paths. A built-in says so
+    // without starting anything; a plugin is asked once the session can start it masked.
+    let builtins = builtins();
+    let builtin = args
+        .provider
+        .and_then(|name| builtins.iter().find(|p| p.name() == name));
+    if !args.paths.is_empty()
+        && !builtin.map_or(args.provider.is_some(), |p| takes_paths(p.as_ref()))
+    {
+        return report.fail(path_needs_provider(&builtins));
     }
     let cwd = match current_dir() {
         Ok(cwd) => cwd,
@@ -87,6 +93,17 @@ pub fn run(
     // `ssh` starts without, and masks with, every value Escadre could have written on a host.
     let session = Session::new(&config, Some(&state), &env, report, masker);
     let (secrets, providers) = (&session.secrets, &session.providers);
+    if let Some(name) = args.provider
+        && builtin.is_none()
+        && !args.paths.is_empty()
+        && !providers
+            .resolve(name)
+            .ok()
+            .flatten()
+            .is_some_and(|p| takes_paths(p.as_ref()))
+    {
+        return report.fail(path_needs_provider(&builtins));
+    }
     let resolution = resolve_config(&config, providers, &host);
     let ssh = session.ssh(&config, &resolution, &state, masker, &env);
     // Listing an account sends `GET`s only (DECISIONS 73, R11), and needs its key, read as
@@ -199,6 +216,30 @@ pub fn run(
     }
     ssh.close(&hosts);
     code
+}
+
+/// Whether `provider`'s `list` takes `--path` workspaces (M8 spec §3.1).
+fn takes_paths(provider: &dyn Provider) -> bool {
+    !provider.capabilities().list_paths.is_no()
+}
+
+/// `import/path-needs-provider`, naming the built-ins whose `list` takes paths, in built-in
+/// order (M8 spec §3.5).
+fn path_needs_provider(builtins: &[Arc<dyn Provider>]) -> Diagnostic {
+    let names: Vec<&str> = builtins
+        .iter()
+        .filter(|p| takes_paths(p.as_ref()))
+        .map(|p| p.name())
+        .collect();
+    let names = match names.as_slice() {
+        [] => String::new(),
+        [one] => one.to_string(),
+        [rest @ .., last] => format!("{} or {last}", rest.join(", ")),
+    };
+    Diagnostic::error(
+        "import/path-needs-provider",
+        format!("--path needs --provider set to {names}"),
+    )
 }
 
 /// `ESCADRE_TEST_IMPORT_FAULT=<point>[,<point>]`: a test hook that makes `import --yes` fail on

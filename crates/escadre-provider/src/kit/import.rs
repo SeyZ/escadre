@@ -3,10 +3,14 @@
 //!
 //! Nothing here returns or prints a value it judges: messages name keys, flags and places only.
 
-use crate::Diagnostic;
+use crate::kit::grammar::is_tool_name;
+use crate::kit::walk;
+use crate::{
+    Diagnostic, EntryKind, FileSystem, ImportedAgent, ImportedSecret, Secret, Unsupported,
+};
 
-/// The first line of every instruction file Escadre writes (M1 §6).
-pub const HEADER: &str = "<!-- Managed by Escadre. Edit escadre.yaml instead. -->";
+/// The first line of every instruction file Escadre writes (M1 §6), next to the writer.
+pub use crate::kit::workspace::HEADER;
 
 /// The name rule (§7.2): lowercase, each run of characters outside `[a-z0-9]` becomes `-`, `-`
 /// trimmed, `agent-` in front when it doesn't start with a letter, cut to 63 characters and a
@@ -89,9 +93,18 @@ pub fn is_secret_name(name: &str) -> bool {
 }
 
 /// True when `url` holds a literal credential (§7.4): userinfo (`https://user:pw@host`) whose
-/// user or password isn't only `${NAME}` references, or a query parameter whose name passes
-/// [`is_secret_name`] (`?api_key=…`) and whose value isn't one `${NAME}`.
+/// user or password isn't only `${NAME}` references, a query parameter whose name passes
+/// [`is_secret_name`] (`?api_key=…`) and whose value isn't one `${NAME}`, or a path, query
+/// parameter or fragment that holds a secret beside its references
+/// ([`secret_beside_references`]: `/ghp_…/mcp`, `?q=x.ghp_…`, `#ghp_…`, DECISIONS 121), or a
+/// host that does (`ghp_….example.com`). The url is judged as written and percent-decoded
+/// (`/x%2Fghp_…`, `?q=a%3Dghp_…`, DECISIONS 127 b).
 pub fn url_has_credential(url: &str) -> bool {
+    written_and_decoded(url).any(|url| url_holds_credential(&url))
+}
+
+/// [`url_has_credential`] for `url` as written.
+fn url_holds_credential(url: &str) -> bool {
     let rest = url.split_once("://").map_or(url, |(_, rest)| rest);
     let authority = rest.split(['/', '?', '#']).next().unwrap_or_default();
     if let Some((userinfo, _)) = authority.rsplit_once('@')
@@ -101,10 +114,58 @@ pub fn url_has_credential(url: &str) -> bool {
     {
         return true;
     }
-    query(rest).split('&').any(|pair| {
+    let host = authority
+        .rsplit_once('@')
+        .map_or(authority, |(_, host)| host);
+    let (before, fragment) = rest.split_once('#').unwrap_or((rest, ""));
+    let path = before[authority.len()..]
+        .split('?')
+        .next()
+        .unwrap_or_default();
+    let pairs = query(rest).split('&');
+    pairs.clone().any(|pair| {
         let (name, value) = pair.split_once('=').unwrap_or((pair, ""));
         is_secret_name(name) && !value.is_empty() && !is_variable(value)
+    }) || [host, path, fragment]
+        .into_iter()
+        .chain(pairs)
+        .any(secret_beside_references)
+}
+
+/// `text` as written, then percent-decoded (`%2F` is `/`) again and again while that changes it
+/// (`%252F`, `%2F`, `/`). Only judged, never shown: the decoded text is no safer to print.
+fn written_and_decoded(text: &str) -> impl Iterator<Item = String> {
+    std::iter::successors(Some(text.to_string()), |text| {
+        let decoded = percent_decoded(text);
+        (decoded != *text).then_some(decoded)
     })
+}
+
+/// Each `%` and two hex digits in `text` as the byte they stand for; invalid UTF-8 is replaced.
+fn percent_decoded(text: &str) -> String {
+    let bytes = text.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        let hex = |at: usize| bytes.get(at).and_then(|b| (*b as char).to_digit(16));
+        match (bytes[i], hex(i + 1), hex(i + 2)) {
+            (b'%', Some(high), Some(low)) => {
+                out.push((high * 16 + low) as u8);
+                i += 3;
+            }
+            (byte, _, _) => {
+                out.push(byte);
+                i += 1;
+            }
+        }
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+/// [`secret_beside_references`] on `text` as written and percent-decoded (`x%2Fghp_…`,
+/// DECISIONS 127 b), for a command or an arg.
+pub fn secret_even_decoded(text: &str) -> bool {
+    written_and_decoded(text).any(|text| secret_beside_references(&text))
 }
 
 /// The query string of `url`: after its first `?`, up to a `#`.
@@ -183,13 +244,24 @@ pub fn secret_flag(args: &[String]) -> Option<&str> {
 /// What a row says instead of quoting tool text that [`looks_secret`] (DECISIONS 80).
 pub const NOT_SHOWN: &str = "(it looks like it holds a secret, so it isn't shown)";
 
+/// What ends a row that leaves out an `env` key or header name that [`looks_secret`] (DECISIONS
+/// 80, 108 (d)): the row points at `env` or `headers` and says `an entry of` it.
+pub const NAME_NOT_SHOWN: &str = "(its name looks like it holds a secret, so it isn't shown)";
+
 /// DECISIONS 80: whether quoting `text` from a tool file (a rule pattern, a mode, a command path)
 /// could show a secret. [`secret_flag`]'s check (DECISIONS 74: shapes and token prefixes) runs on
 /// the whole text, whose header and assignment shapes may span blanks (`-HCookie: session=…`);
 /// on its parts between blanks and quotes (a url keeps its `://`, a header its `Name: value`);
-/// and on those parts split at `(`, `)`, `,`, `/`, `:` and `__` too, so the first word in
+/// on those parts split at `(`, `)`, `,`, `/`, `:` and `__` too, so the first word in
 /// `Bash(API_KEY=… cmd)`, a path segment, the text after `domain:` and each part of
-/// `mcp__<server>__<tool>` stand alone (DECISIONS 80, 82). Best effort, like DECISIONS 74.
+/// `mcp__<server>__<tool>` stand alone (DECISIONS 80, 82); and on those split at their dots, with
+/// each pair of adjacent dot parts joined again, so a token after a dot (`x.ghp_…`) and one whose
+/// prefix holds a dot (`ya29.…`, `x.ya29.…`) are found (DECISIONS 100). Last, each part is judged
+/// alone once `$`, `{`, `}`, `[` and `]` split it too and a `:-` default has lost its `-`
+/// (`${X:-ghp_…}`, `{ghp_…}`), and so is the text after each of its `_` (`github_ghp_…`),
+/// DECISIONS 106: alone, since a flag split from its `${…}` value would read as a literal one.
+/// And a known token prefix anywhere it starts a word, whatever character comes before it
+/// (`x-ghp_…`, `x|ghp_…`), DECISIONS 107. Best effort, like DECISIONS 74.
 pub fn looks_secret(text: &str) -> bool {
     let parts = |text: &str, separators: &[char]| -> Vec<String> {
         text.split(|c: char| c.is_whitespace() || separators.contains(&c))
@@ -199,9 +271,340 @@ pub fn looks_secret(text: &str) -> bool {
     };
     const WORDS: &[char] = &['"', '\'', '`'];
     const SEGMENTS: &[char] = &['"', '\'', '`', '(', ')', ',', '/', ':'];
-    secret_flag(&[text.to_string()]).is_some()
+    const PIECES: &[char] = &[
+        '"', '\'', '`', '(', ')', ',', '/', ':', '$', '{', '}', '[', ']',
+    ];
+    // Each part split at its dots, and each pair of adjacent dot parts joined again, so a token
+    // after a dot is found, and so is one whose prefix holds a dot (`x.ya29.…`).
+    let dotted = |parts: &[String]| -> Vec<String> {
+        parts
+            .iter()
+            .flat_map(|part| {
+                let pieces: Vec<&str> = part.split('.').filter(|p| !p.is_empty()).collect();
+                let pairs: Vec<String> = pieces.windows(2).map(|w| w.join(".")).collect();
+                pieces.into_iter().map(String::from).chain(pairs)
+            })
+            .collect()
+    };
+    let segments = parts(&text.replace("__", " "), SEGMENTS);
+    let pieces = parts(&text.replace("__", " ").replace(":-", ":"), PIECES);
+    let alone = pieces.iter().chain(&dotted(&pieces)).any(|piece| {
+        let tails = piece.match_indices('_').map(|(at, _)| &piece[at + 1..]);
+        std::iter::once(piece.as_str())
+            .chain(tails)
+            .any(|part| !part.is_empty() && secret_flag(&[part.to_string()]).is_some())
+    });
+    prefix_anywhere(text)
+        || secret_flag(&[text.to_string()]).is_some()
         || secret_flag(&parts(text, WORDS)).is_some()
-        || secret_flag(&parts(&text.replace("__", " "), SEGMENTS)).is_some()
+        || secret_flag(&segments).is_some()
+        || secret_flag(&dotted(&segments)).is_some()
+        || alone
+}
+
+/// DECISIONS 107: a known token prefix that starts `text` or follows a character that isn't a
+/// letter or a digit, with a letter or a digit right after it (`x-ghp_…`, `!sk-…`); not one
+/// inside a word (`desk-top`) or with nothing after it (`task-sk-`).
+fn prefix_anywhere(text: &str) -> bool {
+    TOKEN_PREFIXES.iter().any(|prefix| {
+        text.match_indices(prefix).any(|(at, _)| {
+            let starts = text[..at]
+                .chars()
+                .next_back()
+                .is_none_or(|before| !before.is_alphanumeric());
+            let goes_on = text[at + prefix.len()..]
+                .chars()
+                .next()
+                .is_some_and(|after| after.is_ascii_alphanumeric());
+            starts && goes_on
+        })
+    })
+}
+
+/// DECISIONS 80: `text` when a row may quote it, `None` when it [`looks_secret`].
+pub fn quoted(text: &str) -> Option<&str> {
+    (!looks_secret(text)).then_some(text)
+}
+
+/// The texts a row may quote from a file, joined with `, ` (empty when none can be), and
+/// ` (it looks like ...)` when it left out one that [`looks_secret`] (DECISIONS 80, 94).
+pub fn quotable<S: AsRef<str>>(texts: &[S]) -> (String, String) {
+    let shown: Vec<&str> = texts
+        .iter()
+        .map(AsRef::as_ref)
+        .filter(|text| !looks_secret(text))
+        .collect();
+    let hidden = match shown.len() < texts.len() {
+        true => format!(" {NOT_SHOWN}"),
+        false => String::new(),
+    };
+    (shown.join(", "), hidden)
+}
+
+/// `: a, b`, the texts a row lists from a file (keys, mostly), with [`NOT_SHOWN`] after them
+/// when [`quotable`] left one out: `holds settings Escadre doesn't manage: a, b`.
+pub fn listed<S: AsRef<str>>(texts: &[S]) -> String {
+    match quotable(texts) {
+        (shown, hidden) if shown.is_empty() => hidden,
+        (shown, hidden) => format!(": {shown}{hidden}"),
+    }
+}
+
+/// Whether `value` holds a literal secret beside its references (DECISIONS 80, 85): the text
+/// around every `${…}`, each reference's name, and each `:-` default are checked apart, since
+/// [`looks_secret`] splits at `:` and would see `-ghp_…` in a `${X:-ghp_…}`. A default and the
+/// text around are checked with `$`, `{` and `}` read as blanks, so a token after a `${` that
+/// a nested default or an open reference leaves (`${X:-${ghp_…}}`, `${ghp_…`) starts a part.
+pub fn secret_beside_references(value: &str) -> bool {
+    let bare = |text: &str| looks_secret(&text.replace(['$', '{', '}'], " "));
+    let mut around = String::new();
+    let mut rest = value;
+    while let Some(start) = rest.find("${") {
+        let inner = &rest[start + 2..];
+        let Some(end) = inner.find('}') else {
+            break;
+        };
+        around.push_str(&rest[..start]);
+        around.push(' ');
+        let (name, default) = inner[..end].split_once(":-").unwrap_or((&inner[..end], ""));
+        if looks_secret(name) || bare(default) {
+            return true;
+        }
+        rest = &inner[end + 1..];
+    }
+    around.push_str(rest);
+    bare(&around)
+}
+
+/// The first `${NAME:-default}` in `value`, shown as `${NAME:-…}`: a default is often a literal
+/// token no masker knows, so it never prints (DECISIONS 73, R6).
+pub fn with_default(value: &str) -> Option<String> {
+    let mut rest = value;
+    while let Some(start) = rest.find("${") {
+        let inner = &rest[start + 2..];
+        let end = inner.find('}')?;
+        if let Some((name, _)) = inner[..end].split_once(":-") {
+            let plain = !name.is_empty()
+                && name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
+                && !looks_secret(name);
+            return Some(format!("${{{}:-…}}", if plain { name } else { "…" }));
+        }
+        rest = &inner[end + 1..];
+    }
+    None
+}
+
+/// Adds `row` to `rows` unless it's there already.
+pub fn push_once(rows: &mut Vec<Unsupported>, row: Unsupported) {
+    if !rows.contains(&row) {
+        rows.push(row);
+    }
+}
+
+/// The fix of every row about a server name that isn't an M1 tool name (DECISIONS 87 R2).
+pub const RENAME_SERVER: &str =
+    "rename it with lowercase letters, digits and dashes (not shell, files or web)";
+
+/// `<label> has a server name Escadre can't use: <name>`, the name written by `quote` (the file's
+/// own string syntax), or [`NOT_SHOWN`] instead when it looks like a secret (DECISIONS 80).
+pub fn server_name_row(label: &str, name: &str, quote: impl Fn(&str) -> String) -> Unsupported {
+    let shown = match quoted(name) {
+        Some(name) => format!(": {}", quote(name)),
+        None => format!(" {NOT_SHOWN}"),
+    };
+    Unsupported::new(label, format!("has a server name Escadre can't use{shown}"))
+        .with_fix(RENAME_SERVER)
+}
+
+/// The one gate on server names (DECISIONS 87 R2, 94): [`server_name_row`] for a name that isn't
+/// an M1 tool name or that looks like a secret, so neither reaches a row, a tool or
+/// `escadre.yaml`.
+pub fn bad_server_name(
+    label: &str,
+    name: &str,
+    quote: impl Fn(&str) -> String,
+) -> Option<Unsupported> {
+    (!is_tool_name(name) || looks_secret(name)).then(|| server_name_row(label, name, quote))
+}
+
+/// The fix of a rule that looks like it holds a secret (DECISIONS 82): it may be hidden only for
+/// looking like one (DECISIONS 100), so the fix says what to do either way.
+pub const SECRET_RULE_FIX: &str = "if it holds a secret, remove it from the tool's settings and add it to escadre.yaml as a variable; otherwise leave this agent out of Escadre for now";
+
+/// DECISIONS 82: `<label> has a rule that looks like it holds a secret, so it isn't shown`. Such
+/// a rule is never quoted and never becomes a right; push it with [`push_once`].
+pub fn secret_rule(label: &str) -> Unsupported {
+    Unsupported::new(
+        label,
+        "has a rule that looks like it holds a secret, so it isn't shown",
+    )
+    .with_fix(SECRET_RULE_FIX)
+}
+
+/// R9 (DECISIONS 73, 74): `<label> <holder> keeps a secret in its args: <what>` when the command
+/// line passes a literal secret, naming only what [`secret_flag`] names, or `an argument` when an
+/// arg holds a secret beside its references, even percent-decoded ([`secret_even_decoded`]:
+/// `x-ghp_…`, `--opt=x.ghp_…`, `x%2Fghp_…`, DECISIONS 121, 127 b). Args are in Escadre's
+/// `${NAME}` syntax.
+pub fn args_secret(
+    label: &str,
+    holder: &str,
+    command: &str,
+    args: &[String],
+) -> Option<Unsupported> {
+    let line: Vec<String> = std::iter::once(command.to_string())
+        .chain(args.iter().cloned())
+        .collect();
+    let what = secret_flag(&line).or_else(|| {
+        args.iter()
+            .any(|arg| secret_even_decoded(arg))
+            .then_some(AN_ARGUMENT)
+    })?;
+    Some(
+        Unsupported::new(
+            label,
+            format!("{holder} keeps a secret in its args: {what}"),
+        )
+        .with_fix(PASS_THROUGH_VARIABLE),
+    )
+}
+
+/// DECISIONS 121: `<label> <holder> keeps a secret in its command` when `command` (in Escadre's
+/// `${NAME}` syntax) holds a secret beside its references, even percent-decoded
+/// ([`secret_even_decoded`]), so it never reaches `escadre.yaml`; [`command_warnings`] then
+/// gives it no warning.
+pub fn command_secret(label: &str, holder: &str, command: &str) -> Option<Unsupported> {
+    secret_even_decoded(command).then(|| {
+        Unsupported::new(label, format!("{holder} keeps a secret in its command"))
+            .with_fix(PASS_THROUGH_VARIABLE)
+    })
+}
+
+/// The fix of a secret in a tool's command or args.
+const PASS_THROUGH_VARIABLE: &str =
+    "pass it through an environment variable, then rerun escadre import";
+
+/// The warnings import gives a stdio tool `tool`'s command line, in this order: its args stay as
+/// text when one is literal ([`literal_value`]), and a command by absolute path only works where
+/// that file exists (`import/absolute-command`, the path quoted only when it doesn't look like a
+/// secret, DECISIONS 80; none for a command [`command_secret`] refuses). Values are in Escadre's
+/// `${NAME}` syntax: a provider translates its tool's own references first.
+pub fn command_warnings(tool: &str, command: &str, args: &[String]) -> Vec<Diagnostic> {
+    let mut found = Vec::new();
+    if args.iter().any(|arg| is_literal(arg)) {
+        found.push(literal_value(&format!("tools.{tool}.args")));
+    }
+    if command.starts_with('/') && !secret_even_decoded(command) {
+        let message = match quoted(command) {
+            None => format!("tools.{tool}.command runs a command by absolute path {NOT_SHOWN}"),
+            Some(command) => format!(
+                "tools.{tool}.command is an absolute path ({command}), so it only works where that file exists"
+            ),
+        };
+        found.push(
+            Diagnostic::warning("import/absolute-command", message)
+                .with_fix("use the command's name if it's on PATH"),
+        );
+    }
+    found
+}
+
+/// `<label> <holder> has a credential in its url`, with `fix`, when [`url_has_credential`]
+/// flags `url`. Without one, [`literal_url`] says whether the url stays as text.
+pub fn credential_in_url(label: &str, holder: &str, url: &str, fix: &str) -> Option<Unsupported> {
+    url_has_credential(url).then(|| {
+        Unsupported::new(label, format!("{holder} has a credential in its url")).with_fix(fix)
+    })
+}
+
+/// The text of `<dir>/<label>`, its id added to `files` when the file may exist. A read that
+/// fails is [`walk::unreadable`]'s row and `None`, so it blocks this candidate only, never the
+/// listing (DECISIONS 73 R17).
+pub fn read_or_row(
+    fs: &dyn FileSystem,
+    dir: &str,
+    label: &str,
+    files: &mut Vec<String>,
+    rows: &mut Vec<Unsupported>,
+) -> Option<Option<String>> {
+    match fs.read(&format!("{dir}/{label}")) {
+        Ok(text) => {
+            if text.is_some() {
+                files.push(format!("file:{dir}/{label}"));
+            }
+            Some(text)
+        }
+        Err(_) => {
+            files.push(format!("file:{dir}/{label}"));
+            rows.push(walk::unreadable(label, EntryKind::File));
+            None
+        }
+    }
+}
+
+/// `<label> <holder> has <what> that looks like it holds a secret, so it isn't shown`, for an
+/// `env` key or header name of a tool whose values the provider writes (hermes, kimi): such a
+/// key is never shown, and never goes to `escadre.yaml` (DECISIONS 80, 94).
+pub fn hidden_key(label: &str, holder: &str, what: &str) -> Unsupported {
+    Unsupported::new(
+        label,
+        format!("{holder} has {what} that looks like it holds a secret, so it isn't shown"),
+    )
+    .with_fix("rename it, then rerun escadre import")
+}
+
+/// DECISIONS 115: whether a literal `env` or header value looks like a secret but fails M4's
+/// value rules, so it can't become a variable and must never stay as text in `escadre.yaml`.
+/// A bearer header is judged on its token.
+pub fn unusable_secret(value: &str) -> bool {
+    !follows_value_rules(value) && (looks_secret(value) || secret_beside_references(value))
+}
+
+/// DECISIONS 115: `<label> <holder> keeps text that looks like a secret in <field> <key>, and
+/// Escadre can't make it a variable (it isn't shown)`, for an [`unusable_secret`] value under a
+/// key that doesn't look like one.
+pub fn unusable_secret_row(label: &str, holder: &str, field: &str, key: &str) -> Unsupported {
+    Unsupported::new(
+        label,
+        format!(
+            "{holder} keeps text that looks like a secret in {field} {key}, and Escadre can't make it a variable (it isn't shown)"
+        ),
+    )
+    .with_fix(crate::kit::diagnostics::LEAVE_OUT)
+}
+
+/// `value` when a row may quote it as the reference it holds: one plain `${NAME}` whose name
+/// doesn't look like a secret (DECISIONS 80, M7 R6).
+pub fn plain_reference(value: &str) -> Option<&str> {
+    (is_variable(value) && !looks_secret(&value[2..value.len() - 1])).then_some(value)
+}
+
+/// For a provider that writes values (hermes, kimi): the variable `value`, found at `from`,
+/// moves to. That's the first name §7.4 proposes for `slot`, which never involves the agent's
+/// name, or that name with `_2`, `_3`, … when the agent already holds another value under it;
+/// a value already held under a name shares it. The core then picks each final name from
+/// `slot`.
+pub fn take_value(a: &mut ImportedAgent, slot: &SecretSlot, value: &str, from: String) -> String {
+    let first = variable_candidates("", slot)
+        .into_iter()
+        .next()
+        .unwrap_or_default();
+    let free = |name: &str| a.vars.get(name).is_none_or(|v| v.expose() == value);
+    let name = match free(&first) {
+        true => first,
+        false => (2..)
+            .map(|n| format!("{first}_{n}"))
+            .find(|name| free(name))
+            .unwrap_or_default(),
+    };
+    if !a.vars.contains_key(&name) {
+        a.vars.insert(name.clone(), Secret::new(value.to_string()));
+        a.secrets.push(ImportedSecret {
+            name: name.clone(),
+            from,
+        });
+    }
+    name
 }
 
 /// The label for a secret no name can be shown for.
@@ -590,10 +993,7 @@ pub fn instruction_body(text: &str) -> &str {
 /// The instruction rule's normal form: the header, an empty line, the body without trailing
 /// `\n`s, then one `\n`; M1's rendering of a role that is the body.
 pub fn instruction_normal_form(text: &str) -> String {
-    format!(
-        "{HEADER}\n\n{}\n",
-        instruction_body(text).trim_end_matches('\n')
-    )
+    crate::kit::workspace::instruction(instruction_body(text))
 }
 
 /// The role file import writes for role text `role` (§7.2): the text ending with one `\n`, after

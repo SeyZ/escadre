@@ -4,6 +4,8 @@
 use std::collections::BTreeMap;
 
 use escadre_provider::Diagnostic;
+use escadre_provider::kit::paths::expand;
+pub use escadre_provider::kit::paths::tilde;
 
 pub const CONFIG_PATH: &str = "OPENCLAW_CONFIG_PATH";
 pub const STATE_DIR: &str = "OPENCLAW_STATE_DIR";
@@ -12,16 +14,6 @@ pub const PROFILE: &str = "OPENCLAW_PROFILE";
 /// The value of `key`, trimmed; empty counts as unset.
 pub fn var<'a>(env: &'a BTreeMap<String, String>, key: &str) -> Option<&'a str> {
     env.get(key).map(|v| v.trim()).filter(|v| !v.is_empty())
-}
-
-/// `value` with a leading `~/` (or a bare `~`) expanded against `home`.
-fn expand(value: &str, home: &str) -> String {
-    let home = home.trim_end_matches('/');
-    match value.strip_prefix('~') {
-        Some("") => home.to_string(),
-        Some(rest) if rest.starts_with('/') => format!("{home}{rest}"),
-        _ => value.to_string(),
-    }
 }
 
 /// The config file `C`: `OPENCLAW_CONFIG_PATH` if set; else `openclaw.json` in
@@ -54,14 +46,4 @@ pub fn relative_home(variable: &str) -> Diagnostic {
         format!("{variable} on this host isn't an absolute path"),
     )
     .with_fix("set it to an absolute path")
-}
-
-/// `path` with a leading `home` written as `~`, as labels and messages show it.
-pub fn tilde(path: &str, home: &str) -> String {
-    let home = home.trim_end_matches('/');
-    match path.strip_prefix(home) {
-        Some("") if !home.is_empty() => "~".into(),
-        Some(rest) if !home.is_empty() && rest.starts_with('/') => format!("~{rest}"),
-        _ => path.to_string(),
-    }
 }

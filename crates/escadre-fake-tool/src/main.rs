@@ -1,4 +1,5 @@
-//! A stand-in for `claude`, `codex`, `openclaw` and `hermes` in Escadre's tests (M7 spec §13).
+//! A stand-in for `claude`, `codex`, `openclaw`, `hermes` (M7 spec §13), `gemini`, `agent`,
+//! `opencode`, `pi`, `kimi` and `grok` (M8 spec §13) in Escadre's tests.
 //!
 //! Tests copy this binary into a temp directory under a tool's name. Each run appends one line
 //! to the log whose path is in `fake-tool.log-path` next to the binary (the probe clears the
@@ -7,7 +8,8 @@
 //! prints the tool's line and exits 0; anything else exits 64. A `<name>.mode` file next to the
 //! binary holds variants, separated by spaces: `sleep` (10 seconds, then answers), `silent`
 //! (prints nothing), `fail` (prints `needs Node 24.16.0`, exits 1), `stdin` (ignores its
-//! arguments, reads stdin to the end, prints nothing). Before any of them, `group` starts a
+//! arguments, reads stdin to the end, prints nothing), `as:<tool>` (answers `--version` as
+//! `<tool>` does, like an `agent` that is grok). Before any of them, `group` starts a
 //! helper in the tool's own process group with its output discarded, and `escape` one in a
 //! process group of its own that holds the tool's stdout. A helper is `/bin/sleep 30`, and its
 //! process id goes to `<name>.helper` next to the binary.
@@ -53,15 +55,31 @@ fn main() -> ExitCode {
     if args != ["--version"] {
         return ExitCode::from(64);
     }
-    let line = match name.as_str() {
+    let answers_as = mode
+        .split_whitespace()
+        .find_map(|m| m.strip_prefix("as:"))
+        .unwrap_or(&name);
+    println!("{}", version(answers_as));
+    ExitCode::SUCCESS
+}
+
+/// What `<name> --version` prints. The six M8 lines are the verified tools' own; Hermes's and
+/// OpenClaw's formats aren't verified, and Cursor's `agent` isn't documented, so those are
+/// invented.
+fn version(name: &str) -> String {
+    match name {
         "claude" => "2.1.322 (Claude Code)".to_string(),
         "codex" => "codex-cli 0.167.0".to_string(),
         "openclaw" => "OpenClaw 2026.11.2 (abc1234)".to_string(),
         "hermes" => "Hermes Agent v0.23.1".to_string(),
+        "gemini" => "0.67.0".to_string(),
+        "agent" => "2026.11.06-1a2b3c4".to_string(),
+        "opencode" => "1.1.53".to_string(),
+        "pi" => "1.5.1".to_string(),
+        "kimi" => "2.5.2".to_string(),
+        "grok" => "grok 1.0.77 (50ca579fa996)".to_string(),
         other => format!("{other} 1.0.0"),
-    };
-    println!("{line}");
-    ExitCode::SUCCESS
+    }
 }
 
 /// Starts `/bin/sleep 30` and writes its process id to `<name>.helper`: in this process's group

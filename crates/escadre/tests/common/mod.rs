@@ -2,7 +2,10 @@
 
 pub mod sweep;
 
-use std::path::Path;
+use std::collections::{BTreeMap, BTreeSet};
+use std::ffi::OsString;
+use std::hash::{Hash, Hasher};
+use std::path::{Path, PathBuf};
 
 use assert_cmd::Command;
 use tempfile::TempDir;
@@ -41,10 +44,51 @@ fn no_ssh() -> &'static Path {
 const NO_SSH: &str =
     "#!/bin/sh\necho 'ssh: tests reach hosts only through the fake ssh' >&2\nexit 255\n";
 
-/// A project dir and a separate, empty home.
+/// A temp dir named `escadre-…`, never `.tmp…`: every dir the harness makes is one, so the read
+/// jail's walk rules, which let a read reach an entry directly in a dot directory of an ancestor
+/// of a root (M8 spec §2.5), never reach into another test's dirs, all siblings under the
+/// system's temp dir.
+pub fn temp_dir() -> TempDir {
+    tempfile::Builder::new()
+        .prefix("escadre-")
+        .tempdir()
+        .unwrap()
+}
+
+/// Copies `from`'s tree into a fresh `temp_dir()`: a test plans a checkout's example there, so
+/// no root of the jail is inside the checkout (DECISIONS 96).
+pub fn copy_to_temp(from: &Path) -> TempDir {
+    fn copy(from: &Path, to: &Path) {
+        std::fs::create_dir_all(to).unwrap();
+        for entry in std::fs::read_dir(from).unwrap() {
+            let entry = entry.unwrap();
+            let target = to.join(entry.file_name());
+            if entry.file_type().unwrap().is_dir() {
+                copy(&entry.path(), &target);
+            } else {
+                std::fs::copy(entry.path(), target).unwrap();
+            }
+        }
+    }
+    let dir = temp_dir();
+    copy(from, dir.path());
+    dir
+}
+
+/// Whether `root` may be a root of the jail: neither inside `checkout` or `home` (the walk rules
+/// would open their files, `~/.ssh` among them) nor one of their ancestors (`/`, `/Users`), which
+/// would hold them. Compares the paths as given, reading nothing.
+pub fn jail_root_allowed(root: &Path, checkout: &Path, home: Option<&Path>) -> bool {
+    let apart = |guarded: &Path| !root.starts_with(guarded) && !guarded.starts_with(root);
+    apart(checkout) && home.is_none_or(apart)
+}
+
+/// A project dir, a separate, empty home and an empty system root (M8 spec §13).
 pub struct Project {
     pub dir: TempDir,
     pub home: TempDir,
+    /// `ESCADRE_SYSTEM_ROOT`: a system path like `/etc/opencode` is read under it.
+    pub system: TempDir,
 }
 
 /// `escadre.yaml` with `TOOLS` and one `reviewer` agent whose body is `agent`, plus `reviewer.md`.
@@ -54,27 +98,36 @@ pub fn project(agent: &str) -> Project {
 
 /// A project whose `escadre.yaml` is `config`, plus `reviewer.md`.
 pub fn project_with(config: &str) -> Project {
-    let dir = TempDir::new().unwrap();
+    let dir = temp_dir();
     std::fs::write(dir.path().join("reviewer.md"), "Review pull requests.\n").unwrap();
     std::fs::write(dir.path().join("escadre.yaml"), config).unwrap();
-    Project {
-        dir,
-        home: TempDir::new().unwrap(),
-    }
+    Project::in_dir(dir)
 }
 
 impl Project {
+    /// A project in `dir`, with a fresh home and system root.
+    pub fn in_dir(dir: TempDir) -> Project {
+        Project {
+            dir,
+            home: temp_dir(),
+            system: temp_dir(),
+        }
+    }
+
     /// `escadre` run in the project dir.
     pub fn escadre(&self) -> Command {
         self.escadre_in(self.dir.path())
     }
 
     /// `escadre` run in `cwd` with only `PATH`, the project's home, no color and a secret in its
-    /// environment: no provider home (`CLAUDE_CONFIG_DIR`, `CODEX_HOME`, `OPENCLAW_*`), no API
-    /// key, no proxy, no value a test resolves unless the test sets it, and no agent tool on
-    /// `PATH`. API requests may reach only `127.0.0.1` and `[::1]` (M6 spec §10), by default a
-    /// closed port: a test that forgets its fake server fails with `api/unreachable`. A probe
-    /// waits 60 seconds for `--version`, not 5, so a fake tool answers on a loaded machine.
+    /// environment: no provider home (`CLAUDE_CONFIG_DIR`, `CODEX_HOME`, `OPENCLAW_*`, nor M8
+    /// spec §13's `XDG_CONFIG_HOME`, `OPENCODE_CONFIG`, `GROK_HOME`, ...), no API key, no proxy,
+    /// no value a test resolves unless the test sets it, and no agent tool on `PATH`. API
+    /// requests may reach only `127.0.0.1` and `[::1]` (M6 spec §10), by default a closed port: a
+    /// test that forgets its fake server fails with `api/unreachable`. A probe waits 60 seconds
+    /// for `--version`, not 5, so a fake tool answers on a loaded machine. System paths are read
+    /// under the project's system root, and a provider's read anywhere but the project, its home
+    /// and that root fails (the read jail).
     pub fn escadre_in(&self, cwd: &Path) -> Command {
         let mut cmd = Command::new(env!("CARGO_BIN_EXE_escadre"));
         cmd.current_dir(cwd)
@@ -85,8 +138,49 @@ impl Project {
             .env("GITHUB_TOKEN", "s3cret")
             .env("ESCADRE_TEST_LOOPBACK_ONLY", "1")
             .env("ESCADRE_ANTHROPIC_BASE_URL", "http://127.0.0.1:9")
-            .env("ESCADRE_TEST_PROBE_TIMEOUT", "60");
+            .env("ESCADRE_TEST_PROBE_TIMEOUT", "60")
+            .env("ESCADRE_SYSTEM_ROOT", self.system.path())
+            .env("ESCADRE_TEST_FS_ROOTS", self.fs_roots(&[]));
         cmd
+    }
+
+    /// `escadre`, letting providers also reach `extra`: a test whose agents' files live
+    /// elsewhere, such as a shipped example or a provider home it points somewhere else, says so.
+    pub fn escadre_with_roots(&self, extra: &[&Path]) -> Command {
+        let mut cmd = self.escadre();
+        cmd.env("ESCADRE_TEST_FS_ROOTS", self.fs_roots(extra));
+        cmd
+    }
+
+    /// `ESCADRE_TEST_FS_ROOTS`: the project dir, its home, its system root, then `extra`. Panics
+    /// when an extra root fails [`jail_root_allowed`] against the checkout and the real `HOME`
+    /// cargo runs with (the binary only sees the test's temp home, so this is the real home's
+    /// guard; DECISIONS 96).
+    pub fn fs_roots(&self, extra: &[&Path]) -> OsString {
+        let real = |path: &Path| std::fs::canonicalize(path).unwrap_or_else(|_| path.into());
+        let checkout = real(&Path::new(env!("CARGO_MANIFEST_DIR")).join("../.."));
+        let home = std::env::var_os("HOME").map(|home| real(Path::new(&home)));
+        for root in extra {
+            let root = real(root);
+            assert!(
+                jail_root_allowed(&root, &checkout, home.as_deref()),
+                "{} can't be a root of the jail: it's inside the checkout or your home, or holds one",
+                root.display()
+            );
+        }
+        let own = [self.dir.path(), self.home.path(), self.system.path()];
+        std::env::join_paths(own.iter().chain(extra)).unwrap()
+    }
+
+    /// `path`, an absolute system path such as `/etc/opencode/opencode.json`, under the
+    /// system root, where `inspect` reads it.
+    pub fn system_path(&self, path: &str) -> PathBuf {
+        self.system.path().join(path.trim_start_matches('/'))
+    }
+
+    /// The home tree now, to compare with after a command (M8 spec §13 "Nothing outside `W`").
+    pub fn home_snapshot(&self) -> Snapshot {
+        Snapshot::of(self.home.path())
     }
 
     pub fn path(&self, relative: &str) -> std::path::PathBuf {
@@ -220,8 +314,8 @@ impl Fleet {
     pub fn new(config: &str) -> Fleet {
         let fleet = Fleet {
             project: project_with(config),
-            root: TempDir::new().unwrap(),
-            bin: TempDir::new().unwrap(),
+            root: temp_dir(),
+            bin: temp_dir(),
         };
         fleet.install("ssh", FAKE_SSH);
         fleet
@@ -238,7 +332,8 @@ impl Fleet {
         }
     }
 
-    /// `escadre` in the project dir, reaching hosts through the fake `ssh` only.
+    /// `escadre` in the project dir, reaching hosts through the fake `ssh` only. Hosts see the
+    /// project's system root; the hosts' root isn't in the jail, since only `ssh` reaches it.
     pub fn escadre(&self) -> Command {
         let mut path = std::ffi::OsString::from(self.bin.path());
         path.push(":");
@@ -348,17 +443,218 @@ impl Fleet {
     }
 }
 
-/// A project dir with nothing in it, and a separate, empty home.
+/// A project dir with nothing in it, and a separate, empty home and system root.
 pub fn empty_project() -> Project {
-    Project {
-        dir: TempDir::new().unwrap(),
-        home: TempDir::new().unwrap(),
+    Project::in_dir(temp_dir())
+}
+
+/// M8 spec §2.8's tools, which every M8 provider's end-to-end test starts from.
+pub const EXAMPLE_TOOLS: &str = "tools:\n  github:\n    command: npx\n    args: [\"-y\", \"@modelcontextprotocol/server-github\"]\n    env:\n      GITHUB_PERSONAL_ACCESS_TOKEN: ${GITHUB_TOKEN}\n  docs:\n    url: https://mcp.example.com/mcp\n    headers:\n      Authorization: Bearer ${DOCS_TOKEN}\n";
+/// §2.8's `roles/reviewer.md`.
+pub const EXAMPLE_ROLE: &str = "You review pull requests.\n";
+/// §2.8's `skills/code-review/SKILL.md`, front matter first.
+pub const EXAMPLE_SKILL: &str = "---\nname: code-review\ndescription: Review a pull request for bugs and missing tests.\n---\n\nRead the diff, then list each bug and each missing test.\n";
+/// The instruction file every M8 section writes from §2.8's role (§2.2).
+pub const EXAMPLE_INSTRUCTIONS: &str =
+    "<!-- Managed by Escadre. Edit escadre.yaml instead. -->\n\nYou review pull requests.\n";
+
+/// §2.8's `escadre.yaml`: its tools, then `reviewer` on `provider` in `~/agents/reviewer`, with
+/// `model` after `provider` when set, the agent's `tools`, and `rights` as `(level, "a, b")`
+/// pairs (`rights: {}` when empty). `reviewer` is last, so `on_one_host` moves no line.
+pub fn example_config(
+    provider: &str,
+    model: Option<&str>,
+    tools: &[&str],
+    rights: &[(&str, &str)],
+) -> String {
+    let model = model
+        .map(|m| format!("    model: {m}\n"))
+        .unwrap_or_default();
+    let rights = match rights {
+        [] => "    rights: {}\n".to_string(),
+        levels => {
+            let lines: String = levels
+                .iter()
+                .map(|(level, list)| format!("      {level}: [{list}]\n"))
+                .collect();
+            format!("    rights:\n{lines}")
+        }
+    };
+    format!(
+        "{EXAMPLE_TOOLS}\nagents:\n  reviewer:\n    provider: {provider}\n{model}    workspace: ~/agents/reviewer\n    role: ./roles/reviewer.md\n    skills: [./skills/code-review]\n    tools: [{}]\n{rights}",
+        tools.join(", ")
+    )
+}
+
+/// `config` with its last agent on target `ci`, whose one host is `ci-1.internal`. Both come
+/// after that agent, so every line of `config`, and every location a diagnostic names, stays.
+pub fn on_one_host(config: &str) -> String {
+    format!("{config}    on: ci\ntargets:\n  ci:\n    hosts: [ci-1.internal]\n")
+}
+
+/// Writes §2.8's role and skill into the project in `dir`.
+pub fn example_sources(dir: &Path) {
+    std::fs::create_dir_all(dir.join("roles")).unwrap();
+    std::fs::write(dir.join("roles/reviewer.md"), EXAMPLE_ROLE).unwrap();
+    std::fs::create_dir_all(dir.join("skills/code-review")).unwrap();
+    std::fs::write(dir.join("skills/code-review/SKILL.md"), EXAMPLE_SKILL).unwrap();
+}
+
+/// A project holding only `config` as `escadre.yaml` and §2.8's role and skill.
+pub fn example_project(config: &str) -> Project {
+    let p = empty_project();
+    std::fs::write(p.path("escadre.yaml"), config).unwrap();
+    example_sources(p.dir.path());
+    p
+}
+
+/// Every file under `dir`, by its path relative to `dir`, with its content.
+pub fn files_under(dir: &Path) -> BTreeMap<String, String> {
+    let mut found = BTreeMap::new();
+    let mut stack = vec![dir.to_path_buf()];
+    while let Some(current) = stack.pop() {
+        for entry in std::fs::read_dir(&current).into_iter().flatten() {
+            let path = entry.unwrap().path();
+            if path.is_dir() {
+                stack.push(path);
+            } else {
+                let relative = path.strip_prefix(dir).unwrap().display().to_string();
+                found.insert(relative, std::fs::read_to_string(&path).unwrap());
+            }
+        }
+    }
+    found
+}
+
+/// `entries` as `files_under` gives them, to compare with what a command wrote.
+pub fn files(entries: &[(&str, &str)]) -> BTreeMap<String, String> {
+    entries
+        .iter()
+        .map(|(path, content)| (path.to_string(), content.to_string()))
+        .collect()
+}
+
+/// Writes each `(path, content)` of `entries` under `dir`, creating its parents: your own
+/// settings in a home, say, such as Cursor's `~/.cursor/cli-config.json`.
+pub fn write_files(dir: &Path, entries: &[(&str, &str)]) {
+    for (path, content) in entries {
+        let path = dir.join(path);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, content).unwrap();
     }
 }
 
-/// Copies of the fake tool (M7 spec §13) in a temp `bin`, and the log every copy appends to.
-/// `PATH` for a command is that `bin`, then `system_path()`, so a real tool installed elsewhere is
-/// never found and `ssh` still refuses to run.
+/// Where §2.8's `reviewer` runs in an end-to-end test, and how the output names it there.
+pub struct Place<'a> {
+    /// `escadre <args>` in the project.
+    pub escadre: &'a dyn Fn(&[&str]) -> Command,
+    /// The home `~/agents/reviewer` is in: this machine's, or the host's.
+    pub home: &'a Path,
+    /// After the agent's line in a plan: empty, or `  on <target>`.
+    pub on: &'a str,
+    /// After the agent in an `inspect` diagnostic: empty, or ` on <host>`.
+    pub host: &'a str,
+    /// Before a file's label in `drift` and in a plan: empty, or `<host>:`.
+    pub label: &'a str,
+}
+
+impl<'a> Place<'a> {
+    /// This machine, whose home is `home`.
+    pub fn here(escadre: &'a dyn Fn(&[&str]) -> Command, home: &'a Path) -> Place<'a> {
+        Place {
+            escadre,
+            home,
+            on: "",
+            host: "",
+            label: "",
+        }
+    }
+
+    /// `ci-1.internal` behind the fake `ssh`, as `on_one_host` places the agent, whose home is
+    /// `home` (`Fleet::home("ci-1.internal")`).
+    pub fn on_one_host(escadre: &'a dyn Fn(&[&str]) -> Command, home: &'a Path) -> Place<'a> {
+        Place {
+            escadre,
+            home,
+            on: "  on ci",
+            host: " on ci-1.internal",
+            label: "ci-1.internal:",
+        }
+    }
+
+    /// `W`: `~/agents/reviewer` there.
+    pub fn workspace(&self) -> PathBuf {
+        self.home.join("agents/reviewer")
+    }
+}
+
+/// A project left with no `escadre.yaml`, state or sources after its `apply` of `config` wrote
+/// `~/agents/reviewer`: a workspace Escadre wrote, for `import --path` to find.
+pub fn written_elsewhere(config: &str, tools: &Tools) -> Project {
+    written_elsewhere_with(config, tools, &[])
+}
+
+/// `written_elsewhere`, with `home` written into the home before `apply` (`write_files`): the
+/// settings of your own that the provider needs for `apply` to pass, which stay there.
+pub fn written_elsewhere_with(config: &str, tools: &Tools, home: &[(&str, &str)]) -> Project {
+    left_after_apply(config, tools, home, &[])
+}
+
+/// `written_elsewhere`, its `apply` run with `values` in the environment: the tool values a
+/// provider that writes them (`kimi`, M8 spec §8.5) puts into the workspace, which nothing in
+/// the project keeps afterwards.
+pub fn written_elsewhere_with_values(
+    config: &str,
+    tools: &Tools,
+    values: &[(&str, &str)],
+) -> Project {
+    left_after_apply(config, tools, &[], values)
+}
+
+/// `example_project(config)` applied with `home` written first and `values` set, then left
+/// without `escadre.yaml`, its state, roles and skills. The apply's output is checked through
+/// `output()`, so a failure never prints the values in its environment.
+fn left_after_apply(
+    config: &str,
+    tools: &Tools,
+    home: &[(&str, &str)],
+    values: &[(&str, &str)],
+) -> Project {
+    let p = example_project(config);
+    write_files(p.home.path(), home);
+    let out = p
+        .escadre_with(tools)
+        .envs(values.iter().copied())
+        .args(["apply", "--yes"])
+        .output()
+        .unwrap();
+    assert_eq!(
+        out.status.code(),
+        Some(0),
+        "apply failed:\n{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    std::fs::remove_file(p.path("escadre.yaml")).unwrap();
+    for dir in [".escadre", "roles", "skills"] {
+        std::fs::remove_dir_all(p.path(dir)).unwrap();
+    }
+    p
+}
+
+/// `escadre import --provider <provider> --path ~/agents/reviewer <args>`, `tools` on `PATH`.
+pub fn import_path(p: &Project, tools: &Tools, provider: &str, args: &[&str]) -> Command {
+    let mut cmd = p.escadre_with(tools);
+    cmd.args(["import", "--provider", provider, "--path"])
+        .arg(p.home.path().join("agents/reviewer"))
+        .args(args);
+    cmd
+}
+
+/// Copies of the fake tool (M7 spec §13, M8 §13) in a temp `bin`, and the log every copy appends
+/// to. `PATH` for a command is that `bin`, then `system_path()`, so a real tool installed
+/// elsewhere is never found and `ssh` still refuses to run. Each name answers `--version` as its
+/// tool does: `claude`, `codex`, `openclaw`, `hermes`, `gemini`, `agent`, `opencode`, `pi`,
+/// `kimi` and `grok`.
 pub struct Tools {
     pub bin: TempDir,
     log_dir: TempDir,
@@ -392,8 +688,8 @@ impl Tools {
 
     pub fn new(names: &[&str]) -> Tools {
         let tools = Tools {
-            bin: TempDir::new().unwrap(),
-            log_dir: TempDir::new().unwrap(),
+            bin: temp_dir(),
+            log_dir: temp_dir(),
         };
         let log = tools.log_dir.path().join("tools.log");
         std::fs::write(
@@ -425,9 +721,24 @@ impl Tools {
         }
     }
 
-    /// `sleep`, `silent`, `fail` or `stdin` for `name` (M7 spec §13's variants).
+    /// Copies the fake tool to `<home>/.local/bin/<name>`, where `cursor` runs `agent --version`
+    /// (M8 spec §5.9), and returns that directory. A tool in `bin` is on `PATH` elsewhere.
+    pub fn install_local_bin(&self, home: &Path, name: &str) -> PathBuf {
+        let dir = home.join(".local/bin");
+        self.install(&dir, name);
+        dir
+    }
+
+    /// A variant for `name` in `bin`: `sleep`, `silent`, `fail` or `stdin` (M7 spec §13), or
+    /// `as:<tool>`, which answers `--version` as `<tool>` does (M8 spec §13's `agent` printing
+    /// grok's line is `as:grok`; its `pi` printing nothing is `silent`).
     pub fn mode(&self, name: &str, mode: &str) {
-        std::fs::write(self.bin.path().join(format!("{name}.mode")), mode).unwrap();
+        self.mode_in(self.bin.path(), name, mode);
+    }
+
+    /// `mode` for the copy of `name` in `dir`.
+    pub fn mode_in(&self, dir: &Path, name: &str, mode: &str) {
+        std::fs::write(dir.join(format!("{name}.mode")), mode).unwrap();
     }
 
     /// `<before><bin>:<system_path()>`.
@@ -482,5 +793,86 @@ impl Project {
         let mut cmd = self.escadre();
         cmd.env("PATH", tools.search_path(""));
         cmd
+    }
+
+    /// `escadre_with`, with `~/.local/bin` before `tools` on `PATH`.
+    pub fn escadre_with_local_bin(&self, tools: &Tools) -> Command {
+        let first = format!("{}:", self.home.path().join(".local/bin").display());
+        let mut cmd = self.escadre();
+        cmd.env("PATH", tools.search_path(&first));
+        cmd
+    }
+}
+
+/// What a directory tree holds (M8 spec §13 "Nothing outside `W`"): the absolute path of every
+/// file, with a hash of its content, and of every symlink, with its target. Directories count
+/// only through what they hold, so creating `W`'s parents or leaving them empty changes nothing.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Snapshot {
+    entries: BTreeMap<PathBuf, Entry>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum Entry {
+    File(u64),
+    Link(PathBuf),
+}
+
+impl Snapshot {
+    /// Walks `dir`, never following a symlink.
+    pub fn of(dir: &Path) -> Snapshot {
+        let mut entries = BTreeMap::new();
+        walk(dir, &mut entries);
+        Snapshot { entries }
+    }
+
+    /// The paths added, removed or changed between this snapshot and `after`, sorted.
+    pub fn changed(&self, after: &Snapshot) -> Vec<PathBuf> {
+        let paths: BTreeSet<&PathBuf> = self.entries.keys().chain(after.entries.keys()).collect();
+        paths
+            .into_iter()
+            .filter(|path| self.entries.get(*path) != after.entries.get(*path))
+            .cloned()
+            .collect()
+    }
+
+    /// Panics naming every changed path that isn't one of `allowed` or under one: `W`, and for
+    /// the `codex` switch tests `~/.codex/config.toml` too.
+    pub fn assert_changed_only_under(&self, after: &Snapshot, allowed: &[&Path]) {
+        let outside: Vec<String> = self
+            .changed(after)
+            .into_iter()
+            .filter(|path| !allowed.iter().any(|a| path.starts_with(a)))
+            .map(|path| path.display().to_string())
+            .collect();
+        let allowed: Vec<String> = allowed.iter().map(|a| a.display().to_string()).collect();
+        assert!(
+            outside.is_empty(),
+            "changed outside {}: {}",
+            allowed.join(", "),
+            outside.join(", ")
+        );
+    }
+}
+
+fn walk(dir: &Path, entries: &mut BTreeMap<PathBuf, Entry>) {
+    let Ok(found) = std::fs::read_dir(dir) else {
+        return;
+    };
+    for entry in found {
+        let path = entry.unwrap().path();
+        let kind = std::fs::symlink_metadata(&path).unwrap().file_type();
+        if kind.is_symlink() {
+            entries.insert(
+                path.clone(),
+                Entry::Link(std::fs::read_link(&path).unwrap()),
+            );
+        } else if kind.is_dir() {
+            walk(&path, entries);
+        } else {
+            let mut hasher = std::hash::DefaultHasher::new();
+            std::fs::read(&path).unwrap().hash(&mut hasher);
+            entries.insert(path, Entry::File(hasher.finish()));
+        }
     }
 }

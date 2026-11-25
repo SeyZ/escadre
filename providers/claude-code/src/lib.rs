@@ -9,8 +9,8 @@ mod render;
 
 use escadre_provider::kit::import::instruction_normal_form;
 use escadre_provider::{
-    AgentSpec, DetectContext, Detection, Diagnostic, Error, HostInfo, ImportedAgent, ListContext,
-    Provider, ProviderContext, Resource, Result, Starter,
+    AgentSpec, Capabilities, DetectContext, Detection, Diagnostic, Error, HostInfo, ImportedAgent,
+    ListContext, ListPaths, Provider, ProviderContext, Resource, Result, Starter,
 };
 
 pub use detect::version as claude_version;
@@ -29,6 +29,14 @@ impl Provider for ClaudeCode {
 
     fn detect(&self, ctx: &DetectContext) -> Detection {
         detect::detect(ctx)
+    }
+
+    /// `list` finds trusted workspaces, and `--path` adds others (M8 spec §3.1).
+    fn capabilities(&self) -> Capabilities {
+        Capabilities {
+            list_paths: ListPaths::Optional,
+            ..Capabilities::default()
+        }
     }
 
     /// The trusted workspaces of `~/.claude.json` and `--path` (M7 spec §7.3).

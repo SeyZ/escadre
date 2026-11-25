@@ -26,6 +26,8 @@ fn detect_at(home: &str, fs: &MemoryFs, probe: &FakeProbe, env: &[(&str, &str)])
             env_present: BTreeSet::new(),
             http: None,
             account: None,
+            system_root: "/".into(),
+            state: None,
         },
         probe,
     })

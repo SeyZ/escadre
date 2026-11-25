@@ -1,6 +1,7 @@
 //! The agent document (M6 spec §5.3): what Escadre sends on create, skills named by their
 //! label, without `name` and `metadata`. A resource's content is its canonical JSON.
 
+pub(crate) use escadre_provider::kit::grammar::is_name;
 use escadre_provider::kit::json_keys::canonical;
 use escadre_provider::{AgentSpec, Error, Resource, Result};
 use serde_json::{Value, json};
@@ -42,16 +43,6 @@ pub fn agent_of(id: &str) -> Result<&str> {
     id.strip_prefix("claude-managed-agents://agents/")
         .filter(|a| is_name(a))
         .ok_or_else(|| Error::Message(format!("{id} isn't a claude-managed-agents id")))
-}
-
-/// `^[a-z][a-z0-9-]{0,62}$`: agent names in `escadre.yaml`.
-pub(crate) fn is_name(s: &str) -> bool {
-    let bytes = s.as_bytes();
-    (1..=63).contains(&bytes.len())
-        && bytes[0].is_ascii_lowercase()
-        && bytes
-            .iter()
-            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || *b == b'-')
 }
 
 /// The document Escadre wants for `agent`.

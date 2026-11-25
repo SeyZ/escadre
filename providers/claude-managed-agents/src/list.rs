@@ -5,6 +5,7 @@
 //! only when it fits a grammar (agent and server names, policy words) or, for a tool name that
 //! doesn't, when it doesn't look like a secret (DECISIONS 80, 82); values are never quoted.
 
+use escadre_provider::kit::grammar::{is_mcp_tool_name, is_tool_name};
 use escadre_provider::kit::import::{
     NOT_SHOWN, agent_name, literal_url, looks_secret, url_has_credential,
 };
@@ -47,18 +48,6 @@ fn is_word(s: &str) -> bool {
             .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_')
 }
 
-/// `[A-Za-z0-9_-]+`: what a right `<tool>.<name>` can name (M1's grammar).
-fn is_tool(s: &str) -> bool {
-    !s.is_empty()
-        && s.bytes()
-            .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
-}
-
-/// A name `tools.<t>` can have: M1's grammar, and not one of the built-in rights' prefixes.
-fn is_server(s: &str) -> bool {
-    is_name(s) && !matches!(s, "shell" | "files" | "web")
-}
-
 fn push(rights: &mut ImportedRights, level: Level, right: String) {
     match level {
         "allow" => rights.allow.push(right),
@@ -95,14 +84,15 @@ fn shown_id(live: &Value) -> Option<&str> {
 
 /// Each live agent of the listing: tagged ones under their tag, untagged ones blocked.
 pub fn agents(listing: &Listing) -> Vec<ImportedAgent> {
-    // Valid tags, to find those two agents share.
+    // Valid tags, to find those two agents share. A tag that looks like a secret is never a
+    // name, a row or a warning (DECISIONS 95 (c)).
     let tags: Vec<Option<&str>> = listing
         .agents
         .iter()
         .map(|live| {
             live["metadata"]["escadre_agent"]
                 .as_str()
-                .filter(|t| is_name(t))
+                .filter(|t| is_name(t) && !looks_secret(t))
         })
         .collect();
     listing
@@ -167,11 +157,17 @@ fn agent(
                 "add the metadata key escadre_agent with the value {name} to it, then rerun escadre import"
             )),
         ),
-        None => rows.push(
-            row("has an escadre_agent tag that isn't an agent name").with_fix(format!(
+        None => {
+            let message = match live["metadata"]["escadre_agent"].as_str() {
+                Some(t) if is_name(t) => {
+                    "has an escadre_agent tag that looks like it holds a secret, so it isn't shown"
+                }
+                _ => "has an escadre_agent tag that isn't an agent name",
+            };
+            rows.push(row(message).with_fix(format!(
                 "set the metadata key escadre_agent to {name} on it, then rerun escadre import"
-            )),
-        ),
+            )));
+        }
     }
     let document = projection::project(live, listing);
     // The projection names a skill Escadre uploaded for this agent by its label. `escadre.yaml`'s
@@ -245,7 +241,10 @@ fn agent(
     let mut server_rows = Vec::new();
     let mut servers: Vec<(&str, &str)> = Vec::new();
     for server in document["mcp_servers"].as_array().into_iter().flatten() {
-        let Some(name) = server["name"].as_str().filter(|n| is_server(n)) else {
+        let Some(name) = server["name"]
+            .as_str()
+            .filter(|n| is_tool_name(n) && !looks_secret(n))
+        else {
             let shown = match server["name"].as_str() {
                 Some(n) if !looks_secret(n) => format!(": {}", Value::from(n)),
                 _ => format!(" {NOT_SHOWN}"),
@@ -361,7 +360,7 @@ fn agent(
                 );
                 continue;
             }
-            if !is_tool(tool) {
+            if !is_mcp_tool_name(tool) {
                 tool_rows.push(
                     row(&format!(
                         "sets the tool {} of mcp server {server}, and a right can't name it",

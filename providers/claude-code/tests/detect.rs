@@ -36,6 +36,8 @@ fn detect(fs: &MemoryFs, probe: &FakeProbe, env: &[(&str, &str)]) -> Detection {
             env_present: BTreeSet::new(),
             http: None,
             account: None,
+            system_root: "/".into(),
+            state: None,
         },
         probe,
     })

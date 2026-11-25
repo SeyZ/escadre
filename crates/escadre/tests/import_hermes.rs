@@ -279,3 +279,33 @@ fn masks_nothing_with_a_value_that_cant_be_a_secret() {
     assert!(!json.contains("${"), "{json}");
     tools.assert_only_version();
 }
+
+/// DECISIONS 95 (c): a channel block named like a secret takes the hidden form, and its name
+/// becomes neither a channel nor a label.
+#[test]
+fn never_shows_a_channel_block_name_that_looks_like_a_secret() {
+    let tools = Tools::new(&["hermes"]);
+    let name = "sk-abcdefghijklmnopqrstu";
+    let block = SLACK_BLOCK.replace("channels.help", &format!("channels.{name}"));
+    let p = taken(
+        &tools,
+        "support",
+        &[
+            (
+                "config.yaml",
+                "# BEGIN escadre:settings\nmcp_servers:\n  github:\n    command: \"npx\"\n# END escadre:settings\n",
+            ),
+            (".env", &block),
+        ],
+    );
+    let (_, stdout, stderr) = run(&p, &tools, false, &["import", "support"]);
+    assert!(
+        stdout.contains(".env has an Escadre block whose name isn't channels.<name> (it looks like it holds a secret, so it isn't shown)"),
+        "{stdout}"
+    );
+    let (_, json, json_err) = run(&p, &tools, false, &["import", "--json"]);
+    for text in [&stdout, &stderr, &json, &json_err] {
+        assert!(!text.contains("abcdefghijklmnop"), "{text}");
+    }
+    tools.assert_only_version();
+}

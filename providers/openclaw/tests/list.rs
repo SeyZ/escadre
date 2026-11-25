@@ -29,6 +29,8 @@ fn list_on(fs: &dyn FileSystem) -> std::result::Result<Vec<ImportedAgent>, Error
             env_present: BTreeSet::new(),
             http: None,
             account: None,
+            system_root: "/".into(),
+            state: None,
         },
         paths: Vec::new(),
     })

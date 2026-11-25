@@ -7,6 +7,7 @@ use std::sync::Mutex;
 
 use super::{MemoryFs, NoFiles};
 use crate::http::{HttpRequest, HttpResponse, HttpTransport, Method, is_forwardable};
+use crate::kit::import::follows_value_rules;
 use crate::{
     Account, AgentSpec, HostInfo, ImportedAgent, ListContext, Provider, ProviderContext, Resource,
     Secret, mask, values_of,
@@ -23,6 +24,9 @@ pub struct Case {
     /// Native texts, each with its resource id, that must normalize to the placeholder render of
     /// that resource (rule 12).
     pub variants: Vec<(String, String)>,
+    /// Whether rule 13 lists the case back: `false` for an agent whose files can't give it back
+    /// by design (cursor writes a denied `<tool>.*` and leaves the tool out, DECISIONS 103).
+    pub listed: bool,
 }
 
 impl Case {
@@ -32,7 +36,14 @@ impl Case {
             agent,
             host: None,
             variants: Vec::new(),
+            listed: true,
         }
+    }
+
+    /// Skips rule 13 for this case; say why where you call it.
+    pub fn unlisted(mut self) -> Case {
+        self.listed = false;
+        self
     }
 
     /// Adds `text`, a native text of resource `id` that must normalize to its rendered content.
@@ -77,6 +88,8 @@ fn check_case(provider: &dyn Provider, case: &Case) -> Result<(), String> {
         env_present: BTreeSet::new(),
         http: None,
         account: None,
+        system_root: "/".into(),
+        state: None,
     };
     let mut bare = case.agent.clone();
     bare.vars.clear();
@@ -132,7 +145,9 @@ fn check_case(provider: &dyn Provider, case: &Case) -> Result<(), String> {
     check_channels(agent, &resources)?;
     let placeholder = render(&placeholders)?;
     check_normal_forms(provider, &placeholder, &case.variants)?;
-    check_listing(provider, agent, &resources, &host)?;
+    if case.listed {
+        check_listing(provider, agent, &resources, &host)?;
+    }
     check_values(agent, &resources, &placeholder)
 }
 
@@ -154,6 +169,9 @@ fn right_of(text: &str) -> Option<crate::Right> {
 /// and bytes. A provider that writes values finds them in its files, so the listed agent renders
 /// with the values it found, under the names it proposes, and a placeholder for any other name
 /// (plan Decision 31); for one that writes none, the value render is the placeholder render.
+/// Every variable the listed agent reads is one the case reads, or one the listing names in
+/// `secrets` with a found value that passes M4's value rules, and every found value is read
+/// (DECISIONS 87 (b), 93 R11): a short literal never becomes a variable `apply` can't fill.
 /// Providers whose `list` is `import/unsupported` are skipped.
 fn check_listing(
     provider: &dyn Provider,
@@ -169,6 +187,8 @@ fn check_listing(
         env_present: BTreeSet::new(),
         http: None,
         account: None,
+        system_root: "/".into(),
+        state: None,
     };
     for resource in rendered {
         provider
@@ -249,6 +269,26 @@ fn check_listing(
     }
     if again.len() != rendered.len() {
         return Err("rule 13, the listed agent renders other resources".into());
+    }
+    let case_reads = agent.referenced_variables();
+    let listed_reads = spec.referenced_variables();
+    for name in &listed_reads {
+        let named = found.secrets.iter().any(|s| &s.name == name);
+        let applicable = found
+            .vars
+            .get(name)
+            .is_some_and(|value| follows_value_rules(value.expose()));
+        let backed = named && applicable;
+        if !case_reads.contains(name) && !backed {
+            return Err(format!(
+                "rule 13, the listed agent reads ${{{name}}}, which the case doesn't, and the listing names no value for it that passes M4's value rules"
+            ));
+        }
+    }
+    if let Some(name) = found.vars.keys().find(|name| !listed_reads.contains(name)) {
+        return Err(format!(
+            "rule 13, list found a value for {name}, which the listed agent doesn't read"
+        ));
     }
     Ok(())
 }
@@ -341,6 +381,8 @@ fn check_api_case(
             key_var: "CONFORMANCE_API_KEY".into(),
             base_url: format!("https://conformance.invalid/{index}"),
         }),
+        system_root: "/".into(),
+        state: None,
     };
     let mut bare = case.agent.clone();
     bare.vars.clear();
@@ -680,6 +722,9 @@ mod tests {
         RendersBudget,
         ListsValues,
         ListsNoValues,
+        ListsShortValue,
+        ListsUnnamedValue,
+        ListsUnreadValue,
     }
 
     /// Renders `/w/A.md` (the role), `/w/B.md` (the host's home) and `/w/<channel>.txt` (its bot
@@ -876,8 +921,13 @@ mod tests {
                 Flaw::ListsValues | Flaw::ListsNoValues => {
                     let token = ctx.host.fs.read("/w/alerts.txt")?.unwrap_or_default();
                     let mut vars = BTreeMap::new();
+                    let mut secrets = Vec::new();
                     if self.flaw == Flaw::ListsValues {
                         vars.insert("ALERTS_TELEGRAM_BOT_TOKEN".to_string(), Secret::new(token));
+                        secrets.push(crate::ImportedSecret {
+                            name: "ALERTS_TELEGRAM_BOT_TOKEN".into(),
+                            from: "/w/alerts.txt".into(),
+                        });
                     }
                     vec![ImportedAgent {
                         channels: vec![ChannelSpec::Telegram {
@@ -888,6 +938,39 @@ mod tests {
                             dm_only: false,
                         }],
                         vars,
+                        secrets,
+                        ..found
+                    }]
+                }
+                // A tool reading a variable with the value it found: `info` is too short to be
+                // applied, `DOCS_TOKEN` isn't named in `secrets`, or no tool reads it.
+                Flaw::ListsShortValue | Flaw::ListsUnnamedValue | Flaw::ListsUnreadValue => {
+                    let (name, value) = match self.flaw {
+                        Flaw::ListsShortValue => ("LOG_LEVEL", "info"),
+                        _ => ("DOCS_TOKEN", "conformance-value-9"),
+                    };
+                    let tools = match self.flaw {
+                        Flaw::ListsUnreadValue => vec![],
+                        _ => vec![crate::ToolSpec::Stdio {
+                            name: "docs".into(),
+                            command: "docs-server".into(),
+                            args: vec![],
+                            env: [(name.to_string(), format!("${{{name}}}"))]
+                                .into_iter()
+                                .collect(),
+                        }],
+                    };
+                    let secrets = match self.flaw {
+                        Flaw::ListsUnnamedValue => vec![],
+                        _ => vec![crate::ImportedSecret {
+                            name: name.into(),
+                            from: "/w/A.md".into(),
+                        }],
+                    };
+                    vec![ImportedAgent {
+                        tools,
+                        vars: BTreeMap::from([(name.to_string(), Secret::new(value.to_string()))]),
+                        secrets,
                         ..found
                     }]
                 }
@@ -1124,6 +1207,18 @@ mod tests {
                 "rule 13, the listed agent renders other resources",
             ),
             (Flaw::ListFails, "rule 13, list failed: can't read /w"),
+            (
+                Flaw::ListsShortValue,
+                "rule 13, the listed agent reads ${LOG_LEVEL}, which the case doesn't, and the listing names no value for it that passes M4's value rules",
+            ),
+            (
+                Flaw::ListsUnnamedValue,
+                "rule 13, the listed agent reads ${DOCS_TOKEN}, which the case doesn't, and the listing names no value for it that passes M4's value rules",
+            ),
+            (
+                Flaw::ListsUnreadValue,
+                "rule 13, list found a value for DOCS_TOKEN, which the listed agent doesn't read",
+            ),
         ];
         // Only what a listing gives makes the spec: a budget import never reads isn't kept.
         let mut budgeted = agent();
@@ -1146,6 +1241,36 @@ mod tests {
             assert_eq!(
                 check_all(&sample(flaw), &[Case::new("two lines", two_lines.clone())]),
                 Err(format!("sample conformance, two lines: {what}")),
+                "{flaw:?}"
+            );
+        }
+        // A case that can't round-trip by design skips rule 13 only.
+        let unlisted = Case::new("unlisted", two_lines.clone()).unlisted();
+        assert_eq!(check_all(&sample(Flaw::ListsBlocked), &[unlisted]), Ok(()));
+        assert!(
+            check_all(
+                &sample(Flaw::ListsBlocked),
+                &[Case::new("unlisted", two_lines.clone())]
+            )
+            .is_err()
+        );
+        // Every other rule still runs on it: rules 1 to 12, and rules 9 to 11's value checks
+        // after the listing.
+        for (flaw, case, what) in [
+            (
+                Flaw::Lossy,
+                Case::new("unlisted", two_lines).unlisted(),
+                "rule 3, /w/A.md doesn't read back what was written",
+            ),
+            (
+                Flaw::ValueInId,
+                Case::new("unlisted", listening()).unlisted(),
+                "rule 9, /w/conformance-value-0.txt has a secret value in its id or label",
+            ),
+        ] {
+            assert_eq!(
+                check_all(&sample(flaw), &[case]),
+                Err(format!("sample conformance, unlisted: {what}")),
                 "{flaw:?}"
             );
         }

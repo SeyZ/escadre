@@ -31,6 +31,8 @@ fn list_in(fs: &MemoryFs, env: &[(&str, &str)]) -> Vec<ImportedAgent> {
                 env_present: BTreeSet::new(),
                 http: None,
                 account: None,
+                system_root: "/".into(),
+                state: None,
             },
             paths: Vec::new(),
         })
@@ -219,6 +221,45 @@ fn says_a_literal_stays_as_text_only_for_a_server_it_imports() {
     }
 }
 
+/// DECISIONS 115: a literal value that looks like a secret but fails M4's value rules can't be a
+/// variable, so it gets a row and never stays as text in escadre.yaml.
+#[test]
+fn refuses_text_that_looks_like_a_secret_and_can_t_be_a_variable() {
+    let canary = "ghp_canaryAAAAAAAAAAAAAAAAAAAAAAAA";
+    let leave = "leave this agent out of Escadre for now";
+    let env = |value: &str| {
+        format!("mcp_servers:\n  jira:\n    command: npx\n    env:\n      MODE: \"{value}\"\n")
+    };
+    let header = format!(
+        "mcp_servers:\n  jira:\n    url: https://mcp.example.com\n    headers:\n      X-Note: \"a {canary}\"\n"
+    );
+    let in_env = row(
+        S,
+        "mcp_servers.jira keeps text that looks like a secret in env MODE, and Escadre can't make it a variable (it isn't shown)",
+        Some(leave),
+    );
+    let in_header = row(
+        S,
+        "mcp_servers.jira keeps text that looks like a secret in header X-Note, and Escadre can't make it a variable (it isn't shown)",
+        Some(leave),
+    );
+    for (block, expected) in [
+        (env(&format!("{canary}!")), in_env.clone()),
+        (env(&format!("x {canary}")), in_env),
+        (header, in_header),
+    ] {
+        let agent = list(&profile(&block, "")).remove(0);
+        assert_eq!(agent.unsupported, [expected], "{block}");
+        assert!(agent.tools.is_empty());
+        assert!(!format!("{agent:?}").contains(canary), "{block}");
+    }
+    // A bearer token is judged without its `Bearer `, so a real one still becomes a variable.
+    let bearer = "mcp_servers:\n  jira:\n    url: https://mcp.example.com\n    headers:\n      Authorization: \"Bearer ghp_example123\"\n";
+    let agent = list(&profile(bearer, "")).remove(0);
+    assert_eq!(agent.unsupported, []);
+    assert_eq!(agent.vars.len(), 1);
+}
+
 #[test]
 fn says_why_each_profile_cant_be_imported_as_it_is() {
     let cases: Vec<(String, String, Vec<Unsupported>)> = vec![
@@ -360,6 +401,8 @@ fn never_quotes_profile_text_that_looks_like_a_secret() {
         ("model:\n  default: x\n  ghp_testtoken0123456789:\n    y: z\n".into(), String::new(), vec![row(S, &format!("holds settings Escadre doesn't manage {NOT_SHOWN}"), Some("move them out of the block, then rerun escadre import"))]),
         ("sk-testtoken0123456789: x\nagent: y\n".into(), String::new(), vec![row(S, &format!("holds settings Escadre doesn't manage: agent {NOT_SHOWN}"), Some("move them out of the block, then rerun escadre import"))]),
         ("mcp_servers:\n  ghp_testtoken0123456789:\n    command: npx\n".into(), String::new(), vec![row(S, &format!("has a server name Escadre can't use {NOT_SHOWN}"), Some("rename it with lowercase letters, digits and dashes (not shell, files or web)"))]),
+        // A valid tool name that looks like a secret goes through the same gate (DECISIONS 94).
+        ("mcp_servers:\n  sk-testtoken0123456789:\n    command: npx\n".into(), String::new(), vec![row(S, &format!("has a server name Escadre can't use {NOT_SHOWN}"), Some("rename it with lowercase letters, digits and dashes (not shell, files or web)"))]),
         ("mcp_servers:\n  github:\n    command: npx\n    ghp_testtoken0123456789: x\n".into(), String::new(), vec![row(S, &format!("mcp_servers.github uses settings Escadre doesn't manage {NOT_SHOWN}"), Some(SERVER_OUT))]),
         ("mcp_servers:\n  github:\n    command: npx\n    env:\n      ghp_testtoken0123456789: a\n      AKIATESTTOKEN0123456: b\n".into(), String::new(), vec![hidden_env]),
         ("mcp_servers:\n  docs:\n    url: https://mcp.example.com\n    headers:\n      xoxb-testtoken-0123: x\n".into(), String::new(), vec![row(S, "mcp_servers.docs has a header name that looks like it holds a secret, so it isn't shown", Some("rename it, then rerun escadre import"))]),
@@ -385,11 +428,13 @@ fn never_quotes_profile_text_that_looks_like_a_secret() {
             assert!(!shown.contains(token), "{block}{env}: {shown}");
         }
     }
-    // A command path is quoted in its warning only when it doesn't look like a secret.
-    let warnings = |command: &str| {
+    // A command path is quoted in its warning only when it doesn't look like a secret; one that
+    // looks secret is a row, never a warning (DECISIONS 121).
+    let listed = |command: &str| {
         let block = format!("mcp_servers:\n  github:\n    command: \"{command}\"\n");
-        list(&profile(&block, "")).remove(0).warnings
+        list(&profile(&block, "")).remove(0)
     };
+    let warnings = |command: &str| listed(command).warnings;
     assert_eq!(
         warnings("/opt/homebrew/bin/npx"),
         [Diagnostic::warning(
@@ -398,13 +443,15 @@ fn never_quotes_profile_text_that_looks_like_a_secret() {
         )
         .with_fix("use the command's name if it's on PATH")]
     );
+    let hidden = listed("/opt/ghp_testtoken0123456789/npx");
+    assert_eq!(hidden.warnings, []);
     assert_eq!(
-        warnings("/opt/ghp_testtoken0123456789/npx"),
-        [Diagnostic::warning(
-            "import/absolute-command",
-            format!("tools.github.command runs a command by absolute path {NOT_SHOWN}")
-        )
-        .with_fix("use the command's name if it's on PATH")]
+        hidden
+            .unsupported
+            .iter()
+            .map(|row| row.message.as_str())
+            .collect::<Vec<_>>(),
+        ["mcp_servers.github keeps a secret in its command"]
     );
     // A profile whose name looks like a secret is never named, not even in where its values are.
     let fs = MemoryFs::new();
@@ -486,6 +533,8 @@ fn round_trip(agent: AgentSpec) -> ImportedAgent {
         env_present: BTreeSet::new(),
         http: None,
         account: None,
+        system_root: "/".into(),
+        state: None,
     };
     let host = HostInfo {
         home: HOME.into(),
@@ -769,6 +818,8 @@ fn lists_the_profiles_of_the_root_hermes_home_names() {
                 env_present: BTreeSet::new(),
                 http: None,
                 account: None,
+                system_root: "/".into(),
+                state: None,
             },
             paths: Vec::new(),
         })
@@ -823,6 +874,8 @@ fn lists_what_it_cant_check_and_says_what_it_leaves_out() {
                 env_present: BTreeSet::new(),
                 http: None,
                 account: None,
+                system_root: "/".into(),
+                state: None,
             },
             paths: Vec::new(),
         })

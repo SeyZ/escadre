@@ -118,3 +118,152 @@ fn imports_a_reformatted_codex_agent_with_its_formatting_updates() {
     );
     tools.assert_only_version();
 }
+
+/// DECISIONS 95 (b): a malformed reference in a codex server's env that looks like a secret is
+/// named by its place only, in the preview, in `--json` and after `--yes`.
+#[test]
+fn hides_a_malformed_variable_that_looks_like_a_secret() {
+    let token = "ghp_abcdefghijklmnopqrstuvwxyz0123456789";
+    let tools = Tools::new(&["codex"]);
+    let p = written_elsewhere(&tools);
+    let config = p.home.path().join("agents/helper/.codex/config.toml");
+    let text = std::fs::read_to_string(&config).unwrap();
+    std::fs::write(
+        &config,
+        format!(
+            "{text}\n[mcp_servers.github]\ncommand = \"npx\"\nenv = {{ LOG = \"${{{token}}}\" }}\ndefault_tools_approval_mode = \"prompt\"\n"
+        ),
+    )
+    .unwrap();
+    let mut all = String::new();
+    for args in [
+        &["import", "helper"][..],
+        &["import", "--json"],
+        &["import", "--yes"],
+    ] {
+        let out = p.escadre_with(&tools).args(args).output().unwrap();
+        all += &String::from_utf8(out.stdout).unwrap();
+        all += &String::from_utf8(out.stderr).unwrap();
+    }
+    all += &std::fs::read_to_string(p.path("escadre.yaml")).unwrap_or_default();
+    assert!(
+        all.contains(
+            "malformed variable in tools.github.env.LOG (it looks like it holds a secret, so it isn't shown)"
+        ),
+        "{all}"
+    );
+    for part in [token, "abcdefghijklmnop"] {
+        assert!(!all.contains(part), "{all}");
+    }
+    tools.assert_only_version();
+}
+
+/// DECISIONS 99: an env key or header name with a token after a dot is named by its place only,
+/// in the preview, in `--json` and after `--yes`, and never reaches `escadre.yaml`.
+#[test]
+fn hides_a_dotted_env_key_or_header_name_that_looks_like_a_secret() {
+    let token = "ghp_abcdefghijklmnopqrstuvwxyz0123456789";
+    for (server, row) in [
+        (
+            format!(
+                "[mcp_servers.github]\ncommand = \"npx\"\nenv = {{ \"X.{token}\" = \"v\" }}\ndefault_tools_approval_mode = \"prompt\"\n"
+            ),
+            "mcp_servers.github keeps a secret in the file: env (it looks like it holds a secret, so it isn't shown)",
+        ),
+        (
+            format!(
+                "[mcp_servers.docs]\nurl = \"https://mcp.example.com/mcp\"\nhttp_headers = {{ \"X.{token}\" = \"reviewers\" }}\ndefault_tools_approval_mode = \"prompt\"\n"
+            ),
+            "mcp_servers.docs keeps a secret in the file: http_headers (it looks like it holds a secret, so it isn't shown)",
+        ),
+        // DECISIONS 100: a server name, the variable bearer_token_env_var names, and a malformed
+        // reference in a value.
+        (
+            format!(
+                "[mcp_servers.\"x.{token}\"]\ncommand = \"npx\"\ndefault_tools_approval_mode = \"prompt\"\n"
+            ),
+            "has a server name Escadre can't use (it looks like it holds a secret, so it isn't shown)",
+        ),
+        (
+            format!(
+                "[mcp_servers.docs]\nurl = \"https://mcp.example.com/mcp\"\nbearer_token_env_var = \"X.{token}\"\ndefault_tools_approval_mode = \"prompt\"\n"
+            ),
+            "mcp_servers.docs keeps a secret in the file: bearer_token_env_var (it looks like it holds a secret, so it isn't shown)",
+        ),
+        (
+            format!(
+                "[mcp_servers.github]\ncommand = \"npx\"\nenv = {{ GITHUB_URL = \"${{X.{token}}}\" }}\ndefault_tools_approval_mode = \"prompt\"\n"
+            ),
+            "malformed variable in tools.github.env.GITHUB_URL (it looks like it holds a secret, so it isn't shown)",
+        ),
+    ] {
+        let tools = Tools::new(&["codex"]);
+        let p = written_elsewhere(&tools);
+        let config = p.home.path().join("agents/helper/.codex/config.toml");
+        let text = std::fs::read_to_string(&config).unwrap();
+        std::fs::write(&config, format!("{text}\n{server}")).unwrap();
+        let mut all = String::new();
+        for args in [
+            &["import", "helper"][..],
+            &["import", "--json"],
+            &["import", "--yes"],
+        ] {
+            let out = p.escadre_with(&tools).args(args).output().unwrap();
+            all += &String::from_utf8(out.stdout).unwrap();
+            all += &String::from_utf8(out.stderr).unwrap();
+        }
+        all += &std::fs::read_to_string(p.path("escadre.yaml")).unwrap_or_default();
+        assert!(all.contains(row), "{all}");
+        for part in [token.to_string(), token.to_uppercase()] {
+            assert!(!all.contains(&part), "{all}");
+        }
+        tools.assert_only_version();
+    }
+}
+
+/// DECISIONS 100 (amended): a `ya29.` token after a dot in `disabled_tools` is a tool that looks
+/// like it holds a secret.
+#[test]
+fn hides_a_disabled_tool_holding_a_token_whose_prefix_has_a_dot() {
+    let token = "ya29.abcdefghijklmnopqrstuvwxyz0123456789";
+    let tools = Tools::new(&["codex"]);
+    let p = written_elsewhere(&tools);
+    let config = p.home.path().join("agents/helper/.codex/config.toml");
+    let text = std::fs::read_to_string(&config).unwrap();
+    std::fs::write(
+        &config,
+        format!(
+            "{text}\n[mcp_servers.github]\ncommand = \"npx\"\ndefault_tools_approval_mode = \"prompt\"\ndisabled_tools = [\"x.{token}\"]\n"
+        ),
+    )
+    .unwrap();
+    let mut all = String::new();
+    for args in [
+        &["import", "helper"][..],
+        &["import", "--json"],
+        &["import", "--yes"],
+    ] {
+        let out = p.escadre_with(&tools).args(args).output().unwrap();
+        all += &String::from_utf8(out.stdout).unwrap();
+        all += &String::from_utf8(out.stderr).unwrap();
+    }
+    all += &std::fs::read_to_string(p.path("escadre.yaml")).unwrap_or_default();
+    assert!(
+        all.contains(
+            "mcp_servers.github lists a tool that looks like it holds a secret, so it isn't shown"
+        ),
+        "{all}"
+    );
+    assert!(
+        all.contains("if it holds a secret, remove it from the tool's settings and add it to escadre.yaml as a variable; otherwise leave this agent out of Escadre for now"),
+        "{all}"
+    );
+    for part in [
+        token.to_string(),
+        token.to_uppercase(),
+        "abcdefghijklmnop".to_string(),
+    ] {
+        assert!(!all.contains(&part), "{all}");
+    }
+    tools.assert_only_version();
+}

@@ -523,13 +523,13 @@ fn never_shows_text_that_looks_like_a_secret() {
                 ]
             }
         ],
-        "metadata": { "escadre_agent": "sk-reviewer", "other": token }
+        "metadata": { "escadre_agent": "reviewer", "other": token }
     }));
     let agent = list(&ClaudeManagedAgents::default(), &account).remove(0);
     // A tag in M1's grammar is a name, shown like every agent name (DECISIONS 70).
     assert_eq!(
         (agent.name.as_str(), agent.native.as_str()),
-        ("sk-reviewer", hidden.as_str())
+        ("reviewer", hidden.as_str())
     );
     let row = |message: &str, fix: &str| Unsupported::new(&hidden, message).with_fix(fix);
     let rename = "rename it in the account with lowercase letters, digits and dashes (not shell, files or web), then rerun escadre import";
@@ -633,6 +633,40 @@ fn never_shows_text_that_looks_like_a_secret() {
 }
 
 #[test]
+fn never_takes_a_tag_that_looks_like_a_secret() {
+    // DECISIONS 95 (c): a tag that is a name but looks like a secret is never the agent's name,
+    // and never shows in a row or a warning, alone or shared.
+    let tag = "sk-proj-testtoken0123456789";
+    let account = FakeAccount::new();
+    let config = |name: &str| {
+        json!({
+            "name": name,
+            "model": "claude-opus-5-5",
+            "tools": [toolset(json!([]))],
+            "metadata": { "escadre_agent": tag }
+        })
+    };
+    let first = account.create_agent(config("writer"));
+    let second = account.create_agent(config("editor"));
+    let agents = list(&ClaudeManagedAgents::default(), &account);
+    let row = |id: &str, name: &str| {
+        Unsupported::new(
+            format!("{id} ({name})"),
+            "has an escadre_agent tag that looks like it holds a secret, so it isn't shown",
+        )
+        .with_fix(format!(
+            "set the metadata key escadre_agent to {name} on it, then rerun escadre import"
+        ))
+    };
+    for (agent, (id, name)) in agents.iter().zip([(&first, "writer"), (&second, "editor")]) {
+        assert_eq!(agent.name, name);
+        assert_eq!(agent.unsupported, [row(id, name)]);
+        assert_eq!(agent.warnings, []);
+    }
+    assert!(!format!("{agents:?}").contains("testtoken"));
+}
+
+#[test]
 fn blocks_agents_that_share_a_tag() {
     let account = FakeAccount::new();
     let config = json!({
@@ -668,4 +702,30 @@ fn lists_nothing_from_an_empty_account() {
             "GET /v1/skills?source=custom&limit=100"
         ]
     );
+}
+
+/// DECISIONS 95 (d): a server name that is a valid tool name but looks like a secret goes through
+/// the same check as one that isn't, and never reaches a tool or a row.
+#[test]
+fn hides_a_server_name_that_is_a_tool_name_but_looks_like_a_secret() {
+    let name = "sk-abcdefghijklmnopqrstu";
+    let (agent, id) = listed(json!({
+        "name": "reviewer",
+        "model": "claude-opus-5-5",
+        "mcp_servers": [{ "type": "url", "name": name, "url": "https://a.example.com/mcp" }],
+        "tools": [toolset(json!([])), { "type": "mcp_toolset", "mcp_server_name": name }],
+        "metadata": { "escadre_agent": "reviewer" }
+    }));
+    let rows: Vec<&str> = agent
+        .unsupported
+        .iter()
+        .map(|r| r.message.as_str())
+        .collect();
+    assert!(
+        rows.contains(&"has an mcp server name Escadre can't use (it looks like it holds a secret, so it isn't shown)"),
+        "{rows:?}"
+    );
+    assert!(agent.tools.is_empty());
+    let shown = format!("{agent:?}").replace(&id, "");
+    assert!(!shown.contains("abcdefghijklmnop"), "{shown}");
 }

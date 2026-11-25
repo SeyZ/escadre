@@ -49,6 +49,64 @@ writeFileSync(
   join(managed, "escadre.yaml"),
   "agents:\n  researcher:\n    provider: claude-managed-agents\n    model: claude-opus-5-5\n    role: ./researcher.md\n",
 );
+// A gemini-cli agent, named the long way, so the installed binary proves it ships the gemini-cli
+// provider. Like the others it's only validated: validate reads no settings file and runs nothing.
+const gemini = join(temp, "gemini-cli");
+mkdirSync(gemini);
+writeFileSync(join(gemini, "reviewer.md"), "Review pull requests.\n");
+writeFileSync(
+  join(gemini, "escadre.yaml"),
+  'agents:\n  reviewer:\n    provider: "@escadre/gemini-cli"\n    workspace: ./ws\n    role: ./reviewer.md\n    rights:\n      ask: [files.write]\n',
+);
+// A cursor agent, named the long way, so the installed binary proves it ships the cursor provider.
+// It's only validated too: validate reads no Cursor config and never runs agent.
+const cursor = join(temp, "cursor");
+mkdirSync(cursor);
+writeFileSync(join(cursor, "reviewer.md"), "Review pull requests.\n");
+writeFileSync(
+  join(cursor, "escadre.yaml"),
+  'agents:\n  reviewer:\n    provider: "@escadre/cursor"\n    workspace: ./ws\n    role: ./reviewer.md\n    rights:\n      ask: [shell]\n',
+);
+// An opencode agent, named the long way, so the installed binary proves it ships the opencode
+// provider. It's only validated too: validate reads no OpenCode config and never runs opencode.
+const opencode = join(temp, "opencode");
+mkdirSync(opencode);
+writeFileSync(join(opencode, "reviewer.md"), "Review pull requests.\n");
+writeFileSync(
+  join(opencode, "escadre.yaml"),
+  'agents:\n  reviewer:\n    provider: "@escadre/opencode"\n    workspace: ./ws\n    role: ./reviewer.md\n    rights:\n      deny: [shell]\n',
+);
+// A pi agent, named the long way, so the installed binary proves it ships the pi provider. Pi
+// never asks, so it allows what it runs, as its starter does. It's only validated too: validate
+// reads no Pi settings and never runs pi.
+const pi = join(temp, "pi");
+mkdirSync(pi);
+writeFileSync(join(pi, "reviewer.md"), "Review pull requests.\n");
+writeFileSync(
+  join(pi, "escadre.yaml"),
+  'agents:\n  reviewer:\n    provider: "@escadre/pi"\n    workspace: ./ws\n    role: ./reviewer.md\n    rights:\n      allow: [files.read, files.write, shell]\n',
+);
+// A kimi agent, named the long way, so the installed binary proves it ships the kimi provider.
+// Kimi has no starter, so the agent only denies shell. It's only validated too: validate reads no
+// Kimi settings and never runs kimi.
+const kimi = join(temp, "kimi");
+mkdirSync(kimi);
+writeFileSync(join(kimi, "reviewer.md"), "Review pull requests.\n");
+writeFileSync(
+  join(kimi, "escadre.yaml"),
+  'agents:\n  reviewer:\n    provider: "@escadre/kimi"\n    workspace: ./ws\n    role: ./reviewer.md\n    rights:\n      deny: [shell]\n',
+);
+// A grok-build agent, named the long way, so the installed binary proves it ships the grok-build
+// provider. It allows reads and web searches, as its starter does: Grok Build runs web searches
+// without asking. It's only validated too: validate reads no Grok Build settings and never runs
+// grok.
+const grok = join(temp, "grok-build");
+mkdirSync(grok);
+writeFileSync(join(grok, "reviewer.md"), "Review pull requests.\n");
+writeFileSync(
+  join(grok, "escadre.yaml"),
+  'agents:\n  reviewer:\n    provider: "@escadre/grok-build"\n    workspace: ./ws\n    role: ./reviewer.md\n    rights:\n      allow: [files.read, web.search]\n',
+);
 
 function fail(message) {
   console.error(`package test failed: ${message}`);
@@ -83,12 +141,31 @@ function check(label, binary, extraEnv = {}) {
   delete env.OPENCLAW_PROFILE;
   delete env.HERMES_HOME;
   delete env.ANTHROPIC_API_KEY;
+  delete env.GEMINI_CLI_SYSTEM_SETTINGS_PATH;
+  delete env.CURSOR_CONFIG_DIR;
+  delete env.XDG_CONFIG_HOME;
+  delete env.OPENCODE_CONFIG;
+  delete env.OPENCODE_CONFIG_DIR;
+  delete env.OPENCODE_CONFIG_CONTENT;
+  delete env.OPENCODE_DISABLE_CLAUDE_CODE_PROMPT;
+  delete env.PI_CODING_AGENT_DIR;
+  delete env.KIMI_CODE_HOME;
+  delete env.GROK_HOME;
+  delete env.GROK_CONFIG;
+  delete env.GROK_CONFIG_PATH;
+  delete env.GROK_SANDBOX;
   expect(`${label} --version`, run(binary, ["--version"], { env }), 0, `escadre ${launcher.version}\n`);
   expect(`${label} validate`, run(binary, ["validate", "--config", example], { env }), 0, "\n  ✓ escadre.yaml is valid (1 agent)\n");
   expect(`${label} validate (codex)`, run(binary, ["validate", "--config", join(codex, "escadre.yaml")], { env }), 0, "\n  ✓ escadre.yaml is valid (1 agent)\n");
   expect(`${label} validate (openclaw)`, run(binary, ["validate", "--config", join(openclaw, "escadre.yaml")], { env }), 0, "\n  ✓ escadre.yaml is valid (1 agent)\n");
   expect(`${label} validate (hermes)`, run(binary, ["validate", "--config", join(hermes, "escadre.yaml")], { env }), 0, "\n  ✓ escadre.yaml is valid (1 agent)\n");
   expect(`${label} validate (claude-managed-agents)`, run(binary, ["validate", "--config", join(managed, "escadre.yaml")], { env }), 0, "\n  ✓ escadre.yaml is valid (1 agent)\n");
+  expect(`${label} validate (gemini-cli)`, run(binary, ["validate", "--config", join(gemini, "escadre.yaml")], { env }), 0, "\n  ✓ escadre.yaml is valid (1 agent)\n");
+  expect(`${label} validate (cursor)`, run(binary, ["validate", "--config", join(cursor, "escadre.yaml")], { env }), 0, "\n  ✓ escadre.yaml is valid (1 agent)\n");
+  expect(`${label} validate (opencode)`, run(binary, ["validate", "--config", join(opencode, "escadre.yaml")], { env }), 0, "\n  ✓ escadre.yaml is valid (1 agent)\n");
+  expect(`${label} validate (pi)`, run(binary, ["validate", "--config", join(pi, "escadre.yaml")], { env }), 0, "\n  ✓ escadre.yaml is valid (1 agent)\n");
+  expect(`${label} validate (kimi)`, run(binary, ["validate", "--config", join(kimi, "escadre.yaml")], { env }), 0, "\n  ✓ escadre.yaml is valid (1 agent)\n");
+  expect(`${label} validate (grok-build)`, run(binary, ["validate", "--config", join(grok, "escadre.yaml")], { env }), 0, "\n  ✓ escadre.yaml is valid (1 agent)\n");
   expect(`${label} validate (missing config)`, run(binary, ["validate", "--config", join(temp, "missing.yaml")], { env }), 1);
 }
 

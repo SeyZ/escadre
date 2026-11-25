@@ -8,6 +8,12 @@ members = [
     "providers/openclaw",
     "providers/hermes",
     "providers/claude-managed-agents",
+    "providers/gemini-cli",
+    "providers/cursor",
+    "providers/opencode",
+    "providers/pi",
+    "providers/kimi",
+    "providers/grok-build",
     "crates/escadre",
     "crates/escadre-fake-tool",
 ]
@@ -27,6 +33,12 @@ escadre-codex = { path = "providers/codex", version = "0.1.0" }
 escadre-openclaw = { path = "providers/openclaw", version = "0.1.0" }
 escadre-hermes = { path = "providers/hermes", version = "0.1.0" }
 escadre-claude-managed-agents = { path = "providers/claude-managed-agents", version = "0.1.0" }
+escadre-gemini-cli = { path = "providers/gemini-cli", version = "0.1.0" }
+escadre-cursor = { path = "providers/cursor", version = "0.1.0" }
+escadre-opencode = { path = "providers/opencode", version = "0.1.0" }
+escadre-pi = { path = "providers/pi", version = "0.1.0" }
+escadre-kimi = { path = "providers/kimi", version = "0.1.0" }
+escadre-grok-build = { path = "providers/grok-build", version = "0.1.0" }
 indexmap = { version = "2", features = ["serde"] }
 json5 = "1"
 serde = { version = "1", features = ["derive"] }

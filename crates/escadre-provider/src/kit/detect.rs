@@ -1,6 +1,8 @@
 //! What every provider's `detect` shares (M7 spec §5): find the binary, run `--version` through
 //! the probe, and the warnings for a home without a binary or a binary without a version.
 
+use crate::kit::import::looks_secret;
+pub use crate::kit::paths::tilde;
 use crate::{DetectContext, Detection, Diagnostic, Error, Severity, VersionOutput};
 
 /// How a provider's tool shows up on a placement.
@@ -20,9 +22,15 @@ pub struct Tool<'a> {
 impl Tool<'_> {
     /// `installed` when the binary is found; the version only from an exit-0 line.
     pub fn detect(&self, ctx: &DetectContext) -> Detection {
+        self.detect_naming(ctx, None)
+    }
+
+    /// [`Tool::detect`] for a home the variable `var` locates: [`Tool::missing`] names it
+    /// through `var` when its path looks like it holds a secret (DECISIONS 118, 120 (a)).
+    pub fn detect_naming(&self, ctx: &DetectContext, var: Option<&str>) -> Detection {
         match ctx.probe.which(self.binary) {
             Ok(Some(path)) => self.run(ctx, &path),
-            Ok(None) => self.missing(ctx),
+            Ok(None) => self.missing(ctx, var),
             Err(error) => failed(error),
         }
     }
@@ -38,19 +46,21 @@ impl Tool<'_> {
         }
     }
 
-    /// No binary: a warning when its home exists.
-    pub fn missing(&self, ctx: &DetectContext) -> Detection {
+    /// No binary: a warning when its home exists. With `var`, the variable that locates the
+    /// home, a path that looks like it holds a secret reads `the folder <var> names` instead
+    /// (DECISIONS 118, 120 (a)); without one, the path is shown as it is.
+    pub fn missing(&self, ctx: &DetectContext, var: Option<&str>) -> Detection {
         let Some(home) = self.home.filter(|home| home.starts_with('/')) else {
             return Detection::default();
         };
-        match ctx.host.fs.exists(home) {
+        match self.home_exists(ctx, var) {
             Ok(true) => Detection {
                 diagnostics: vec![
                     Diagnostic::warning(
                         format!("{}/not-on-path", self.provider),
                         format!(
                             "{} exists, but {} isn't on PATH",
-                            tilde(home, &ctx.host.home),
+                            shown(ctx, home, var),
                             self.binary
                         ),
                     )
@@ -59,8 +69,33 @@ impl Tool<'_> {
                 ..Detection::default()
             },
             Ok(false) => Detection::default(),
-            Err(error) => failed(error),
+            Err(failed) => failed,
         }
+    }
+
+    /// Whether the home exists (false without one). A failed check is [`failed`]'s warning,
+    /// or `can't check the folder <var> names` when `var` locates a home whose path looks like
+    /// it holds a secret, since the error quotes the path (DECISIONS 120 (a)).
+    pub fn home_exists(
+        &self,
+        ctx: &DetectContext,
+        var: Option<&str>,
+    ) -> std::result::Result<bool, Detection> {
+        let Some(home) = self.home else {
+            return Ok(false);
+        };
+        ctx.host.fs.exists(home).map_err(|error| {
+            let diagnostic = error.into_diagnostic("provider/failed");
+            match var {
+                Some(var) if looks_secret(&tilde(home, &ctx.host.home)) => {
+                    warned(Diagnostic::warning(
+                        diagnostic.code,
+                        format!("can't check the folder {var} names"),
+                    ))
+                }
+                _ => warned(diagnostic),
+            }
+        })
     }
 
     /// Installed at `path`: its version, or `<p>/version`. The line is cleaned again first
@@ -101,6 +136,16 @@ impl Tool<'_> {
                 ),
             ],
         }
+    }
+}
+
+/// `home` as a row shows it: through `var`, the variable that locates it, when its path looks
+/// like it holds a secret (DECISIONS 118, 120 (a)); else as it is, `~` for the home.
+fn shown(ctx: &DetectContext, home: &str, var: Option<&str>) -> String {
+    let path = tilde(home, &ctx.host.home);
+    match var {
+        Some(var) if looks_secret(&path) => format!("the folder {var} names"),
+        _ => path,
     }
 }
 
@@ -147,14 +192,4 @@ pub fn dotted_version(line: &str) -> Option<String> {
         start = end;
     }
     None
-}
-
-/// `path` with a leading `home` written as `~`.
-pub fn tilde(path: &str, home: &str) -> String {
-    let home = home.trim_end_matches('/');
-    match path.strip_prefix(home) {
-        Some("") if !home.is_empty() => "~".into(),
-        Some(rest) if !home.is_empty() && rest.starts_with('/') => format!("~{rest}"),
-        _ => path.to_string(),
-    }
 }

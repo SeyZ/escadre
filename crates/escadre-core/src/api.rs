@@ -559,6 +559,7 @@ impl Accounts {
     /// The context of `provider`'s account whose key is in `key_var`: a file system that fails
     /// every call, an empty home and environment, and, once the key is known, `env_present`
     /// holding its variable and `http` the account's transport. Without the key `http` is `None`.
+    /// Its `system_root` is `/`: `HostPool` sets this machine's.
     pub fn context(&self, provider: &str, key_var: &str) -> Result<ProviderContext<'_>> {
         let slot = self
             .slots
@@ -607,6 +608,8 @@ impl Accounts {
                 key_var: key_var.to_string(),
                 base_url,
             }),
+            system_root: "/".into(),
+            state: None,
         })
     }
 }

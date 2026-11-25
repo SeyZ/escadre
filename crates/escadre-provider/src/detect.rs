@@ -75,9 +75,14 @@ pub struct DetectContext<'a> {
 impl<'a> DetectContext<'a> {
     /// `detect` on `host` with `probe`, and without `host`'s transport: an API placement's
     /// context carries one once its key is known, and detecting never sends a request (§3.1).
+    /// Nor a state: only `inspect` gets one (M8 spec §3.2).
     pub fn new(host: ProviderContext<'a>, probe: &'a dyn Probe) -> DetectContext<'a> {
         DetectContext {
-            host: ProviderContext { http: None, ..host },
+            host: ProviderContext {
+                http: None,
+                state: None,
+                ..host
+            },
             probe,
         }
     }

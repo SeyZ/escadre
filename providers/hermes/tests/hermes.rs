@@ -52,6 +52,7 @@ fn declares_its_name_environment_channels_and_gateway() {
             channels: Some(ChannelSupport {
                 types: vec![kind(ChannelKind::Slack), kind(ChannelKind::Telegram)],
             }),
+            ..Capabilities::default()
         }
     );
     assert_eq!(
@@ -1146,6 +1147,43 @@ fn refuses_two_tool_variables_with_one_value() {
             .collect::<Vec<_>>(),
         ["support's tools use one value twice (A_TOKEN and B_TOKEN have the same value)"]
     );
+
+    // DECISIONS 114 (a): a name that looks like a secret hides both names.
+    let embedded = "X_ghp_abcdefghijklmnopqrstuvwxyz0123456789";
+    for hidden in ["X_AKIAIOSFODNN7EXAMPLE", embedded] {
+        let hiding = AgentSpec {
+            tools: vec![ToolSpec::Stdio {
+                name: "on".into(),
+                command: "uvx".into(),
+                args: vec![],
+                env: [
+                    ("A".to_string(), format!("${{{hidden}}}")),
+                    ("B".to_string(), "${B_TOKEN}".to_string()),
+                ]
+                .into_iter()
+                .collect(),
+            }],
+            ..base()
+        };
+        let refused = shared(&with_vars(
+            hiding,
+            &[(hidden, "a-token-1234"), ("B_TOKEN", "a-token-1234")],
+        ));
+        assert_eq!(
+            refused
+                .iter()
+                .map(|d| d.message.as_str())
+                .collect::<Vec<_>>(),
+            [
+                "support's tools use one value twice (two of their variables have the same value) (it looks like it holds a secret, so it isn't shown)"
+            ]
+        );
+        let text = format!("{refused:?}");
+        assert!(
+            !text.contains("AKIAIOSFODNN7EXAMPLE") && !text.contains("ghp_abc"),
+            "{text}"
+        );
+    }
 
     // Distinct values, a value not resolved, a server left out, and a channel's token (in its own
     // block of `.env`) all pass.

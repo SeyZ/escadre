@@ -566,6 +566,8 @@ mod tests {
             env_present: Default::default(),
             http: None,
             account: None,
+            system_root: "/".into(),
+            state: None,
         };
         let ssh: Arc<dyn SshRunner> =
             Arc::new(|_: &[String], _: Option<&str>| -> SshOutput { unreachable!("no host") });

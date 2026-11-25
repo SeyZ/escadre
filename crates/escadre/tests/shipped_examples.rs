@@ -7,7 +7,7 @@ mod common;
 
 use std::path::{Path, PathBuf};
 
-use common::empty_project;
+use common::{Project, copy_to_temp, empty_project};
 use serde_json::Value;
 
 /// Every entry of `dir`, never following a symlink, dotfiles left out, sorted.
@@ -91,8 +91,9 @@ fn validates_and_plans_every_example_as_recorded() {
                 "{name}/{file}"
             );
         }
-        let config = dir.join("escadre.yaml");
-        let p = empty_project();
+        // A copy of the example, so the jail's roots stay out of the checkout (DECISIONS 96).
+        let p = Project::in_dir(copy_to_temp(&dir));
+        let config = p.path("escadre.yaml");
         p.escadre()
             .args(["validate", "--config"])
             .arg(&config)
@@ -109,6 +110,6 @@ fn validates_and_plans_every_example_as_recorded() {
             .assert()
             .code(0)
             .stdout(expected);
-        assert!(!dir.join(".escadre").exists(), "plan writes nothing");
+        assert!(!p.path(".escadre").exists(), "plan writes nothing");
     }
 }

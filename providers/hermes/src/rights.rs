@@ -1,6 +1,7 @@
 //! How rights land on Hermes (M5 spec §5): built-ins turn whole toolsets off on every platform,
 //! and `<tool>.*` leaves a server out of `mcp_servers`.
 
+use escadre_provider::kit::grammar::references;
 use escadre_provider::{AgentSpec, BuiltinRight, Right, ToolSpec};
 
 /// Toolsets of the `cli` platform, in Hermes's documented order (CONFIG L1570-1611).
@@ -78,19 +79,6 @@ pub fn tool_variables(agent: &AgentSpec) -> impl Iterator<Item = &str> {
             ToolSpec::Stdio { env, .. } => env.values().collect(),
             ToolSpec::Http { headers, .. } => headers.values().collect(),
         };
-        values.into_iter().flat_map(|v| variables(v))
+        values.into_iter().flat_map(|v| references(v))
     })
-}
-
-/// The variable names in `value`, in order: every `${NAME}`.
-pub fn variables(value: &str) -> Vec<&str> {
-    let mut names = Vec::new();
-    let mut rest = value;
-    while let Some(start) = rest.find("${") {
-        let after = &rest[start + 2..];
-        let Some(end) = after.find('}') else { break };
-        names.push(&after[..end]);
-        rest = &after[end + 1..];
-    }
-    names
 }

@@ -3,15 +3,16 @@
 //! compared only once they're resolved.
 
 use escadre_provider::kit::dotenv::{self, EnvLine};
+use escadre_provider::kit::import::HEADER;
+use escadre_provider::kit::values::shared;
 use escadre_provider::{
     AgentSpec, ChannelKind, ChannelSpec, Diagnostic, ProviderContext, Result, read_block,
     remove_block,
 };
 
-use crate::check;
 use crate::paths::{Profile, is_name, profile, tilde};
-use crate::render::{MANAGED_HEADER, SETTINGS, settings};
-use crate::rights::toolsets_off;
+use crate::render::{SETTINGS, settings};
+use crate::rights::{tool_variables, toolsets_off};
 use crate::{BLOCK, materialized};
 
 /// The host variables whose presence `inspect` reads (`Provider::env_presence`).
@@ -85,7 +86,7 @@ pub fn inspect(agent: &AgentSpec, ctx: &ProviderContext) -> Result<Vec<Diagnosti
         look.secrets_and_instructions(&mut found)?;
     }
     // Not a row of the table, and the same on every host (DECISIONS 55).
-    found.extend(check::shared_values(agent));
+    found.extend(shared("hermes", agent, tool_variables(agent)));
     Ok(found
         .into_iter()
         .map(|d| {
@@ -685,7 +686,7 @@ impl Look<'_> {
         }
         if let Some(workspace) = &self.agent.workspace {
             let agents_md = fs.read(&format!("{workspace}/AGENTS.md"))?;
-            if agents_md.is_some_and(|text| !text.starts_with(MANAGED_HEADER.trim_end())) {
+            if agents_md.is_some_and(|text| !text.starts_with(HEADER)) {
                 found.push(
                     Diagnostic::warning(
                         "hermes/workspace-agents",

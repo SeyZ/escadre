@@ -2,9 +2,10 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;
 
+use escadre_provider::kit::import::{NOT_SHOWN, looks_secret};
 use escadre_provider::{
     AgentSpec, Budget, ChannelSpec, Diagnostic, HostInfo, PathSegment, Provider, Resource, Result,
-    Rights, Secret, SkillFile, SkillSpec, ToolSpec,
+    Rights, Secret, SkillFile, SkillSpec, Sources, ToolSpec,
 };
 use indexmap::IndexMap;
 
@@ -533,21 +534,48 @@ impl<'a> Resolver<'a> {
     }
 
     fn check_tool_variables(&mut self, name: &str, tool: &RawTool) -> bool {
-        let mut check = |value: &str, path: Vec<PathSegment>| -> bool {
-            if let Some(bad) = malformed_variable(value) {
+        let mut ok = true;
+        // DECISIONS 104 (e): variables expand only in values, so one in an env key or a header
+        // name would reach the tool as written. One error per tool and field.
+        let keys = [
+            (&tool.env, "env", "a key"),
+            (&tool.headers, "headers", "a header name"),
+        ];
+        for (map, field, what) in keys {
+            if map
+                .as_ref()
+                .is_some_and(|map| map.keys().any(|key| key.contains("${")))
+            {
                 self.push(
                     Diagnostic::error(
-                        "tool/bad-variable",
-                        format!("malformed variable \"{}\" in {}", bad, dotted(&path, "")),
+                        "tool/variable-in-name",
+                        format!(
+                            "tools.{name}.{field} has a variable in {what}, and Escadre expands variables only in values"
+                        ),
                     )
-                    .with_fix("use ${NAME} with uppercase letters, digits and underscores"),
+                    .with_fix("write that key out"),
+                    vec!["tools".into(), name.into(), field.into()],
+                );
+                ok = false;
+            }
+        }
+        let mut check = |value: &str, path: Vec<PathSegment>| -> bool {
+            if let Some(bad) = malformed_variable(value) {
+                // DECISIONS 95 (b): import copies tool text here, so a secret is never quoted; the
+                // reference is judged without its `${` and `}`.
+                let message = match looks_secret(&bad.replace(['$', '{', '}'], " ")) {
+                    true => format!("malformed variable in {} {NOT_SHOWN}", dotted(&path, "")),
+                    false => format!("malformed variable \"{}\" in {}", bad, dotted(&path, "")),
+                };
+                self.push(
+                    Diagnostic::error("tool/bad-variable", message)
+                        .with_fix("use ${NAME} with uppercase letters, digits and underscores"),
                     path,
                 );
                 return false;
             }
             true
         };
-        let mut ok = true;
         if let Some(command) = &tool.command {
             ok &= check(command, vec!["tools".into(), name.into(), "command".into()]);
         }
@@ -806,17 +834,25 @@ impl<'a> Resolver<'a> {
             })
         };
 
+        let body = strip_front_matter(&role);
         let mut spec = AgentSpec {
             name: name.to_string(),
             provider: name_of_provider.to_string(),
             model: raw.model.clone(),
             workspace,
-            role: strip_front_matter(&role).to_string(),
+            role: body.to_string(),
             skills,
             tools,
             rights,
             budget,
             channels: listens.into_iter().map(|(_, c)| c).collect(),
+            sources: Sources {
+                workspace: raw.workspace.clone(),
+                role: raw.role.clone(),
+                // The lines the front matter took, plus one.
+                role_line: role[..role.len() - body.len()].matches('\n').count() + 1,
+                skills: raw.skills.clone(),
+            },
             ..AgentSpec::default()
         };
         let checks = provider.check(&spec);

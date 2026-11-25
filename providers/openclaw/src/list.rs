@@ -4,9 +4,10 @@
 //! and text from `openclaw.json` only when it passes M1's name grammar or doesn't look like a
 //! secret (DECISIONS 80).
 
+use escadre_provider::kit::grammar::{is_name, is_slack_channel, is_telegram_chat};
 use escadre_provider::kit::import::{
-    NOT_SHOWN, SecretSlot, agent_name, instruction_body, is_variable, looks_secret,
-    variable_candidates,
+    NOT_SHOWN, SecretSlot, agent_name, instruction_body, is_variable, listed, looks_secret,
+    quotable, variable_candidates,
 };
 use escadre_provider::kit::json_keys::{Pointer, Segment, Syntax, key_id, parse};
 use escadre_provider::kit::walk::{skills, unreadable};
@@ -21,54 +22,9 @@ use crate::paths::{config_file, tilde};
 
 const KEEP_OUT: &str = "out of Escadre for now if they restrict it (sandbox and skills do); otherwise remove them, then rerun escadre import";
 
-/// `^[a-z][a-z0-9-]{0,62}$`: M1's agent and channel names.
-fn is_name(s: &str) -> bool {
-    (1..=63).contains(&s.len())
-        && s.starts_with(|c: char| c.is_ascii_lowercase())
-        && s.chars()
-            .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-')
-}
-
-/// A Slack channel ID as M4 checks it: `C` or `G`, then at least six uppercase letters or digits.
-fn is_slack_channel(id: &str) -> bool {
-    id.len() >= 7
-        && id.starts_with(['C', 'G'])
-        && id[1..]
-            .chars()
-            .all(|c| c.is_ascii_uppercase() || c.is_ascii_digit())
-}
-
-/// A Telegram chat ID as M4 checks it: `-?[1-9][0-9]{0,18}`.
-fn is_telegram_chat(id: &str) -> bool {
-    let digits = id.strip_prefix('-').unwrap_or(id);
-    (1..=19).contains(&digits.len())
-        && digits.starts_with(|c: char| ('1'..='9').contains(&c))
-        && digits.chars().all(|c| c.is_ascii_digit())
-}
-
-/// The keys a row may quote from the file, joined with `, ` (empty when none can be), and
-/// ` (it looks like ...)` when it left out one that looks like a secret (DECISIONS 80).
-fn quotable(keys: &[String]) -> (String, String) {
-    let shown: Vec<&str> = keys
-        .iter()
-        .map(String::as_str)
-        .filter(|k| !looks_secret(k))
-        .collect();
-    let hidden = match shown.len() < keys.len() {
-        true => format!(" {NOT_SHOWN}"),
-        false => String::new(),
-    };
-    (shown.join(", "), hidden)
-}
-
 /// `holds settings Escadre doesn't manage: a, b`, with only the keys [`quotable`] shows.
 fn beyond(keys: &[String]) -> String {
-    match quotable(keys) {
-        (shown, hidden) if shown.is_empty() => {
-            format!("holds settings Escadre doesn't manage{hidden}")
-        }
-        (shown, hidden) => format!("holds settings Escadre doesn't manage: {shown}{hidden}"),
-    }
+    format!("holds settings Escadre doesn't manage{}", listed(keys))
 }
 
 /// A token value that reads a variable, `${NAME}` or anything else holding `${`: whether it may
@@ -197,9 +153,9 @@ impl File<'_> {
     /// The `n`th entry, `id`, as a candidate with every reason it can't be imported as it is.
     fn agent(&self, n: usize, id: &str, entry: &Value) -> Result<ImportedAgent> {
         let fs = self.ctx.host.fs;
-        let named = is_name(id);
-        // An id that isn't a name and looks like a secret is never shown, not even as a name.
-        let hidden = !named && looks_secret(id);
+        // An id that looks like a secret is never shown, not even as a name (DECISIONS 95).
+        let hidden = looks_secret(id);
+        let named = is_name(id) && !hidden;
         let label = match hidden {
             true => "agents.entries".to_string(),
             false => format!("agents.entries.{id}"),

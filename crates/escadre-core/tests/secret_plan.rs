@@ -590,6 +590,8 @@ fn shows_inspect_the_values_it_has_and_hides_escadres_own_inputs() {
         env_present: BTreeSet::from(["SLACK_SOCKET".to_string()]),
         http: None,
         account: None,
+        system_root: "/".into(),
+        state: None,
     };
     let inputs = values(&SET[..1]);
     let out = compute_plan_with(
@@ -678,6 +680,8 @@ fn shows_every_call_on_this_machine_the_same_names_present() {
         env_present: BTreeSet::from(["SLACK_SOCKET".to_string()]),
         http: None,
         account: None,
+        system_root: "/".into(),
+        state: None,
     };
     let out = compute_plan_with(&agents, &State::empty(), &providers, &local, &values(SET));
     let state = apply_plan(

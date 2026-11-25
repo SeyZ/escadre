@@ -6,7 +6,7 @@ use common::{FakeProvider, config_path, fake, resolver, test_host, write_config,
 use escadre_core::{Resolution, load_config, resolve_config};
 use escadre_provider::{
     AgentSpec, Budget, BuiltinRight, Diagnostic, HostInfo, Location, Resource, Right, Rights,
-    SkillFile, SkillSpec, ToolSpec,
+    SkillFile, SkillSpec, Sources, ToolSpec,
 };
 use indexmap::IndexMap;
 
@@ -129,6 +129,12 @@ agents:
                 currency: "usd".into(),
                 period: "month".into()
             }),
+            sources: Sources {
+                workspace: Some("./agents/reviewer".into()),
+                role: "./roles/reviewer.md".into(),
+                role_line: 1,
+                skills: vec!["./skills/code-review".into()],
+            },
             ..Default::default()
         }
     );
@@ -150,6 +156,39 @@ fn strips_front_matter_from_role_files() {
         )],
     );
     assert_eq!(out.agents[0].spec.role, "Review pull requests.\n");
+}
+
+#[test]
+fn remembers_the_paths_as_written_and_the_line_the_role_starts_at() {
+    let (_dir, out) = resolve(
+        &agents(&format!(
+            "{REVIEWER}    workspace: ~/agents/x\n    skills: [skills/code-review]\n"
+        )),
+        &[(
+            "roles/reviewer.md",
+            "---\ntitle: Reviewer\n---\nReview pull requests.\n",
+        )],
+    );
+    assert_eq!(out.diagnostics, vec![]);
+    assert_eq!(
+        out.agents[0].spec.sources,
+        Sources {
+            workspace: Some("~/agents/x".into()),
+            role: "./roles/reviewer.md".into(),
+            role_line: 4,
+            skills: vec!["skills/code-review".into()],
+        }
+    );
+    let (_dir, out) = resolve(&agents(REVIEWER), &[]);
+    assert_eq!(
+        out.agents[0].spec.sources,
+        Sources {
+            workspace: None,
+            role: "./roles/reviewer.md".into(),
+            role_line: 1,
+            skills: vec![],
+        }
+    );
 }
 
 #[test]
@@ -233,6 +272,13 @@ rejects! {
     rejects_a_malformed_variable: tool("{command: x, env: {TOKEN: \"${github token}\"}}"), &[]
         => "tool/bad-variable", "malformed variable \"${github token}\" in tools.github.env.TOKEN",
         Some("use ${NAME} with uppercase letters, digits and underscores");
+    // DECISIONS 104 (e): one error per tool and field, however many keys hold a variable.
+    rejects_a_variable_in_an_env_key: tool("{command: x, env: {\"${PREFIX}_TOKEN\": \"${T}\", \"A_${B}\": c, LOG: d}}"), &[]
+        => "tool/variable-in-name", "tools.github.env has a variable in a key, and Escadre expands variables only in values",
+        Some("write that key out");
+    rejects_a_variable_in_a_header_name: tool("{url: \"https://x\", headers: {\"X-${TEAM}\": v, Accept: \"${T}\"}}"), &[]
+        => "tool/variable-in-name", "tools.github.headers has a variable in a header name, and Escadre expands variables only in values",
+        Some("write that key out");
     rejects_an_unknown_provider: agents("    provider: nope\n    role: ./roles/reviewer.md\n"), &[]
         => "provider/unknown", "unknown provider \"nope\"", Some("available providers: fake");
     rejects_another_official_name: agents("    provider: \"@escadre/nope\"\n    role: ./roles/reviewer.md\n"), &[]

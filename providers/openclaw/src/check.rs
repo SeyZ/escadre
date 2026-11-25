@@ -1,5 +1,7 @@
 //! `check` (M4 spec §7.7): what `openclaw` can't express yet fails `validate`.
 
+use escadre_provider::kit::model::is_provider_model;
+use escadre_provider::kit::rights::text;
 use escadre_provider::{AgentSpec, Diagnostic, PathSegment, Right, SkillFile, SkillSpec};
 
 pub fn check(agent: &AgentSpec) -> Vec<Diagnostic> {
@@ -52,14 +54,14 @@ pub fn check(agent: &AgentSpec) -> Vec<Diagnostic> {
         push(
             Diagnostic::error(
                 "openclaw/cant-allow",
-                format!("escadre can't set {} on openclaw yet", show(right)),
+                format!("escadre can't set {} on openclaw yet", text(right)),
             )
             .with_fix("remove it from allow; openclaw's own tool policy then decides"),
             &["rights", "allow"],
         );
     }
     for right in &agent.rights.ask {
-        let right = show(right);
+        let right = text(right);
         push(
             Diagnostic::error(
                 "openclaw/cant-ask",
@@ -73,7 +75,7 @@ pub fn check(agent: &AgentSpec) -> Vec<Diagnostic> {
         push(
             Diagnostic::error(
                 "openclaw/cant-deny",
-                format!("escadre can't deny {} on openclaw yet", show(right)),
+                format!("escadre can't deny {} on openclaw yet", text(right)),
             )
             .with_fix(format!(
                 "remove it from deny, or move {name} to a provider that can deny it"
@@ -149,23 +151,4 @@ pub fn skill_hash(name: &str, index: usize, skill: &SkillSpec, file: &SkillFile)
 
 fn is_builtin(right: &Right) -> bool {
     matches!(right, Right::Builtin(_))
-}
-
-/// A right as `escadre.yaml` writes it: `files.read`, `github.get_pull_request`, `github.*`.
-fn show(right: &Right) -> String {
-    match right {
-        Right::Builtin(builtin) => builtin.as_str().to_string(),
-        Right::Mcp { tool, name } => format!("{tool}.{name}"),
-    }
-}
-
-/// `^[^\s/]+/\S+$`: OpenClaw's `provider/model` form.
-fn is_provider_model(model: &str) -> bool {
-    let Some((provider, name)) = model.split_once('/') else {
-        return false;
-    };
-    !provider.is_empty()
-        && !name.is_empty()
-        && !provider.chars().any(char::is_whitespace)
-        && !name.chars().any(char::is_whitespace)
 }

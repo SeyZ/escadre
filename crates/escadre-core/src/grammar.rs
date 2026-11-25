@@ -1,27 +1,9 @@
 //! The small grammars of `escadre.yaml` (names, variables, budgets), without a regex engine.
 
-/// Tool names that would clash with built-in rights.
-pub const RESERVED_TOOL_NAMES: [&str; 3] = ["shell", "files", "web"];
-
-/// `^[a-z][a-z0-9-]{0,62}$`: agent, tool and provider names.
-pub fn is_name(s: &str) -> bool {
-    let bytes = s.as_bytes();
-    (1..=63).contains(&bytes.len())
-        && bytes[0].is_ascii_lowercase()
-        && bytes
-            .iter()
-            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || *b == b'-')
-}
-
-/// `^[A-Z_][A-Z0-9_]*$`: the `NAME` in `${NAME}`.
-pub fn is_variable_name(s: &str) -> bool {
-    let bytes = s.as_bytes();
-    !bytes.is_empty()
-        && (bytes[0].is_ascii_uppercase() || bytes[0] == b'_')
-        && bytes
-            .iter()
-            .all(|b| b.is_ascii_uppercase() || b.is_ascii_digit() || *b == b'_')
-}
+use escadre_provider::kit::grammar::first_variable;
+pub use escadre_provider::kit::grammar::{
+    RESERVED_TOOL_NAMES, is_name, is_variable_name, variables_in,
+};
 
 /// `^[a-z_][a-z0-9_.-]{0,31}$`: an SSH user name.
 pub fn is_user(s: &str) -> bool {
@@ -87,28 +69,6 @@ pub fn variable_form(value: &str) -> VariableForm<'_> {
         Some(name) if is_variable_name(name) => VariableForm::Exact(name),
         _ => VariableForm::Around(first_variable(value)),
     }
-}
-
-/// The name of the first `${NAME}` in `value`.
-fn first_variable(value: &str) -> Option<&str> {
-    let start = value.find("${")? + 2;
-    let end = value[start..].find('}')? + start;
-    Some(&value[start..end])
-}
-
-/// The name in each well-formed `${NAME}` of `value`, in order.
-pub fn variables_in(value: &str) -> Vec<&str> {
-    let mut names = Vec::new();
-    let mut rest = value;
-    while let Some(start) = rest.find("${") {
-        let after = &rest[start + 2..];
-        let Some(end) = after.find('}') else { break };
-        if is_variable_name(&after[..end]) {
-            names.push(&after[..end]);
-        }
-        rest = &after[end + 1..];
-    }
-    names
 }
 
 /// `^\d+(\.\d{1,2})?usd/month$`, returning the amount.

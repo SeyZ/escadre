@@ -141,6 +141,7 @@ impl Provider for Hermes {
             channels: Some(ChannelSupport {
                 types: vec![kind(ChannelKind::Slack), kind(ChannelKind::Telegram)],
             }),
+            ..Capabilities::default()
         }
     }
 

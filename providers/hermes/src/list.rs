@@ -6,15 +6,17 @@
 //! or doesn't look like a secret (DECISIONS 80).
 
 use escadre_provider::kit::dotenv::{self, EnvLine};
+use escadre_provider::kit::grammar::{is_slack_user, is_telegram_user};
 use escadre_provider::kit::import::{
-    NOT_SHOWN, SecretSlot, agent_name, follows_value_rules, instruction_body, is_literal,
-    is_secret_name, is_variable, literal_url, literal_value, looks_secret, secret_flag,
-    url_has_credential, variable_candidates,
+    NOT_SHOWN, SecretSlot, agent_name, args_secret, bad_server_name, command_secret,
+    command_warnings, follows_value_rules, hidden_key, instruction_body, is_secret_name, listed,
+    literal_url, literal_value, looks_secret, plain_reference, push_once, take_value as take,
+    unusable_secret, unusable_secret_row, url_has_credential,
 };
 use escadre_provider::kit::walk::{skills, unreadable};
 use escadre_provider::{
-    ChannelSpec, Diagnostic, EntryKind, Error, ImportedAgent, ImportedSecret, ListContext, Result,
-    Secret, ToolSpec, Unsupported, read_block,
+    ChannelSpec, Diagnostic, EntryKind, Error, ImportedAgent, ListContext, Result, ToolSpec,
+    Unsupported, read_block,
 };
 
 use crate::BLOCK;
@@ -306,20 +308,10 @@ impl<'a> Profile<'a> {
         a: &mut ImportedAgent,
         rows: &mut Vec<Unsupported>,
     ) {
-        if !is_name(server) || matches!(server, "shell" | "files" | "web") {
-            let shown = match looks_secret(server) {
-                true => format!(" {NOT_SHOWN}"),
-                false => format!(": {}", serde_json::Value::from(server)),
-            };
-            rows.push(
-                Unsupported::new(
-                    IN_SETTINGS,
-                    format!("has a server name Escadre can't use{shown}"),
-                )
-                .with_fix(
-                    "rename it with lowercase letters, digits and dashes (not shell, files or web)",
-                ),
-            );
+        if let Some(row) = bad_server_name(IN_SETTINGS, server, |name| {
+            serde_json::Value::from(name).to_string()
+        }) {
+            rows.push(row);
             return;
         }
         let at = format!("mcp_servers.{server}");
@@ -357,11 +349,11 @@ impl<'a> Profile<'a> {
         // A value that reads a variable: Escadre writes values there (M5 §6). It's quoted only
         // when it's one plain `${NAME}` that doesn't look like a secret (R6, DECISIONS 80).
         let reads = |what: &str, key: &str, value: &str| {
-            let shown = match is_variable(value) && !looks_secret(&value[2..value.len() - 1]) {
-                true => {
+            let shown = match plain_reference(value) {
+                Some(value) => {
                     format!("{at} reads {what} {key} from {value}, and Escadre writes values there")
                 }
-                false => format!(
+                None => format!(
                     "{at} reads {what} {key} from a variable, and Escadre writes values there"
                 ),
             };
@@ -370,30 +362,12 @@ impl<'a> Profile<'a> {
             )
         };
         // A key that looks like a secret is never shown, and never goes to `escadre.yaml`.
-        let hidden_key = |what: &str| {
-            Unsupported::new(
-                IN_SETTINGS,
-                format!("{at} has {what} that looks like it holds a secret, so it isn't shown"),
-            )
-            .with_fix("rename it, then rerun escadre import")
-        };
+        let hidden_key = |what: &str| hidden_key(IN_SETTINGS, &at, what);
         match entry {
             Server::Stdio { command, args, env } => {
-                let line: Vec<String> = std::iter::once(command.clone())
-                    .chain(args.iter().cloned())
-                    .collect();
                 // R9: a secret in the args is refused, naming only what `secret_flag` names.
-                if let Some(flag) = secret_flag(&line) {
-                    rows.push(
-                        Unsupported::new(
-                            IN_SETTINGS,
-                            format!("{at} keeps a secret in its args: {flag}"),
-                        )
-                        .with_fix(
-                            "pass it through an environment variable, then rerun escadre import",
-                        ),
-                    );
-                }
+                rows.extend(command_secret(IN_SETTINGS, &at, command));
+                rows.extend(args_secret(IN_SETTINGS, &at, command, args));
                 let mut kept = indexmap::IndexMap::new();
                 let mut literals = Vec::new();
                 for (key, value) in env {
@@ -403,6 +377,9 @@ impl<'a> Profile<'a> {
                         rows.push(reads("env", key, value));
                     } else if value.is_empty() {
                         kept.insert(key.clone(), String::new());
+                    } else if unusable_secret(value) {
+                        // DECISIONS 115: it can't be a variable, and never stays as text.
+                        rows.push(unusable_secret_row(IN_SETTINGS, &at, "env", key));
                     } else if !is_secret_name(key) && !follows_value_rules(value) {
                         // DECISIONS 87: text no rule makes a secret stays text.
                         literals.push(literal_value(&format!("tools.{server}.env.{key}")));
@@ -420,24 +397,7 @@ impl<'a> Profile<'a> {
                     return;
                 }
                 a.warnings.extend(literals);
-                if args.iter().any(|arg| is_literal(arg)) {
-                    a.warnings
-                        .push(literal_value(&format!("tools.{server}.args")));
-                }
-                if command.starts_with('/') {
-                    let message = match looks_secret(command) {
-                        true => format!(
-                            "tools.{server}.command runs a command by absolute path {NOT_SHOWN}"
-                        ),
-                        false => format!(
-                            "tools.{server}.command is an absolute path ({command}), so it only works where that file exists"
-                        ),
-                    };
-                    a.warnings.push(
-                        Diagnostic::warning("import/absolute-command", message)
-                            .with_fix("use the command's name if it's on PATH"),
-                    );
-                }
+                a.warnings.extend(command_warnings(server, command, args));
                 a.tools.push(ToolSpec::Stdio {
                     name: server.to_string(),
                     command: command.clone(),
@@ -467,14 +427,19 @@ impl<'a> Profile<'a> {
                         kept.insert(header.clone(), String::new());
                         continue;
                     }
+                    let token = value
+                        .strip_prefix("Bearer ")
+                        .filter(|t| !t.is_empty() && header.eq_ignore_ascii_case("authorization"));
+                    // DECISIONS 115: it can't be a variable, and never stays as text.
+                    if unusable_secret(token.unwrap_or(value)) {
+                        rows.push(unusable_secret_row(IN_SETTINGS, &at, "header", header));
+                        continue;
+                    }
                     if !is_secret_name(header) && !follows_value_rules(value) {
                         literals.push(literal_value(&format!("tools.{server}.headers.{header}")));
                         kept.insert(header.clone(), value.clone());
                         continue;
                     }
-                    let token = value
-                        .strip_prefix("Bearer ")
-                        .filter(|t| !t.is_empty() && header.eq_ignore_ascii_case("authorization"));
                     let written = match token {
                         Some(token) => {
                             let slot = SecretSlot::Bearer {
@@ -553,7 +518,10 @@ impl<'a> Profile<'a> {
             }
         }
         for block in blocks {
-            let Some(c) = block.strip_prefix("channels.").filter(|c| is_name(c)) else {
+            let Some(c) = block
+                .strip_prefix("channels.")
+                .filter(|c| is_name(c) && !looks_secret(c))
+            else {
                 let message = match looks_secret(&block.replace('.', " ")) {
                     true => {
                         format!("has an Escadre block whose name isn't channels.<name> {NOT_SHOWN}")
@@ -739,73 +707,6 @@ impl<'a> Profile<'a> {
 /// A profile name that isn't an agent name and looks like a secret is never shown (DECISIONS 80).
 fn hides(name: &str) -> bool {
     !is_name(name) && looks_secret(name)
-}
-
-/// A Slack member ID as M4 checks it: `U` or `W`, then at least six uppercase letters or digits.
-fn is_slack_user(id: &str) -> bool {
-    id.len() >= 7
-        && id.starts_with(['U', 'W'])
-        && id[1..]
-            .chars()
-            .all(|c| c.is_ascii_uppercase() || c.is_ascii_digit())
-}
-
-/// A Telegram user ID as M4 checks it: `[1-9][0-9]{0,18}`.
-fn is_telegram_user(id: &str) -> bool {
-    (1..=19).contains(&id.len())
-        && id.starts_with(|c: char| ('1'..='9').contains(&c))
-        && id.chars().all(|c| c.is_ascii_digit())
-}
-
-/// The variable `value`, found at `from`, moves to: the first name §7.4 proposes for `slot`,
-/// which never involves the agent's name, or that name with `_2`, `_3`, … when the agent already
-/// holds another value under it. The core then picks each final name from `slot`.
-fn take(a: &mut ImportedAgent, slot: &SecretSlot, value: &str, from: String) -> String {
-    let first = variable_candidates("", slot)
-        .into_iter()
-        .next()
-        .unwrap_or_default();
-    let free = |name: &str| a.vars.get(name).is_none_or(|v| v.expose() == value);
-    let name = match free(&first) {
-        true => first,
-        false => (2..)
-            .map(|n| format!("{first}_{n}"))
-            .find(|name| free(name))
-            .unwrap_or_default(),
-    };
-    if !a.vars.contains_key(&name) {
-        a.vars.insert(name.clone(), Secret::new(value.to_string()));
-        a.secrets.push(ImportedSecret {
-            name: name.clone(),
-            from,
-        });
-    }
-    name
-}
-
-/// `: a, b`, the keys a row lists from the file, leaving out any that looks like a secret, each
-/// part of a nested key checked apart (DECISIONS 80), with [`NOT_SHOWN`] after them when one was
-/// left out.
-fn listed(keys: &[String]) -> String {
-    let shown: Vec<&str> = keys
-        .iter()
-        .map(String::as_str)
-        .filter(|k| !looks_secret(&k.replace('.', " ")))
-        .collect();
-    let mut out = match shown.is_empty() {
-        true => String::new(),
-        false => format!(": {}", shown.join(", ")),
-    };
-    if shown.len() < keys.len() {
-        out.push_str(&format!(" {NOT_SHOWN}"));
-    }
-    out
-}
-
-fn push_once(rows: &mut Vec<Unsupported>, row: Unsupported) {
-    if !rows.contains(&row) {
-        rows.push(row);
-    }
 }
 
 /// `hermes/duplicate-block`'s wording as a row: `file` opens Escadre's block `block` twice.

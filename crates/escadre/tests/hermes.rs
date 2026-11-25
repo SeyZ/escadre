@@ -307,10 +307,10 @@ const BARE: &str = "agents:\n  support:\n    provider: hermes\n    role: ./roles
 fn writes_the_profile_where_hermes_home_says() {
     let p = project_with(BARE);
     sources(p.dir.path());
-    let root = tempfile::TempDir::new().unwrap();
+    let root = common::temp_dir();
     let root_path = root.path().to_string_lossy().into_owned();
     let escadre = |args: &[&str]| {
-        let mut cmd = p.escadre();
+        let mut cmd = p.escadre_with_roots(&[root.path()]);
         cmd.env("HERMES_HOME", &root_path).args(args);
         cmd
     };

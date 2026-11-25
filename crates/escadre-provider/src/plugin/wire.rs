@@ -8,7 +8,7 @@ use serde_json::Value;
 
 use crate::{
     AgentSpec, Capabilities, ChangeAction, Detection, Diagnostic, DirEntry, Error, ImportedAgent,
-    Resource, Result, Starter, VersionOutput,
+    InspectState, Resource, Result, Starter, VersionOutput,
 };
 
 /// A JSON-RPC 2.0 request (has `method`) or response (has `result` or `error`).
@@ -134,6 +134,16 @@ pub(crate) fn receive(input: &mut dyn BufRead) -> Result<Option<Message>> {
 
 pub(crate) type Env = BTreeMap<String, String>;
 
+/// M8: `systemRoot` is omitted when it's `/`, so plugins see M7's requests, and a request without
+/// one means `/`.
+fn default_root() -> String {
+    "/".into()
+}
+
+fn is_default_root(root: &str) -> bool {
+    root == "/"
+}
+
 #[derive(Serialize, Deserialize)]
 pub(crate) struct InitializeParams {
     pub protocol: u64,
@@ -168,7 +178,8 @@ pub(crate) struct RenderParams {
     pub env: Env,
 }
 
-/// `envPresent` (M4) is omitted when empty, so M3-era plugins see the same requests.
+/// `envPresent` (M4) is omitted when empty, so M3-era plugins see the same requests. M8 adds
+/// `systemRoot` and `state`, each omitted when it's the default.
 #[derive(Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct InspectParams {
@@ -177,6 +188,10 @@ pub(crate) struct InspectParams {
     pub env: Env,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub env_present: Vec<String>,
+    #[serde(default = "default_root", skip_serializing_if = "is_default_root")]
+    pub system_root: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub state: Option<InspectState>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -287,7 +302,8 @@ pub(crate) struct EntriesResult {
     pub entries: Option<Vec<String>>,
 }
 
-/// `detect` (M7) carries the host like `inspect`; `envPresent` is omitted when empty.
+/// `detect` (M7) carries the host like `inspect`, its system root since M8; `envPresent` is
+/// omitted when empty.
 #[derive(Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct HostParams {
@@ -295,9 +311,11 @@ pub(crate) struct HostParams {
     pub env: Env,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub env_present: Vec<String>,
+    #[serde(default = "default_root", skip_serializing_if = "is_default_root")]
+    pub system_root: String,
 }
 
-/// `list` (M7): the host, and the absolute directories of `--path`.
+/// `list` (M7): the host, its system root since M8, and the absolute directories of `--path`.
 #[derive(Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct ListParams {
@@ -305,6 +323,8 @@ pub(crate) struct ListParams {
     pub env: Env,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub env_present: Vec<String>,
+    #[serde(default = "default_root", skip_serializing_if = "is_default_root")]
+    pub system_root: String,
     pub paths: Vec<String>,
 }
 

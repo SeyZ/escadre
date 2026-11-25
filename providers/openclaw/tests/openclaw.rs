@@ -86,6 +86,8 @@ fn ctx(fs: &dyn FileSystem) -> ProviderContext<'_> {
         env_present: BTreeSet::new(),
         http: None,
         account: None,
+        system_root: "/".into(),
+        state: None,
     }
 }
 
@@ -138,6 +140,7 @@ fn declares_its_name_environment_channels_and_gateway() {
                     kind(ChannelKind::Telegram, "Telegram chat limits"),
                 ],
             }),
+            ..Capabilities::default()
         }
     );
     assert_eq!(

@@ -7,8 +7,14 @@ use escadre_claude_code::ClaudeCode;
 use escadre_claude_managed_agents::ClaudeManagedAgents;
 use escadre_codex::Codex;
 use escadre_core::{ApiAuth, ApiService, ProviderResolver, Registry, is_name};
+use escadre_cursor::Cursor;
+use escadre_gemini_cli::GeminiCli;
+use escadre_grok_build::GrokBuild;
 use escadre_hermes::Hermes;
+use escadre_kimi::Kimi;
 use escadre_openclaw::OpenClaw;
+use escadre_opencode::Opencode;
+use escadre_pi::Pi;
 use escadre_provider::plugin::{ExternalProvider, SpawnError, StderrSink};
 use escadre_provider::{
     AgentSpec, Capabilities, ChangeAction, ChannelTypeSupport, DetectContext, Detection,
@@ -39,6 +45,23 @@ pub fn registry() -> Registry {
     registry
 }
 
+/// The built-in providers, in built-in order. Building them starts nothing.
+pub fn builtins() -> Vec<Arc<dyn Provider>> {
+    vec![
+        Arc::new(ClaudeCode),
+        Arc::new(Codex),
+        Arc::new(OpenClaw),
+        Arc::new(Hermes),
+        Arc::new(ClaudeManagedAgents::default()),
+        Arc::new(GeminiCli),
+        Arc::new(Cursor),
+        Arc::new(Opencode),
+        Arc::new(Pi),
+        Arc::new(Kimi),
+        Arc::new(GrokBuild),
+    ]
+}
+
 /// Built-in providers first, then `escadre-provider-<name>` executables on `PATH`, each started at most once.
 pub struct Providers<'a> {
     builtins: Vec<Arc<dyn Provider>>,
@@ -64,13 +87,7 @@ impl<'a> Providers<'a> {
         known: Box<dyn Fn() -> Vec<(String, String)> + 'a>,
     ) -> Self {
         Providers {
-            builtins: vec![
-                Arc::new(ClaudeCode),
-                Arc::new(Codex),
-                Arc::new(OpenClaw),
-                Arc::new(Hermes),
-                Arc::new(ClaudeManagedAgents::default()),
-            ],
+            builtins: builtins(),
             registry: registry(),
             path,
             started: Mutex::new(HashMap::new()),
@@ -475,6 +492,8 @@ mod tests {
             env_present: Default::default(),
             http: None,
             account: None,
+            system_root: "/".into(),
+            state: None,
         };
         assert_eq!(
             masked.apply_note("a", ChangeAction::Create, &ctx),
@@ -530,6 +549,8 @@ mod tests {
             env_present: Default::default(),
             http: None,
             account: None,
+            system_root: "/".into(),
+            state: None,
         };
         let probe = FakeProbe::new();
         assert_eq!(

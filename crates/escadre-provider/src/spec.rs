@@ -4,6 +4,7 @@ use std::fmt;
 use indexmap::IndexMap;
 use serde::{Deserialize, Serialize};
 
+use crate::kit::grammar::references;
 use crate::{ChannelSpec, Secret};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -163,6 +164,39 @@ pub struct AgentSpec {
     /// placeholders otherwise. Empty while `check` and `materializes` run.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub vars: BTreeMap<String, Secret>,
+    /// M8: where its files come from, for messages.
+    #[serde(default, skip_serializing_if = "Sources::is_empty")]
+    pub sources: Sources,
+}
+
+/// M8: where an agent's files come from, as `escadre.yaml` writes them. For messages only:
+/// never rendered, never hashed.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Sources {
+    /// `workspace` as written (`~/agents/reviewer`), `None` without one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub workspace: Option<String>,
+    /// `role` as written (`./roles/reviewer.md`).
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub role: String,
+    /// The line of the role file `AgentSpec::role` starts at: 1, or the line after its front
+    /// matter. 0 when unknown.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub role_line: usize,
+    /// Each entry of `skills` as written (`./skills/code-review`), in order.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub skills: Vec<String>,
+}
+
+impl Sources {
+    pub fn is_empty(&self) -> bool {
+        *self == Sources::default()
+    }
+}
+
+fn is_zero(n: &usize) -> bool {
+    *n == 0
 }
 
 impl AgentSpec {
@@ -191,13 +225,7 @@ impl AgentSpec {
                     .collect(),
             };
             for value in values {
-                let mut rest = value;
-                while let Some(start) = rest.find("${") {
-                    let after = &rest[start + 2..];
-                    let Some(end) = after.find('}') else { break };
-                    add(&after[..end]);
-                    rest = &after[end + 1..];
-                }
+                references(value).into_iter().for_each(&mut add);
             }
         }
         names

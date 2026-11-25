@@ -91,6 +91,8 @@ fn inspect_with(agent: &AgentSpec, fs: &MemoryFs, env: &[(&str, &str)]) -> Vec<D
         env_present: BTreeSet::new(),
         http: None,
         account: None,
+        system_root: "/".into(),
+        state: None,
     };
     let ops_before = fs.ops();
     let found = OpenClaw.inspect(agent, &ctx).unwrap();
@@ -160,6 +162,8 @@ fn warns_only_about_plaintext_secrets_in_the_spec_example() {
         env_present: BTreeSet::new(),
         http: None,
         account: None,
+        system_root: "/".into(),
+        state: None,
     };
     for resource in OpenClaw.render(&agent, &ctx.host()).unwrap() {
         OpenClaw.write(&resource, &ctx).unwrap();
@@ -790,6 +794,8 @@ fn skips_non_directories_and_warns_about_unreadable_homes() {
         env_present: BTreeSet::new(),
         http: None,
         account: None,
+        system_root: "/".into(),
+        state: None,
     };
     let ops_before = fs.inner.ops();
     let found = OpenClaw.inspect(&agent, &ctx).unwrap();

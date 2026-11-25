@@ -71,6 +71,8 @@ fn writes_every_new_file_before_removing_any_old_one_both_ways() {
         env: BTreeMap::new(),
         http: None,
         account: None,
+        system_root: "/".into(),
+        state: None,
     };
     // Plans and applies `agent`, returning the new state and the operations it ran.
     let run = |agent: ResolvedAgent, state: &State| {

@@ -2,6 +2,7 @@
 //! symlink. Hidden entries are skipped, as `apply` never writes or removes them (DECISIONS 73,
 //! R16), and what can't be read is named, never dropped and never quoted.
 
+use crate::kit::diagnostics::no_skill_md;
 use crate::{DirEntry, EntryKind, FileSystem, SkillFile, SkillSpec, Unsupported};
 
 /// What a walk found under a folder. Paths are posix and relative to the folder.
@@ -186,10 +187,7 @@ pub fn skills(fs: &dyn FileSystem, root: &str, label: &str) -> Skills {
                     || walked.links.iter().any(|p| p == "SKILL.md")
                     || walked.unreadable.iter().any(|e| e.name == "SKILL.md");
                 if !has_skill_md {
-                    found.problems.push(
-                        Unsupported::new(shown, "has no SKILL.md")
-                            .with_fix("add one, or remove the folder"),
-                    );
+                    found.problems.push(no_skill_md(&shown));
                     continue;
                 }
                 found.skills.push(SkillSpec {

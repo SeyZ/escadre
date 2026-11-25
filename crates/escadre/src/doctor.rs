@@ -14,7 +14,8 @@ use escadre_core::{
     load_config, lock_status, locked, plan_texts, read_state, resolve_config, resolve_values,
     system_processes, takeover_status, variables_in,
 };
-use escadre_provider::{Diagnostic, HostInfo, PathSegment, Result, ToolSpec};
+use escadre_provider::kit::rights::{Level, level};
+use escadre_provider::{Diagnostic, HostInfo, PathSegment, Result, Right, ToolSpec};
 
 use crate::api::UreqConnector;
 use crate::cli::Cli;
@@ -401,7 +402,7 @@ pub fn run(cli: &Cli, env: BTreeMap<String, String>, report: &Report, masker: &M
         }
         inspected += 1;
         for place in &places {
-            for d in inspect_on(agent, place, &values.values, &hosts, Some(&config)) {
+            for d in inspect_on(agent, place, &values.values, &hosts, state, Some(&config)) {
                 reported = true;
                 checks.found("agents", d, Some(provider));
             }
@@ -533,8 +534,40 @@ fn not_installed(provider: &str, on: &str, remote: bool, users: &[&str]) -> Diag
     .with_fix(fix)
 }
 
-/// `doctor/runtime-variable` (§9.1): a variable a local `claude-code` or `codex` agent's tool
-/// leaves for the tool to expand when it runs, unset in this shell.
+/// How a provider's tool reads the `${NAME}` Escadre leaves in its files when it runs.
+struct Expansion {
+    /// The command you run the agent with, named in the fix.
+    binary: &'static str,
+    /// Only `env` values: Gemini CLI expands variables nowhere else (M8 spec §4.5).
+    env_only: bool,
+    /// The levels of `<tool>.*` that turn the server off, so it reads none of its variables
+    /// (M8 spec §2.4): a deny, and on `pi` an unlisted server too (§7.4). A server stays on while
+    /// one of its tools is allowed or asked: `opencode` and `pi` keep it for that tool (§6.4,
+    /// §7.4), and the other providers reject such a right, so `doctor` never gets that far.
+    off_at: &'static [Level],
+}
+
+/// The providers whose tools expand variables at run time (§9.1, M8 spec §3.5).
+fn expansion(provider: &str) -> Option<Expansion> {
+    let (binary, env_only, off_at): (_, _, &[Level]) = match provider {
+        "claude-code" => ("claude", false, &[]),
+        "codex" => ("codex", false, &[]),
+        "gemini-cli" => ("gemini", true, &[Level::Deny]),
+        "cursor" => ("agent", false, &[Level::Deny]),
+        "opencode" => ("opencode", false, &[Level::Deny]),
+        "pi" => ("pi", false, &[Level::Deny, Level::Unlisted]),
+        "grok-build" => ("grok", false, &[Level::Deny]),
+        _ => return None,
+    };
+    Some(Expansion {
+        binary,
+        env_only,
+        off_at,
+    })
+}
+
+/// `doctor/runtime-variable` (§9.1): a variable a local agent's tool leaves for the tool to
+/// expand when it runs, unset in this shell.
 fn runtime_variables(
     r: &Resolution,
     env: &BTreeMap<String, String>,
@@ -542,13 +575,24 @@ fn runtime_variables(
 ) -> Vec<Diagnostic> {
     let mut found = Vec::new();
     for agent in r.agents.iter().filter(|a| a.target.is_none()) {
-        let binary = match agent.spec.provider.as_str() {
-            "claude-code" => "claude",
-            "codex" => "codex",
-            _ => continue,
+        let Some(expansion) = expansion(&agent.spec.provider) else {
+            continue;
         };
         for tool in &agent.spec.tools {
             let name = tool.name();
+            let all = Right::Mcp {
+                tool: name.into(),
+                name: "*".into(),
+            };
+            let rights = &agent.spec.rights;
+            let kept_for_its_tools = rights
+                .allow
+                .iter()
+                .chain(&rights.ask)
+                .any(|right| matches!(right, Right::Mcp { tool, .. } if tool == name));
+            if expansion.off_at.contains(&level(rights, &all)) && !kept_for_its_tools {
+                continue;
+            }
             let at = |rest: &[&str]| {
                 let mut path: Vec<PathSegment> = vec!["tools".into(), name.into()];
                 path.extend(rest.iter().map(|s| PathSegment::from(*s)));
@@ -576,6 +620,9 @@ fn runtime_variables(
                     }
                 }
             }
+            if expansion.env_only {
+                fields.retain(|(path, _)| path.get(2) == Some(&PathSegment::from("env")));
+            }
             let mut seen: Vec<&str> = Vec::new();
             for (path, value) in fields {
                 for variable in variables_in(value) {
@@ -593,7 +640,7 @@ fn runtime_variables(
                                 agent.spec.name
                             ),
                         )
-                        .with_fix(format!("export it where you run {binary}"))
+                        .with_fix(format!("export it where you run {}", expansion.binary))
                         .with_location(config.locate(&path))
                         .with_path(path.clone()),
                     );
@@ -694,6 +741,46 @@ mod tests {
         assert!(sent.0.lock().unwrap().is_empty(), "nothing sent");
         assert!(http.send(&request(Method::Get)).is_ok());
         assert_eq!(*sent.0.lock().unwrap(), [Method::Get]);
+    }
+
+    /// M8 spec §4.5: Gemini CLI expands variables in `env` values only, so `doctor` names no
+    /// other field. `check` already refuses a variable anywhere else, so the spec is given one
+    /// after it resolved.
+    #[test]
+    fn names_only_the_env_values_of_a_gemini_cli_tool() {
+        let dir = TempDir::new().unwrap();
+        std::fs::write(dir.path().join("reviewer.md"), "Review.\n").unwrap();
+        let path = dir.path().join("escadre.yaml");
+        std::fs::write(
+            &path,
+            "tools:\n  github:\n    command: npx\n    env:\n      GITHUB_PERSONAL_ACCESS_TOKEN: ${MY_GITHUB_TOKEN}\n  docs:\n    url: https://mcp.example.com/mcp\nagents:\n  reviewer:\n    provider: gemini-cli\n    workspace: ./ws\n    role: ./reviewer.md\n    tools: [github, docs]\n",
+        )
+        .unwrap();
+        let config = load_config(&path, "escadre.yaml").config.unwrap();
+        let masker = Masker::default();
+        let report = Report::json("doctor", masker.clone());
+        let providers = Providers::new(None, report.plugin_stderr(), masker, Box::new(Vec::new));
+        let mut r = resolve_config(&config, &providers, &HostInfo::default());
+        for tool in &mut r.agents[0].spec.tools {
+            match tool {
+                ToolSpec::Stdio { command, args, .. } => {
+                    *command = "${MY_COMMAND}".into();
+                    *args = vec!["${MY_ARG}".into()];
+                }
+                ToolSpec::Http { url, headers, .. } => {
+                    *url = "https://${MY_HOST}/mcp".into();
+                    headers.insert("Authorization".into(), "Bearer ${MY_DOCS_TOKEN}".into());
+                }
+            }
+        }
+        let named: Vec<String> = runtime_variables(&r, &BTreeMap::new(), &config)
+            .into_iter()
+            .map(|d| d.message)
+            .collect();
+        assert_eq!(
+            named,
+            ["MY_GITHUB_TOKEN isn't set here, and reviewer's tool github reads it when it runs"]
+        );
     }
 
     /// §9.1: a host that fails check 4 is `ssh/unreachable`, even when `ssh` gave up waiting for
