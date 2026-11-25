@@ -598,6 +598,11 @@ fn leaves_out_an_agent_whose_other_settings_can_restrict_it() {
             "[plugins]\nlint = true\n\n[mcp_servers.jira]\nenabled = false\n",
             "plugins, mcp_servers.jira",
         ),
+        // DECISIONS 123: a project plugin switch that turns something off may override your
+        // user config, so removing it could let the agent do more.
+        ("[plugins]\nlint = false\n", "plugins"),
+        ("[plugins.lint]\nenabled = false\n", "plugins"),
+        ("plugins = { lint = true, audit = false }\n", "plugins"),
     ] {
         assert_eq!(
             rows(config),

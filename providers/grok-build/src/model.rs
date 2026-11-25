@@ -227,6 +227,9 @@ pub fn parse(text: &str) -> Result<Config, At> {
                 }
             }
             ("permission", None) => config.other(key.into(), true),
+            // DECISIONS 123: a project plugin switch that turns something off may override your
+            // user config, so it restricts until spec §14's check says otherwise.
+            ("plugins", _) => config.other(key.into(), turns_off(item)),
             _ => config.other(key.into(), false),
         }
     }
@@ -273,4 +276,25 @@ fn pairs(item: &Item) -> Option<IndexMap<String, String>> {
         .iter()
         .map(|(key, value)| Some((key.to_string(), value.as_str()?.to_string())))
         .collect()
+}
+
+/// `item` holds a `false` at any depth (`lint = false`, `[plugins.lint] enabled = false`).
+fn turns_off(item: &Item) -> bool {
+    match item {
+        Item::Value(value) => value_turns_off(value),
+        Item::Table(table) => table.iter().any(|(_, item)| turns_off(item)),
+        Item::ArrayOfTables(tables) => tables
+            .iter()
+            .any(|table| table.iter().any(|(_, item)| turns_off(item))),
+        Item::None => false,
+    }
+}
+
+fn value_turns_off(value: &toml_edit::Value) -> bool {
+    match value {
+        toml_edit::Value::Boolean(b) => !*b.value(),
+        toml_edit::Value::Array(array) => array.iter().any(value_turns_off),
+        toml_edit::Value::InlineTable(table) => table.iter().any(|(_, v)| value_turns_off(v)),
+        _ => false,
+    }
 }
