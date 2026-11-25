@@ -7,15 +7,21 @@ use std::collections::{BTreeMap, BTreeSet};
 use escadre_cursor::Cursor;
 use escadre_provider::testing::{FakeProbe, MemoryFs};
 use escadre_provider::{
-    DetectContext, Detection, Diagnostic, Error, Probe, Provider, ProviderContext, ReadOnlyFs,
-    Result, VersionOutput,
+    DetectContext, Detection, Diagnostic, Error, FileSystem, Probe, Provider, ProviderContext,
+    ReadOnlyFs, Result, VersionOutput,
 };
 
 const LOCAL_BIN: &str = "/home/me/.local/bin/agent";
 
 fn detect_with(fs: &MemoryFs, probe: &dyn Probe, env: &[(&str, &str)]) -> Detection {
+    let detection = detect_on(fs, probe, env);
+    assert!(fs.ops().is_empty(), "detect never writes");
+    detection
+}
+
+fn detect_on(fs: &dyn FileSystem, probe: &dyn Probe, env: &[(&str, &str)]) -> Detection {
     let read_only = ReadOnlyFs::new(fs, "cursor", "detecting");
-    let detection = Cursor.detect(&DetectContext {
+    Cursor.detect(&DetectContext {
         host: ProviderContext {
             fs: &read_only,
             home: "/home/me".into(),
@@ -30,9 +36,7 @@ fn detect_with(fs: &MemoryFs, probe: &dyn Probe, env: &[(&str, &str)]) -> Detect
             state: None,
         },
         probe,
-    });
-    assert!(fs.ops().is_empty(), "detect never writes");
-    detection
+    })
 }
 
 fn detect(fs: &MemoryFs, probe: &FakeProbe) -> Detection {
@@ -361,4 +365,54 @@ fn names_a_secret_looking_cursor_config_dir_through_the_variable() {
         }
     );
     assert!(!format!("{found:?}").contains("ghp_canary"));
+}
+
+/// A file system whose `exists` fails with an error that quotes the path, as a real one does.
+struct Unstatable;
+
+impl FileSystem for Unstatable {
+    fn read(&self, _path: &str) -> Result<Option<String>> {
+        Ok(None)
+    }
+    fn write(&self, _path: &str, _content: &str) -> Result<()> {
+        unreachable!("detect never writes")
+    }
+    fn remove(&self, _path: &str, _prune_up_to: Option<&str>) -> Result<()> {
+        unreachable!("detect never writes")
+    }
+    fn exists(&self, path: &str) -> Result<bool> {
+        Err(Error::Message(format!("permission denied: {path}")))
+    }
+}
+
+#[test]
+fn names_a_secret_looking_cursor_config_dir_it_cant_check_with_an_agent_elsewhere() {
+    // DECISIONS 120 (a): with an `agent` elsewhere on PATH, the folder's check fails, and the
+    // error, which quotes the path, never prints.
+    let probe = FakeProbe::new().with_tool(
+        "agent",
+        "/usr/local/bin/agent",
+        VersionOutput::Line("2026.11.06-1a2b3c4".into()),
+    );
+    let found = detect_on(
+        &Unstatable,
+        &probe,
+        &[(
+            "CURSOR_CONFIG_DIR",
+            "/srv/ghp_canaryAAAAAAAAAAAAAAAAAAAAAAAA",
+        )],
+    );
+    assert_eq!(
+        found,
+        Detection {
+            installed: false,
+            version: None,
+            diagnostics: vec![Diagnostic::warning(
+                "provider/failed",
+                "can't check the folder CURSOR_CONFIG_DIR names"
+            )],
+        }
+    );
+    assert!(!format!("{found:?}").contains("ghp_canary"));
+    assert_eq!(probe.calls(), ["which agent"]);
 }
