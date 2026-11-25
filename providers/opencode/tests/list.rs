@@ -1111,17 +1111,15 @@ fn never_quotes_server_text_that_looks_like_a_secret() {
     let agent = listed(&with_config(&edited(|c| {
         c["mcp"]["github"]["command"] = json!([format!("/opt/{TOKEN}/server")])
     })));
-    assert_eq!(agent.unsupported, vec![]);
+    // DECISIONS 121: a command that looks secret is a row, never a warning.
     assert_eq!(
-        agent.warnings,
-        vec![
-            Diagnostic::warning(
-                "import/absolute-command",
-                "tools.github.command runs a command by absolute path (it looks like it holds a secret, so it isn't shown)"
-            )
-            .with_fix("use the command's name if it's on PATH")
-        ]
+        agent.unsupported,
+        vec![row(
+            "server github keeps a secret in its command",
+            "pass it through an environment variable, then rerun escadre import"
+        )]
     );
+    assert_eq!(agent.warnings, vec![]);
 }
 
 #[test]
@@ -1512,13 +1510,11 @@ fn never_quotes_a_default_or_a_braced_token_in_any_row() {
         c["mcp"]["github"]["command"] = json!([format!("/opt/{{{TOKEN}}}/s")])
     })));
     assert_eq!(
-        agent.warnings,
-        vec![
-            Diagnostic::warning(
-                "import/absolute-command",
-                "tools.github.command runs a command by absolute path (it looks like it holds a secret, so it isn't shown)"
-            )
-            .with_fix("use the command's name if it's on PATH")
-        ]
+        agent.unsupported,
+        vec![row(
+            "server github keeps a secret in its command",
+            "pass it through an environment variable, then rerun escadre import"
+        )]
     );
+    assert_eq!(agent.warnings, vec![]);
 }

@@ -93,8 +93,10 @@ pub fn is_secret_name(name: &str) -> bool {
 }
 
 /// True when `url` holds a literal credential (§7.4): userinfo (`https://user:pw@host`) whose
-/// user or password isn't only `${NAME}` references, or a query parameter whose name passes
-/// [`is_secret_name`] (`?api_key=…`) and whose value isn't one `${NAME}`.
+/// user or password isn't only `${NAME}` references, a query parameter whose name passes
+/// [`is_secret_name`] (`?api_key=…`) and whose value isn't one `${NAME}`, or a path, query
+/// parameter or fragment that holds a secret beside its references
+/// ([`secret_beside_references`]: `/ghp_…/mcp`, `?q=x.ghp_…`, `#ghp_…`, DECISIONS 121).
 pub fn url_has_credential(url: &str) -> bool {
     let rest = url.split_once("://").map_or(url, |(_, rest)| rest);
     let authority = rest.split(['/', '?', '#']).next().unwrap_or_default();
@@ -105,10 +107,19 @@ pub fn url_has_credential(url: &str) -> bool {
     {
         return true;
     }
-    query(rest).split('&').any(|pair| {
+    let (before, fragment) = rest.split_once('#').unwrap_or((rest, ""));
+    let path = before[authority.len()..]
+        .split('?')
+        .next()
+        .unwrap_or_default();
+    let pairs = query(rest).split('&');
+    pairs.clone().any(|pair| {
         let (name, value) = pair.split_once('=').unwrap_or((pair, ""));
         is_secret_name(name) && !value.is_empty() && !is_variable(value)
-    })
+    }) || [path, fragment]
+        .into_iter()
+        .chain(pairs)
+        .any(secret_beside_references)
 }
 
 /// The query string of `url`: after its first `?`, up to a `#`.
@@ -385,7 +396,9 @@ pub fn secret_rule(label: &str) -> Unsupported {
 }
 
 /// R9 (DECISIONS 73, 74): `<label> <holder> keeps a secret in its args: <what>` when the command
-/// line passes a literal secret, naming only what [`secret_flag`] names.
+/// line passes a literal secret, naming only what [`secret_flag`] names, or `an argument` when an
+/// arg holds a secret beside its references ([`secret_beside_references`]: `x-ghp_…`,
+/// `--opt=x.ghp_…`, DECISIONS 121). Args are in Escadre's `${NAME}` syntax.
 pub fn args_secret(
     label: &str,
     holder: &str,
@@ -395,27 +408,45 @@ pub fn args_secret(
     let line: Vec<String> = std::iter::once(command.to_string())
         .chain(args.iter().cloned())
         .collect();
-    let what = secret_flag(&line)?;
+    let what = secret_flag(&line).or_else(|| {
+        args.iter()
+            .any(|arg| secret_beside_references(arg))
+            .then_some(AN_ARGUMENT)
+    })?;
     Some(
         Unsupported::new(
             label,
             format!("{holder} keeps a secret in its args: {what}"),
         )
-        .with_fix("pass it through an environment variable, then rerun escadre import"),
+        .with_fix(PASS_THROUGH_VARIABLE),
     )
 }
+
+/// DECISIONS 121: `<label> <holder> keeps a secret in its command` when `command` (in Escadre's
+/// `${NAME}` syntax) holds a secret beside its references ([`secret_beside_references`]), so it
+/// never reaches `escadre.yaml`; [`command_warnings`] then gives it no warning.
+pub fn command_secret(label: &str, holder: &str, command: &str) -> Option<Unsupported> {
+    secret_beside_references(command).then(|| {
+        Unsupported::new(label, format!("{holder} keeps a secret in its command"))
+            .with_fix(PASS_THROUGH_VARIABLE)
+    })
+}
+
+/// The fix of a secret in a tool's command or args.
+const PASS_THROUGH_VARIABLE: &str =
+    "pass it through an environment variable, then rerun escadre import";
 
 /// The warnings import gives a stdio tool `tool`'s command line, in this order: its args stay as
 /// text when one is literal ([`literal_value`]), and a command by absolute path only works where
 /// that file exists (`import/absolute-command`, the path quoted only when it doesn't look like a
-/// secret, DECISIONS 80). Values are in Escadre's `${NAME}` syntax: a provider translates its
-/// tool's own references first.
+/// secret, DECISIONS 80; none for a command [`command_secret`] refuses). Values are in Escadre's
+/// `${NAME}` syntax: a provider translates its tool's own references first.
 pub fn command_warnings(tool: &str, command: &str, args: &[String]) -> Vec<Diagnostic> {
     let mut found = Vec::new();
     if args.iter().any(|arg| is_literal(arg)) {
         found.push(literal_value(&format!("tools.{tool}.args")));
     }
-    if command.starts_with('/') {
+    if command.starts_with('/') && !secret_beside_references(command) {
         let message = match quoted(command) {
             None => format!("tools.{tool}.command runs a command by absolute path {NOT_SHOWN}"),
             Some(command) => format!(

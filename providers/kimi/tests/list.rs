@@ -1105,17 +1105,16 @@ fn never_quotes_or_imports_server_text_that_looks_like_a_secret() {
         MCP,
         &mcp_json("\"command\": \"npx\"", &format!("\"command\": \"{path}\"")),
     );
+    // DECISIONS 121: a command that looks secret is a row, never a warning.
     assert_eq!(
-        found.warnings,
-        [
-            literal("tools.github.args"),
-            Diagnostic::warning(
-                "import/absolute-command",
-                format!("tools.github.command runs a command by absolute path {NOT_SHOWN}"),
-            )
-            .with_fix("use the command's name if it's on PATH"),
-        ]
+        found.unsupported,
+        [row(
+            MCP,
+            "server github keeps a secret in its command",
+            Some("pass it through an environment variable, then rerun escadre import"),
+        )]
     );
+    assert_eq!(found.warnings, []);
     assert!(!format!("{found:?}").replace(&path, "").contains(CANARY));
 }
 

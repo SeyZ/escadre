@@ -8,10 +8,10 @@
 use escadre_provider::kit::dotenv::{self, EnvLine};
 use escadre_provider::kit::grammar::{is_slack_user, is_telegram_user};
 use escadre_provider::kit::import::{
-    NOT_SHOWN, SecretSlot, agent_name, args_secret, bad_server_name, command_warnings,
-    follows_value_rules, hidden_key, instruction_body, is_secret_name, listed, literal_url,
-    literal_value, looks_secret, plain_reference, push_once, take_value as take, unusable_secret,
-    unusable_secret_row, url_has_credential,
+    NOT_SHOWN, SecretSlot, agent_name, args_secret, bad_server_name, command_secret,
+    command_warnings, follows_value_rules, hidden_key, instruction_body, is_secret_name, listed,
+    literal_url, literal_value, looks_secret, plain_reference, push_once, take_value as take,
+    unusable_secret, unusable_secret_row, url_has_credential,
 };
 use escadre_provider::kit::walk::{skills, unreadable};
 use escadre_provider::{
@@ -366,6 +366,7 @@ impl<'a> Profile<'a> {
         match entry {
             Server::Stdio { command, args, env } => {
                 // R9: a secret in the args is refused, naming only what `secret_flag` names.
+                rows.extend(command_secret(IN_SETTINGS, &at, command));
                 rows.extend(args_secret(IN_SETTINGS, &at, command, args));
                 let mut kept = indexmap::IndexMap::new();
                 let mut literals = Vec::new();

@@ -678,19 +678,18 @@ fn never_quotes_settings_text_that_looks_like_a_secret() {
         ]
     );
     shows_no_token(&agent);
-    // A command by absolute path is quoted only when it doesn't look like a secret.
+    // DECISIONS 121: a command that looks secret is a row, never a warning.
     let agent = listed(&workspace(&with_servers(&format!(
         r#"{{"github": {{"command": "/opt/{TOKEN}/github-mcp"}}}}"#
     ))));
-    assert_eq!(agent.unsupported, []);
     assert_eq!(
-        agent.warnings,
-        [Diagnostic::warning(
-            "import/absolute-command",
-            format!("tools.github.command runs a command by absolute path {NOT_SHOWN}"),
-        )
-        .with_fix("use the command's name if it's on PATH")]
+        agent.unsupported,
+        [row(
+            "server github keeps a secret in its command",
+            Some("pass it through an environment variable, then rerun escadre import"),
+        )]
     );
+    assert_eq!(agent.warnings, []);
     assert!(!format!("{:?}", agent.warnings).contains("testtoken"));
 }
 

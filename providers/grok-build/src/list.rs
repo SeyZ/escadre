@@ -236,17 +236,7 @@ fn literal(tool: &ToolSpec, warnings: &mut Vec<Diagnostic>) -> Vec<Unsupported> 
                     .with_fix(PASS_IT),
                 );
             }
-            match args_secret(LABEL, &holder, command, args) {
-                Some(row) => rows.push(row),
-                None if args.iter().any(|arg| hides(arg)) => rows.push(
-                    Unsupported::new(
-                        LABEL,
-                        format!("{holder} keeps a secret in its args: an argument"),
-                    )
-                    .with_fix(PASS_IT),
-                ),
-                None => {}
-            }
+            rows.extend(args_secret(LABEL, &holder, command, args));
             for (key, value) in env {
                 if looks_secret(key) {
                     push_once(&mut rows, hidden_key(LABEL, &holder, "an env key"));

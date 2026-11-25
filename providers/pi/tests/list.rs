@@ -802,17 +802,18 @@ fn never_quotes_or_imports_server_text_that_looks_like_a_secret() {
             &servers(&format!(r#""github": {{"command": "/opt/{TOKEN}/npx"}}"#)),
         ),
     ]);
-    // DECISIONS 99's final-review item blocks a command the warning judged secret: this
-    // candidate must then get a row instead of `[]`.
-    assert_eq!(found.unsupported, []);
+    // DECISIONS 121: a command that looks secret is a row, never a warning or text.
     assert_eq!(
-        found.warnings,
-        [Diagnostic::warning(
-            "import/absolute-command",
-            format!("tools.github.command runs a command by absolute path {NOT_SHOWN}")
-        )
-        .with_fix("use the command's name if it's on PATH")]
+        found.unsupported,
+        [row(
+            ".pi/mcp.json",
+            "server github keeps a secret in its command",
+            "pass it through an environment variable, then rerun escadre import",
+        )]
     );
+    assert_eq!(found.warnings, []);
+    assert_eq!(found.tools, []);
+    shows_no_token(&found);
 }
 
 #[test]

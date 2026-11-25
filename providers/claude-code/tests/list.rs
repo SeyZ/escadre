@@ -645,15 +645,15 @@ fn never_quotes_tool_text_that_looks_like_a_secret() {
         ),
     ]);
     let agent = list(&fs, &[], &[]).remove(0);
-    assert_eq!(agent.unsupported, []);
+    // DECISIONS 121: a command that looks secret is a row, never a warning or text.
     assert_eq!(
-        agent.warnings,
-        [Diagnostic::warning(
-            "import/absolute-command",
-            format!("tools.github.command runs a command by absolute path {hidden}")
-        )
-        .with_fix("use the command's name if it's on PATH")]
+        agent.unsupported,
+        [
+            Unsupported::new(".mcp.json", "server github keeps a secret in its command")
+                .with_fix("pass it through an environment variable, then rerun escadre import")
+        ]
     );
+    assert_eq!(agent.warnings, []);
 }
 
 #[test]

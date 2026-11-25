@@ -511,52 +511,85 @@ fn hides_a_dotted_or_underscored_name_or_entry_that_looks_like_a_secret() {
                 .to_string(),
         ),
     ] {
-        let tools = Tools::new(&["pi"]);
-        let p = written_elsewhere(&config(), &tools);
-        let w = p.home.path().join("agents/reviewer");
-        assert!(original.contains(from), "{from}");
-        write_files(&w, &[(file, &original.replace(from, &to))]);
-        let before = files_under(&w);
-        let home = p.home_snapshot();
-        let (label, message) = row.split_once(' ').unwrap();
-        let mut all = String::new();
-        for args in [&[][..], &["--json"], &["--yes"]] {
-            let out = import(&p, &tools, args).output().unwrap();
-            assert_eq!(out.status.code(), Some(0), "{args:?}");
-            let stdout = String::from_utf8(out.stdout).unwrap();
-            let stderr = String::from_utf8(out.stderr).unwrap();
-            assert_eq!(stderr, "", "{args:?}: {row}");
-            if args == ["--json"] {
-                // `--json` gives the label and the message apart.
-                let document: serde_json::Value = serde_json::from_str(&stdout).unwrap();
-                let candidates = document["candidates"].as_array().unwrap();
-                assert_eq!(candidates.len(), 1, "{document}");
-                assert_eq!(candidates[0]["action"], "blocked", "{document}");
-                assert!(
-                    candidates[0]["reasons"]
-                        .as_array()
-                        .unwrap()
-                        .iter()
-                        .any(|r| r["label"] == label && r["message"] == message),
-                    "{document}"
-                );
-            } else {
-                assert!(
-                    stdout.starts_with("\n  ✕ reviewer  pi  ~/agents/reviewer\n"),
-                    "{stdout}"
-                );
-                assert!(stdout.contains(&format!("      {row}\n")), "{stdout}");
-                assert!(stdout.ends_with("\n  1 can't be imported\n"), "{stdout}");
-            }
-            all += &stdout;
-            all += &stderr;
-        }
-        assert!(!p.path("escadre.yaml").exists(), "nothing was imported");
-        assert_eq!(files_under(&w), before, "not a byte of the agent changed");
-        assert_eq!(home.changed(&p.home_snapshot()), Vec::<PathBuf>::new());
-        for part in [token.to_string(), token.to_uppercase()] {
-            assert!(!all.contains(&part), "{all}");
-        }
-        assert_eq!(tools.runs(), [], "Escadre never runs pi");
+        blocks_and_hides(file, original, from, &to, &row, token);
     }
+}
+
+/// DECISIONS 121: a token in a command, an argument or a url's path is a row, in the preview,
+/// in `--json` and after `--yes`, and never reaches `escadre.yaml`.
+#[test]
+fn blocks_a_token_in_a_command_an_argument_or_a_url_path() {
+    let token = "ghp_abcdefghijklmnopqrstuvwxyz0123456789";
+    for (from, to, row) in [
+        (
+            "\"command\": \"npx\"",
+            format!("\"command\": \"/opt/x-{token}/npx\""),
+            ".pi/mcp.json server github keeps a secret in its command",
+        ),
+        (
+            "\"-y\"",
+            format!("\"--opt=x.{token}\""),
+            ".pi/mcp.json server github keeps a secret in its args: an argument",
+        ),
+        (
+            "\"url\": \"https://mcp.example.com/mcp\"",
+            format!("\"url\": \"https://mcp.example.com/{token}/mcp\""),
+            ".pi/mcp.json server docs has a credential in its url",
+        ),
+    ] {
+        blocks_and_hides(".pi/mcp.json", MCP, from, &to, row, token);
+    }
+}
+
+/// Imports `file` holding `original` with `from` replaced by `to`: blocked by `row` (`<label>
+/// <message>`) in the preview, in `--json` and after `--yes`, with `token` nowhere in the
+/// output, no `escadre.yaml`, and nothing of the agent or the home changed.
+fn blocks_and_hides(file: &str, original: &str, from: &str, to: &str, row: &str, token: &str) {
+    let tools = Tools::new(&["pi"]);
+    let p = written_elsewhere(&config(), &tools);
+    let w = p.home.path().join("agents/reviewer");
+    assert!(original.contains(from), "{from}");
+    write_files(&w, &[(file, &original.replace(from, &to))]);
+    let before = files_under(&w);
+    let home = p.home_snapshot();
+    let (label, message) = row.split_once(' ').unwrap();
+    let mut all = String::new();
+    for args in [&[][..], &["--json"], &["--yes"]] {
+        let out = import(&p, &tools, args).output().unwrap();
+        assert_eq!(out.status.code(), Some(0), "{args:?}");
+        let stdout = String::from_utf8(out.stdout).unwrap();
+        let stderr = String::from_utf8(out.stderr).unwrap();
+        assert_eq!(stderr, "", "{args:?}: {row}");
+        if args == ["--json"] {
+            // `--json` gives the label and the message apart.
+            let document: serde_json::Value = serde_json::from_str(&stdout).unwrap();
+            let candidates = document["candidates"].as_array().unwrap();
+            assert_eq!(candidates.len(), 1, "{document}");
+            assert_eq!(candidates[0]["action"], "blocked", "{document}");
+            assert!(
+                candidates[0]["reasons"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .any(|r| r["label"] == label && r["message"] == message),
+                "{document}"
+            );
+        } else {
+            assert!(
+                stdout.starts_with("\n  ✕ reviewer  pi  ~/agents/reviewer\n"),
+                "{stdout}"
+            );
+            assert!(stdout.contains(&format!("      {row}\n")), "{stdout}");
+            assert!(stdout.ends_with("\n  1 can't be imported\n"), "{stdout}");
+        }
+        all += &stdout;
+        all += &stderr;
+    }
+    assert!(!p.path("escadre.yaml").exists(), "nothing was imported");
+    assert_eq!(files_under(&w), before, "not a byte of the agent changed");
+    assert_eq!(home.changed(&p.home_snapshot()), Vec::<PathBuf>::new());
+    for part in [token.to_string(), token.to_uppercase()] {
+        assert!(!all.contains(&part), "{all}");
+    }
+    assert_eq!(tools.runs(), [], "Escadre never runs pi");
 }

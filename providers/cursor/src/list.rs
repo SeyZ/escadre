@@ -11,9 +11,9 @@ use escadre_provider::kit::diagnostics::{
 };
 use escadre_provider::kit::grammar::{is_mcp_tool_name, is_tool_name, is_variable_name};
 use escadre_provider::kit::import::{
-    NOT_SHOWN, SecretSlot, agent_name, args_secret, bad_server_name, command_warnings,
-    credential_in_url, instruction_body, is_literal, is_secret_name, literal_url, literal_value,
-    looks_secret, push_once, read_or_row, secret_beside_references, secret_rule,
+    NOT_SHOWN, SecretSlot, agent_name, args_secret, bad_server_name, command_secret,
+    command_warnings, credential_in_url, instruction_body, is_literal, is_secret_name, literal_url,
+    literal_value, looks_secret, push_once, read_or_row, secret_beside_references, secret_rule,
     variable_candidates,
 };
 use escadre_provider::kit::paths::{join, tilde};
@@ -313,6 +313,7 @@ fn tool(t: &str, server: &Server, a: &mut ImportedAgent, rows: &mut Vec<Unsuppor
             let args: Vec<String> = args.iter().map(plain).collect();
             let env = pairs(env);
             // R9: a secret in the args is refused, naming only what `secret_flag` names.
+            rows.extend(command_secret(MCP, &holder, &command));
             rows.extend(args_secret(MCP, &holder, &command, &args));
             for (key, value) in &env {
                 env_value(t, &holder, key, value, a, rows);

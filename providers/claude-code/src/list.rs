@@ -7,10 +7,10 @@ use escadre_provider::kit::detect::tilde;
 use escadre_provider::kit::diagnostics::{invalid_json, literal_secret, missing_role, unmanaged};
 use escadre_provider::kit::grammar::{is_mcp_tool_name, is_tool_name};
 use escadre_provider::kit::import::{
-    NOT_SHOWN, SecretSlot, agent_name, args_secret, bad_server_name, command_warnings,
-    credential_in_url, instruction_body, is_literal, is_secret_name, listed, literal_url,
-    literal_value, looks_secret, push_once, read_or_row, secret_rule, variable_candidates,
-    with_default,
+    NOT_SHOWN, SecretSlot, agent_name, args_secret, bad_server_name, command_secret,
+    command_warnings, credential_in_url, instruction_body, is_literal, is_secret_name, listed,
+    literal_url, literal_value, looks_secret, push_once, read_or_row, secret_rule,
+    variable_candidates, with_default,
 };
 use escadre_provider::kit::walk::skills;
 use escadre_provider::{
@@ -309,6 +309,7 @@ fn tool(name: &str, server: Server, a: &mut ImportedAgent, rows: &mut Vec<Unsupp
     }
     match server {
         Server::Stdio { command, args, env } => {
+            rows.extend(command_secret(MCP, &format!("server {name}"), &command));
             rows.extend(args_secret(MCP, &format!("server {name}"), &command, &args));
             for (key, value) in &env {
                 // DECISIONS 94: never quoted, never a variable name, never in escadre.yaml.

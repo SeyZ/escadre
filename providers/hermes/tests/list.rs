@@ -428,11 +428,13 @@ fn never_quotes_profile_text_that_looks_like_a_secret() {
             assert!(!shown.contains(token), "{block}{env}: {shown}");
         }
     }
-    // A command path is quoted in its warning only when it doesn't look like a secret.
-    let warnings = |command: &str| {
+    // A command path is quoted in its warning only when it doesn't look like a secret; one that
+    // looks secret is a row, never a warning (DECISIONS 121).
+    let listed = |command: &str| {
         let block = format!("mcp_servers:\n  github:\n    command: \"{command}\"\n");
-        list(&profile(&block, "")).remove(0).warnings
+        list(&profile(&block, "")).remove(0)
     };
+    let warnings = |command: &str| listed(command).warnings;
     assert_eq!(
         warnings("/opt/homebrew/bin/npx"),
         [Diagnostic::warning(
@@ -441,13 +443,15 @@ fn never_quotes_profile_text_that_looks_like_a_secret() {
         )
         .with_fix("use the command's name if it's on PATH")]
     );
+    let hidden = listed("/opt/ghp_testtoken0123456789/npx");
+    assert_eq!(hidden.warnings, []);
     assert_eq!(
-        warnings("/opt/ghp_testtoken0123456789/npx"),
-        [Diagnostic::warning(
-            "import/absolute-command",
-            format!("tools.github.command runs a command by absolute path {NOT_SHOWN}")
-        )
-        .with_fix("use the command's name if it's on PATH")]
+        hidden
+            .unsupported
+            .iter()
+            .map(|row| row.message.as_str())
+            .collect::<Vec<_>>(),
+        ["mcp_servers.github keeps a secret in its command"]
     );
     // A profile whose name looks like a secret is never named, not even in where its values are.
     let fs = MemoryFs::new();

@@ -779,7 +779,15 @@ fn never_quotes_tool_text_that_looks_like_a_secret() {
         "{BASE}[mcp_servers.github]\ncommand = \"/opt/sk-testtoken1234/bin/server\"\nargs = [\"--verbose\"]\ndefault_tools_approval_mode = \"prompt\"\n\n[mcp_servers.docs]\ncommand = \"/opt/homebrew/bin/npx\"\ndefault_tools_approval_mode = \"prompt\"\n\n[mcp_servers.api]\nurl = \"https://api.example.com/mcp?region=eu\"\ndefault_tools_approval_mode = \"prompt\"\n"
     )))
     .remove(0);
-    assert_eq!(agent.unsupported, []);
+    // DECISIONS 121: a command that looks secret is a row, never a warning.
+    assert_eq!(
+        agent.unsupported,
+        [Unsupported::new(
+            ".codex/config.toml",
+            "mcp_servers.github keeps a secret in its command"
+        )
+        .with_fix("pass it through an environment variable, then rerun escadre import")]
+    );
     let warning =
         |code: &str, message: &str, fix: &str| Diagnostic::warning(code, message).with_fix(fix);
     let literal = "make it a variable if it's a secret";
@@ -791,11 +799,6 @@ fn never_quotes_tool_text_that_looks_like_a_secret() {
                 "import/literal-value",
                 "tools.github.args stays as text in escadre.yaml",
                 literal
-            ),
-            warning(
-                "import/absolute-command",
-                "tools.github.command runs a command by absolute path (it looks like it holds a secret, so it isn't shown)",
-                named
             ),
             warning(
                 "import/absolute-command",

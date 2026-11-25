@@ -8,9 +8,9 @@ use escadre_provider::kit::detect::tilde;
 use escadre_provider::kit::diagnostics::{LEAVE_OUT, invalid_toml, missing_role, unmanaged};
 use escadre_provider::kit::import::{
     NOT_SHOWN, SECRET_RULE_FIX, SecretSlot, agent_name, args_secret, bad_server_name,
-    command_warnings, credential_in_url, instruction_body, is_literal, is_secret_name, listed,
-    literal_url, literal_value, looks_secret, push_once, read_or_row, secret_beside_references,
-    variable_candidates,
+    command_secret, command_warnings, credential_in_url, instruction_body, is_literal,
+    is_secret_name, listed, literal_url, literal_value, looks_secret, push_once, read_or_row,
+    secret_beside_references, variable_candidates,
 };
 use escadre_provider::kit::walk::{self, skills, walk};
 use escadre_provider::{
@@ -469,6 +469,7 @@ fn server_rights(
     if let Some(command) = command {
         let args = list("args");
         // R9: a secret in the args is refused, naming only what `secret_flag` names.
+        rows.extend(command_secret(LABEL, &at, command));
         rows.extend(args_secret(LABEL, &at, command, &args));
         let mut env: Vec<(String, String)> = Vec::new();
         let env_name = secret_name(&at, "env", "env_vars");

@@ -10,10 +10,10 @@ use escadre_provider::kit::detect::tilde;
 use escadre_provider::kit::diagnostics::{LEAVE_OUT, invalid_json, unmanaged};
 use escadre_provider::kit::grammar::is_mcp_tool_name;
 use escadre_provider::kit::import::{
-    NOT_SHOWN, SecretSlot, agent_name, args_secret, bad_server_name, command_warnings,
-    credential_in_url, follows_value_rules, hidden_key, is_secret_name, listed, literal_url,
-    literal_value, looks_secret, plain_reference, push_once, quotable, quoted, read_or_row,
-    secret_rule, take_value, unusable_secret, unusable_secret_row,
+    NOT_SHOWN, SecretSlot, agent_name, args_secret, bad_server_name, command_secret,
+    command_warnings, credential_in_url, follows_value_rules, hidden_key, is_secret_name, listed,
+    literal_url, literal_value, looks_secret, plain_reference, push_once, quotable, quoted,
+    read_or_row, secret_rule, take_value, unusable_secret, unusable_secret_row,
 };
 use escadre_provider::kit::paths::join;
 use escadre_provider::kit::walk::{skills, unreadable};
@@ -716,6 +716,7 @@ fn take(a: &mut ImportedAgent, tool: ToolSpec, shown: &str, rows: &mut Vec<Unsup
                     push_once(rows, reads(value));
                 }
             }
+            rows.extend(command_secret(MCP_JSON, &holder, command));
             rows.extend(args_secret(MCP_JSON, &holder, command, args));
             ("env", "env", env, "an env key")
         }

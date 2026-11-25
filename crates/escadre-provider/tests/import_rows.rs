@@ -2,9 +2,9 @@
 //! each with one case whose text looks like a secret: such text is never quoted.
 
 use escadre_provider::kit::import::{
-    NOT_SHOWN, RENAME_SERVER, SECRET_RULE_FIX, args_secret, bad_server_name, command_warnings,
-    credential_in_url, listed, push_once, quotable, quoted, secret_beside_references, secret_rule,
-    server_name_row,
+    NOT_SHOWN, RENAME_SERVER, SECRET_RULE_FIX, args_secret, bad_server_name, command_secret,
+    command_warnings, credential_in_url, listed, push_once, quotable, quoted,
+    secret_beside_references, secret_rule, server_name_row, url_has_credential,
 };
 use escadre_provider::{Diagnostic, Unsupported};
 
@@ -157,13 +157,104 @@ fn warns_about_literal_args_and_an_absolute_command_never_quoting_a_secret_path(
             )
         ]
     );
+    // DECISIONS 121: a command that looks secret gets `command_secret`'s row, never a warning.
     assert_eq!(
         command_warnings("github", &format!("/opt/{TOKEN}/npx"), &args(&["${A}"])),
-        [absolute(&format!(
-            "tools.github.command runs a command by absolute path {NOT_SHOWN}"
-        ))]
+        []
     );
     assert!(command_warnings("github", "npx", &[]).is_empty());
+}
+
+#[test]
+fn refuses_a_secret_in_a_command() {
+    let row = Unsupported::new(".mcp.json", "server github keeps a secret in its command")
+        .with_fix("pass it through an environment variable, then rerun escadre import");
+    let commands = [
+        format!("/opt/{TOKEN}/npx"),
+        format!("run-{TOKEN}"),
+        format!("{{{TOKEN}}}"),
+        format!("/opt/${{BIN}}/{TOKEN}"),
+    ];
+    for (i, command) in commands.iter().enumerate() {
+        assert_eq!(
+            command_secret(".mcp.json", "server github", command),
+            Some(row.clone()),
+            "case {i}"
+        );
+        assert_eq!(command_warnings("github", command, &[]), [], "case {i}");
+    }
+    for command in ["npx", "/opt/homebrew/bin/npx", "${HOME}/bin/npx", "uvx"] {
+        assert_eq!(
+            command_secret(".mcp.json", "server github", command),
+            None,
+            "{command}"
+        );
+    }
+}
+
+#[test]
+fn refuses_a_token_anywhere_in_an_argument() {
+    let args = |list: &[String]| list.to_vec();
+    let forms = [
+        format!("x-{TOKEN}"),
+        format!("--opt=x.{TOKEN}"),
+        format!("{{{TOKEN}}}"),
+        format!("--opt=${{X}}x.{TOKEN}"),
+    ];
+    for (i, form) in forms.iter().enumerate() {
+        let found = args_secret(
+            ".mcp.json",
+            "server github",
+            "npx",
+            &args(&["-y".to_string(), form.clone()]),
+        );
+        assert_eq!(
+            found.map(|row| row.message),
+            Some("server github keeps a secret in its args: an argument".to_string()),
+            "case {i}"
+        );
+    }
+    let ordinary = [
+        "-y",
+        "@modelcontextprotocol/server-github",
+        "--token=${GITHUB_TOKEN}",
+        "https://api.githubcopilot.com/mcp/",
+        "--log-level=debug",
+    ]
+    .map(String::from);
+    assert_eq!(
+        args_secret(".mcp.json", "server github", "npx", &ordinary),
+        None
+    );
+}
+
+#[test]
+fn finds_a_token_in_a_url_s_path_query_or_fragment() {
+    let urls = [
+        format!("https://h.example.com/{TOKEN}/mcp"),
+        format!("https://h.example.com/mcp#{TOKEN}"),
+        format!("https://h.example.com/mcp?q=x.{TOKEN}"),
+        format!("https://h.example.com/mcp?{TOKEN}"),
+        format!("https://h.example.com/mcp?page=${{PAGE}}{TOKEN}"),
+        format!("https://h.example.com/a-{TOKEN}"),
+    ];
+    for (i, url) in urls.iter().enumerate() {
+        assert!(url_has_credential(url), "case {i}");
+        assert_eq!(
+            credential_in_url(".mcp.json", "server docs", url, "fix it").map(|row| row.message),
+            Some("server docs has a credential in its url".to_string()),
+            "case {i}"
+        );
+    }
+    for url in [
+        "https://api.githubcopilot.com/mcp/",
+        "https://mcp.example.com/mcp?page=2#top",
+        "https://${DOCS_HOST}/api/v3?team=${TEAM}",
+        "https://mcp.example.com/v1/sse",
+        "http://localhost:8080/mcp",
+    ] {
+        assert!(!url_has_credential(url), "{url}");
+    }
 }
 
 #[test]

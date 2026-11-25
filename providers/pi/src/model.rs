@@ -9,9 +9,9 @@ use escadre_provider::kit::diagnostics::{
 };
 use escadre_provider::kit::grammar::is_mcp_tool_name;
 use escadre_provider::kit::import::{
-    NOT_SHOWN, SecretSlot, args_secret, bad_server_name, command_warnings, credential_in_url,
-    is_literal, is_secret_name, listed, literal_url, literal_value, looks_secret, push_once,
-    quotable, secret_beside_references, secret_rule, variable_candidates,
+    NOT_SHOWN, SecretSlot, args_secret, bad_server_name, command_secret, command_warnings,
+    credential_in_url, is_literal, is_secret_name, listed, literal_url, literal_value,
+    looks_secret, push_once, quotable, secret_beside_references, secret_rule, variable_candidates,
 };
 use escadre_provider::kit::json_keys::{Syntax, value_at};
 use escadre_provider::{AgentSpec, Diagnostic, Right, Rights, ToolSpec, Unsupported};
@@ -424,6 +424,7 @@ fn server(read: &mut Read, name: &str, value: &Value) {
             .map(String::from)
             .collect();
         // R9: a secret in the args is refused, naming only what `secret_flag` names.
+        read.rows.extend(command_secret(SERVERS, &holder, &command));
         read.rows
             .extend(args_secret(SERVERS, &holder, &command, &args));
         let env = values("env");

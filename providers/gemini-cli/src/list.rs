@@ -11,9 +11,9 @@ use escadre_provider::kit::diagnostics::{
 use escadre_provider::kit::grammar::{is_mcp_tool_name, is_variable_name};
 use escadre_provider::kit::import::{
     NOT_SHOWN, SECRET_RULE_FIX, SecretSlot, agent_name, args_secret, bad_server_name,
-    command_warnings, credential_in_url, instruction_body, is_literal, is_secret_name, listed,
-    literal_url, literal_value, looks_secret, push_once, read_or_row, secret_beside_references,
-    variable_candidates,
+    command_secret, command_warnings, credential_in_url, instruction_body, is_literal,
+    is_secret_name, listed, literal_url, literal_value, looks_secret, push_once, read_or_row,
+    secret_beside_references, variable_candidates,
 };
 use escadre_provider::kit::paths::{join, tilde};
 use escadre_provider::kit::walk::skills;
@@ -215,6 +215,7 @@ fn server(
                 rows.push(outside("args"));
             }
             // R9: a secret in the args is refused, naming only what `secret_flag` names.
+            rows.extend(command_secret(LABEL, &holder, command));
             rows.extend(args_secret(LABEL, &holder, command, args));
             for (key, value) in env {
                 env_value(t, &holder, key, value, a, rows);

@@ -897,20 +897,29 @@ fn never_quotes_mcp_json_text_that_looks_like_a_secret() {
             format!("server docs keeps a secret in the file: header {NOT_SHOWN}"),
             "rename that header, then rerun escadre import",
         ),
-        // A variable Escadre can't express is quoted only when it doesn't look like a secret.
-        (
-            serde_json::json!({ "github": { "command": "npx", "args": [format!("${{{TOKEN}}}")] } }),
-            format!("server github uses a variable Escadre can't express {NOT_SHOWN}"),
-            fix,
-        ),
-        (
-            serde_json::json!({ "github": { "command": "npx", "args": [format!("${{env:x.{TOKEN}}}")] } }),
-            format!("server github uses a variable Escadre can't express {NOT_SHOWN}"),
-            fix,
-        ),
     ] {
         let agent = listed(&workspace(EMPTY_CLI, Some(&mcp(servers.clone()))));
         assert_eq!(agent.unsupported, [mcp_row(&message, fix)], "{servers}");
+        shows_no_token(&agent);
+    }
+    // A variable Escadre can't express is quoted only when it doesn't look like a secret, and a
+    // token in an arg is a secret there too (DECISIONS 121).
+    for arg in [format!("${{{TOKEN}}}"), format!("${{env:x.{TOKEN}}}")] {
+        let servers = serde_json::json!({ "github": { "command": "npx", "args": [arg] } });
+        let agent = listed(&workspace(EMPTY_CLI, Some(&mcp(servers))));
+        assert_eq!(
+            agent.unsupported,
+            [
+                mcp_row(
+                    &format!("server github uses a variable Escadre can't express {NOT_SHOWN}"),
+                    fix
+                ),
+                mcp_row(
+                    "server github keeps a secret in its args: an argument",
+                    "pass it through an environment variable, then rerun escadre import"
+                ),
+            ]
+        );
         shows_no_token(&agent);
     }
     // A default never prints, since it's often a literal token; the env key that holds it names
@@ -959,23 +968,21 @@ fn never_quotes_mcp_json_text_that_looks_like_a_secret() {
             "replace it with ${env:NAME} or the text it stands for, then rerun escadre import"
         )]
     );
-    // A command by absolute path is quoted only when it doesn't look like a secret.
+    // DECISIONS 121: a command that looks secret is a row, never a warning.
     let agent = listed(&workspace(
         EMPTY_CLI,
         Some(&mcp(serde_json::json!({
             "github": { "command": format!("/opt/{TOKEN}/github-mcp") },
         }))),
     ));
-    assert_eq!(agent.unsupported, []);
     assert_eq!(
-        agent.warnings,
-        [Diagnostic::warning(
-            "import/absolute-command",
-            format!("tools.github.command runs a command by absolute path {NOT_SHOWN}"),
-        )
-        .with_fix("use the command's name if it's on PATH")]
+        agent.unsupported,
+        [mcp_row(
+            "server github keeps a secret in its command",
+            "pass it through an environment variable, then rerun escadre import"
+        )]
     );
-    assert!(!format!("{:?}", agent.warnings).contains("testtoken"));
+    assert_eq!(agent.warnings, []);
 }
 
 #[test]
