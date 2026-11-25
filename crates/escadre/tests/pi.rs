@@ -549,7 +549,7 @@ fn blocks_and_hides(file: &str, original: &str, from: &str, to: &str, row: &str,
     let p = written_elsewhere(&config(), &tools);
     let w = p.home.path().join("agents/reviewer");
     assert!(original.contains(from), "{from}");
-    write_files(&w, &[(file, &original.replace(from, &to))]);
+    write_files(&w, &[(file, &original.replace(from, to))]);
     let before = files_under(&w);
     let home = p.home_snapshot();
     let (label, message) = row.split_once(' ').unwrap();
