@@ -562,19 +562,8 @@ fn refuses_rules_for_a_server_the_file_doesnt_define() {
 fn asks_to_remove_settings_escadre_does_not_manage() {
     let remove = "remove them, then rerun escadre import";
     assert_eq!(
-        rows("[plugins]\nlint = true\n\n[mcp]\nmax_output_bytes = 1000\n"),
-        [row(
-            "holds settings Escadre doesn't manage: plugins, mcp",
-            remove
-        )]
-    );
-    assert_eq!(
-        rows("[plugins.lint]\nenabled = true\n\n[plugins.audit]\nenabled = true\n"),
-        [row(
-            "holds settings Escadre doesn't manage: plugins",
-            remove
-        )],
-        "only enables, so removing them narrows the agent (DECISIONS 127 a)"
+        rows("[mcp]\nmax_output_bytes = 1000\n"),
+        [row("holds settings Escadre doesn't manage: mcp", remove)]
     );
     assert_eq!(
         rows(
@@ -611,11 +600,23 @@ fn leaves_out_an_agent_whose_other_settings_can_restrict_it() {
         ("[plugins]\nlint = false\n", "plugins"),
         ("[plugins.lint]\nenabled = false\n", "plugins"),
         ("plugins = { lint = true, audit = false }\n", "plugins"),
-        // DECISIONS 127 (a): anything but an all-`true` table restricts.
         ("[plugins]\ndisabled = [\"lint\"]\n", "plugins"),
         ("[plugins.lint]\ndisabled = true\n", "plugins"),
         ("[plugins.lint]\nenabled = \"false\"\n", "plugins"),
         ("plugins = [\"lint\"]\n", "plugins"),
+        // DECISIONS 128: Grok's `plugins` schema isn't verified, so any project `plugins`
+        // table restricts, even one that only reads as enables.
+        ("[plugins]\ndisabled = true\n", "plugins"),
+        ("[plugins]\nlint = true\n", "plugins"),
+        (
+            "[plugins.lint]\nenabled = true\n\n[plugins.audit]\nenabled = true\n",
+            "plugins",
+        ),
+        (
+            "[plugins]\nlint = true\n\n[mcp]\nmax_output_bytes = 1000\n",
+            "plugins, mcp",
+        ),
+        ("[plugins]\n", "plugins"),
     ] {
         assert_eq!(
             rows(config),

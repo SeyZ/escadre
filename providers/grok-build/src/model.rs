@@ -227,9 +227,10 @@ pub fn parse(text: &str) -> Result<Config, At> {
                 }
             }
             ("permission", None) => config.other(key.into(), true),
-            // DECISIONS 123, 127 (a): a project plugin switch that may turn something off may
-            // override your user config, so it restricts unless it only enables.
-            ("plugins", _) => config.other(key.into(), turns_off(item)),
+            // DECISIONS 123, 128: Grok's `plugins` schema isn't verified, so any project plugin
+            // setting may turn off what your user config turns on, and removing it could widen
+            // the agent.
+            ("plugins", _) => config.other(key.into(), true),
             _ => config.other(key.into(), false),
         }
     }
@@ -276,26 +277,4 @@ fn pairs(item: &Item) -> Option<IndexMap<String, String>> {
         .iter()
         .map(|(key, value)| Some((key.to_string(), value.as_str()?.to_string())))
         .collect()
-}
-
-/// `plugins` holds anything but enables: each entry must be `<plugin> = true` or a
-/// `[plugins.<plugin>]` table of `enabled = true`. Anything else (`lint = false`,
-/// `disabled = ["lint"]`, `[plugins.lint] disabled = true`, `enabled = "false"`) may turn
-/// something off; only enables are safe to remove, as that narrows the agent (DECISIONS 127 a).
-fn turns_off(plugins: &Item) -> bool {
-    let Some(plugins) = plugins.as_table_like() else {
-        return true;
-    };
-    !plugins.iter().all(|(_, plugin)| {
-        is_true(plugin)
-            || plugin.as_table_like().is_some_and(|switches| {
-                switches
-                    .iter()
-                    .all(|(key, value)| key == "enabled" && is_true(value))
-            })
-    })
-}
-
-fn is_true(item: &Item) -> bool {
-    item.as_bool() == Some(true)
 }
