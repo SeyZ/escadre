@@ -651,7 +651,7 @@ fn never_takes_a_tag_that_looks_like_a_secret() {
     let agents = list(&ClaudeManagedAgents::default(), &account);
     let row = |id: &str, name: &str| {
         Unsupported::new(
-            &format!("{id} ({name})"),
+            format!("{id} ({name})"),
             "has an escadre_agent tag that looks like it holds a secret, so it isn't shown",
         )
         .with_fix(format!(
