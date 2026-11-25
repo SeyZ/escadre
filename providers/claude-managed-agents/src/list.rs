@@ -84,14 +84,15 @@ fn shown_id(live: &Value) -> Option<&str> {
 
 /// Each live agent of the listing: tagged ones under their tag, untagged ones blocked.
 pub fn agents(listing: &Listing) -> Vec<ImportedAgent> {
-    // Valid tags, to find those two agents share.
+    // Valid tags, to find those two agents share. A tag that looks like a secret is never a
+    // name, a row or a warning (DECISIONS 95 (c)).
     let tags: Vec<Option<&str>> = listing
         .agents
         .iter()
         .map(|live| {
             live["metadata"]["escadre_agent"]
                 .as_str()
-                .filter(|t| is_name(t))
+                .filter(|t| is_name(t) && !looks_secret(t))
         })
         .collect();
     listing
@@ -156,11 +157,17 @@ fn agent(
                 "add the metadata key escadre_agent with the value {name} to it, then rerun escadre import"
             )),
         ),
-        None => rows.push(
-            row("has an escadre_agent tag that isn't an agent name").with_fix(format!(
+        None => {
+            let message = match live["metadata"]["escadre_agent"].as_str() {
+                Some(t) if is_name(t) => {
+                    "has an escadre_agent tag that looks like it holds a secret, so it isn't shown"
+                }
+                _ => "has an escadre_agent tag that isn't an agent name",
+            };
+            rows.push(row(message).with_fix(format!(
                 "set the metadata key escadre_agent to {name} on it, then rerun escadre import"
-            )),
-        ),
+            )));
+        }
     }
     let document = projection::project(live, listing);
     // The projection names a skill Escadre uploaded for this agent by its label. `escadre.yaml`'s

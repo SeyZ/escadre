@@ -523,13 +523,13 @@ fn never_shows_text_that_looks_like_a_secret() {
                 ]
             }
         ],
-        "metadata": { "escadre_agent": "sk-reviewer", "other": token }
+        "metadata": { "escadre_agent": "reviewer", "other": token }
     }));
     let agent = list(&ClaudeManagedAgents::default(), &account).remove(0);
     // A tag in M1's grammar is a name, shown like every agent name (DECISIONS 70).
     assert_eq!(
         (agent.name.as_str(), agent.native.as_str()),
-        ("sk-reviewer", hidden.as_str())
+        ("reviewer", hidden.as_str())
     );
     let row = |message: &str, fix: &str| Unsupported::new(&hidden, message).with_fix(fix);
     let rename = "rename it in the account with lowercase letters, digits and dashes (not shell, files or web), then rerun escadre import";
@@ -630,6 +630,40 @@ fn never_shows_text_that_looks_like_a_secret() {
         ("agent-test0001", id.as_str())
     );
     assert!(!format!("{agent:?}").contains("abcdef0123"));
+}
+
+#[test]
+fn never_takes_a_tag_that_looks_like_a_secret() {
+    // DECISIONS 95 (c): a tag that is a name but looks like a secret is never the agent's name,
+    // and never shows in a row or a warning, alone or shared.
+    let tag = "sk-proj-testtoken0123456789";
+    let account = FakeAccount::new();
+    let config = |name: &str| {
+        json!({
+            "name": name,
+            "model": "claude-opus-5-5",
+            "tools": [toolset(json!([]))],
+            "metadata": { "escadre_agent": tag }
+        })
+    };
+    let first = account.create_agent(config("writer"));
+    let second = account.create_agent(config("editor"));
+    let agents = list(&ClaudeManagedAgents::default(), &account);
+    let row = |id: &str, name: &str| {
+        Unsupported::new(
+            &format!("{id} ({name})"),
+            "has an escadre_agent tag that looks like it holds a secret, so it isn't shown",
+        )
+        .with_fix(format!(
+            "set the metadata key escadre_agent to {name} on it, then rerun escadre import"
+        ))
+    };
+    for (agent, (id, name)) in agents.iter().zip([(&first, "writer"), (&second, "editor")]) {
+        assert_eq!(agent.name, name);
+        assert_eq!(agent.unsupported, [row(id, name)]);
+        assert_eq!(agent.warnings, []);
+    }
+    assert!(!format!("{agents:?}").contains("testtoken"));
 }
 
 #[test]
