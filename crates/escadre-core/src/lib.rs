@@ -97,4 +97,7 @@ pub use state::{
 };
 pub use status::{AgentStatus, StatusLine, agent_statuses, render_status, status_exit_code};
 pub use targets::{BadHost, Host, ResolvedTarget, parse_host};
-pub use team::{Audience, OwnerKind, Person, StateConfig, check_owner, owner_kind, same_owner};
+pub use team::{
+    Audience, OwnerKind, Person, StateConfig, check_owner, owner_kind, owner_missing, same_owner,
+    team_features,
+};

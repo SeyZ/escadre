@@ -177,6 +177,58 @@ impl LoadedConfig {
     }
 }
 
+/// Team features (§3.3): some agent sets `owner`, `people` is present, or the state is kept in
+/// git. A file with none of them prints what it did before M9.
+pub fn team_features(config: &LoadedConfig) -> bool {
+    config
+        .raw
+        .agents
+        .values()
+        .any(|agent| agent.owner.is_some())
+        || config.has_root_key("people")
+        || matches!(config.state_config(), StateConfig::Git { .. })
+}
+
+/// `owner/missing` (§3.3): one diagnostic naming every agent without an owner, in config order,
+/// at the first one. A warning when the file uses team features, an error with `strict` whether
+/// or not it does; `None` when every agent has an owner, or without either.
+pub fn owner_missing(config: &LoadedConfig, strict: bool) -> Option<Diagnostic> {
+    if !strict && !team_features(config) {
+        return None;
+    }
+    let names: Vec<&str> = config
+        .raw
+        .agents
+        .iter()
+        .filter(|(_, agent)| agent.owner.is_none())
+        .map(|(name, _)| name.as_str())
+        .collect();
+    let message = match names.as_slice() {
+        [] => return None,
+        [one] => format!("{one} has no owner"),
+        [first @ .., last] if names.len() <= 5 => {
+            format!("{} and {last} have no owner", first.join(", "))
+        }
+        _ => format!(
+            "{} and {} more have no owner",
+            names[..5].join(", "),
+            names.len() - 5
+        ),
+    };
+    let diagnostic = if strict {
+        Diagnostic::error("owner/missing", message)
+    } else {
+        Diagnostic::warning("owner/missing", message)
+    };
+    let path = at(&["agents", names[0]]);
+    Some(
+        diagnostic
+            .with_fix("add owner: \"@you\" or owner: you@example.com to each agent")
+            .with_location(config.locate(&path))
+            .with_path(path),
+    )
+}
+
 fn at(segments: &[&str]) -> Vec<PathSegment> {
     segments.iter().map(|s| PathSegment::from(*s)).collect()
 }

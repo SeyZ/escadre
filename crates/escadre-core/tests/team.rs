@@ -6,8 +6,8 @@ mod common;
 use common::{config_path, fake, resolver, test_host, write_config};
 use escadre_core::{
     Audience, Field, LoadOutcome, NewEntry, OwnerKind, Person, Resolution, Section, StateConfig,
-    add_entries, check_owner, config_json_schema, load_config, owner_kind, resolve_config,
-    same_owner,
+    add_entries, check_owner, config_json_schema, load_config, owner_kind, owner_missing,
+    resolve_config, same_owner, team_features,
 };
 use escadre_provider::{ChannelKind, Diagnostic, Location, PathSegment};
 use indexmap::IndexMap;
@@ -1147,4 +1147,167 @@ fn puts_new_sections_after_state_and_before_people() {
         add_entries(Some(text), &entries, "escadre.yaml").unwrap(),
         "state:\n  backend: git\n\ntools:\n  github:\n    command: npx\n\nchannels:\n  alerts:\n    type: telegram\n    token: ${ALERTS_BOT_TOKEN}\n\npeople:\n  \"@alice\": {}\n\nagents: {}\n"
     );
+}
+
+const OWNER_MISSING_FIX: &str = "add owner: \"@you\" or owner: you@example.com to each agent";
+
+/// `root` (root keys before `agents`), then one `fake` agent per name, with its owner if given.
+fn crew(root: &str, agents: &[(&str, Option<&str>)]) -> String {
+    let mut yaml = format!("{root}agents:\n");
+    for (name, owner) in agents {
+        yaml.push_str(&format!("  {name}:\n    provider: fake\n"));
+        if let Some(owner) = owner {
+            yaml.push_str(&format!("    owner: \"{owner}\"\n"));
+        }
+        yaml.push_str("    role: ./roles/reviewer.md\n");
+    }
+    yaml
+}
+
+/// `owner_missing` and `team_features` of `yaml`, which must load cleanly.
+fn missing(yaml: &str, strict: bool) -> (bool, Option<Diagnostic>) {
+    let out = load(yaml);
+    assert_eq!(out.diagnostics, vec![], "{yaml}");
+    let config = out.config.unwrap();
+    (team_features(&config), owner_missing(&config, strict))
+}
+
+/// Just the message of `owner_missing` without `--strict`.
+fn missing_message(yaml: &str) -> Option<String> {
+    missing(yaml, false).1.map(|d| d.message)
+}
+
+#[test]
+fn names_the_one_agent_without_an_owner_at_its_name() {
+    let yaml = crew("", &[("reviewer", Some("@alice")), ("triager", None)]);
+    assert_eq!(
+        missing(&yaml, false),
+        (
+            true,
+            Some(
+                Diagnostic::warning("owner/missing", "triager has no owner")
+                    .with_fix(OWNER_MISSING_FIX)
+                    .with_path(path(&["agents", "triager"]))
+                    .with_location(at(6, 3))
+            )
+        )
+    );
+}
+
+#[test]
+fn lists_agents_without_an_owner_in_config_order_and_counts_past_five() {
+    let unowned = |names: &[&str]| {
+        let agents: Vec<(&str, Option<&str>)> = names.iter().map(|n| (*n, None)).collect();
+        missing_message(&crew("people: {}\n", &agents))
+    };
+    assert_eq!(
+        unowned(&["reviewer", "triager"]).as_deref(),
+        Some("reviewer and triager have no owner")
+    );
+    assert_eq!(
+        unowned(&["e", "d", "c", "b", "a"]).as_deref(),
+        Some("e, d, c, b and a have no owner")
+    );
+    assert_eq!(
+        unowned(&["a", "b", "c", "d", "e", "f"]).as_deref(),
+        Some("a, b, c, d, e and 1 more have no owner")
+    );
+    assert_eq!(
+        unowned(&["a", "b", "c", "d", "e", "f", "g"]).as_deref(),
+        Some("a, b, c, d, e and 2 more have no owner")
+    );
+    // Owned agents are skipped, and the path is the first agent without one.
+    let yaml = crew(
+        "",
+        &[
+            ("lead", Some("lead@acme.com")),
+            ("triager", None),
+            ("helper", Some("@acme/support")),
+            ("reviewer", None),
+        ],
+    );
+    let found = missing(&yaml, false).1.unwrap();
+    assert_eq!(found.message, "triager and reviewer have no owner");
+    assert_eq!(found.path, path(&["agents", "triager"]));
+    assert_eq!(found.agent, None);
+}
+
+#[test]
+fn says_nothing_about_owners_without_team_features() {
+    let unowned = [("reviewer", None), ("triager", None)];
+    assert_eq!(missing(&crew("", &unowned), false), (false, None));
+    assert_eq!(
+        missing(&crew("version: 1\n", &unowned), false),
+        (false, None)
+    );
+    // The local backend, written out, isn't a team feature.
+    assert_eq!(
+        missing(&crew("state:\n  backend: local\n", &unowned), false),
+        (false, None)
+    );
+}
+
+#[test]
+fn turns_on_with_an_owner_people_or_the_git_backend_alone() {
+    for (root, lead) in [
+        ("", Some("@alice")),
+        // A bad owner still sets one: `owner/format` reports it.
+        ("", Some("alice")),
+        ("people: {}\n", None),
+        ("people:\n  \"@bob\":\n    slack: U024BE7LH\n", None),
+        ("state:\n  backend: git\n", None),
+    ] {
+        let yaml = crew(root, &[("reviewer", None), ("lead", lead)]);
+        let expected = match lead {
+            Some(_) => "reviewer has no owner",
+            None => "reviewer and lead have no owner",
+        };
+        assert!(missing(&yaml, false).0, "{yaml}");
+        assert_eq!(missing_message(&yaml).as_deref(), Some(expected), "{yaml}");
+    }
+}
+
+#[test]
+fn makes_a_missing_owner_an_error_under_strict_with_or_without_team_features() {
+    let error = |message: &str, agent: &str, line: usize| {
+        Some(
+            Diagnostic::error("owner/missing", message)
+                .with_fix(OWNER_MISSING_FIX)
+                .with_path(path(&["agents", agent]))
+                .with_location(at(line, 3)),
+        )
+    };
+    assert_eq!(
+        missing(&crew("", &[("reviewer", None)]), true),
+        (false, error("reviewer has no owner", "reviewer", 2))
+    );
+    let yaml = crew(
+        "state:\n  backend: git\n",
+        &[
+            ("reviewer", Some("@alice")),
+            ("triager", None),
+            ("helper", None),
+        ],
+    );
+    assert_eq!(
+        missing(&yaml, true),
+        (
+            true,
+            error("triager and helper have no owner", "triager", 8)
+        )
+    );
+}
+
+#[test]
+fn says_nothing_when_every_agent_has_an_owner() {
+    let yaml = crew(
+        "people: {}\n",
+        &[
+            ("reviewer", Some("@alice")),
+            ("triager", Some("support@acme.com")),
+        ],
+    );
+    assert_eq!(missing(&yaml, false), (true, None));
+    assert_eq!(missing(&yaml, true), (true, None));
+    assert_eq!(missing("agents: {}\n", true), (false, None));
 }

@@ -9,8 +9,9 @@ use escadre_core::{
     Accounts, DriftKind, Hosts, LoadedConfig, PlanInputs, ProviderResolver, Resolution, Secrets,
     State, StateLock, ThreadSleeper, ValueMode, Values, accounts_in_use, agent_statuses,
     apply_plan_with, compute_plan_with, config_keys, config_not_found, core_order,
-    detect_drift_with, find_config, has_errors, known_hosts, load_config, plan_columns, plan_texts,
-    read_state, resolve_config, resolve_values, state_keys, status_exit_code, system_processes,
+    detect_drift_with, find_config, has_errors, known_hosts, load_config, owner_missing,
+    plan_columns, plan_texts, read_state, resolve_config, resolve_values, state_keys,
+    status_exit_code, system_processes,
 };
 use escadre_provider::{Diagnostic, HostInfo};
 
@@ -127,7 +128,16 @@ fn run(cli: &Cli, env: BTreeMap<String, String>, report: &Report, masker: &Maske
     let state = read_state(&config.dir);
     let session = Session::new(&config, state.as_ref().ok(), &host.env, report, masker);
     let providers = &session.providers;
-    let resolution = resolve_config(&config, providers, &host);
+    let mut resolution = resolve_config(&config, providers, &host);
+    // `owner/missing` (M9 spec §3.3) comes after the config's other diagnostics.
+    if let Command::Validate { .. } | Command::Plan | Command::Apply { .. } | Command::Destroy =
+        cli.command
+    {
+        let strict = matches!(cli.command, Command::Validate { strict: true });
+        resolution
+            .diagnostics
+            .extend(owner_missing(&config, strict));
+    }
     let checks = resolution.all_diagnostics();
     // Without errors, `plan`, `apply` and `status` show these with the secret checks, in M4 spec
     // §3's order.
@@ -141,7 +151,7 @@ fn run(cli: &Cli, env: BTreeMap<String, String>, report: &Report, masker: &Maske
             return 1;
         }
     }
-    if cli.command == Command::Validate {
+    if let Command::Validate { .. } = cli.command {
         let names = resolution.agents.iter().map(|a| a.spec.name.clone());
         report.valid(&config.file_name(), names.collect());
         return 0;

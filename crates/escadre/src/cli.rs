@@ -32,7 +32,11 @@ pub enum Command {
         example: Option<String>,
     },
     /// Check your configuration
-    Validate,
+    Validate {
+        /// Require an owner on every agent
+        #[arg(long)]
+        strict: bool,
+    },
     /// Preview changes
     Plan,
     /// Apply changes
@@ -73,7 +77,7 @@ impl Command {
     pub fn name(&self) -> &'static str {
         match self {
             Command::Init { .. } => "init",
-            Command::Validate => "validate",
+            Command::Validate { .. } => "validate",
             Command::Plan => "plan",
             Command::Apply { .. } => "apply",
             Command::Drift => "drift",

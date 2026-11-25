@@ -154,6 +154,11 @@ impl LoadedConfig {
         locate(&self.root, &self.display_path, path)
     }
 
+    /// Whether the file writes `key` at its root, even with an empty value (`people: {}`).
+    pub(crate) fn has_root_key(&self, key: &str) -> bool {
+        matches!(&self.root.value, Value::Map(entries) if entries.iter().any(|(k, _)| k.text == key))
+    }
+
     /// The config file's name, e.g. `escadre.yaml`.
     pub fn file_name(&self) -> String {
         self.path
