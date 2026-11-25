@@ -100,9 +100,7 @@ pub fn is_secret_name(name: &str) -> bool {
 /// host that does (`ghp_….example.com`). The url is judged as written and percent-decoded
 /// (`/x%2Fghp_…`, `?q=a%3Dghp_…`, DECISIONS 127 b).
 pub fn url_has_credential(url: &str) -> bool {
-    std::iter::once(url.to_string())
-        .chain(decodings(url))
-        .any(|url| url_holds_credential(&url))
+    written_and_decoded(url).any(|url| url_holds_credential(&url))
 }
 
 /// [`url_has_credential`] for `url` as written.
@@ -134,14 +132,13 @@ fn url_holds_credential(url: &str) -> bool {
         .any(secret_beside_references)
 }
 
-/// `text` percent-decoded (`%2F` is `/`), again and again while that changes it
+/// `text` as written, then percent-decoded (`%2F` is `/`) again and again while that changes it
 /// (`%252F`, `%2F`, `/`). Only judged, never shown: the decoded text is no safer to print.
-fn decodings(text: &str) -> impl Iterator<Item = String> {
+fn written_and_decoded(text: &str) -> impl Iterator<Item = String> {
     std::iter::successors(Some(text.to_string()), |text| {
         let decoded = percent_decoded(text);
         (decoded != *text).then_some(decoded)
     })
-    .skip(1)
 }
 
 /// Each `%` and two hex digits in `text` as the byte they stand for; invalid UTF-8 is replaced.
@@ -168,9 +165,7 @@ fn percent_decoded(text: &str) -> String {
 /// [`secret_beside_references`] on `text` as written and percent-decoded (`x%2Fghp_…`,
 /// DECISIONS 127 b), for a command or an arg.
 pub fn secret_even_decoded(text: &str) -> bool {
-    std::iter::once(text.to_string())
-        .chain(decodings(text))
-        .any(|text| secret_beside_references(&text))
+    written_and_decoded(text).any(|text| secret_beside_references(&text))
 }
 
 /// The query string of `url`: after its first `?`, up to a `#`.
@@ -449,7 +444,8 @@ pub fn secret_rule(label: &str) -> Unsupported {
 /// R9 (DECISIONS 73, 74): `<label> <holder> keeps a secret in its args: <what>` when the command
 /// line passes a literal secret, naming only what [`secret_flag`] names, or `an argument` when an
 /// arg holds a secret beside its references, even percent-decoded ([`secret_even_decoded`]:
-/// `x-ghp_…`, `--opt=x.ghp_…`, `x%2Fghp_…`, DECISIONS 121, 127 b). Args are in Escadre's `${NAME}` syntax.
+/// `x-ghp_…`, `--opt=x.ghp_…`, `x%2Fghp_…`, DECISIONS 121, 127 b). Args are in Escadre's
+/// `${NAME}` syntax.
 pub fn args_secret(
     label: &str,
     holder: &str,
@@ -475,7 +471,8 @@ pub fn args_secret(
 
 /// DECISIONS 121: `<label> <holder> keeps a secret in its command` when `command` (in Escadre's
 /// `${NAME}` syntax) holds a secret beside its references, even percent-decoded
-/// ([`secret_even_decoded`]), so it never reaches `escadre.yaml`; [`command_warnings`] then gives it no warning.
+/// ([`secret_even_decoded`]), so it never reaches `escadre.yaml`; [`command_warnings`] then
+/// gives it no warning.
 pub fn command_secret(label: &str, holder: &str, command: &str) -> Option<Unsupported> {
     secret_even_decoded(command).then(|| {
         Unsupported::new(label, format!("{holder} keeps a secret in its command"))
