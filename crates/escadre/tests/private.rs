@@ -4,6 +4,7 @@
 mod common;
 
 use common::project_with;
+use serde_json::{Value, json};
 
 /// Alice's private `assistant` on `provider`, on a Slack and a Telegram channel kept to her
 /// direct messages. `listens` is line 24: the Slack channel at column 15, Telegram at 29.
@@ -33,6 +34,37 @@ fn says_openclaw_cant_enforce_dm_only_or_users_on_either_channel() {
             move_it("slack"),
             move_it("telegram"),
         ));
+}
+
+#[test]
+fn reports_the_audience_rows_in_json_at_the_channel_they_name() {
+    let out = project_with(&assistant("openclaw", "private"))
+        .escadre()
+        .args(["validate", "--json"])
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(1));
+    let document: Value = serde_json::from_slice(&out.stdout).unwrap();
+    let row = |kind: &str, i: usize, col: usize| {
+        json!({
+            "severity": "error",
+            "code": "audience/unsupported",
+            "message": format!("assistant is private, but openclaw can't enforce dm_only or users on {kind} channels"),
+            "fix": format!("make assistant shared, or move it to a provider that enforces dm_only and users on {kind} channels (no built-in provider does yet)"),
+            "agent": "assistant",
+            "path": json!(["agents", "assistant", "listens", i]),
+            "location": { "file": "escadre.yaml", "line": 24, "col": col }
+        })
+    };
+    assert_eq!(
+        document,
+        json!({
+            "version": 1,
+            "command": "validate",
+            "ok": false,
+            "diagnostics": [row("slack", 0, 15), row("telegram", 1, 29)]
+        })
+    );
 }
 
 #[test]

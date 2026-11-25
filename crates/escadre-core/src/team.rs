@@ -362,18 +362,15 @@ pub(crate) fn people_diagnostics(config: &RawConfig) -> Vec<(Diagnostic, Vec<Pat
                 found_here(d, Some(kind), hidden);
             } else if valid_key {
                 match ids.iter().find(|(k, known, _)| *k == kind && *known == id) {
-                    Some((_, _, first)) => {
-                        let message = if hidden || looks_secret(first) {
-                            format!("{id} {OWNERS_NOT_SHOWN}")
-                        } else {
-                            format!("{id} belongs to both {first} and {key}")
-                        };
-                        found_here(
-                            Diagnostic::error("people/duplicate-id", message),
-                            Some(kind),
-                            hidden,
-                        );
-                    }
+                    // A valid key never looks like a secret (DECISIONS 132).
+                    Some((_, _, first)) => found_here(
+                        Diagnostic::error(
+                            "people/duplicate-id",
+                            format!("{id} belongs to both {first} and {key}"),
+                        ),
+                        Some(kind),
+                        false,
+                    ),
                     None => ids.push((kind, id, key)),
                 }
             }
@@ -386,18 +383,21 @@ pub(crate) fn people_diagnostics(config: &RawConfig) -> Vec<(Diagnostic, Vec<Pat
 const DUPLICATE_NOT_SHOWN: &str =
     "two people keys are the same person (they look like they hold a secret, so they aren't shown)";
 
-/// What `people/duplicate-id` says after the ID when either person looks like a secret.
-const OWNERS_NOT_SHOWN: &str =
-    "belongs to two people (one name looks like it holds a secret, so it isn't shown)";
-
 /// What `people/format` says a key isn't.
 const WHAT_PERSON: &str = "isn't an email or a @handle";
+
+/// `people/format`'s fix unless the key only lacks its quotes and `@`.
+const PERSON_FORMAT: &str = "use an email, or a quoted \"@handle\"";
 
 /// `text` in double quotes, `\\` and `"` escaped (DECISIONS 130 (e)), or `None` when it
 /// [`looks_secret`] and mustn't be shown (DECISIONS 129 R7).
 fn quoted(text: &str) -> Option<String> {
-    (!looks_secret(text))
-        .then(|| format!("\"{}\"", text.replace('\\', "\\\\").replace('"', "\\\"")))
+    (!looks_secret(text)).then(|| escaped(text))
+}
+
+/// `text` in double quotes, `\\` and `"` escaped, whatever it holds.
+fn escaped(text: &str) -> String {
+    format!("\"{}\"", text.replace('\\', "\\\\").replace('"', "\\\""))
 }
 
 /// `people/format`, `people/team` or `people/duplicate` for `key`, given the keys before it, and
@@ -408,26 +408,29 @@ fn person_key_problem<'a>(
     mut earlier: impl Iterator<Item = &'a String>,
 ) -> Option<(Diagnostic, bool)> {
     let problem = match owner_kind(key) {
-        None => {
-            let general = "use an email, or a quoted \"@handle\"".to_string();
-            let (message, fix) = match quoted(key) {
-                None => (format!("people key {WHAT_PERSON} {NOT_SHOWN}"), general),
-                Some(quoted) => (
-                    format!("people key {quoted} {WHAT_PERSON}"),
-                    match owner_kind(&format!("@{key}")) {
-                        Some(OwnerKind::Person) => format!("write \"@{key}\", with the quotes"),
-                        _ => general,
-                    },
-                ),
-            };
-            Diagnostic::error("people/format", message).with_fix(fix)
-        }
         Some(OwnerKind::Team) => {
             let message = match quoted(key) {
                 Some(key) => format!("{key} is a team, and people lists persons"),
                 None => format!("a people key is a team, and people lists persons {NOT_SHOWN}"),
             };
             Diagnostic::error("people/team", message).with_fix("remove it from people")
+        }
+        // Even a handle or an email (DECISIONS 132).
+        _ if looks_secret(key) => Diagnostic::error(
+            "people/format",
+            format!("people key {WHAT_PERSON} {NOT_SHOWN}"),
+        )
+        .with_fix(PERSON_FORMAT),
+        None => {
+            let fix = match owner_kind(&format!("@{key}")) {
+                Some(OwnerKind::Person) => format!("write \"@{key}\", with the quotes"),
+                _ => PERSON_FORMAT.to_string(),
+            };
+            Diagnostic::error(
+                "people/format",
+                format!("people key {} {WHAT_PERSON}", escaped(key)),
+            )
+            .with_fix(fix)
         }
         Some(OwnerKind::Person) => {
             let first = earlier.find(|k| same_owner(k, key))?;
@@ -553,13 +556,13 @@ pub(crate) fn private_diagnostics(
     let people = config.people();
     // The owner's entry in `people`, with its key as written there.
     let entry = person.and_then(|owner| people.iter().find(|(key, _)| same_owner(key, owner)));
+    // A key `people/format` refuses for looking like a secret is reported there only
+    // (DECISIONS 132).
+    let person = person.filter(|_| !entry.is_some_and(|(key, _)| looks_secret(key)));
     for (i, channel) in listens {
         let kind = channel.kind();
         // M4's `channel-type` reports a type the provider can't listen to.
-        let Some(types) = support
-            .and_then(|support| support.get(kind))
-            .filter(|t| matches!(t.listen, Support::Yes | Support::Experimental { .. }))
-        else {
+        let Some(types) = listening(support, kind) else {
             continue;
         };
         if let Some(d) = unsupported(agent, provider, kind, types, *i, builtins) {
@@ -579,7 +582,6 @@ pub(crate) fn private_diagnostics(
             match entry.and_then(|(_, p)| p.id(kind)) {
                 Some(written) => id = bad_id(kind, written).is_none().then_some(written),
                 None => found.push(no_person(
-                    config,
                     agent,
                     owner,
                     kind,
@@ -640,6 +642,13 @@ fn lacks(types: &ChannelTypeSupport) -> (Vec<&'static str>, Vec<&'static str>) {
     (cant, experimental)
 }
 
+/// What `support` declares for `kind` channels, if it can listen to them, even experimentally.
+fn listening(support: Option<&ChannelSupport>, kind: ChannelKind) -> Option<&ChannelTypeSupport> {
+    support
+        .and_then(|support| support.get(kind))
+        .filter(|t| matches!(t.listen, Support::Yes | Support::Experimental { .. }))
+}
+
 /// `dm_only` `Yes`, and `users` `Yes` or `Required`.
 fn enforces_privacy(types: &ChannelTypeSupport) -> bool {
     let (cant, experimental) = lacks(types);
@@ -647,7 +656,7 @@ fn enforces_privacy(types: &ChannelTypeSupport) -> bool {
 }
 
 /// `audience/unsupported` at `listens[i]` when `provider` doesn't enforce both keys on `kind`
-/// channels. The fix lists the built-ins that do.
+/// channels. The fix lists the built-ins that do and can listen to them.
 fn unsupported(
     agent: &str,
     provider: &str,
@@ -672,7 +681,7 @@ fn unsupported(
     };
     let enforcing: Vec<&str> = builtins
         .iter()
-        .filter(|(_, support)| support.get(kind).is_some_and(enforces_privacy))
+        .filter(|(_, support)| listening(Some(support), kind).is_some_and(enforces_privacy))
         .map(|(name, _)| name.as_str())
         .collect();
     let list = match enforcing.as_slice() {
@@ -695,15 +704,8 @@ fn unsupported(
 }
 
 /// `audience/no-person`: `owner` has no ID for `kind` channels. At their `people` entry when
-/// they have one (`key`), else at the agent's owner. A key that [`looks_secret`] is left out of
-/// the fix and the path, and keeps its location (DECISIONS 130 (a)).
-fn no_person(
-    config: &LoadedConfig,
-    agent: &str,
-    owner: &str,
-    kind: ChannelKind,
-    key: Option<&str>,
-) -> Diagnostic {
+/// they have one (`key`), else at the agent's owner.
+fn no_person(agent: &str, owner: &str, kind: ChannelKind, key: Option<&str>) -> Diagnostic {
     let k = kind.as_str();
     let what = match kind {
         ChannelKind::Slack => "Slack member ID",
@@ -714,10 +716,6 @@ fn no_person(
         format!("{agent} is private and listens on {k}, but people has no {k} ID for {owner}"),
     );
     match key {
-        Some(key) if looks_secret(key) => d
-            .with_fix(format!("add the owner's {what} to their entry in people"))
-            .with_location(config.locate(&at(&["people", key])))
-            .with_path(at(&["people"])),
         Some(key) => d
             .with_fix(format!("add the owner's {what} as people.\"{key}\".{k}"))
             .with_path(at(&["people", key])),

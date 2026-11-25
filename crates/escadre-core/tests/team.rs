@@ -555,6 +555,31 @@ fn takes_emails_and_person_handles_as_people_keys() {
     );
 }
 
+/// `people/format` for a key at `line` that is a handle or an email but looks like it holds a
+/// secret (DECISIONS 132).
+fn secret_person(line: usize) -> Diagnostic {
+    Diagnostic::error(
+        "people/format",
+        "people key isn't an email or a @handle (it looks like it holds a secret, so it isn't shown)",
+    )
+    .with_fix("use an email, or a quoted \"@handle\"")
+    .with_path(path(&["people"]))
+    .with_location(at(line, 3))
+}
+
+/// DECISIONS 132: a key that is a valid handle or email but looks like it holds a secret is
+/// refused, hidden, so it never reaches plan, state, channels or the remote.
+#[test]
+fn refuses_a_secret_looking_person_in_people() {
+    for key in [format!("\"@{SECRET}\""), format!("{SECRET}@example.com")] {
+        assert_eq!(
+            people(&format!("  {key}:\n    slack: U024BE7LH\n")),
+            vec![secret_person(2)],
+            "{key}"
+        );
+    }
+}
+
 /// DECISIONS 130 (a): a `people` key that looks like it holds a secret is never shown, in a
 /// message or in a path; each row still points at the key.
 #[test]
@@ -572,47 +597,45 @@ fn never_shows_a_secret_looking_people_key() {
             .with_location(at(2, 3))
         ]
     );
-    let twice = Diagnostic::error(
-        "people/duplicate",
-        "two people keys are the same person (they look like they hold a secret, so they aren't shown)",
-    )
-    .with_fix("keep one")
-    .with_path(path(&["people"]))
-    .with_location(at(3, 3));
+    // A secret-looking key is refused (DECISIONS 132); a later spelling of it is a duplicate
+    // that hides the first.
     let upper = handle.to_uppercase();
-    for (first, second) in [(&handle, &upper), (&upper, &handle)] {
-        assert_eq!(
-            people(&format!("  \"{first}\": {{}}\n  \"{second}\": {{}}\n")),
-            vec![twice.clone()],
-            "{first} {second}"
-        );
-    }
-    // Either name may be the hidden one; the path names the second only when it is shown.
-    let duplicate = |at_path: &[&str], line| {
-        Diagnostic::error(
-            "people/duplicate-id",
-            "U024BE7LH belongs to two people (one name looks like it holds a secret, so it isn't shown)",
-        )
-        .with_path(path(at_path))
-        .with_location(at(line, 5))
-    };
+    assert_eq!(
+        people(&format!("  \"{handle}\": {{}}\n  \"{upper}\": {{}}\n")),
+        vec![
+            secret_person(2),
+            Diagnostic::error(
+                "people/duplicate",
+                "two people keys are the same person (they look like they hold a secret, so they aren't shown)",
+            )
+            .with_fix("keep one")
+            .with_path(path(&["people"]))
+            .with_location(at(3, 3)),
+        ]
+    );
+    assert_eq!(
+        people(&format!("  \"{upper}\": {{}}\n  \"{handle}\": {{}}\n")),
+        vec![secret_person(3)]
+    );
+    // A refused key takes no part in `people/duplicate-id`.
     assert_eq!(
         people(&format!(
             "  \"@alice\":\n    slack: U024BE7LH\n  \"{handle}\":\n    slack: U024BE7LH\n"
         )),
-        vec![duplicate(&["people"], 5)]
+        vec![secret_person(4)]
     );
     assert_eq!(
         people(&format!(
             "  \"{handle}\":\n    slack: U024BE7LH\n  \"@bob\":\n    slack: U024BE7LH\n"
         )),
-        vec![duplicate(&["people", "@bob", "slack"], 5)]
+        vec![secret_person(2)]
     );
     assert_eq!(
         people(&format!(
             "  \"{handle}\":\n    slack: bob\n    telegram: \"@bob\"\n"
         )),
         vec![
+            secret_person(2),
             Diagnostic::error("people/bad-id", "\"bob\" isn't a Slack member ID")
                 .with_fix("copy the member ID from the person's Slack profile, e.g. U024BE7LH")
                 .with_path(path(&["people"]))

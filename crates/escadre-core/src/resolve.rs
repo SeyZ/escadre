@@ -217,13 +217,10 @@ impl<'a> Resolver<'a> {
         }
     }
 
-    /// Records a channel diagnostic located at its own path, unless it comes located. Its agent
-    /// stays as given.
-    fn push_channel(&mut self, mut d: Diagnostic) {
-        if d.location.is_none() {
-            d.location = Some(self.config.locate(&d.path));
-        }
-        self.channel_diagnostics.push(d);
+    /// Records a channel diagnostic located at its own path. Its agent stays as given.
+    fn push_channel(&mut self, d: Diagnostic) {
+        let location = self.config.locate(&d.path);
+        self.channel_diagnostics.push(d.with_location(location));
     }
 
     /// Each channel's own keys, then `channel/shared-token` for variables two channels use.

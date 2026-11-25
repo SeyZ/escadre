@@ -65,6 +65,19 @@ fn provider_for(
     })
 }
 
+/// `name`, enforcing both keys on both types, with `slack` as its Slack `listen` level and
+/// listening to Telegram experimentally.
+fn listening(name: &str, slack: Support) -> FakeProvider {
+    let mut capabilities = provider(name, Support::Yes, Support::Yes).capabilities();
+    for types in &mut capabilities.channels.as_mut().unwrap().types {
+        types.listen = match types.kind {
+            ChannelKind::Slack => slack.clone(),
+            ChannelKind::Telegram => experimental(),
+        };
+    }
+    fake().named(name).with_capabilities(capabilities)
+}
+
 /// The channel `name` of type `kind`, with its own token variables, then `keys`.
 fn channel(name: &str, kind: &str, keys: &str) -> String {
     let var = name.to_uppercase().replace('-', "_");
@@ -312,6 +325,10 @@ fn lists_the_built_in_providers_that_enforce_both_in_built_in_order() {
         )
         .arc(),
         provider("open", Support::Yes, Support::Yes).arc(),
+        // Enforces both, but can't listen to Slack: it can't run a Slack agent at all.
+        listening("deaf-slack", Support::No).arc(),
+        // Listening is experimental: it would work.
+        listening("gateway", experimental()).arc(),
     ];
     let yaml = config(
         PEOPLE,
@@ -331,14 +348,14 @@ fn lists_the_built_in_providers_that_enforce_both_in_built_in_order() {
                 0,
                 "slack",
                 "can't enforce dm_only",
-                "strict, slack-dm, open"
+                "strict, slack-dm, open, gateway"
             ),
             unsupported(
                 "weak",
                 1,
                 "telegram",
                 "can't enforce dm_only",
-                "strict, open"
+                "strict, open, deaf-slack, gateway"
             ),
         ]
     );
@@ -704,6 +721,27 @@ fn lets_a_private_agent_listen_where_listening_is_experimental() {
             private_assistant()
         )
     );
+    // The private rules still run there: a provider that can't enforce dm_only is refused.
+    let mut capabilities = provider("fake", Support::Required, Support::No).capabilities();
+    for kind in &mut capabilities.channels.as_mut().unwrap().types {
+        kind.listen = experimental();
+    }
+    assert_eq!(
+        found(&yaml, vec![fake().with_capabilities(capabilities).arc()]),
+        (
+            vec![
+                Diagnostic::warning(
+                    "fake/experimental",
+                    "fake support for direct message limits is experimental"
+                )
+                .with_fix("test it after apply, or remove assistant-dm from listens")
+                .with_agent("assistant")
+                .with_path(listens(0)),
+                unsupported("fake", 0, "slack", "can't enforce dm_only", NONE_YET),
+            ],
+            vec![]
+        )
+    );
 }
 
 #[test]
@@ -850,35 +888,29 @@ fn never_shows_a_secret_looking_owner_or_people_key() {
         assert_eq!((codes, agents), (vec!["owner/format"], vec![]), "{owner}");
         assert!(!format!("{all:?}").contains("FAKEfake"), "{all:?}");
     }
-    // The owner's `people` key looks secret though the owner doesn't: the fix and the path leave
-    // the key out (DECISIONS 130 (a)), the location stays the key's.
+    // The owner's `people` key looks secret though the owner doesn't: the key is refused by
+    // `people/format` alone (DECISIONS 132), and no `audience/*` row points at it.
     let people = format!("people:\n  \"@{SECRET}\":\n    telegram: 123456789\n");
     let owner = format!("@{}", SECRET.to_uppercase());
     let lines = format!("    owner: \"{owner}\"\n    audience: private\n");
-    let (all, agents) = resolve(
+    let (all, _) = resolve(
         &config(&people, &channels, "fake", &lines, &["assistant-dm"]),
         vec![fake()],
     );
     assert_eq!(
-        (all, agents),
-        (
-            vec![
-                Diagnostic::error(
-                    "audience/no-person",
-                    format!(
-                        "assistant is private and listens on slack, but people has no slack ID for {owner}"
-                    ),
-                )
-                .with_fix("add the owner's Slack member ID to their entry in people")
-                .with_agent("assistant")
-                .with_path(path(&["people"]))
-                .with_location(Location {
-                    file: "escadre.yaml".into(),
-                    line: 2,
-                    col: 3,
-                })
-            ],
-            vec![]
-        )
+        all,
+        vec![
+            Diagnostic::error(
+                "people/format",
+                "people key isn't an email or a @handle (it looks like it holds a secret, so it isn't shown)",
+            )
+            .with_fix("use an email, or a quoted \"@handle\"")
+            .with_path(path(&["people"]))
+            .with_location(Location {
+                file: "escadre.yaml".into(),
+                line: 2,
+                col: 3,
+            })
+        ]
     );
 }

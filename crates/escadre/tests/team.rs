@@ -101,8 +101,8 @@ fn refuses_an_unknown_state_backend() {
         .stderr("  ✕ unknown state backend \"s3\"  escadre.yaml:2:3\n    → use local or git\n");
 }
 
-/// DECISIONS 130 (a), (b): a secret-looking people key or owner is never shown, in the text or
-/// in `--json`, while each row still points at where it is written.
+/// DECISIONS 130 (a), (b) and 132: a secret-looking people key or owner is refused and never
+/// shown, in the text or in `--json`, while each row still points at where it is written.
 #[test]
 fn never_prints_a_secret_looking_people_key_or_owner() {
     let config = format!(
@@ -116,7 +116,7 @@ fn never_prints_a_secret_looking_people_key_or_owner() {
         .assert()
         .code(1)
         .stdout("")
-        .stderr("  ✕ a people key is a team, and people lists persons (it looks like it holds a secret, so it isn't shown)  escadre.yaml:2:3\n    → remove it from people\n  ✕ U024BE7LH belongs to two people (one name looks like it holds a secret, so it isn't shown)  escadre.yaml:6:5\n  ✕ \"bob\" isn't a Telegram user ID  escadre.yaml:7:5\n    → use the numeric ID, e.g. 123456789\n  ✕ two people keys are the same person (they look like they hold a secret, so they aren't shown)  escadre.yaml:8:3\n    → keep one\n  ✕ reviewer: isn't an email, a @handle or a @org/team (it looks like it holds a secret, so it isn't shown)  escadre.yaml:12:5\n    → use an email, or a quoted \"@handle\" or \"@org/team\"\n");
+        .stderr("  ✕ a people key is a team, and people lists persons (it looks like it holds a secret, so it isn't shown)  escadre.yaml:2:3\n    → remove it from people\n  ✕ people key isn't an email or a @handle (it looks like it holds a secret, so it isn't shown)  escadre.yaml:5:3\n    → use an email, or a quoted \"@handle\"\n  ✕ \"bob\" isn't a Telegram user ID  escadre.yaml:7:5\n    → use the numeric ID, e.g. 123456789\n  ✕ two people keys are the same person (they look like they hold a secret, so they aren't shown)  escadre.yaml:8:3\n    → keep one\n  ✕ reviewer: isn't an email, a @handle or a @org/team (it looks like it holds a secret, so it isn't shown)  escadre.yaml:12:5\n    → use an email, or a quoted \"@handle\" or \"@org/team\"\n");
     let out = p.escadre().args(["validate", "--json"]).output().unwrap();
     let stdout = String::from_utf8(out.stdout).unwrap();
     assert_eq!(out.status.code(), Some(1));
@@ -143,10 +143,11 @@ fn never_prints_a_secret_looking_people_key_or_owner() {
                 },
                 {
                     "severity": "error",
-                    "code": "people/duplicate-id",
-                    "message": "U024BE7LH belongs to two people (one name looks like it holds a secret, so it isn't shown)",
+                    "code": "people/format",
+                    "message": "people key isn't an email or a @handle (it looks like it holds a secret, so it isn't shown)",
+                    "fix": "use an email, or a quoted \"@handle\"",
                     "path": ["people"],
-                    "location": at(6, 5)
+                    "location": at(5, 3)
                 },
                 {
                     "severity": "error",
