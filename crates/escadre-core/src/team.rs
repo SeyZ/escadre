@@ -1,9 +1,11 @@
 //! Owners, audiences, people and the state backend (M9 spec §2, §3.1): their grammars, and the
-//! checks `resolve_config` reports for them (§4.1).
+//! checks `resolve_config` reports for them (§4.1), private agents' among them (§3.2).
 
 use escadre_provider::kit::grammar::{is_slack_user, is_telegram_user};
 use escadre_provider::kit::import::{NOT_SHOWN, looks_secret};
-use escadre_provider::{ChannelKind, Diagnostic, PathSegment};
+use escadre_provider::{
+    ChannelKind, ChannelSpec, ChannelSupport, ChannelTypeSupport, Diagnostic, PathSegment, Support,
+};
 use indexmap::IndexMap;
 use serde::{Deserialize, Serialize};
 
@@ -498,5 +500,229 @@ pub(crate) fn ownership(
         Ok((raw.owner.clone(), audience))
     } else {
         Err(found)
+    }
+}
+
+/// M9 spec §3.2: what keeps the private agent `agent` from answering its owner alone, in direct
+/// messages. First `audience/needs-owner` or `audience/team-owner`, then for each channel in
+/// `listens` order `audience/unsupported`, which skips that channel's other checks, or
+/// `audience/no-person`, `audience/not-dm-only` and `audience/users`. The two that need the
+/// owner's ID wait for a personal owner. A channel M4 refuses (`no-channels`, `channel-type`)
+/// gets none of them. `builtins` are the built-in providers with channels, in built-in order.
+/// An owner `check_owner` refuses is left to `owner/format`, so a secret-looking one is never
+/// quoted (DECISIONS 130 (b)).
+pub(crate) fn private_diagnostics(
+    config: &LoadedConfig,
+    agent: &str,
+    owner: Option<&str>,
+    provider: &str,
+    support: Option<&ChannelSupport>,
+    listens: &[(usize, &ChannelSpec)],
+    builtins: &[(String, ChannelSupport)],
+) -> Vec<Diagnostic> {
+    let mut found = Vec::new();
+    let person = match owner {
+        None => {
+            found.push(
+                Diagnostic::error(
+                    "audience/needs-owner",
+                    format!("{agent} is private, so it needs an owner"),
+                )
+                .with_fix("add owner: \"@you\"")
+                .with_path(at(&["agents", agent, "audience"])),
+            );
+            None
+        }
+        // `owner/format` reports it.
+        Some(owner) if check_owner(owner, None).is_some() => None,
+        Some(owner) => match owner_kind(owner) {
+            Some(OwnerKind::Team) => {
+                found.push(
+                    Diagnostic::error(
+                        "audience/team-owner",
+                        format!("\"{owner}\" is a team, and a private agent belongs to one person"),
+                    )
+                    .with_fix(format!("make {agent} shared, or give it a personal owner"))
+                    .with_path(at(&["agents", agent, "owner"])),
+                );
+                None
+            }
+            _ => Some(owner),
+        },
+    };
+    let people = config.people();
+    // The owner's entry in `people`, with its key as written there.
+    let entry = person.and_then(|owner| people.iter().find(|(key, _)| same_owner(key, owner)));
+    for (i, channel) in listens {
+        let kind = channel.kind();
+        // M4's `channel-type` reports a type the provider can't listen to.
+        let Some(types) = support
+            .and_then(|support| support.get(kind))
+            .filter(|t| matches!(t.listen, Support::Yes | Support::Experimental { .. }))
+        else {
+            continue;
+        };
+        if let Some(d) = unsupported(agent, provider, kind, types, *i, builtins) {
+            found.push(d);
+            continue;
+        }
+        let c = channel.name();
+        let raw = config.raw.channels.get(c);
+        let in_channel = |key: Option<&str>| {
+            let mut path = at(&["channels", c]);
+            path.extend(key.map(PathSegment::from));
+            path
+        };
+        // The ID `users` must hold. An ID `people/bad-id` refuses is reported there only.
+        let mut id = None;
+        if let Some(owner) = person {
+            match entry.and_then(|(_, p)| p.id(kind)) {
+                Some(written) => id = bad_id(kind, written).is_none().then_some(written),
+                None => found.push(no_person(
+                    config,
+                    agent,
+                    owner,
+                    kind,
+                    entry.map(|(key, _)| key.as_str()),
+                )),
+            }
+        }
+        if !channel.dm_only() {
+            let place = match kind {
+                ChannelKind::Slack => "channel",
+                ChannelKind::Telegram => "chats",
+            };
+            let fix = if channel.places().is_empty() {
+                format!("add dm_only: true to channels.{c}")
+            } else {
+                format!("replace {place} with dm_only: true in channels.{c}")
+            };
+            let written = raw.is_some_and(|raw| raw.dm_only.is_some());
+            found.push(
+                Diagnostic::error(
+                    "audience/not-dm-only",
+                    format!("{agent} is private, so channels.{c} must be dm_only"),
+                )
+                .with_fix(fix)
+                .with_path(in_channel(written.then_some("dm_only"))),
+            );
+        }
+        if let (Some(owner), Some(id)) = (person, id)
+            && !matches!(channel.users(), [only] if only == id)
+        {
+            let written = raw.is_some_and(|raw| raw.users.is_some());
+            found.push(
+                Diagnostic::error(
+                    "audience/users",
+                    format!("{agent} is private, so channels.{c} must answer {owner} only"),
+                )
+                .with_fix(format!("set users: [{id}] in channels.{c}"))
+                .with_path(in_channel(written.then_some("users"))),
+            );
+        }
+    }
+    found.into_iter().map(|d| d.with_agent(agent)).collect()
+}
+
+/// The keys a provider's support for one channel type doesn't enforce, in the order `dm_only`,
+/// `users`: those it can't, then those it only supports experimentally. A private channel needs
+/// `dm_only` `Yes` and `users` `Yes` or `Required`.
+fn lacks(types: &ChannelTypeSupport) -> (Vec<&'static str>, Vec<&'static str>) {
+    let (mut cant, mut experimental) = (Vec::new(), Vec::new());
+    for (key, level) in [("dm_only", &types.dm_only), ("users", &types.users)] {
+        match level {
+            Support::Yes => {}
+            Support::Required if key == "users" => {}
+            Support::Experimental { .. } => experimental.push(key),
+            _ => cant.push(key),
+        }
+    }
+    (cant, experimental)
+}
+
+/// `dm_only` `Yes`, and `users` `Yes` or `Required`.
+fn enforces_privacy(types: &ChannelTypeSupport) -> bool {
+    let (cant, experimental) = lacks(types);
+    cant.is_empty() && experimental.is_empty()
+}
+
+/// `audience/unsupported` at `listens[i]` when `provider` doesn't enforce both keys on `kind`
+/// channels. The fix lists the built-ins that do.
+fn unsupported(
+    agent: &str,
+    provider: &str,
+    kind: ChannelKind,
+    types: &ChannelTypeSupport,
+    i: usize,
+    builtins: &[(String, ChannelSupport)],
+) -> Option<Diagnostic> {
+    let (cant, experimental) = lacks(types);
+    let lacking = match (cant.is_empty(), experimental.is_empty()) {
+        (true, true) => return None,
+        (false, true) => format!("can't enforce {}", cant.join(" or ")),
+        (true, false) => format!(
+            "only has experimental support for {}",
+            experimental.join(" and ")
+        ),
+        (false, false) => format!(
+            "can't enforce {} and only has experimental support for {}",
+            cant.join(" or "),
+            experimental.join(" and ")
+        ),
+    };
+    let enforcing: Vec<&str> = builtins
+        .iter()
+        .filter(|(_, support)| support.get(kind).is_some_and(enforces_privacy))
+        .map(|(name, _)| name.as_str())
+        .collect();
+    let list = match enforcing.as_slice() {
+        [] => "no built-in provider does yet".to_string(),
+        names => names.join(", "),
+    };
+    let k = kind.as_str();
+    let mut path = at(&["agents", agent, "listens"]);
+    path.push(i.into());
+    Some(
+        Diagnostic::error(
+            "audience/unsupported",
+            format!("{agent} is private, but {provider} {lacking} on {k} channels"),
+        )
+        .with_fix(format!(
+            "make {agent} shared, or move it to a provider that enforces dm_only and users on {k} channels ({list})"
+        ))
+        .with_path(path),
+    )
+}
+
+/// `audience/no-person`: `owner` has no ID for `kind` channels. At their `people` entry when
+/// they have one (`key`), else at the agent's owner. A key that [`looks_secret`] is left out of
+/// the fix and the path, and keeps its location (DECISIONS 130 (a)).
+fn no_person(
+    config: &LoadedConfig,
+    agent: &str,
+    owner: &str,
+    kind: ChannelKind,
+    key: Option<&str>,
+) -> Diagnostic {
+    let k = kind.as_str();
+    let what = match kind {
+        ChannelKind::Slack => "Slack member ID",
+        ChannelKind::Telegram => "Telegram user ID",
+    };
+    let d = Diagnostic::error(
+        "audience/no-person",
+        format!("{agent} is private and listens on {k}, but people has no {k} ID for {owner}"),
+    );
+    match key {
+        Some(key) if looks_secret(key) => d
+            .with_fix(format!("add the owner's {what} to their entry in people"))
+            .with_location(config.locate(&at(&["people", key])))
+            .with_path(at(&["people"])),
+        Some(key) => d
+            .with_fix(format!("add the owner's {what} as people.\"{key}\".{k}"))
+            .with_path(at(&["people", key])),
+        None => d
+            .with_fix(format!("add the owner's {what} as people.\"{owner}\".{k}"))
+            .with_path(at(&["agents", agent, "owner"])),
     }
 }

@@ -4,8 +4,8 @@ use std::sync::Arc;
 
 use escadre_provider::kit::import::{NOT_SHOWN, looks_secret};
 use escadre_provider::{
-    AgentSpec, Budget, ChannelSpec, Diagnostic, HostInfo, PathSegment, Provider, Resource, Result,
-    Rights, Secret, SkillFile, SkillSpec, Sources, ToolSpec,
+    AgentSpec, Budget, ChannelSpec, ChannelSupport, Diagnostic, HostInfo, PathSegment, Provider,
+    Resource, Result, Rights, Secret, SkillFile, SkillSpec, Sources, ToolSpec,
 };
 use indexmap::IndexMap;
 
@@ -118,22 +118,29 @@ pub fn resolve_config(
     host: &HostInfo,
 ) -> Resolution {
     let home = host.home.as_str();
+    let channel_builtins: Vec<(String, ChannelSupport)> = providers
+        .builtins()
+        .into_iter()
+        .filter_map(|name| {
+            let channels = providers
+                .resolve(&name)
+                .ok()
+                .flatten()?
+                .capabilities()
+                .channels?;
+            Some((name, channels))
+        })
+        .collect();
     let mut r = Resolver {
         config,
         diagnostics: Vec::new(),
         channel_diagnostics: Vec::new(),
         channels: IndexMap::new(),
-        with_channels: providers
-            .builtins()
-            .into_iter()
-            .filter(|name| {
-                providers
-                    .resolve(name)
-                    .ok()
-                    .flatten()
-                    .is_some_and(|p| p.capabilities().channels.is_some())
-            })
+        with_channels: channel_builtins
+            .iter()
+            .map(|(name, _)| name.clone())
             .collect(),
+        channel_builtins,
         key_owners: Vec::new(),
     };
     r.push_all(team::state_diagnostics(config.raw.state.as_ref()));
@@ -181,6 +188,8 @@ struct Resolver<'a> {
     channels: IndexMap<String, ChannelSpec>,
     /// Built-in providers that declare channels, in built-in order.
     with_channels: Vec<String>,
+    /// The same, with what each supports (M9 spec §3.2's fix).
+    channel_builtins: Vec<(String, ChannelSupport)>,
     /// Each API key variable in use and the provider whose agents use it first (config order).
     key_owners: Vec<(String, String)>,
 }
@@ -208,10 +217,13 @@ impl<'a> Resolver<'a> {
         }
     }
 
-    /// Records a channel diagnostic at its own path, located. Its agent stays as given.
-    fn push_channel(&mut self, d: Diagnostic) {
-        let location = self.config.locate(&d.path);
-        self.channel_diagnostics.push(d.with_location(location));
+    /// Records a channel diagnostic located at its own path, unless it comes located. Its agent
+    /// stays as given.
+    fn push_channel(&mut self, mut d: Diagnostic) {
+        if d.location.is_none() {
+            d.location = Some(self.config.locate(&d.path));
+        }
+        self.channel_diagnostics.push(d);
     }
 
     /// Each channel's own keys, then `channel/shared-token` for variables two channels use.
@@ -834,13 +846,28 @@ impl<'a> Resolver<'a> {
             })
             .collect();
         let refs: Vec<(usize, &ChannelSpec)> = listens.iter().map(|(i, c)| (*i, c)).collect();
-        let found = capability_diagnostics(
+        // A private agent's rules replace M4's for `users` and `dm_only` (M9 spec §3.2).
+        let capabilities = provider.capabilities();
+        let private = raw.audience.as_deref() == Some("private");
+        let mut found = capability_diagnostics(
             provider.name(),
-            &provider.capabilities(),
+            &capabilities,
             name,
             &refs,
             &self.with_channels,
+            private,
         );
+        if private {
+            found.extend(team::private_diagnostics(
+                self.config,
+                name,
+                raw.owner.as_deref(),
+                provider.name(),
+                capabilities.channels.as_ref(),
+                &refs,
+                &self.channel_builtins,
+            ));
+        }
         let channel_errors = found.iter().any(Diagnostic::is_error);
         for d in found {
             self.push_channel(d);
