@@ -90,9 +90,9 @@ pub fn same_owner(a: &str, b: &str) -> bool {
 
 /// `owner/format` when `owner` isn't an email, a `@handle` or a `@org/team`. `flag` names the
 /// option the value came from (`--add`, `--owner`); `None` for `escadre.yaml`. The caller sets
-/// the path. A value that [`looks_secret`] is never quoted (DECISIONS 129 R7).
+/// the path. A value that [`looks_secret`] is refused and never quoted (DECISIONS 129 R7, 130 (b)).
 pub fn check_owner(owner: &str, flag: Option<&str>) -> Option<Diagnostic> {
-    if owner_kind(owner).is_some() {
+    if owner_kind(owner).is_some() && !looks_secret(owner) {
         return None;
     }
     const WHAT: &str = "isn't an email, a @handle or a @org/team";
@@ -274,21 +274,27 @@ fn is_state_prefix(prefix: &str) -> bool {
         && names.split('/').all(name)
 }
 
-/// `people/*` (§4.1) in `people` order: each key, then its IDs. A key with an error takes no part
-/// in `people/duplicate-id`.
-pub(crate) fn people_diagnostics(config: &RawConfig) -> Vec<Diagnostic> {
+/// `people/*` (§4.1) in `people` order: each key, then its IDs, each with the path its row shows
+/// and, after it, the path it is located at. A key with an error takes no part in
+/// `people/duplicate-id`. A key that [`looks_secret`] is shown in neither the message nor the
+/// path, which stops at `people` (DECISIONS 130 (a)).
+pub(crate) fn people_diagnostics(config: &RawConfig) -> Vec<(Diagnostic, Vec<PathSegment>)> {
     let mut found = Vec::new();
     // The IDs seen so far, each with its kind and the person it belongs to.
     let mut ids: Vec<(ChannelKind, String, &str)> = Vec::new();
     for (i, (key, person)) in config.people.iter().enumerate() {
-        let here = |kind: Option<ChannelKind>| {
+        let mut found_here = |d: Diagnostic, kind: Option<ChannelKind>, hide: bool| {
             let mut path = at(&["people", key]);
             path.extend(kind.map(|k| PathSegment::from(k.as_str())));
-            path
+            let shown = if hide { at(&["people"]) } else { path.clone() };
+            found.push((d.with_path(shown), path));
         };
+        let hidden = looks_secret(key);
         let key_error = person_key_problem(key, config.people.keys().take(i));
         let valid_key = key_error.is_none();
-        found.extend(key_error.map(|d| d.with_path(here(None))));
+        if let Some((d, hide)) = key_error {
+            found_here(d, None, hidden || hide);
+        }
         let written = [
             (ChannelKind::Slack, person.slack.clone()),
             (
@@ -299,16 +305,21 @@ pub(crate) fn people_diagnostics(config: &RawConfig) -> Vec<Diagnostic> {
         for (kind, id) in written {
             let Some(id) = id else { continue };
             if let Some(d) = bad_id(kind, &id) {
-                found.push(d.with_path(here(Some(kind))));
+                found_here(d, Some(kind), hidden);
             } else if valid_key {
                 match ids.iter().find(|(k, known, _)| *k == kind && *known == id) {
-                    Some((_, _, first)) => found.push(
-                        Diagnostic::error(
-                            "people/duplicate-id",
-                            format!("{id} belongs to both {first} and {key}"),
-                        )
-                        .with_path(here(Some(kind))),
-                    ),
+                    Some((_, _, first)) => {
+                        let message = if hidden || looks_secret(first) {
+                            format!("{id} {OWNERS_NOT_SHOWN}")
+                        } else {
+                            format!("{id} belongs to both {first} and {key}")
+                        };
+                        found_here(
+                            Diagnostic::error("people/duplicate-id", message),
+                            Some(kind),
+                            hidden,
+                        );
+                    }
                     None => ids.push((kind, id, key)),
                 }
             }
@@ -317,21 +328,32 @@ pub(crate) fn people_diagnostics(config: &RawConfig) -> Vec<Diagnostic> {
     found
 }
 
+/// `people/duplicate` when either spelling looks like a secret (DECISIONS 130 (a)).
+const DUPLICATE_NOT_SHOWN: &str =
+    "two people keys are the same person (they look like they hold a secret, so they aren't shown)";
+
+/// What `people/duplicate-id` says after the ID when either person looks like a secret.
+const OWNERS_NOT_SHOWN: &str =
+    "belongs to two people (one name looks like it holds a secret, so it isn't shown)";
+
 /// What `people/format` says a key isn't.
 const WHAT_PERSON: &str = "isn't an email or a @handle";
 
-/// `text` in double quotes, or `None` when it [`looks_secret`] and mustn't be shown (DECISIONS
-/// 129 R7).
+/// `text` in double quotes, `\\` and `"` escaped (DECISIONS 130 (e)), or `None` when it
+/// [`looks_secret`] and mustn't be shown (DECISIONS 129 R7).
 fn quoted(text: &str) -> Option<String> {
-    (!looks_secret(text)).then(|| format!("\"{text}\""))
+    (!looks_secret(text))
+        .then(|| format!("\"{}\"", text.replace('\\', "\\\\").replace('"', "\\\"")))
 }
 
-/// `people/format`, `people/team` or `people/duplicate` for `key`, given the keys before it.
+/// `people/format`, `people/team` or `people/duplicate` for `key`, given the keys before it, and
+/// whether its path must hide the key too: a duplicate's first spelling may be the one that looks
+/// like a secret.
 fn person_key_problem<'a>(
     key: &str,
     mut earlier: impl Iterator<Item = &'a String>,
-) -> Option<Diagnostic> {
-    match owner_kind(key) {
+) -> Option<(Diagnostic, bool)> {
+    let problem = match owner_kind(key) {
         None => {
             let general = "use an email, or a quoted \"@handle\"".to_string();
             let (message, fix) = match quoted(key) {
@@ -344,23 +366,30 @@ fn person_key_problem<'a>(
                     },
                 ),
             };
-            Some(Diagnostic::error("people/format", message).with_fix(fix))
+            Diagnostic::error("people/format", message).with_fix(fix)
         }
-        Some(OwnerKind::Team) => Some(
-            Diagnostic::error(
-                "people/team",
-                format!("\"{key}\" is a team, and people lists persons"),
-            )
-            .with_fix("remove it from people"),
-        ),
-        Some(OwnerKind::Person) => earlier.find(|k| same_owner(k, key)).map(|first| {
-            Diagnostic::error(
-                "people/duplicate",
-                format!("\"{first}\" and \"{key}\" are the same person"),
-            )
-            .with_fix("keep one")
-        }),
-    }
+        Some(OwnerKind::Team) => {
+            let message = match quoted(key) {
+                Some(key) => format!("{key} is a team, and people lists persons"),
+                None => format!("a people key is a team, and people lists persons {NOT_SHOWN}"),
+            };
+            Diagnostic::error("people/team", message).with_fix("remove it from people")
+        }
+        Some(OwnerKind::Person) => {
+            let first = earlier.find(|k| same_owner(k, key))?;
+            let (message, hide) = match (quoted(first), quoted(key)) {
+                (Some(first), Some(key)) => {
+                    (format!("{first} and {key} are the same person"), false)
+                }
+                _ => (DUPLICATE_NOT_SHOWN.to_string(), true),
+            };
+            return Some((
+                Diagnostic::error("people/duplicate", message).with_fix("keep one"),
+                hide,
+            ));
+        }
+    };
+    Some((problem, false))
 }
 
 /// `people/bad-id` when `id` isn't a Slack member ID or a Telegram user ID, as `kind` says.

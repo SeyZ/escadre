@@ -1,6 +1,7 @@
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
+use escadre_provider::kit::import::{NOT_SHOWN, looks_secret};
 use escadre_provider::{Diagnostic, Location, PathSegment};
 use indexmap::IndexMap;
 use serde::Deserialize;
@@ -340,8 +341,9 @@ pub fn load_import_config(source: &str, path: &Path, display_path: &str) -> Load
 const QUOTE_OWNER: &str = "put values that start with @ in quotes, e.g. owner: \"@alice\"";
 
 /// The fix when the error points at a plain scalar starting with `@`, which YAML reserves: M9 spec
-/// §3.1's for an `owner` value, `quote it: "@alice":` for a key, and M3's `quote it: provider:
-/// "@escadre/codex"` for any other value (inside a flow list or map, just the quoted value).
+/// §3.1's for an `owner` value, `quote it: "@alice":` for a key (hidden when it looks like a
+/// secret), and M3's `quote it: provider: "@escadre/codex"` for any other value (inside a flow
+/// list or map, just the quoted value).
 fn quote_fix(source: &str, pos: Pos) -> Option<String> {
     let line = source.lines().nth(pos.line.checked_sub(1)?)?;
     let start = line.char_indices().nth(pos.col.checked_sub(1)?)?.0;
@@ -365,7 +367,12 @@ fn quote_fix(source: &str, pos: Pos) -> Option<String> {
         .strip_suffix(':')
         .or_else(|| value.split_once(": ").map(|(key, _)| key))
     {
-        return Some(format!("quote it: {}:", quote(key)));
+        // DECISIONS 130 (d): a key that looks like a secret is never shown.
+        return Some(if looks_secret(key) {
+            format!("quote the key {NOT_SHOWN}")
+        } else {
+            format!("quote it: {}:", quote(key))
+        });
     }
     let quoted = quote(value);
     let key = before

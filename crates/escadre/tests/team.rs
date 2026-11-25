@@ -3,6 +3,10 @@
 mod common;
 
 use common::project_with;
+use serde_json::{Value, json};
+
+/// An obviously fake token that is a valid handle with an `@` in front.
+const SECRET: &str = "ghp_FAKEfake0123456789FAKEfake0123456789";
 
 /// `reviewer` on `claude-code`, with `lines` (each indented four spaces) after `provider`.
 fn reviewer(lines: &str) -> String {
@@ -94,4 +98,81 @@ fn refuses_an_unknown_state_backend() {
         .code(1)
         .stdout("")
         .stderr("  ✕ unknown state backend \"s3\"  escadre.yaml:2:3\n    → use local or git\n");
+}
+
+/// DECISIONS 130 (a), (b): a secret-looking people key or owner is never shown, in the text or
+/// in `--json`, while each row still points at where it is written.
+#[test]
+fn never_prints_a_secret_looking_people_key_or_owner() {
+    let config = format!(
+        "people:\n  \"@{SECRET}/x\": {{}}\n  \"@alice\":\n    slack: U024BE7LH\n  \"@{SECRET}\":\n    slack: U024BE7LH\n    telegram: bob\n  \"@{}\": {{}}\n{}",
+        SECRET.to_uppercase(),
+        reviewer(&format!("    owner: \"@{SECRET}\"\n"))
+    );
+    let p = project_with(&config);
+    p.escadre()
+        .arg("validate")
+        .assert()
+        .code(1)
+        .stdout("")
+        .stderr("  ✕ a people key is a team, and people lists persons (it looks like it holds a secret, so it isn't shown)  escadre.yaml:2:3\n    → remove it from people\n  ✕ U024BE7LH belongs to two people (one name looks like it holds a secret, so it isn't shown)  escadre.yaml:6:5\n  ✕ \"bob\" isn't a Telegram user ID  escadre.yaml:7:5\n    → use the numeric ID, e.g. 123456789\n  ✕ two people keys are the same person (they look like they hold a secret, so they aren't shown)  escadre.yaml:8:3\n    → keep one\n  ✕ reviewer: isn't an email, a @handle or a @org/team (it looks like it holds a secret, so it isn't shown)  escadre.yaml:12:5\n    → use an email, or a quoted \"@handle\" or \"@org/team\"\n");
+    let out = p.escadre().args(["validate", "--json"]).output().unwrap();
+    let stdout = String::from_utf8(out.stdout).unwrap();
+    assert_eq!(out.status.code(), Some(1));
+    assert!(
+        !stdout.to_lowercase().contains(&SECRET.to_lowercase()),
+        "{stdout}"
+    );
+    let document: Value = serde_json::from_str(&stdout).unwrap();
+    let at = |line, col| json!({ "file": "escadre.yaml", "line": line, "col": col });
+    assert_eq!(
+        document,
+        json!({
+            "version": 1,
+            "command": "validate",
+            "ok": false,
+            "diagnostics": [
+                {
+                    "severity": "error",
+                    "code": "people/team",
+                    "message": "a people key is a team, and people lists persons (it looks like it holds a secret, so it isn't shown)",
+                    "fix": "remove it from people",
+                    "path": ["people"],
+                    "location": at(2, 3)
+                },
+                {
+                    "severity": "error",
+                    "code": "people/duplicate-id",
+                    "message": "U024BE7LH belongs to two people (one name looks like it holds a secret, so it isn't shown)",
+                    "path": ["people"],
+                    "location": at(6, 5)
+                },
+                {
+                    "severity": "error",
+                    "code": "people/bad-id",
+                    "message": "\"bob\" isn't a Telegram user ID",
+                    "fix": "use the numeric ID, e.g. 123456789",
+                    "path": ["people"],
+                    "location": at(7, 5)
+                },
+                {
+                    "severity": "error",
+                    "code": "people/duplicate",
+                    "message": "two people keys are the same person (they look like they hold a secret, so they aren't shown)",
+                    "fix": "keep one",
+                    "path": ["people"],
+                    "location": at(8, 3)
+                },
+                {
+                    "severity": "error",
+                    "code": "owner/format",
+                    "message": "isn't an email, a @handle or a @org/team (it looks like it holds a secret, so it isn't shown)",
+                    "fix": "use an email, or a quoted \"@handle\" or \"@org/team\"",
+                    "agent": "reviewer",
+                    "path": ["agents", "reviewer", "owner"],
+                    "location": at(12, 5)
+                }
+            ]
+        })
+    );
 }

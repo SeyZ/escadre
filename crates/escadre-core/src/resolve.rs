@@ -151,7 +151,10 @@ pub fn resolve_config(
     }
     r.check_channels();
     let bad_listens = r.check_listens();
-    r.push_all(team::people_diagnostics(&config.raw));
+    for (d, located_at) in team::people_diagnostics(&config.raw) {
+        let location = r.config.locate(&located_at);
+        r.diagnostics.push(d.with_location(location));
+    }
     let mut agents = Vec::new();
     for (name, raw) in &config.raw.agents {
         if let Some(agent) = r.agent(name, raw, &valid_tools, &targets, providers, host)

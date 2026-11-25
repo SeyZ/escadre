@@ -287,12 +287,31 @@ fn reports_a_bad_owner_and_suggests_quotes_when_it_only_lacks_its_at() {
         &format!("\"{long}\" isn't an email, a @handle or a @org/team"),
         OWNER_FORMAT,
     );
-    // A pasted token is never quoted, in the message or the fix (DECISIONS 129 R7).
+    // Quotes and backslashes are escaped (DECISIONS 130 (e)).
     bad(
-        SECRET,
-        "isn't an email, a @handle or a @org/team (it looks like it holds a secret, so it isn't shown)",
+        "\"a\\\"b\"",
+        "\"a\\\"b\" isn't an email, a @handle or a @org/team",
         OWNER_FORMAT,
     );
+    bad(
+        "'a\\b'",
+        "\"a\\\\b\" isn't an email, a @handle or a @org/team",
+        OWNER_FORMAT,
+    );
+    // A pasted token is never quoted, in the message or the fix (DECISIONS 129 R7), and one that
+    // would be a valid handle or team is refused all the same (DECISIONS 130 (b)).
+    for owner in [
+        SECRET.to_string(),
+        format!("\"@{SECRET}\""),
+        format!("\"@{SECRET}/x\""),
+        format!("\"@acme/{SECRET}\""),
+    ] {
+        bad(
+            &owner,
+            "isn't an email, a @handle or a @org/team (it looks like it holds a secret, so it isn't shown)",
+            OWNER_FORMAT,
+        );
+    }
 }
 
 #[test]
@@ -330,6 +349,19 @@ fn names_the_flag_a_bad_owner_came_from() {
             .with_fix(OWNER_FORMAT)
         )
     );
+    // A secret-looking handle is refused, whatever flag it came from (DECISIONS 130 (b)).
+    for flag in ["--owner", "--add"] {
+        assert_eq!(
+            check_owner(&format!("@{SECRET}"), Some(flag)),
+            Some(
+                Diagnostic::error(
+                    "owner/format",
+                    format!("the {flag} value isn't an email, a @handle or a @org/team (it looks like it holds a secret, so it isn't shown)")
+                )
+                .with_fix(OWNER_FORMAT)
+            )
+        );
+    }
     assert_eq!(
         check_owner("alice", None).map(|d| d.message),
         Some("\"alice\" isn't an email, a @handle or a @org/team".into())
@@ -390,6 +422,7 @@ fn suggests_quotes_for_an_owner_written_with_a_bare_at() {
         QUOTE_OWNER,
     );
     syntax("agents:\n  - owner: @alice\n", 2, 12, QUOTE_OWNER);
+    syntax(&agent("    \"owner\": @alice\n"), 4, 14, QUOTE_OWNER);
     // M3's fix stays for every other key.
     syntax(
         "agents:\n  reviewer:\n    provider: @escadre/codex\n",
@@ -415,6 +448,27 @@ fn suggests_quotes_for_an_owner_written_with_a_bare_at() {
         2,
         3,
         "quote it: \"@alice\":",
+    );
+    // The same for a key outside people, M8's `quote it: "@bot:"` corrected (DECISIONS 130 (d)).
+    syntax(
+        "agents:\n  @bot:\n    provider: fake\n",
+        2,
+        3,
+        "quote it: \"@bot\":",
+    );
+    // A secret-looking key is never quoted (DECISIONS 130 (d)).
+    let hidden = "quote the key (it looks like it holds a secret, so it isn't shown)";
+    syntax(
+        &format!("people:\n  @{SECRET}:\n    slack: U024BE7LH\n"),
+        2,
+        3,
+        hidden,
+    );
+    syntax(
+        &format!("people:\n  @{SECRET}: {{ slack: U024BE7LH }}\n"),
+        2,
+        3,
+        hidden,
     );
 }
 
@@ -482,8 +536,91 @@ fn takes_emails_and_person_handles_as_people_keys() {
                 "people key isn't an email or a @handle (it looks like it holds a secret, so it isn't shown)",
             )
             .with_fix("use an email, or a quoted \"@handle\"")
-            .with_path(path(&["people", SECRET]))
+            .with_path(path(&["people"]))
             .with_location(at(2, 3))
+        ]
+    );
+    // Quotes and backslashes are escaped (DECISIONS 130 (e)).
+    assert_eq!(
+        people("  \"a\\\"b\\\\c\": {}\n"),
+        vec![
+            Diagnostic::error(
+                "people/format",
+                "people key \"a\\\"b\\\\c\" isn't an email or a @handle",
+            )
+            .with_fix("use an email, or a quoted \"@handle\"")
+            .with_path(path(&["people", "a\"b\\c"]))
+            .with_location(at(2, 3))
+        ]
+    );
+}
+
+/// DECISIONS 130 (a): a `people` key that looks like it holds a secret is never shown, in a
+/// message or in a path; each row still points at the key.
+#[test]
+fn never_shows_a_secret_looking_people_key() {
+    let handle = format!("@{SECRET}");
+    assert_eq!(
+        people(&format!("  \"{handle}/x\": {{}}\n")),
+        vec![
+            Diagnostic::error(
+                "people/team",
+                "a people key is a team, and people lists persons (it looks like it holds a secret, so it isn't shown)"
+            )
+            .with_fix("remove it from people")
+            .with_path(path(&["people"]))
+            .with_location(at(2, 3))
+        ]
+    );
+    let twice = Diagnostic::error(
+        "people/duplicate",
+        "two people keys are the same person (they look like they hold a secret, so they aren't shown)",
+    )
+    .with_fix("keep one")
+    .with_path(path(&["people"]))
+    .with_location(at(3, 3));
+    let upper = handle.to_uppercase();
+    for (first, second) in [(&handle, &upper), (&upper, &handle)] {
+        assert_eq!(
+            people(&format!("  \"{first}\": {{}}\n  \"{second}\": {{}}\n")),
+            vec![twice.clone()],
+            "{first} {second}"
+        );
+    }
+    // Either name may be the hidden one; the path names the second only when it is shown.
+    let duplicate = |at_path: &[&str], line| {
+        Diagnostic::error(
+            "people/duplicate-id",
+            "U024BE7LH belongs to two people (one name looks like it holds a secret, so it isn't shown)",
+        )
+        .with_path(path(at_path))
+        .with_location(at(line, 5))
+    };
+    assert_eq!(
+        people(&format!(
+            "  \"@alice\":\n    slack: U024BE7LH\n  \"{handle}\":\n    slack: U024BE7LH\n"
+        )),
+        vec![duplicate(&["people"], 5)]
+    );
+    assert_eq!(
+        people(&format!(
+            "  \"{handle}\":\n    slack: U024BE7LH\n  \"@bob\":\n    slack: U024BE7LH\n"
+        )),
+        vec![duplicate(&["people", "@bob", "slack"], 5)]
+    );
+    assert_eq!(
+        people(&format!(
+            "  \"{handle}\":\n    slack: bob\n    telegram: \"@bob\"\n"
+        )),
+        vec![
+            Diagnostic::error("people/bad-id", "\"bob\" isn't a Slack member ID")
+                .with_fix("copy the member ID from the person's Slack profile, e.g. U024BE7LH")
+                .with_path(path(&["people"]))
+                .with_location(at(3, 5)),
+            Diagnostic::error("people/bad-id", "\"@bob\" isn't a Telegram user ID")
+                .with_fix("use the numeric ID, e.g. 123456789")
+                .with_path(path(&["people"]))
+                .with_location(at(4, 5)),
         ]
     );
 }
@@ -789,6 +926,8 @@ fn refuses_credentials_in_a_remote_url_without_quoting_it() {
         "git+ssh://me:SECRET@host:22/x",
         "https://SEC RET@host/x",
         " https://SECRET@host/x",
+        "-https://SECRET@host/x",
+        "+http://SECRET@h/x",
     ] {
         let found = git_state(&format!("  remote: \"{remote}\"\n"));
         assert_eq!(
