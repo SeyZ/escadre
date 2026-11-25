@@ -646,7 +646,7 @@ fn lists_cursor_as_an_experimental_provider() {
     assert!(readme.contains(
         "| Gemini CLI | `@escadre/gemini-cli` | Experimental |\n| Cursor | `@escadre/cursor` | Experimental |\n"
     ));
-    assert!(readme.contains("\n\nOn Cursor, rights apply to the `agent` command, not the editor, and asking needs `\"approvalMode\": \"allowlist\"` in your Cursor CLI config. Escadre doesn't read the `AGENTS.md` files, rules, MCP servers or skills in the folders between your home and the workspace, any subagent folder, or the MCP tool allowlist of Cursor's Enterprise dashboard, so review those yourself.\n\n"));
+    assert!(readme.contains("\n\nOn Cursor, rights apply to the `agent` command, not the editor, and asking needs `\"approvalMode\": \"allowlist\"` in your Cursor CLI config. Escadre doesn't read the `AGENTS.md` files, rules, MCP servers or skills in the workspace's subfolders or the folders above it, any subagent folder, or the MCP tool allowlist of Cursor's Enterprise dashboard, so review those yourself.\n\n"));
     let p = empty_project();
     std::fs::write(p.path("reviewer.md"), "Review pull requests.\n").unwrap();
     std::fs::write(
@@ -1109,7 +1109,7 @@ fn lists_grok_build_as_an_experimental_provider() {
         .code(1)
         .stdout("")
         .stderr("  ✕ reviewer: escadre.yaml doesn't list web.search for reviewer, and grok-build would run it without asking  escadre.yaml:12:5\n    → add web.search to allow, or move reviewer to a provider that can turn it off\n");
-    // Your own settings, and `GROK_CONFIG`, stop `plan` when they could run what the agent asks
+    // Your own settings, `GROK_CONFIG` and `GROK_CONFIG_PATH` stop `plan` when they could run what the agent asks
     // before without asking: here `files.write`, left out of `rights`, which relies on Grok
     // Build asking by default.
     std::fs::write(
@@ -1138,6 +1138,13 @@ fn lists_grok_build_as_an_experimental_provider() {
         .code(1)
         .stdout("")
         .stderr(contains("  ✕ reviewer: GROK_CONFIG is set on this host, and it can change grok-build's settings in ways Escadre can't check\n    → unset it where you run grok\n"));
+    p.escadre()
+        .env("GROK_CONFIG_PATH", "/elsewhere/config.toml")
+        .arg("plan")
+        .assert()
+        .code(1)
+        .stdout("")
+        .stderr(contains("  ✕ reviewer: GROK_CONFIG_PATH is set on this host, and it can change grok-build's settings in ways Escadre can't check\n    → unset it where you run grok\n"));
     // Managed settings warn, and a macOS managed preferences file is one Escadre can't read.
     let preferences = p.system_path("Library/Managed Preferences");
     std::fs::create_dir_all(&preferences).unwrap();
@@ -1156,7 +1163,7 @@ fn lists_grok_build_as_an_experimental_provider() {
 }
 
 /// The README's Grok Build note, after the Kimi Code one.
-const GROK_BUILD_NOTE: &str = "since Kimi Code may shorten that name.\n\nOn Grok Build, the `AGENTS.md`, skills and MCP servers Escadre writes load only once you trust the workspace, so trust it when `grok` asks, or start it with `grok --trust`. Grok Build expands `$NAME` as well as `${NAME}` in your tools' values, so `plan` refuses a `$` that doesn't start a `${NAME}`. It runs web searches without asking, so list `web.search` in `allow`. `plan` also fails when your own Grok Build settings, or `GROK_CONFIG`, could let the agent act without asking where it should ask, including on the rights you leave out of `rights`, which rely on Grok Build asking by default. It warns you about managed settings that can override what Escadre writes, and when a macOS managed preferences file for Grok Build exists, since Escadre can't read what it sets.\n\n";
+const GROK_BUILD_NOTE: &str = "since Kimi Code may shorten that name.\n\nOn Grok Build, the `AGENTS.md`, skills and MCP servers Escadre writes load only once you trust the workspace, so trust it when `grok` asks, or start it with `grok --trust`. Grok Build expands `$NAME` as well as `${NAME}` in your tools' values, so `plan` refuses a `$` that doesn't start a `${NAME}`. It runs web searches without asking, so list `web.search` in `allow`. `plan` also fails when your own Grok Build settings, `GROK_CONFIG` or `GROK_CONFIG_PATH` could let the agent act without asking where it should ask, including on the rights you leave out of `rights`, which rely on Grok Build asking by default. It warns you about managed settings that can override what Escadre writes, and when a macOS managed preferences file for Grok Build exists, since Escadre can't read what it sets.\n\n";
 
 /// The README's Kimi Code note, after the Pi one.
 const KIMI_NOTE: &str = "`plan` stops with an error.\n\nOn Kimi Code, start each agent in its workspace with the `kimi --agent-file` command `apply` prints: plain `kimi` doesn't load the agent's rights. Escadre writes your tools' values into `.kimi-code/mcp.json` with mode 600 and lists that file in `.kimi-code/.gitignore`, and `plan` reminds you that the agent can read it. Variables work only in a tool's `env` and `headers`, and `plan` refuses a `$` there that doesn't start a `${NAME}`. Allowed MCP tools are matched by their names exactly as `escadre.yaml` writes them, so if Kimi Code renames a tool whose name holds characters other than letters and digits, it stays off, and `plan` warns you about those names. `plan` also refuses to deny a single tool whose full name runs past 64 characters while you allow its server as a whole, since Kimi Code may shorten that name.\n\n";
@@ -1214,12 +1221,13 @@ fn keeps_the_readme_providers_table_in_built_in_order() {
             "the intro names {name}, which has a row"
         );
     }
-    assert!(
-        !readme
-            .chars()
-            .any(|c| c == '\u{fe0f}' || ('\u{1f000}'..='\u{1faff}').contains(&c)),
-        "the README has no emojis"
-    );
+    // Past U+2000, only the marks the CLI output blocks use: that keeps out emojis, which
+    // also live in U+2600-27BF (✅), and em dashes.
+    let unexpected: Vec<char> = readme
+        .chars()
+        .filter(|c| *c > '\u{2000}' && !['✓', '✕', '→', '…'].contains(c))
+        .collect();
+    assert_eq!(unexpected, Vec::<char>::new(), "the README has no emojis");
 }
 
 /// `reviewer` on `provider` in `~/agents/reviewer`, with §2.8's role and `rights` (its lines).
