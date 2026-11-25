@@ -235,12 +235,12 @@ fn refuses_text_that_looks_like_a_secret_and_can_t_be_a_variable() {
     );
     let in_env = row(
         S,
-        "mcp_servers.jira keeps text in env MODE that looks like a secret, and Escadre can't make it a variable (it isn't shown)",
+        "mcp_servers.jira keeps text that looks like a secret in env MODE, and Escadre can't make it a variable (it isn't shown)",
         Some(leave),
     );
     let in_header = row(
         S,
-        "mcp_servers.jira keeps text in header X-Note that looks like a secret, and Escadre can't make it a variable (it isn't shown)",
+        "mcp_servers.jira keeps text that looks like a secret in header X-Note, and Escadre can't make it a variable (it isn't shown)",
         Some(leave),
     );
     for (block, expected) in [

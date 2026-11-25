@@ -834,7 +834,7 @@ fn refuses_an_agent_file_or_mcp_json_it_wouldn_t_write_and_changes_nothing() {
             written.as_str(),
             "\"ghp_example123\"",
             "\"x ghp_abcdefghijklmnopqrstuvwxyz0123456789\"",
-            "server github keeps text in env GITHUB_PERSONAL_ACCESS_TOKEN that looks like a secret, and Escadre can't make it a variable (it isn't shown)",
+            "server github keeps text that looks like a secret in env GITHUB_PERSONAL_ACCESS_TOKEN, and Escadre can't make it a variable (it isn't shown)",
             "leave this agent out of Escadre for now",
         ),
     ] {

@@ -512,14 +512,14 @@ pub fn unusable_secret(value: &str) -> bool {
     !follows_value_rules(value) && (looks_secret(value) || secret_beside_references(value))
 }
 
-/// DECISIONS 115: `<label> <holder> keeps text in <field> <key> that looks like a secret, and
+/// DECISIONS 115: `<label> <holder> keeps text that looks like a secret in <field> <key>, and
 /// Escadre can't make it a variable (it isn't shown)`, for an [`unusable_secret`] value under a
 /// key that doesn't look like one.
 pub fn unusable_secret_row(label: &str, holder: &str, field: &str, key: &str) -> Unsupported {
     Unsupported::new(
         label,
         format!(
-            "{holder} keeps text in {field} {key} that looks like a secret, and Escadre can't make it a variable (it isn't shown)"
+            "{holder} keeps text that looks like a secret in {field} {key}, and Escadre can't make it a variable (it isn't shown)"
         ),
     )
     .with_fix(crate::kit::diagnostics::LEAVE_OUT)

@@ -990,12 +990,12 @@ fn says_kimi_reads_a_variable_as_text() {
 fn refuses_text_that_looks_like_a_secret_and_can_t_be_a_variable() {
     let in_env = row(
         MCP,
-        "server github keeps text in env MODE that looks like a secret, and Escadre can't make it a variable (it isn't shown)",
+        "server github keeps text that looks like a secret in env MODE, and Escadre can't make it a variable (it isn't shown)",
         Some(LEAVE_OUT),
     );
     let in_header = row(
         MCP,
-        "server docs keeps text in header X-Note that looks like a secret, and Escadre can't make it a variable (it isn't shown)",
+        "server docs keeps text that looks like a secret in header X-Note, and Escadre can't make it a variable (it isn't shown)",
         Some(LEAVE_OUT),
     );
     let env = |value: &str| {
