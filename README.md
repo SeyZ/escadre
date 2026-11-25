@@ -2,7 +2,7 @@
 
 Escadre is infrastructure as code for AI agents.
 
-Define your agents in a single file and deploy them to Claude Code, Codex, OpenClaw, Hermes or Claude Managed Agents. Review every change before it ships. Move an agent to another provider by changing one line.
+Define your agents in a single file and deploy them to Claude Code, Codex, OpenCode, OpenClaw, Hermes and more. Review every change before it ships. Move an agent to another provider by changing one line.
 
 > [!NOTE]
 > Escadre is in early development and isn't published yet. The examples below show the API we're building.
@@ -53,7 +53,9 @@ $ npx escadre import
   Run escadre import --yes to bring it under management.
 ```
 
-`import` never touches your agents' files. When a file says the same thing Escadre would write but formats it differently, `import` lists it, and your next `apply` rewrites it in Escadre's format. Tokens that OpenClaw and Hermes keep in their files become variables, and `import` tells you which ones to set. Claude Code and Codex files must already read their tokens from variables: when one holds a token, `import` tells you how to move it. When an agent uses something Escadre can't express, `import` leaves it alone and tells you what to change, and that change never gives the agent more access.
+Some tools don't keep a list of their workspaces. Point `import` at them with `npx escadre import --provider opencode --path ~/agents/reviewer`.
+
+`import` never touches your agents' files. When a file says the same thing Escadre would write but formats it differently, `import` lists it, and your next `apply` rewrites it in Escadre's format. Tokens that OpenClaw, Hermes and Kimi Code keep in their files become variables, and `import` tells you which ones to set. Other tools' files must already read their tokens from variables: when one holds a token, `import` tells you how to move it. When an agent uses something Escadre can't express, `import` leaves it alone and tells you what to change, and that change never gives the agent more access.
 
 Once an agent is imported, Escadre manages its files. Running `destroy`, or removing the agent from `escadre.yaml` and running `apply`, deletes them, including the ones that existed before you imported it.
 
@@ -76,6 +78,8 @@ $ npx escadre plan
 
   1 to create, 1 to destroy
 ```
+
+Tools that read the same `AGENTS.md` share it, so switching between them keeps that file and rewrites only what differs.
 
 Role, skills, tools, rights and channels move with the agent. If a provider can't do something your file asks for, the plan fails and tells you what to change. Nothing is dropped silently.
 
@@ -236,15 +240,17 @@ $ npx escadre status
 
 Experimental providers can't enforce every right yet. `plan` fails for each right a provider can't enforce, including the ones you leave out of `rights`, and tells you which levels work there. When something Escadre writes relies on behavior we haven't confirmed, `plan` warns you.
 
-On Cursor, rights apply to the `agent` command, not the editor, and asking needs `"approvalMode": "allowlist"` in your Cursor CLI config. Escadre doesn't check the `AGENTS.md`, rules, MCP servers or skills in the folders above the workspace, subagent folders, or the MCP tool allowlist of Cursor's Enterprise dashboard, so review those yourself.
+Some tools load an agent's settings only after you trust its workspace, the first time you run them there. Escadre never relies on that trust for an agent's rights: anything that would only hold once you trust the folder is an error in `plan`. Trust the folder anyway, or the tool skips the tools and skills Escadre wrote.
 
-On OpenCode, an agent that asks before or denies anything can't hand work to subagents, so they can't get around its rules. Escadre writes `opencode.json` in the format OpenCode 1.x and 2.x both read, and `plan` warns you when a model names a variant (`#high`), which only 2.x supports. OpenCode pastes the variables your tools read into that file as text when it starts, so a value holding a `"` can break it. When `doctor`, `init` or `import` looks for OpenCode, it runs `opencode --version`, which may update OpenCode's cache.
+On Cursor, rights apply to the `agent` command, not the editor, and asking needs `"approvalMode": "allowlist"` in your Cursor CLI config. Escadre doesn't read the `AGENTS.md` files, rules, MCP servers or skills in the folders between your home and the workspace, any subagent folder, or the MCP tool allowlist of Cursor's Enterprise dashboard, so review those yourself.
 
-On Pi, the `.pi` settings, tools and skills Escadre writes load only after you trust the workspace, so run `pi` there once after the first `apply` and trust it. In a tool's `env` and `headers`, `plan` accepts a variable only as the whole value (`${NAME}`), or after `Bearer` in a header, and refuses any other `$` there and any value starting with `!`, which Pi runs as a command. `plan` also checks what Pi loads from outside the workspace, such as your `~/.pi/agent` settings, MCP servers, extensions and instructions, and the instructions in the folders above it. It tells you about them but never changes them, and it fails when your settings never trust projects, turn off Pi's MCP support, or define their own server for a tool the agent restricts.
+On OpenCode, an agent that asks before or denies anything can't hand work to subagents, so they can't get around its rules. Escadre writes `opencode.json` in a format both OpenCode 1.1 and 2.2 read, and `plan` warns you when a model names a variant (`#high`), which only 2.x supports. Your tools' variables go into that file as `{env:NAME}`, which OpenCode replaces with each value as plain text before it reads the file, so a value holding a `"` can break it. Escadre can't read the organization defaults OpenCode may fetch from a remote `.well-known/opencode`, so review those yourself. When `doctor`, `init` or `import` looks for OpenCode, it runs `opencode --version`, which may update OpenCode's cache.
+
+On Pi, the `.pi` settings, tools and skills Escadre writes load only after you trust the workspace, so run `pi` there once after the first `apply` and trust it. In a tool's `env` and `headers`, `plan` accepts a variable only as the whole value (`${NAME}`), or after `Bearer` in a header, and refuses any other `$` there and any value starting with `!`, which Pi runs as a command. `plan` also checks what Pi loads from outside the workspace, such as your `~/.pi/agent` settings, MCP servers, extensions and instructions, and the instructions in the folders above it. It warns you about them and never changes them, and when your settings never trust projects, turn off Pi's MCP support, or define their own server for a tool the agent restricts, `plan` stops with an error.
 
 On Kimi Code, start each agent in its workspace with the `kimi --agent-file` command `apply` prints: plain `kimi` doesn't load the agent's rights. Escadre writes your tools' values into `.kimi-code/mcp.json` with mode 600 and lists that file in `.kimi-code/.gitignore`, and `plan` reminds you that the agent can read it. Variables work only in a tool's `env` and `headers`, and `plan` refuses a `$` there that doesn't start a `${NAME}`. Allowed MCP tools are matched by their names exactly as `escadre.yaml` writes them, so if Kimi Code renames a tool whose name holds characters other than letters and digits, it stays off, and `plan` warns you about those names. `plan` also refuses to deny a single tool whose full name runs past 64 characters while you allow its server as a whole, since Kimi Code may shorten that name.
 
-On Grok Build, the `AGENTS.md`, skills and MCP servers Escadre writes load only once you trust the workspace, so trust it when `grok` asks, or start it with `grok --trust`. Grok Build expands `$NAME` as well as `${NAME}` in your tools' values, so `plan` refuses a `$` that doesn't start a `${NAME}`. It runs web searches without asking, so list `web.search` in `allow`. `plan` also fails when your own Grok Build settings, or `GROK_CONFIG`, could let the agent act without asking where `escadre.yaml` says it should ask, and it warns you about managed settings that can override what Escadre writes, including a macOS managed preferences profile, which Escadre can't read.
+On Grok Build, the `AGENTS.md`, skills and MCP servers Escadre writes load only once you trust the workspace, so trust it when `grok` asks, or start it with `grok --trust`. Grok Build expands `$NAME` as well as `${NAME}` in your tools' values, so `plan` refuses a `$` that doesn't start a `${NAME}`. It runs web searches without asking, so list `web.search` in `allow`. `plan` also fails when your own Grok Build settings, or `GROK_CONFIG`, could let the agent act without asking where it should ask, including on the rights you leave out of `rights`, which rely on Grok Build asking by default. It warns you about managed settings that can override what Escadre writes, and when a macOS managed preferences file for Grok Build exists, since Escadre can't read what it sets.
 
 OpenClaw agents live in your existing `openclaw.json`. Escadre adds each agent's entry, its channel accounts and their bindings, keeps the rest of the file (rewritten as plain JSON, as OpenClaw does), and tells you when to restart the gateway. Agents that listen to channels need every channel routed through a binding:
 
