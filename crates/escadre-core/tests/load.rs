@@ -240,7 +240,12 @@ fn exports_a_strict_json_schema() {
     assert_eq!(schema["additionalProperties"], false);
     assert_eq!(schema["required"], serde_json::json!(["agents"]));
     let keys: Vec<&String> = schema["properties"].as_object().unwrap().keys().collect();
-    assert_eq!(keys, ["version", "targets", "tools", "channels", "agents"]);
+    assert_eq!(
+        keys,
+        [
+            "version", "state", "targets", "tools", "channels", "people", "agents"
+        ]
+    );
     assert_eq!(
         schema["properties"]["agents"]["additionalProperties"]["additionalProperties"],
         false
@@ -260,7 +265,9 @@ fn orders_targets_and_the_on_key_in_the_schema() {
     };
     assert_eq!(
         keys(&schema),
-        ["version", "targets", "tools", "channels", "agents"]
+        [
+            "version", "state", "targets", "tools", "channels", "people", "agents"
+        ]
     );
     let target = &schema["properties"]["targets"]["additionalProperties"]["oneOf"];
     assert_eq!(keys(&target[0]), ["hosts", "user", "port", "identity"]);
@@ -274,7 +281,10 @@ fn orders_targets_and_the_on_key_in_the_schema() {
     assert_eq!(target[1]["additionalProperties"], false);
     assert_eq!(target.as_array().unwrap().len(), 2);
     let agent = &schema["properties"]["agents"]["additionalProperties"];
-    assert_eq!(keys(agent)[..3], ["provider", "on", "role"]);
+    assert_eq!(
+        keys(agent)[..5],
+        ["provider", "owner", "audience", "on", "role"]
+    );
 }
 
 #[test]
@@ -451,13 +461,20 @@ fn needs_a_type_and_values_of_the_right_kind() {
 fn describes_channels_in_the_json_schema() {
     let schema = config_json_schema();
     let roots: Vec<&String> = schema["properties"].as_object().unwrap().keys().collect();
-    assert_eq!(roots, ["version", "targets", "tools", "channels", "agents"]);
+    assert_eq!(
+        roots,
+        [
+            "version", "state", "targets", "tools", "channels", "people", "agents"
+        ]
+    );
     let agent = &schema["properties"]["agents"]["additionalProperties"]["properties"];
     let keys: Vec<&String> = agent.as_object().unwrap().keys().collect();
     assert_eq!(
         keys,
         [
             "provider",
+            "owner",
+            "audience",
             "on",
             "role",
             "workspace",

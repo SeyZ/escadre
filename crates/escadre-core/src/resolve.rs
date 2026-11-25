@@ -18,6 +18,7 @@ use crate::load::{LoadedConfig, RawAgent, RawTarget, RawTool, dotted};
 use crate::paths::resolve_path;
 use crate::rights::parse_right;
 use crate::targets::{BadHost, Host, ResolvedTarget, parse_host};
+use crate::team::{self, Audience};
 
 /// Finds providers by name: built-ins first, then community providers.
 pub trait ProviderResolver {
@@ -47,6 +48,10 @@ pub struct ResolvedAgent {
     pub target: Option<ResolvedTarget>,
     /// What `provider.materializes` returned: the variables whose values it writes, in order.
     pub materialized: Vec<String>,
+    /// M9: `owner` as written; `None` when the agent has none.
+    pub owner: Option<String>,
+    /// M9: `audience`, `shared` unless the agent says `private`.
+    pub audience: Audience,
 }
 
 impl ResolvedAgent {
@@ -131,6 +136,7 @@ pub fn resolve_config(
             .collect(),
         key_owners: Vec::new(),
     };
+    r.push_all(team::state_diagnostics(config.raw.state.as_ref()));
     let mut targets = Vec::new();
     for (name, target) in &config.raw.targets {
         if let Some(target) = r.target(name, target, home, &targets, providers) {
@@ -145,6 +151,7 @@ pub fn resolve_config(
     }
     r.check_channels();
     let bad_listens = r.check_listens();
+    r.push_all(team::people_diagnostics(&config.raw));
     let mut agents = Vec::new();
     for (name, raw) in &config.raw.agents {
         if let Some(agent) = r.agent(name, raw, &valid_tools, &targets, providers, host)
@@ -188,6 +195,14 @@ impl<'a> Resolver<'a> {
         }
         d.path = at;
         self.diagnostics.push(d);
+    }
+
+    /// Records each of `found` at its own path.
+    fn push_all(&mut self, found: Vec<Diagnostic>) {
+        for mut d in found {
+            let at = std::mem::take(&mut d.path);
+            self.push(d, at);
+        }
     }
 
     /// Records a channel diagnostic at its own path, located. Its agent stays as given.
@@ -640,6 +655,14 @@ impl<'a> Resolver<'a> {
             self.push(Diagnostic::error("name/agent", message), at(&[]));
             return None;
         }
+        // Checked whatever the provider, so a bad owner is reported with everything else.
+        let ownership = match team::ownership(name, raw) {
+            Ok(ownership) => Some(ownership),
+            Err(found) => {
+                self.push_all(found);
+                None
+            }
+        };
         let name_of_provider = official_name(&raw.provider, providers);
         // Other `@` names are never looked up: only official providers have one.
         let found = if name_of_provider.starts_with('@') {
@@ -890,6 +913,7 @@ impl<'a> Resolver<'a> {
             .iter()
             .map(|n| (n.clone(), Secret::placeholder(n)))
             .collect();
+        let (owner, audience) = ownership?;
         if on_hosts {
             return Some(ResolvedAgent {
                 spec,
@@ -897,6 +921,8 @@ impl<'a> Resolver<'a> {
                 resources: Vec::new(),
                 target,
                 materialized,
+                owner,
+                audience,
             });
         }
         // Like every context, the host a local agent renders for holds only the declared variables.
@@ -926,6 +952,8 @@ impl<'a> Resolver<'a> {
                     resources,
                     target,
                     materialized,
+                    owner,
+                    audience,
                 })
             }
             Err(error) => {

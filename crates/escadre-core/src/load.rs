@@ -13,13 +13,33 @@ use crate::yaml::{self, Key, Node, Pos, Value, YamlError};
 #[derive(Clone, Debug, Default, PartialEq, Deserialize)]
 pub struct RawConfig {
     pub version: Option<i64>,
+    /// M9: where state lives; `None` is the local backend.
+    pub state: Option<RawState>,
     #[serde(default)]
     pub targets: IndexMap<String, RawTarget>,
     #[serde(default)]
     pub tools: IndexMap<String, RawTool>,
     #[serde(default)]
     pub channels: IndexMap<String, RawChannel>,
+    /// M9: each person owner's channel IDs, keys as written.
+    #[serde(default)]
+    pub people: IndexMap<String, RawPerson>,
     pub agents: IndexMap<String, RawAgent>,
+}
+
+/// `state` as written. The shape check has already matched its keys to its `backend`.
+#[derive(Clone, Debug, Default, PartialEq, Deserialize)]
+pub struct RawState {
+    pub backend: String,
+    pub remote: Option<String>,
+    pub prefix: Option<String>,
+}
+
+/// A person under `people`, as written.
+#[derive(Clone, Debug, Default, PartialEq, Deserialize)]
+pub struct RawPerson {
+    pub slack: Option<String>,
+    pub telegram: Option<RawId>,
 }
 
 /// A channel as written. The shape check has already matched its keys to its `type`.
@@ -76,6 +96,10 @@ pub struct RawTool {
 #[derive(Clone, Debug, Default, PartialEq, Deserialize)]
 pub struct RawAgent {
     pub provider: String,
+    /// M9: an email, a `@handle` or a `@org/team`.
+    pub owner: Option<String>,
+    /// M9: `private` or `shared`; unset means `shared`.
+    pub audience: Option<String>,
     /// A target name or `local`; unset means `local`.
     pub on: Option<String>,
     pub role: String,
@@ -312,8 +336,12 @@ pub fn load_import_config(source: &str, path: &Path, display_path: &str) -> Load
     loaded
 }
 
-/// `quote it: provider: "@escadre/codex"` when the error points at a plain value starting with `@`,
-/// which YAML reserves. Inside a flow list or map, just the quoted value.
+/// M9 spec §3.1's fix for an `owner` written with a bare `@`.
+const QUOTE_OWNER: &str = "put values that start with @ in quotes, e.g. owner: \"@alice\"";
+
+/// The fix when the error points at a plain scalar starting with `@`, which YAML reserves: M9 spec
+/// §3.1's for an `owner` value, `quote it: "@alice":` for a key, and M3's `quote it: provider:
+/// "@escadre/codex"` for any other value (inside a flow list or map, just the quoted value).
 fn quote_fix(source: &str, pos: Pos) -> Option<String> {
     let line = source.lines().nth(pos.line.checked_sub(1)?)?;
     let start = line.char_indices().nth(pos.col.checked_sub(1)?)?.0;
@@ -321,12 +349,26 @@ fn quote_fix(source: &str, pos: Pos) -> Option<String> {
     if !rest.starts_with('@') {
         return None;
     }
-    let value = &rest[..rest.find([',', ']', '}']).unwrap_or(rest.len())];
-    let value = value.find(" #").map_or(value, |i| &value[..i]).trim_end();
-    let quoted = format!("\"{}\"", value.replace('\\', "\\\\").replace('"', "\\\""));
-    let key = line[..start]
+    // What comes before the value's `:`: `provider`, `- owner`, `reviewer: { owner`.
+    let before = line[..start]
         .trim_end()
         .strip_suffix(':')
+        .map(str::trim_end);
+    let parent = before.and_then(|key| key.rsplit([' ', '\t', '{', '[', ',']).next());
+    if parent.map(|key| key.trim_matches(['"', '\''])) == Some("owner") {
+        return Some(QUOTE_OWNER.into());
+    }
+    let value = &rest[..rest.find([',', ']', '}']).unwrap_or(rest.len())];
+    let value = value.find(" #").map_or(value, |i| &value[..i]).trim_end();
+    let quote = |value: &str| format!("\"{}\"", value.replace('\\', "\\\\").replace('"', "\\\""));
+    if let Some(key) = value
+        .strip_suffix(':')
+        .or_else(|| value.split_once(": ").map(|(key, _)| key))
+    {
+        return Some(format!("quote it: {}:", quote(key)));
+    }
+    let quoted = quote(value);
+    let key = before
         .map(|key| key.trim().trim_start_matches("- ").trim())
         .filter(|key| !key.is_empty() && !key.contains([' ', '{', '[', ',']));
     Some(match key {

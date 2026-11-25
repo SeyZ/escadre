@@ -1,11 +1,11 @@
 //! Adding entries to `escadre.yaml` as text (M7 spec §7.7.1), so your comments and formatting
 //! stay: new tools, channels and agents go after the last entry of their section, or in a new
-//! section at its place in M4's root order.
+//! section at its place in the root order.
 
 use escadre_provider::Diagnostic;
 use escadre_provider::kit::import::is_variable;
 
-/// The sections import adds to, in M4's root order.
+/// The sections import adds to, in the root order.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub enum Section {
     Tools,
@@ -41,8 +41,10 @@ pub struct NewEntry {
     pub fields: Vec<(String, Field)>,
 }
 
-/// The root keys in M4's order.
-const ROOT_ORDER: [&str; 5] = ["version", "targets", "tools", "channels", "agents"];
+/// The root keys in M9's order (M9 spec §2).
+const ROOT_ORDER: [&str; 7] = [
+    "version", "state", "targets", "tools", "channels", "people", "agents",
+];
 
 /// YAML 1.1 words that read as booleans or null, whatever their case, and `~`.
 const RESERVED: [&str; 10] = [

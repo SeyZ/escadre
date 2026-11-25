@@ -5,6 +5,40 @@
     "version": {
       "type": "integer"
     },
+    "state": {
+      "oneOf": [
+        {
+          "type": "object",
+          "properties": {
+            "backend": {
+              "const": "local"
+            }
+          },
+          "required": [
+            "backend"
+          ],
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "properties": {
+            "backend": {
+              "const": "git"
+            },
+            "remote": {
+              "type": "string"
+            },
+            "prefix": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "backend"
+          ],
+          "additionalProperties": false
+        }
+      ]
+    },
     "targets": {
       "type": "object",
       "additionalProperties": {
@@ -161,12 +195,36 @@
         ]
       }
     },
+    "people": {
+      "type": "object",
+      "additionalProperties": {
+        "type": "object",
+        "properties": {
+          "slack": {
+            "type": "string"
+          },
+          "telegram": {
+            "type": [
+              "integer",
+              "string"
+            ]
+          }
+        },
+        "additionalProperties": false
+      }
+    },
     "agents": {
       "type": "object",
       "additionalProperties": {
         "type": "object",
         "properties": {
           "provider": {
+            "type": "string"
+          },
+          "owner": {
+            "type": "string"
+          },
+          "audience": {
             "type": "string"
           },
           "on": {

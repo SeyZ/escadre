@@ -85,6 +85,8 @@ const RIGHTS: Shape = Shape::Object(&[
 
 const AGENT: Shape = Shape::Object(&[
     required("provider", Shape::Str),
+    optional("owner", Shape::Str),
+    optional("audience", Shape::Str),
     optional("on", Shape::Str),
     required("role", Shape::Str),
     optional("workspace", Shape::Str),
@@ -131,12 +133,43 @@ const CHANNEL: Shape = Shape::Union(&Union {
     },
 });
 
-/// The root of `escadre.yaml`, keys in M4 spec §1 order.
+/// Where state lives (M9 spec §2): the keys each backend takes.
+const STATE: Shape = Shape::Union(&Union {
+    tag: "backend",
+    branches: &[
+        ("local", &[required("backend", Shape::Str)]),
+        (
+            "git",
+            &[
+                required("backend", Shape::Str),
+                optional("remote", Shape::Str),
+                optional("prefix", Shape::Str),
+            ],
+        ),
+    ],
+    unknown: |backend| {
+        Diagnostic::error(
+            "state/unknown-backend",
+            format!("unknown state backend \"{backend}\""),
+        )
+        .with_fix("use local or git")
+    },
+});
+
+/// A person's channel IDs (M9 spec §2).
+const PERSON: Shape = Shape::Object(&[
+    optional("slack", Shape::Str),
+    optional("telegram", Shape::Id),
+]);
+
+/// The root of `escadre.yaml`, keys in M9 spec §2 order.
 pub const CONFIG: Shape = Shape::Object(&[
     optional("version", Shape::Int),
+    optional("state", STATE),
     optional("targets", Shape::MapOf(&TARGET)),
     optional("tools", Shape::MapOf(&TOOL)),
     optional("channels", Shape::MapOf(&CHANNEL)),
+    optional("people", Shape::MapOf(&PERSON)),
     required("agents", Shape::MapOf(&AGENT)),
 ]);
 

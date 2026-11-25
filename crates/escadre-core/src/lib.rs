@@ -31,6 +31,7 @@ mod ssh;
 mod state;
 mod status;
 mod targets;
+mod team;
 mod yaml;
 
 pub use api::{
@@ -58,8 +59,9 @@ pub use init::{
     render_example, render_init, starter_config,
 };
 pub use load::{
-    LoadOutcome, LoadedConfig, RawAgent, RawChannel, RawConfig, RawId, RawRights, RawTarget,
-    RawTool, config_not_found, find_config, load_config, load_config_source, load_import_config,
+    LoadOutcome, LoadedConfig, RawAgent, RawChannel, RawConfig, RawId, RawPerson, RawRights,
+    RawState, RawTarget, RawTool, config_not_found, find_config, load_config, load_config_source,
+    load_import_config,
 };
 pub use lock::{
     LockStatus, ProcFs, ProcessCheck, Ps, StateLock, lock_status, locked, system_processes,
@@ -95,3 +97,4 @@ pub use state::{
 };
 pub use status::{AgentStatus, StatusLine, agent_statuses, render_status, status_exit_code};
 pub use targets::{BadHost, Host, ResolvedTarget, parse_host};
+pub use team::{Audience, OwnerKind, Person, StateConfig, check_owner, owner_kind, same_owner};
