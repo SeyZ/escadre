@@ -176,7 +176,8 @@ impl ProviderContext<'_> {
     }
 
     /// The same placement seen through `fs`, such as a [`ReadOnlyFs`] over this one's. Keeps
-    /// `http`, `account`, `system_root` and `state`; [`DetectContext::new`] drops `http`, so detecting sends nothing.
+    /// `http`, `account`, `system_root` and `state`; [`DetectContext::new`] drops `http`, so
+    /// detecting sends nothing.
     pub fn with_fs<'b>(&'b self, fs: &'b dyn FileSystem) -> ProviderContext<'b> {
         ProviderContext {
             fs,
@@ -278,8 +279,9 @@ pub trait Provider: Send + Sync {
     fn ping(&self, _ctx: &ProviderContext) -> Result<()> {
         Ok(())
     }
-    /// M7: the normal form of `text` as the content of resource `id` (§3.5, §4). Import only. Pure.
-    /// An error fails closed: `import` never takes a text it couldn't normalize as equivalent.
+    /// M7: the normal form of `text` as the content of resource `id` (§3.5, §4). Import only.
+    /// Pure. An error fails closed: `import` never takes a text it couldn't normalize as
+    /// equivalent.
     fn normalize(&self, _id: &str, text: &str) -> Result<String> {
         Ok(text.to_string())
     }
