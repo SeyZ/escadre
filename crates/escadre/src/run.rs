@@ -87,6 +87,7 @@ pub fn main(args: impl IntoIterator<Item = OsString>) -> u8 {
             crate::import::run(&cli, &args, env, &report, &masker)
         }
         Command::State { command } => crate::state::run(&cli, command, &env, &report, &masker),
+        Command::Owners { add } => crate::owners::run(&cli, add, env, &report, &masker),
         _ => run(&cli, env, &report, &masker),
     };
     report.finish(code)

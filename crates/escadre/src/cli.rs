@@ -94,6 +94,12 @@ pub enum Command {
         #[arg(long, value_name = "ID", value_parser = lock_id, help_heading = "State")]
         force_unlock: Option<String>,
     },
+    /// Print CODEOWNERS lines for your agents
+    Owners {
+        /// Also list this owner on every line
+        #[arg(long, value_name = "OWNER")]
+        add: Vec<String>,
+    },
     /// Work on the state and its lock directly
     State {
         #[command(subcommand)]
@@ -140,6 +146,7 @@ impl Command {
             Command::Status => "status",
             Command::Doctor => "doctor",
             Command::Destroy { .. } => "destroy",
+            Command::Owners { .. } => "owners",
             Command::State {
                 command: StateCommand::Push { .. },
             } => "state-push",

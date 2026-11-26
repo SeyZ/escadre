@@ -9,9 +9,9 @@ use std::sync::{Arc, Mutex, PoisonError};
 use escadre_core::shown::{self, Kind};
 use escadre_core::{
     AgentAction, AgentChange, AgentStatus, ChangeReport, Columns, DriftItem, DriftKind, Found,
-    LockInfo, Plan, ShownLock, StatusLine, Summary, format_diagnostic, has_errors,
-    render_apply_line, render_apply_summary, render_drift, render_hint, render_plan, render_status,
-    render_valid, shared_wording,
+    LockInfo, OwnersLine, Plan, ShownLock, StatusLine, Summary, format_diagnostic, has_errors,
+    render_apply_line, render_apply_summary, render_drift, render_hint, render_owners, render_plan,
+    render_status, render_valid, shared_wording,
 };
 use escadre_core::{Preview, RightsChange, render_applied, render_import_hint, render_preview};
 use escadre_provider::plugin::StderrSink;
@@ -83,6 +83,9 @@ struct Document {
     /// M9: `state push`, what it saved.
     #[serde(rename = "statePush", skip_serializing_if = "Option::is_none")]
     state_push: Option<StatePush>,
+    /// M9: `owners`, its lines.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    owners: Option<Vec<OwnersLine>>,
 }
 
 /// What `state push` saved (M9 spec §7.10): the file as written on the command line, how many
@@ -237,6 +240,7 @@ impl Report {
             checks: None,
             unlocked: None,
             state_push: None,
+            owners: None,
         };
         Report {
             color: false,
@@ -551,6 +555,13 @@ impl Report {
     pub fn doctor_end(&self, line: &str, checks: Vec<JsonCheck>) {
         self.out(&format!("\n  {line}\n"));
         self.document(|d| d.checks = Some(checks));
+    }
+
+    /// `owners`'s header and lines (M9 spec §8). Every value comes from the config or `--add`,
+    /// never from the state, so each is printed as it is.
+    pub fn owners(&self, lines: &[OwnersLine]) {
+        self.out(&render_owners(lines));
+        self.document(|d| d.owners = Some(lines.to_vec()));
     }
 
     pub fn drift(&self, items: &[DriftItem]) {

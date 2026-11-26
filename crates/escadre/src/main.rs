@@ -8,6 +8,7 @@ mod doctor;
 mod import;
 mod init;
 mod mask;
+mod owners;
 mod paths;
 mod prompt;
 mod providers;

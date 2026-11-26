@@ -23,6 +23,7 @@ mod inputs;
 mod load;
 mod lock;
 mod offline;
+mod owners;
 mod paths;
 mod plan;
 mod probe;
@@ -80,6 +81,9 @@ pub use lock::{
     LockInfo, LockStatus, ProcFs, ProcessCheck, Ps, ShownLock, StateLock, force_unlock,
     force_unlock_with, force_unlocked, host_name, is_lock_id, lock_lost, lock_status, locked,
     machine_id, machine_id_from, no_lock, system_processes, takeover_status, unlock_mismatch, who,
+};
+pub use owners::{
+    OWNERS_HEADER, OwnersLine, OwnersOutput, code_owners, render_owners, repository_root,
 };
 pub use plan::{
     AgentAction, AgentChange, Level, ListensChange, Outside, OwnershipChange, OwnershipKey,
