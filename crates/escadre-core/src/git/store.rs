@@ -152,6 +152,19 @@ impl<R: GitRunner> GitStore<R> {
         )
     }
 
+    /// `failed` (lock) for a lock push that dropped and whose G4 failed too: the lock `id` may
+    /// have reached the remote, so the fix says how to remove it (DECISIONS 143 (f)).
+    fn maybe_landed(&self, id: &str, line: &str) -> Error {
+        state_error(
+            "state/git-failed",
+            format!("can't {} {}: {line}", Op::Lock.doing(), self.remote),
+            format!(
+                "check that git ls-remote {0} works in this directory; if lock {id} reached {0}, remove it with escadre state unlock {id}",
+                self.remote
+            ),
+        )
+    }
+
     /// `failed` with what `git <command>` printed.
     fn exited(&self, op: Op, command: &str, out: &GitOutput) -> Error {
         self.failed(op, &line(command, out))
@@ -481,8 +494,8 @@ impl<R: GitRunner> GitStore<R> {
         })
     }
 
-    /// G12 for the lock commit `commit`, as §7.4's table reads its result.
-    fn push_lock(&self, commit: &str) -> Result<()> {
+    /// G12 for the lock commit `commit` of the lock `id`, as §7.4's table reads its result.
+    fn push_lock(&self, commit: &str, id: &str) -> Result<()> {
         let lease = format!("{}:", self.lock_ref);
         let refspec = format!("{commit}:{}", self.lock_ref);
         let mut retried = false;
@@ -501,7 +514,9 @@ impl<R: GitRunner> GitStore<R> {
                 Pushed::Failed(line) => {
                     return match self.refs(Op::Lock) {
                         Ok((_, Some(oid))) if oid == commit => Ok(()),
-                        _ => Err(self.failed(Op::Lock, &line)),
+                        Ok(_) => Err(self.failed(Op::Lock, &line)),
+                        // Unchecked: the lock may be on the remote with no run to remove it.
+                        Err(_) => Err(self.maybe_landed(id, &line)),
                     };
                 }
             }
@@ -583,7 +598,7 @@ impl<R: GitRunner> StateStore for GitStore<R> {
         let locked = self.held.is_some();
         if let Some(held) = &self.held {
             if lock_oid.as_deref() != Some(held.commit.as_str()) {
-                return Err(lock_replaced(&held.id));
+                return Err(lock_lost_under(&held.id, lock_oid.is_none()));
             }
             match (&state_oid, self.init) {
                 (None, false) => return Err(self.no_state()),
@@ -640,8 +655,9 @@ impl<R: GitRunner> StateStore for GitStore<R> {
     }
 
     /// G17 for `Source`, G9 to G11 for a parentless commit holding `lock.json` (`lock`'s record),
-    /// then G12. The read under the lock is the next `read`. `who` reaches the remote only as
-    /// `LockInfo::holder` shows it (DECISIONS 129 R7, 134), so it can't add a trailer.
+    /// then G12. The read under the lock is the next `read`. `who` reaches the remote, in the trailer
+    /// and in `lock.json`, only as `LockInfo::holder` shows it (DECISIONS 129 R7, 134, 143 (c)), so
+    /// it can't add a trailer.
     fn lock(&mut self, lock: LockInfo) -> Result<Vec<Diagnostic>> {
         let Some(id) = lock.lock_id().map(str::to_string) else {
             // A bug in the caller: only a record with a lock id can be named to remove it.
@@ -653,11 +669,16 @@ impl<R: GitRunner> StateStore for GitStore<R> {
         let source = self.object(Op::Lock, &head, None)?;
         let who = lock.holder();
         let message = format!("escadre lock {id}\n\nWho: {who}\n");
+        // `lock.json` shows `who` as the trailer does (DECISIONS 143 (c)).
+        let lock = LockInfo {
+            who: lock.who.as_ref().map(|_| who.clone()),
+            ..lock
+        };
         let json = lock.to_json();
         let commit = self.write_commit(Op::Lock, "lock.json", json.as_bytes(), None, &message)?;
-        self.push_lock(&commit)?;
+        self.push_lock(&commit, &id)?;
         self.held = Some(Held {
-            command: lock.command.clone(),
+            command: lock.command,
             who,
             id,
             commit,
@@ -741,11 +762,16 @@ impl<R: GitRunner> StateStore for GitStore<R> {
     }
 }
 
-/// `state/lock-lost` under the lock: `L` isn't this run's commit any more.
-fn lock_replaced(id: &str) -> Error {
+/// `state/lock-lost` under the lock: `L` isn't this run's commit any more, because it was
+/// `removed` or replaced (DECISIONS 143 (g)).
+fn lock_lost_under(id: &str, removed: bool) -> Error {
+    let how = match removed {
+        true => "removed",
+        false => "replaced",
+    };
     state_error(
         "state/lock-lost",
-        format!("this run's lock ({id}) was replaced while it ran"),
+        format!("this run's lock ({id}) was {how} while it ran"),
         "run escadre plan to check the state, then apply again",
     )
 }

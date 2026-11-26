@@ -220,6 +220,14 @@ fn on_origin(fixture: &GitFixture, refname: &str) -> Option<String> {
     (!oid.is_empty()).then(|| oid.to_string())
 }
 
+/// The `lock.json` the lock ref on `origin` holds.
+fn lock_json(fixture: &GitFixture) -> String {
+    fixture.git(
+        &fixture.origin,
+        &["cat-file", "blob", &format!("{L}:lock.json")],
+    )
+}
+
 fn delete_on_origin(fixture: &GitFixture, refname: &str) {
     fixture.git(&fixture.origin, &["update-ref", "-d", refname]);
 }
@@ -415,6 +423,14 @@ fn lock_replaced() -> Diagnostic {
     state_error(
         "state/lock-lost",
         "this run's lock (3f9a1c07b2de) was replaced while it ran",
+        "run escadre plan to check the state, then apply again",
+    )
+}
+
+fn lock_gone() -> Diagnostic {
+    state_error(
+        "state/lock-lost",
+        "this run's lock (3f9a1c07b2de) was removed while it ran",
         "run escadre plan to check the state, then apply again",
     )
 }
@@ -793,13 +809,7 @@ fn a_lock_push_whose_transport_failed_after_it_landed_holds_the_lock() {
     assert_eq!(store.lock(record()), Ok(Vec::new()));
     let lock = on_origin(&fixture, L).unwrap();
     assert_eq!(git.calls()[7..], [g12(&lock), g4()]);
-    assert_eq!(
-        fixture.git(
-            &fixture.origin,
-            &["cat-file", "blob", &format!("{L}:lock.json")]
-        ),
-        record().to_json()
-    );
+    assert_eq!(lock_json(&fixture), record().to_json());
     // It's this run's lock: the read under it goes on, and so do the save and the unlock.
     store.read().unwrap();
     store.save(&state(ONE_AGENT)).unwrap();
@@ -839,6 +849,42 @@ fn a_lock_push_whose_transport_failed_before_it_landed_is_state_git_failed() {
     );
     assert_eq!(git.calls()[8..], [g4()]);
     assert_eq!(on_origin(&fixture, L), None);
+    // Another run's lock is there: only this run's own commit means it landed.
+    let theirs = push_lock(&fixture, &other());
+    let git = recording(&fixture);
+    git.fail(&["push"], 1, 128, SECRET_URL);
+    let mut store = store_in(&fixture.work, git.clone(), false);
+    assert_eq!(
+        diagnostic(store.lock(record())),
+        git_failed(
+            "can't lock the state on origin: unable to access 'https://***@example.com/': Could not resolve host"
+        )
+    );
+    assert_eq!(git.calls()[8..], [g4()]);
+    assert_eq!(on_origin(&fixture, L), Some(theirs));
+    assert_eq!(
+        store.save(&state(ONE_AGENT)),
+        Err(Error::Message("state saved without a lock".into()))
+    );
+    // G4 fails too: the push may have landed, so the fix names this run's lock.
+    delete_on_origin(&fixture, L);
+    let git = recording(&fixture);
+    git.fail(&["push"], 1, 128, SECRET_URL);
+    git.fail(
+        &["ls-remote"],
+        1,
+        128,
+        "fatal: the remote end hung up unexpectedly\n",
+    );
+    assert_eq!(
+        diagnostic(store_in(&fixture.work, git.clone(), false).lock(record())),
+        state_error(
+            "state/git-failed",
+            "can't lock the state on origin: unable to access 'https://***@example.com/': Could not resolve host",
+            "check that git ls-remote origin works in this directory; if lock 3f9a1c07b2de reached origin, remove it with escadre state unlock 3f9a1c07b2de",
+        )
+    );
+    assert_eq!(git.calls()[8..], [g4()]);
 }
 
 #[test]
@@ -878,8 +924,11 @@ fn a_lock_replaced_or_removed_while_held_is_state_lock_lost_at_the_next_read() {
     // Stopped right after G4, before the state is looked at.
     assert_eq!(git.calls()[calls..], [g4()]);
     assert_eq!(on_origin(&fixture, L), Some(theirs));
+    // No lock at all: removed, not replaced.
     delete_on_origin(&fixture, L);
-    assert_eq!(diagnostic(store.read()), lock_replaced());
+    let calls = git.calls().len();
+    assert_eq!(diagnostic(store.read()), lock_gone());
+    assert_eq!(git.calls()[calls..], [g4()]);
 }
 
 #[test]
@@ -1026,7 +1075,16 @@ fn reads_each_refused_save_by_its_summary() {
     );
     assert_eq!(on_origin(&fixture, S), None);
     store.save(&state(ONE_AGENT)).unwrap();
-    assert!(on_origin(&fixture, S).is_some());
+    let saved = on_origin(&fixture, S);
+    assert!(saved.is_some());
+    // A forced update landed too.
+    git.answer(
+        &["push"],
+        1,
+        porcelain('+', S, "3f9a1c0...0123456 (forced update)"),
+    );
+    store.save(&state(EVERY_FIELD)).unwrap();
+    assert_eq!(on_origin(&fixture, S), saved);
 }
 
 #[test]
@@ -1453,6 +1511,14 @@ fn writes_who_into_the_lock_and_save_commits_only_as_shown() {
         message_of(&fixture, &held),
         "escadre lock 3f9a1c07b2de\n\nWho: aliceConfig: other/escadre.yaml\n"
     );
+    assert_eq!(
+        lock_json(&fixture),
+        LockInfo {
+            who: Some("aliceConfig: other/escadre.yaml".into()),
+            ..record()
+        }
+        .to_json()
+    );
     store.read().unwrap();
     store.save(&state(ONE_AGENT)).unwrap();
     store.unlock().unwrap();
@@ -1464,7 +1530,8 @@ fn writes_who_into_the_lock_and_save_commits_only_as_shown() {
             head(&fixture)
         )
     );
-    // One that looks like a secret never reaches the remote.
+    // One that looks like a secret reaches the remote only as `an unknown user`, in the
+    // trailers and in lock.json alike.
     let mut store = store_in(&fixture.work, fixture.spawn(), false);
     let lock = LockInfo {
         who: Some("ghp_abcdefghijklmnopqrstuvwxyz0123456789".into()),
@@ -1475,6 +1542,14 @@ fn writes_who_into_the_lock_and_save_commits_only_as_shown() {
     assert_eq!(
         message_of(&fixture, &held),
         "escadre lock 3f9a1c07b2de\n\nWho: an unknown user\n"
+    );
+    assert_eq!(
+        lock_json(&fixture),
+        LockInfo {
+            who: Some("an unknown user".into()),
+            ..record()
+        }
+        .to_json()
     );
     store.read().unwrap();
     store.save(&state(EVERY_FIELD)).unwrap();
