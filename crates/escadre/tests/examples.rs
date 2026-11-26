@@ -308,6 +308,18 @@ fn gives_pull_requests_no_secret_and_applies_only_main() {
     }
 }
 
+/// The workflow installs the Escadre this repository builds, so the example and the crate move
+/// together.
+#[test]
+fn installs_the_escadre_this_crate_builds() {
+    let workflow = parse_yaml(&read(&example().join(".github/workflows/escadre.yml"))).unwrap();
+    assert_eq!(
+        workflow["env"]["ESCADRE_VERSION"],
+        env!("CARGO_PKG_VERSION"),
+        "the workflow's ESCADRE_VERSION"
+    );
+}
+
 /// GitHub's Run workflow form labels each input with its description, so the README names each
 /// field by the start of its label, never by the input's name.
 #[test]
