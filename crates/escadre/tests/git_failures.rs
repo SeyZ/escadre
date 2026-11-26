@@ -114,10 +114,16 @@ fn paused(pause: &Path) -> PathBuf {
 fn lets_exactly_one_of_two_applies_take_the_shared_lock() {
     let s = applied_then(|c| c.to_string());
     rewrite_role(&s);
-    // Both lock pushes reach the hook before either lands.
+    // A barrier: each lock push marks its arrival, then waits (at most 30 s) until two have
+    // arrived, so both reach the hook before either lands.
+    let arrivals = s.remote.path().join("arrivals");
+    std::fs::create_dir(&arrivals).unwrap();
     s.hook(
         "pre-receive",
-        "#!/bin/sh\nwhile read old new ref; do\n  if [ \"$ref\" = refs/escadre/lock ]; then sleep 1; fi\ndone\nexit 0\n",
+        &format!(
+            "#!/bin/sh\nwhile read old new ref; do\n  if [ \"$ref\" = refs/escadre/lock ]; then\n    touch '{dir}'/$$\n    n=0\n    while [ \"$(ls '{dir}' | wc -l)\" -lt 2 ] && [ $n -lt 600 ]; do sleep 0.05; n=$((n + 1)); done\n  fi\ndone\nexit 0\n",
+            dir = arrivals.display()
+        ),
     );
     let first = s.spawn(&["apply", "--yes"], &[("ESCADRE_WHO", "first")]);
     let second = s.spawn(&["apply", "--yes"], &[("ESCADRE_WHO", "second")]);
@@ -156,6 +162,8 @@ fn lets_exactly_one_of_two_applies_take_the_shared_lock() {
     );
     assert!(outs[1 - winner].stdout.is_empty());
     assert_eq!(s.on_origin(LOCK), None);
+    // Both lock pushes met at the barrier (the winner's release is a third).
+    assert!(std::fs::read_dir(&arrivals).unwrap().count() >= 2);
 }
 
 /// Starts `apply --yes` with `ESCADRE_WHO=killed`, waits until it holds the lock right before its
