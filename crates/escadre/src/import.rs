@@ -49,6 +49,13 @@ pub fn run(
     {
         return report.fail(error);
     }
+    // DECISIONS 152 (e): only `--yes` locks, so only it can remove a lock.
+    if cli.command.force_unlock().is_some() && !cli.yes {
+        return report.fail(Diagnostic::error(
+            "import/force-unlock-needs-yes",
+            "--force-unlock needs --yes, since import without --yes writes nothing",
+        ));
+    }
     // M8 spec §3.5: `--path` goes to a provider whose `list` takes paths. A built-in says so
     // without starting anything; a plugin is asked once the session can start it masked.
     let builtins = builtins();

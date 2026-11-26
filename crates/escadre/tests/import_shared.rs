@@ -503,3 +503,133 @@ fn destroy_leaves_an_imported_record_even_once_its_agent_is_committed() {
     assert_eq!(saved["imported"]["reviewer"], record, "its record stays");
     assert_eq!(files_under(&ws), files, "its files stay");
 }
+
+/// `import reviewer --yes --owner @alice --init-state` with no state on origin yet.
+fn import_starting(
+    s: &Shared,
+    tools: &Tools,
+    fault: Option<&str>,
+) -> (Option<i32>, String, String) {
+    let mut cmd = s.escadre_with(tools);
+    if let Some(fault) = fault {
+        cmd.env("ESCADRE_TEST_IMPORT_FAULT", fault);
+    }
+    run(cmd.args([
+        "import",
+        "reviewer",
+        "--yes",
+        "--owner",
+        "@alice",
+        "--init-state",
+    ]))
+}
+
+const PUT_BACK: &str = "  ✕ import put everything back: plan shows more than formatting updates for reviewer\n    → please report this with escadre --version\n";
+
+#[test]
+fn a_failed_import_with_init_state_removes_the_state_it_started() {
+    let s = Shared::new(CONFIG);
+    let tools = Tools::new(&["claude"]);
+    workspace(&s);
+    let config = s.fleet.project.read("escadre.yaml");
+    let (code, _, stderr) = import_starting(&s, &tools, Some("final"));
+    assert_eq!((code, stderr.as_str()), (Some(1), PUT_BACK));
+    assert_eq!(s.on_origin(STATE), None, "no state left on origin");
+    assert_eq!(s.on_origin(LOCK), None, "unlocked");
+    assert_eq!(s.fleet.project.read("escadre.yaml"), config);
+    // Everything was put back, so the same command can start the state again.
+    let (code, stdout, stderr) = import_starting(&s, &tools, None);
+    assert_eq!((code, stderr.as_str()), (Some(0), ""), "{stdout}");
+    assert_eq!(keys(&state(&s)["imported"]), ["reviewer"]);
+}
+
+#[test]
+fn says_an_empty_state_stayed_when_it_cant_remove_the_state_it_started() {
+    let s = Shared::new(CONFIG);
+    let tools = Tools::new(&["claude"]);
+    workspace(&s);
+    // origin refuses to delete the state ref.
+    s.hook(
+        "pre-receive",
+        "#!/bin/sh\nwhile read old new ref; do\n  if [ \"$ref\" = refs/escadre/state ]; then\n    case $new in *[!0]*) ;; *) exit 1;; esac\n  fi\ndone\nexit 0\n",
+    );
+    let (code, _, stderr) = import_starting(&s, &tools, Some("final"));
+    assert_eq!(code, Some(1), "{stderr}");
+    assert_eq!(
+        stderr,
+        format!(
+            "  ! import couldn't remove the state it started at refs/escadre/state on origin, so an empty state stayed there  escadre.yaml:1:1\n    → delete it with git push origin :refs/escadre/state, then rerun with --init-state; or replace it with escadre state push\n{PUT_BACK}"
+        )
+    );
+    assert_eq!(
+        s.state_json().as_deref(),
+        Some("{\n  \"version\": 1,\n  \"agents\": {}\n}\n"),
+        "only an empty state stayed"
+    );
+    assert_eq!(s.on_origin(LOCK), None, "unlocked");
+}
+
+#[test]
+fn refuses_force_unlock_without_yes_before_anything() {
+    let (s, tools, _) = site();
+    let held = s.hold(&left());
+    let saved = s.on_origin(STATE);
+    assert_eq!(
+        run(s
+            .escadre_with(&tools)
+            .args(["import", "reviewer", "--force-unlock", ID])),
+        (
+            Some(1),
+            String::new(),
+            "  ✕ --force-unlock needs --yes, since import without --yes writes nothing\n".into()
+        )
+    );
+    assert_eq!(s.on_origin(LOCK), Some(held), "the lock stays");
+    assert_eq!(s.on_origin(STATE), saved);
+}
+
+#[test]
+fn refuses_to_import_files_an_imported_record_holds() {
+    let (s, tools, _) = site();
+    import(&s, &tools);
+    // The entry isn't committed: only the record in `imported` holds reviewer's files.
+    s.git(s.dir(), &["checkout", "-q", "--", "escadre.yaml"]);
+    let (code, stdout, stderr) = run(s
+        .escadre_with(&tools)
+        .args(["import", "reviewer", "--as", "rev2"]));
+    let recorded =
+        |file: &str| format!("      {file} is recorded for reviewer in the state on origin\n");
+    assert_eq!(
+        (code, stdout, stderr.as_str()),
+        (
+            Some(1),
+            format!(
+                "\n  ✕ rev2  claude-code  ~/agents/reviewer\n{}{}{}\n  1 can't be imported\n",
+                recorded("CLAUDE.md"),
+                recorded(".claude/settings.json"),
+                recorded(".claude/skills/code-review/SKILL.md")
+            ),
+            "  ✕ rev2 can't be imported\n"
+        )
+    );
+    assert!(!s.dir().join("roles/rev2.md").exists());
+}
+
+#[test]
+fn stops_on_an_agent_both_applied_and_imported() {
+    const TWICE: &str = "  ✕ the state on origin lists writer both as applied and as imported  escadre.yaml:1:1\n    → remove one of the two with escadre state push\n";
+    let (s, tools, _) = site();
+    let mut twice = state(&s);
+    twice["imported"] = json!({ "writer": twice["agents"]["writer"].clone() });
+    let saved = s.put_state(&format!("{twice:#}\n"));
+    for args in [&["plan"][..], &["apply", "--yes"]] {
+        let (code, stdout, stderr) = run(s.escadre_with(&tools).args(args));
+        assert_eq!(
+            (code, stdout.as_str(), stderr.as_str()),
+            (Some(1), "", TWICE),
+            "{args:?}"
+        );
+    }
+    assert_eq!(s.on_origin(STATE), Some(saved), "nothing saved");
+    assert_eq!(s.on_origin(LOCK), None, "unlocked");
+}

@@ -6,6 +6,7 @@ use std::collections::HashMap;
 use escadre_provider::{Diagnostic, PathSegment, Result};
 use serde::Serialize;
 
+use crate::git::shown_agent;
 use crate::hosts::provider_id;
 use crate::resolve::ProviderResolver;
 use crate::state::State;
@@ -66,7 +67,7 @@ impl From<&Known> for Handover {
 impl Handover {
     /// `support on openclaw`, then ` at <host>` when remote and `, removed earlier` for a tombstone.
     pub fn holder(&self) -> String {
-        let mut out = format!("{} on {}", self.agent, self.provider);
+        let mut out = format!("{} on {}", shown_agent(&self.agent), self.provider);
         if let Some(host) = &self.host {
             out.push_str(&format!(" at {host}"));
         }
@@ -219,7 +220,7 @@ pub(crate) fn handover_diagnostic(
     if known.imported {
         let fix = format!(
             "merge the change that adds {}, or remove it from the state with escadre state push",
-            holder.agent
+            shown_agent(&holder.agent)
         );
         return Ok(Diagnostic::error("channel/handover", message)
             .with_fix(fix)

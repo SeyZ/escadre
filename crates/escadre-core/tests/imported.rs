@@ -46,6 +46,9 @@ impl StateStore for Saves {
         self.seen.push(state.clone());
         self.inner.save(state)
     }
+    fn remove_started(&mut self) -> std::result::Result<(), Box<Diagnostic>> {
+        self.inner.remove_started()
+    }
     fn unlock(&mut self) -> Result<Vec<Diagnostic>> {
         self.inner.unlock()
     }
@@ -386,4 +389,115 @@ fn keeps_an_unrecorded_imported_record_in_imported_until_the_bookkeeping_save() 
     assert_eq!(keys(&saves[0].imported), ["writer"]);
     assert_eq!(keys(&saves[1].agents), ["reviewer", "writer"]);
     assert!(saves[1].imported.is_empty());
+}
+
+#[test]
+fn keeps_pending_imported_records_in_imported_in_the_early_refresh_save() {
+    let site = Site::new();
+    site.apply(BOTH);
+    let mut state = site.import_by_hand("writer");
+    // reviewer's file is as the config wants it, but its record holds another hash: refreshed in
+    // the save before phase 1, which a new agent makes run.
+    for record in state.agents["reviewer"].resources.values_mut() {
+        record.hash = "0000".into();
+    }
+    escadre_core::write_state(site.dir.path(), &state).unwrap();
+    let three = format!("{BOTH}  helper:\n    provider: fake\n    role: ./role.md\n");
+    let saves = site.apply(&three);
+    assert!(saves.len() >= 2, "{saves:?}");
+    assert_ne!(
+        saves[0].agents["reviewer"], state.agents["reviewer"],
+        "refreshed"
+    );
+    assert_eq!(keys(&saves[0].agents), ["reviewer"]);
+    assert_eq!(keys(&saves[0].imported), ["writer"], "still waiting");
+    let last = read_state(site.dir.path()).unwrap();
+    assert_eq!(keys(&last.agents), ["reviewer", "writer", "helper"]);
+    assert!(last.imported.is_empty());
+}
+
+/// A name with a terminal escape, as a hostile state could hold it, and how it's shown.
+const ESCAPED: (&str, &str) = ("rev\u{1b}[2Jiewer\u{202e}", "rev[2Jiewer");
+/// A name that looks like a token, and how it's shown.
+const TOKEN: (&str, &str) = (
+    "ghp_a1b2c3d4e5f6a7b8c9d0e1f2a3b4c5d6e7f8",
+    "an agent (it looks like it holds a secret, so it isn't shown)",
+);
+
+/// `state` with `from`'s record under `map` renamed `to`.
+fn renamed(mut state: State, imported: bool, from: &str, to: &str) -> State {
+    let map = match imported {
+        true => &mut state.imported,
+        false => &mut state.agents,
+    };
+    let record = map.shift_remove(from).unwrap();
+    map.insert(to.into(), record);
+    state
+}
+
+#[test]
+fn shows_agent_names_from_the_state_without_hidden_characters_or_secrets() {
+    let site = Site::new();
+    site.apply(OWNED);
+    let applied = read_state(site.dir.path()).unwrap();
+    for (name, shown) in [ESCAPED, TOKEN] {
+        // `state/imported` and `state/imported-twice`.
+        let mut state = renamed(site.import_by_hand("reviewer"), true, "reviewer", name);
+        escadre_core::write_state(site.dir.path(), &applied).unwrap();
+        let found = imported_diagnostics(&state, &[], "the state on origin", false);
+        assert_eq!(
+            found[0].message,
+            format!("{shown} was imported, and waits for a commit that adds it to escadre.yaml")
+        );
+        state
+            .agents
+            .insert(name.into(), state.imported[name].clone());
+        let found = imported_diagnostics(&state, &[], "the state on origin", false);
+        assert_eq!(
+            found[0].message,
+            format!("the state on origin lists {shown} both as applied and as imported")
+        );
+        // Destroy lines, planned and applied.
+        let state = renamed(applied.clone(), false, "reviewer", name);
+        let out = site.plan("agents: {}\n", &state, PlanMode::Online);
+        let plan = escadre_core::render_plan(&out.plan, false, "escadre.yaml");
+        assert!(
+            plan.starts_with(&format!("\n  - {shown}  fake  destroy  ")),
+            "{plan:?}"
+        );
+        let columns = escadre_core::plan_columns(&out.plan);
+        let line = escadre_core::render_apply_line(&out.plan.changes[0], &columns, false);
+        assert_eq!(line, format!("  ✓ {shown}  fake  destroyed"));
+    }
+}
+
+#[test]
+fn shows_an_imported_holders_name_in_a_handover_without_hidden_characters_or_secrets() {
+    let site = Site::new();
+    let before = format!("{CHANNELS}agents:\n{}", agent("support", "bots", "support"));
+    site.apply(&before);
+    let imported = site.import_by_hand("support");
+    let after = format!("{CHANNELS}agents:\n{}", agent("oncall", "bots", "support"));
+    for (name, shown) in [ESCAPED, TOKEN] {
+        let state = renamed(imported.clone(), true, "support", name);
+        let out = site.plan(&after, &state, PlanMode::Offline);
+        let handover = out
+            .channel_diagnostics
+            .iter()
+            .find(|d| d.code == "channel/handover")
+            .unwrap();
+        assert_eq!(
+            handover.message,
+            format!("the bot behind support (SLACK_BOT_TOKEN) is held by {shown} on bots")
+        );
+        assert_eq!(
+            handover.fix.as_deref(),
+            Some(
+                format!(
+                    "merge the change that adds {shown}, or remove it from the state with escadre state push"
+                )
+                .as_str()
+            )
+        );
+    }
 }

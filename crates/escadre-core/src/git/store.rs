@@ -49,6 +49,8 @@ pub struct GitStore<R: GitRunner> {
     base: Option<String>,
     /// The bytes last read or saved: a save of the same bytes pushes nothing.
     stored: Option<Vec<u8>>,
+    /// This run's first save created `S`.
+    started: bool,
     /// Who saved the state last read, as `state/ahead` names them.
     saved_by: String,
 }
@@ -131,6 +133,7 @@ impl<R: GitRunner> GitStore<R> {
             held: None,
             base: None,
             stored: None,
+            started: false,
             saved_by: String::new(),
         }
     }
@@ -998,9 +1001,36 @@ impl<R: GitRunner> StateStore for GitStore<R> {
                 return Err(self.failed(Op::Save, &line));
             }
         }
+        self.started |= self.base.is_none();
         self.base = Some(commit);
         self.stored = Some(json.into_bytes());
         Ok(())
+    }
+
+    /// G14's push for `S` with a lease on the commit this run pushed last, when its first save
+    /// created `S`.
+    fn remove_started(&mut self) -> std::result::Result<(), Box<Diagnostic>> {
+        let (true, Some(base)) = (self.started, self.base.as_deref()) else {
+            return Ok(());
+        };
+        let lease = format!("{}:{base}", self.state_ref);
+        let refspec = format!(":{}", self.state_ref);
+        if let Ok(Pushed::Line('-', _)) = self.push(&lease, &refspec, &self.state_ref) {
+            self.started = false;
+            self.base = None;
+            self.stored = None;
+            return Ok(());
+        }
+        let (remote, state_ref) = (&self.remote, &self.state_ref);
+        Err(Box::new(warning(
+            "import/left-behind",
+            format!(
+                "import couldn't remove the state it started at {state_ref} on {remote}, so an empty state stayed there"
+            ),
+            Some(&format!(
+                "delete it with git push {remote} :{state_ref}, then rerun with --init-state; or replace it with escadre state push"
+            )),
+        )))
     }
 
     /// G14 with this run's lock commit; the store forgets its lock either way. Without a lock,

@@ -267,12 +267,25 @@ fn under_lock(
         Ok(written) => return Ok(written),
         Err(error) => error,
     };
-    // The state goes back as the preview read it: the file, or a save of that state.
-    let mut restore = |before: &Option<String>| match inputs.shared {
-        true => store.save(inputs.state).is_ok(),
-        false => restore_file(&config.dir.join(STATE), before),
+    // The state goes back as the preview read it: the file, or a save of that state. A shared
+    // state this run started goes away, or stays empty when it can't (DECISIONS 153 (a)).
+    let mut stayed = None;
+    let mut restore = |before: &Option<String>| match (inputs.shared, before) {
+        (true, None) => match store.remove_started() {
+            Ok(()) => true,
+            Err(warning) => {
+                stayed = Some(*warning);
+                store.save(inputs.state).is_ok()
+            }
+        },
+        (true, Some(_)) => store.save(inputs.state).is_ok(),
+        (false, _) => restore_file(&config.dir.join(STATE), before),
     };
-    match rollback(&done, &mut restore, &config.dir, fault) {
+    let rolled = rollback(&done, &mut restore, &config.dir, fault);
+    if !matches!(rolled, Err(Restore::State)) {
+        warnings.extend(stayed);
+    }
+    match rolled {
         Ok(left) => {
             warnings.extend(left);
             Err(error)

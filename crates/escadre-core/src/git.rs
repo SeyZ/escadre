@@ -327,6 +327,13 @@ pub(crate) fn shown_unless_secret(line: &str) -> Option<String> {
     (!looks_secret(&line)).then(|| line.chars().take(LINE_MAX).collect())
 }
 
+/// An agent name read from the state, which a hand or another run may have written, as
+/// messages show it: sanitized, and hidden when it then looks like a secret (DECISIONS 153 (c)).
+/// A name the config gives is shown as it is, since its grammar keeps it plain.
+pub(crate) fn shown_agent(name: &str) -> String {
+    shown_unless_secret(name).unwrap_or_else(|| format!("an agent {NOT_SHOWN}"))
+}
+
 fn strip_unprintable(line: &str) -> String {
     line.chars()
         .filter(|c| !c.is_control() && !is_format(*c) && !is_invisible(*c))

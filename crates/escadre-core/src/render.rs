@@ -1,4 +1,7 @@
+use std::borrow::Cow;
+
 use crate::ansi::{cyan, dim, green, red, yellow};
+use crate::git::shown_agent;
 use crate::hosts::display_label;
 use crate::plan::{AgentAction, AgentChange, Outside, Plan, PlanMode, ResourceAction, Sign};
 use crate::team::Audience;
@@ -11,16 +14,19 @@ pub struct Columns {
 }
 
 pub fn plan_columns(plan: &Plan) -> Columns {
-    let width = |f: fn(&AgentChange) -> &str| {
-        plan.changes
-            .iter()
-            .map(|c| f(c).chars().count())
-            .max()
-            .unwrap_or(0)
-    };
+    let width = |len: fn(&AgentChange) -> usize| plan.changes.iter().map(len).max().unwrap_or(0);
     Columns {
-        agent: width(|c| &c.agent),
-        provider: width(|c| &c.provider),
+        agent: width(|c| shown(c).chars().count()),
+        provider: width(|c| c.provider.chars().count()),
+    }
+}
+
+/// The agent's name as its line shows it. A destroyed agent's comes from the state, which a hand
+/// or another run may have written (DECISIONS 153 (c)).
+fn shown(change: &AgentChange) -> Cow<'_, str> {
+    match change.action {
+        AgentAction::Destroy => Cow::Owned(shown_agent(&change.agent)),
+        _ => Cow::Borrowed(&change.agent),
     }
 }
 
@@ -92,7 +98,7 @@ pub fn render_plan(plan: &Plan, color: bool, config_name: &str) -> String {
         out.push_str(&format!(
             "  {} {:<aw$}  {}  {word}{}{}\n",
             sign(color, symbol),
-            change.agent,
+            shown(change),
             dim(
                 color,
                 &format!("{:<pw$}", change.provider, pw = columns.provider)
@@ -222,7 +228,7 @@ pub fn render_apply_line(change: &AgentChange, columns: &Columns, color: bool) -
     format!(
         "  {} {:<aw$}  {}  {word}{}",
         green(color, "✓"),
-        change.agent,
+        shown(change),
         dim(
             color,
             &format!("{:<pw$}", change.provider, pw = columns.provider)

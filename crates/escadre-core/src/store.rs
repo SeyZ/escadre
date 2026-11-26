@@ -57,6 +57,11 @@ pub trait StateStore {
     /// Saves `state`, only while locked; nothing is written when its bytes are the ones last
     /// read or saved.
     fn save(&mut self, state: &State) -> Result<()>;
+    /// Undoes what this run's saves started where there was no state: git deletes the state ref,
+    /// leased on the commit this run pushed last. Nothing when its saves started nothing. Err:
+    /// the warning to give once the caller has saved the empty state in its place (import's
+    /// rollback, DECISIONS 153 (a)).
+    fn remove_started(&mut self) -> std::result::Result<(), Box<Diagnostic>>;
     /// Removes this run's lock, if it holds one. Ok: its warnings (`state/lock-lost`); Err:
     /// `state/unlock-failed`.
     fn unlock(&mut self) -> Result<Vec<Diagnostic>>;
@@ -133,6 +138,11 @@ impl StateStore for LocalStore {
         }
         write_state_json(&self.dir, &json)?;
         self.stored = Some(json.into_bytes());
+        Ok(())
+    }
+
+    /// M7's import restores the local file itself; no other caller undoes a save.
+    fn remove_started(&mut self) -> std::result::Result<(), Box<Diagnostic>> {
         Ok(())
     }
 

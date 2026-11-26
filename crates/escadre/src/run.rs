@@ -1073,6 +1073,9 @@ mod tests {
         fn save(&mut self, _state: &State) -> Result<()> {
             Ok(())
         }
+        fn remove_started(&mut self) -> std::result::Result<(), Box<Diagnostic>> {
+            unreachable!("never saved")
+        }
         fn unlock(&mut self) -> Result<Vec<Diagnostic>> {
             *self.0.lock().unwrap() += 1;
             Ok(Vec::new())

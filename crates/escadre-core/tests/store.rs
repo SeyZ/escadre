@@ -523,6 +523,9 @@ impl StateStore for Recording {
         self.states.push(state.clone());
         self.inner.save(state)
     }
+    fn remove_started(&mut self) -> std::result::Result<(), Box<Diagnostic>> {
+        self.inner.remove_started()
+    }
     fn unlock(&mut self) -> Result<Vec<Diagnostic>> {
         self.inner.unlock()
     }

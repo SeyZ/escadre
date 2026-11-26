@@ -185,9 +185,16 @@ fn hands_an_imported_bot_over_only_with_handover() {
 /// preview blocks the channel, says who holds the bot, and offers no fix.
 #[test]
 fn blocks_a_bot_another_state_record_holds() {
+    // Applied, or imported and waiting for its commit (M9 spec §7.7).
+    for map in ["agents", "imported"] {
+        blocks_a_bot_held_in(map);
+    }
+}
+
+fn blocks_a_bot_held_in(map: &str) {
     let tools = Tools::new(&["openclaw"]);
     let p = forgotten(&tools);
-    let state = json!({
+    let mut state = json!({
         "version": 1,
         "agents": {
             "old-support": {
@@ -205,6 +212,11 @@ fn blocks_a_bot_another_state_record_holds() {
             }
         }
     });
+    if map == "imported" {
+        let held = state["agents"].take();
+        state["agents"] = json!({});
+        state["imported"] = held;
+    }
     std::fs::create_dir_all(p.path(".escadre")).unwrap();
     std::fs::write(p.path(".escadre/state.json"), state.to_string()).unwrap();
     let before = p.read(".escadre/state.json");
@@ -214,7 +226,8 @@ fn blocks_a_bot_another_state_record_holds() {
         (
             Some(1),
             "\n  ✕ support  openclaw  agents.entries.support\n      channels.support is taken\n\n  1 can't be imported\n"
-        )
+        ),
+        "{map}"
     );
     assert_eq!(
         stderr,
