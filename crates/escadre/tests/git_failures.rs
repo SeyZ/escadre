@@ -8,7 +8,7 @@ mod common;
 use std::path::{Path, PathBuf};
 
 use common::files_under;
-use common::git::{LOCK, STATE, Shared, wait_for};
+use common::git::{ID, LOCK, STATE, Shared, wait_for};
 use escadre_core::LockInfo;
 
 const CONFIG: &str = "state:\n  backend: git\ntargets:\n  ci:\n    hosts: [ci-1.internal]\nagents:\n  reviewer:\n    provider: claude-code\n    owner: \"@alice\"\n    on: ci\n    workspace: ~/agents/reviewer\n    role: ./reviewer.md\n    rights:\n      allow: [files.read]\n";
@@ -592,6 +592,97 @@ fn fails_before_writing_anything_when_the_remote_is_unreachable() {
     std::fs::rename(s.remote.path().join("moved.git"), s.origin()).unwrap();
     assert_eq!(s.on_origin(STATE), Some(saved));
     assert_eq!(s.on_origin(LOCK), None);
+}
+
+/// Logs every ref update `origin` accepts, one `<old> <new> <ref>` line each, to the returned
+/// file.
+fn log_updates(s: &Shared) -> PathBuf {
+    let log = s.remote.path().join("updates");
+    s.hook(
+        "post-receive",
+        &format!("#!/bin/sh\ncat >> '{}'\n", log.display()),
+    );
+    log
+}
+
+/// The refs `origin` updated since `log_updates`, in order: `+` created, `-` deleted, `~` moved.
+fn updates(log: &Path) -> Vec<String> {
+    let zero = |oid: &str| oid.bytes().all(|b| b == b'0');
+    std::fs::read_to_string(log)
+        .unwrap_or_default()
+        .lines()
+        .map(|line| {
+            let [old, new, name] = line.split(' ').collect::<Vec<_>>()[..] else {
+                panic!("{line}");
+            };
+            let sign = match (zero(old), zero(new)) {
+                (true, _) => '+',
+                (_, true) => '-',
+                _ => '~',
+            };
+            format!("{sign}{name}")
+        })
+        .collect()
+}
+
+#[test]
+fn stops_on_a_state_saved_ahead_under_the_lock_before_any_host_call() {
+    let s = applied_then(|c| c.to_string());
+    let json = s.state_json().unwrap();
+    // A state saved from a branch this checkout's main doesn't have.
+    s.git(s.dir(), &["checkout", "-q", "-b", "feature"]);
+    std::fs::write(s.dir().join("notes.md"), "a branch\n").unwrap();
+    let branch = s.commit_all("Try a branch");
+    s.git(s.dir(), &["checkout", "-q", "main"]);
+    let saved = s.put(
+        STATE,
+        "state.json",
+        json.as_bytes(),
+        &format!(
+            "escadre apply\n\nWho: alice@laptop\nLock: {ID}\nConfig: escadre.yaml\nSource: {branch}\n"
+        ),
+    );
+    rewrite_role(&s);
+    let log = log_updates(&s);
+    let calls = s.fleet.calls().len();
+    let short = &branch[..7];
+    assert_eq!(
+        run(s.escadre().args(["apply", "--yes"])),
+        (
+            Some(1),
+            String::new(),
+            format!(
+                "  ✕ the state on origin was last saved from commit {short} (alice@laptop, escadre apply), which isn't in this checkout's history  escadre.yaml:1:1\n    → pull or merge {short} first, then rerun; if it will never land, take the state over with escadre state push\n"
+            )
+        )
+    );
+    // Found under the lock, which the run then let go of, and before any host call.
+    assert_eq!(updates(&log), [format!("+{LOCK}"), format!("-{LOCK}")]);
+    assert_eq!(s.fleet.calls().len(), calls, "no host reached");
+    assert_eq!(s.on_origin(STATE), Some(saved));
+    assert_eq!(s.on_origin(LOCK), None);
+}
+
+#[test]
+fn stops_on_an_unreadable_lock_and_leaves_it_before_any_host_call() {
+    let s = applied_then(|c| c.to_string());
+    rewrite_role(&s);
+    let saved = s.on_origin(STATE);
+    let lock = s.put(LOCK, "lock.json", b"not json", "escadre lock\n");
+    let log = log_updates(&s);
+    let calls = s.fleet.calls().len();
+    let unreadable = "  ✕ refs/escadre/lock on origin can't be read, so Escadre treats it as in use  escadre.yaml:1:1\n    → if no escadre is running, delete it with git push origin :refs/escadre/lock\n";
+    for args in [&["apply", "--yes"][..], &["destroy", "--yes"]] {
+        assert_eq!(
+            run(s.escadre().args(args)),
+            (Some(1), String::new(), unreadable.to_string()),
+            "{args:?}"
+        );
+    }
+    assert_eq!(updates(&log), Vec::<String>::new(), "nothing pushed");
+    assert_eq!(s.fleet.calls().len(), calls, "no host reached");
+    assert_eq!(s.on_origin(STATE), saved);
+    assert_eq!(s.on_origin(LOCK), Some(lock));
 }
 
 #[test]
