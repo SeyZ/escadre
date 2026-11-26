@@ -562,3 +562,98 @@ fn never_reads_the_local_state_file_it_ignores_even_quietly() {
         assert!(stderr.contains(shown), "{state:?}: {stderr}");
     }
 }
+
+#[test]
+fn words_and_locates_the_shared_state_in_the_json_document() {
+    let s = applied(CONFIG);
+    s.hold(&left());
+    let (code, stdout, stderr) = run(s.escadre().args(["plan", "--json"]));
+    assert_eq!((code, stderr.as_str()), (Some(0), ""));
+    let doc: Value = serde_json::from_str(&stdout).unwrap();
+    assert_eq!(
+        doc["diagnostics"],
+        serde_json::json!([{
+            "severity": "warning",
+            "code": "state/in-use",
+            "message": "escadre apply is using the state on origin, for alice@laptop since 2026-11-10 14:03 UTC, so it can change once that run finishes",
+            "path": ["state"],
+            "location": { "file": "escadre.yaml", "line": 1, "col": 1 }
+        }])
+    );
+    // A recorded agent whose provider isn't installed here: its fix names the shared state.
+    let mut state: Value = serde_json::from_str(&s.state_json().unwrap()).unwrap();
+    let rights = state["agents"]["reviewer"]["rights"].clone();
+    state["agents"]["ghost"] =
+        serde_json::json!({ "provider": "nonexistent", "rights": rights, "resources": {} });
+    s.put_state(&serde_json::to_string_pretty(&state).unwrap());
+    let (code, stdout, stderr) = run(s.escadre().args(["plan", "--offline", "--json"]));
+    assert_eq!((code, stderr.as_str()), (Some(1), ""));
+    let doc: Value = serde_json::from_str(&stdout).unwrap();
+    assert_eq!(
+        doc["diagnostics"][1],
+        serde_json::json!({
+            "severity": "error",
+            "code": "provider/unavailable",
+            "message": "provider \"nonexistent\" isn't available for ghost",
+            "fix": "install escadre-provider-nonexistent, or remove ghost from the state with escadre state push",
+            "agent": "ghost"
+        }),
+        "{stdout}"
+    );
+    assert_eq!(doc["diagnostics"][0]["code"], "state/in-use", "{stdout}");
+}
+
+/// A `proc-receive` hook on `origin` that refuses every push to `refname` with `reason`: unlike
+/// `pre-receive`, whose refusal always reads `pre-receive hook declined`, the remote chooses the
+/// summary git prints, as a hosting service's push protection does.
+fn refuse_pushes(s: &Shared, refname: &str, reason: &str) {
+    s.git(&s.origin(), &["config", "receive.procReceiveRefs", refname]);
+    let report = format!("ng {refname} {reason}");
+    s.hook(
+        "proc-receive",
+        &format!(
+            "#!/bin/sh\nprintf '000eversion=1\\n0000'\nprintf '%04x%s\\n0000' {} '{report}'\n/bin/cat > /dev/null\n",
+            report.len() + 5
+        ),
+    );
+}
+
+#[test]
+fn masks_what_the_remote_says_refusing_a_push() {
+    // GITHUB_TOKEN's value from the summary's character 191: cut first, `canary-tok` would be
+    // left, which no masker knows.
+    let pad = "a".repeat(164);
+    let refused = format!("GH013: {pad}{TOKEN} found in this push");
+    let shown: String = format!("[remote rejected] (GH013: {pad}${{GITHUB_TOKEN}}")
+        .chars()
+        .take(200)
+        .collect();
+    let s = Shared::new(WITH_TOOL);
+    refuse_pushes(&s, LOCK, &refused);
+    assert_eq!(
+        run(s
+            .escadre()
+            .args(["apply", "--yes", "--init-state"])
+            .env("GITHUB_TOKEN", TOKEN)),
+        failed(&format!(
+            "  ✕ can't lock the state on origin: {shown}  escadre.yaml:1:1\n    → check that git ls-remote origin works in this directory\n"
+        ))
+    );
+    assert_eq!(s.on_origin(LOCK), None);
+    // The lock lands; the save is refused and the lock removed.
+    let s = Shared::new(WITH_TOOL);
+    refuse_pushes(&s, STATE, &refused);
+    assert_eq!(
+        run(s
+            .escadre()
+            .args(["apply", "--yes", "--init-state"])
+            .env("GITHUB_TOKEN", TOKEN)),
+        (
+            Some(1),
+            format!("{PLAN}\n"),
+            format!("  ✕ reviewer: can't save the state to origin: {shown}\n")
+        )
+    );
+    assert_eq!(s.on_origin(STATE), None);
+    assert_eq!(s.on_origin(LOCK), None);
+}
