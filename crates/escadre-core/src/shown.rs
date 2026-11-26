@@ -105,7 +105,8 @@ pub fn grammar_json(raw: &str, ok: fn(&str) -> bool) -> Option<String> {
 }
 
 /// Rule 2: a provider read from the state, shown only when it's a provider name
-/// (`@escadre/<name>` or a plugin's name), else `another provider` (DECISIONS 153 (e)).
+/// (`@escadre/<name>` or a plugin's name) that doesn't look like a secret, else
+/// `another provider` (DECISIONS 153 (e), 160 (d)).
 pub fn provider(raw: &str) -> &str {
     match is_provider(raw) {
         true => raw,
@@ -118,9 +119,10 @@ pub fn provider_json(raw: &str) -> Option<String> {
     is_provider(raw).then(|| raw.to_string())
 }
 
-/// Whether `raw` is a provider name: `<name>` or `@escadre/<name>`.
+/// Whether `raw` is a provider name, `<name>` or `@escadre/<name>`, that doesn't look like a
+/// secret.
 pub fn is_provider(raw: &str) -> bool {
-    is_name(raw) || raw.strip_prefix("@escadre/").is_some_and(is_name)
+    (is_name(raw) || raw.strip_prefix("@escadre/").is_some_and(is_name)) && !looks_secret(raw)
 }
 
 /// Whether `shown`, text `name` or `grammar` gave for a `kind`, names the value, rather than
@@ -132,6 +134,23 @@ pub fn is_named(kind: Kind, shown: &str) -> bool {
 /// `is_named`'s text, as `--json` writes it.
 pub fn named_json(kind: Kind, shown: &str) -> Option<String> {
     is_named(kind, shown).then(|| shown.to_string())
+}
+
+/// A provider's error about reading `id`, a resource read from the state, which may repeat the
+/// id or its path (DECISIONS 160 (a)): its message and fix without the characters
+/// `sanitize_line` strips. When the id looks like a secret, or the message is left blank, the
+/// message reads `can't read <id>` instead, `<id>` as `name` shows it, and the fix is dropped:
+/// a provider may repeat the id in any form.
+pub fn read_error(mut d: Diagnostic, id: &str) -> Diagnostic {
+    let message = strip_unprintable(&d.message);
+    if judged(id) == Err(true) || message.trim().is_empty() {
+        d.message = format!("can't read {}", name(Kind::Id, id));
+        d.fix = None;
+        return d;
+    }
+    d.message = message;
+    d.fix = d.fix.as_deref().map(strip_unprintable);
+    d
 }
 
 /// `name` for an agent: the name messages give an agent read from the state.

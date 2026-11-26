@@ -1886,9 +1886,10 @@ fn hint(
         return Ok(None);
     }
     // A destroy's agent, provider and hosts come from its state record: its agent reaches the
-    // provider only when it's an agent name (DECISIONS 154 (b)).
+    // provider only when it's an agent name that doesn't look like a secret (DECISIONS 154 (b),
+    // 160 (c)).
     let recorded = change.action == AgentAction::Destroy;
-    if recorded && !is_name(&change.agent) {
+    if recorded && shown::grammar_json(&change.agent, is_name).is_none() {
         return Ok(None);
     }
     let Some(provider) = providers.resolve_recorded(&change.provider, recorded)? else {
@@ -1958,22 +1959,36 @@ fn refuse_foreign(
             Some(var) => id_in_account(var, &resource.id),
             None => provider_id(host, &resource.id),
         };
-        if !provider.owns(id) {
-            // The id, the agent and the host come from the state record.
-            let message = format!(
-                "{} doesn't manage {}",
-                provider.name(),
-                shown::name(Kind::Id, id)
-            );
-            let mut d = shown::for_agent(
-                Error::Message(message).into_diagnostic("provider/failed"),
-                agent,
-            );
-            d.host = host.map(|h| shown::name(Kind::Host, h));
+        if let Some(d) = foreign(provider, agent, id, host) {
             return Err(Box::new(d));
         }
     }
     Ok(())
+}
+
+/// `provider/failed` for `id`, read from `agent`'s state record on `host`, when `provider`
+/// doesn't manage it: the check `plan` and `drift` make before the provider is asked about it.
+pub(crate) fn foreign(
+    provider: &dyn Provider,
+    agent: &str,
+    id: &str,
+    host: Option<&str>,
+) -> Option<Diagnostic> {
+    if provider.owns(id) {
+        return None;
+    }
+    // The id, the agent and the host come from the state record.
+    let message = format!(
+        "{} doesn't manage {}",
+        provider.name(),
+        shown::name(Kind::Id, id)
+    );
+    let mut d = shown::for_agent(
+        Error::Message(message).into_diagnostic("provider/failed"),
+        agent,
+    );
+    d.host = host.map(|h| shown::name(Kind::Host, h));
+    Some(d)
 }
 
 /// `read` of `id` in `ctx` through a file system that refuses writes and removes, a plugin's

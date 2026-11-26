@@ -6,7 +6,7 @@
 mod common;
 
 use common::git::Shared;
-use common::{Project, Tools, empty_project, project_with};
+use common::{Fleet, Project, Tools, empty_project, project_with};
 use serde_json::{Value, json};
 
 const HIDDEN: &str = "(it looks like it holds a secret, so it isn't shown)";
@@ -49,6 +49,12 @@ fn applied(edit: impl FnOnce(&mut Value)) -> Project {
         agent("writer")
     ));
     p.escadre().args(["apply", "--yes"]).assert().code(0);
+    edit_state(&p, edit);
+    p
+}
+
+/// `edit` run on `p`'s state file.
+fn edit_state(p: &Project, edit: impl FnOnce(&mut Value)) {
     let mut state: Value = serde_json::from_str(&p.read(".escadre/state.json")).unwrap();
     edit(&mut state);
     std::fs::write(
@@ -56,7 +62,6 @@ fn applied(edit: impl FnOnce(&mut Value)) -> Project {
         serde_json::to_string_pretty(&state).unwrap() + "\n",
     )
     .unwrap();
-    p
 }
 
 /// `state` with `writer`'s record renamed `to`, its owner `owner` and every label `label`.
@@ -456,4 +461,152 @@ fn names_a_pushed_file_without_its_hidden_characters() {
         stderr.ends_with("    → fix gone[2J.json, then rerun escadre state push\n"),
         "{stderr:?}"
     );
+}
+
+/// A case of `checks_a_recorded_id…`: given the project, the id to record and the message about it.
+type IdCase = Box<dyn Fn(&Project) -> (String, String)>;
+
+/// DECISIONS 160 (a): `drift` and `status` check a recorded id as `plan` does before they ask the
+/// provider to read it, and a provider's error about a recorded resource is shown cleaned.
+#[test]
+fn checks_a_recorded_id_before_reading_it_and_shows_the_providers_error_safely() {
+    let foreign = |id: String, shown: String| -> IdCase {
+        Box::new(move |_| (id.clone(), format!("claude-code doesn't manage {shown}")))
+    };
+    // An id the provider manages, whose file is a directory: the error repeats its path.
+    let unreadable = |dir: &'static str, shown: Option<&'static str>| -> IdCase {
+        Box::new(move |p| {
+            let path = p.path(dir).join("CLAUDE.md");
+            std::fs::create_dir_all(&path).unwrap();
+            let message = match shown {
+                Some(shown) => format!(
+                    "can't read {}/{shown}/CLAUDE.md: Is a directory (os error 21)",
+                    p.dir.path().display()
+                ),
+                None => format!("can't read a resource id {HIDDEN}"),
+            };
+            (format!("file:{}", path.display()), message)
+        })
+    };
+    for case in [
+        foreign(
+            "file:/nowhere/x\u{1b}[2J\u{202e}y".into(),
+            "file:/nowhere/x[2Jy".into(),
+        ),
+        foreign(
+            format!("file:/nowhere/{TOKEN}"),
+            format!("a resource id {HIDDEN}"),
+        ),
+        unreadable("x\u{1b}[2J\u{202e}y", Some("x[2Jy")),
+        unreadable(TOKEN, None),
+    ] {
+        let p = applied(|_| {});
+        let (id, message) = case(&p);
+        edit_state(&p, |state| {
+            state["agents"]["writer"]["resources"][&id] = json!({ "label": "x", "hash": "0000" });
+        });
+        for command in ["drift", "status"] {
+            let (_, stdout, stderr) = run(p.escadre().arg(command));
+            clean(&stdout);
+            clean(&stderr);
+            assert!(
+                stderr.contains(&format!("  ✕ writer: {message}\n")),
+                "{command} {id:?}: {stderr}"
+            );
+            let (_, stdout, _) = run(p.escadre().args([command, "--json"]));
+            clean(&stdout);
+            let document: Value = serde_json::from_str(&stdout).unwrap();
+            let d = &document["diagnostics"][0];
+            assert_eq!(
+                (&d["code"], &d["agent"], &d["message"]),
+                (&json!("provider/failed"), &json!("writer"), &json!(message)),
+                "{command} {id:?}"
+            );
+        }
+    }
+}
+
+/// DECISIONS 160 (b): `ssh/unreachable` for a host only the state names shows it as `shown` does,
+/// in its message, its fix and its `host`.
+#[test]
+fn names_a_host_only_the_state_knows_safely_when_it_cant_be_reached() {
+    const KEY: &str = "sk-ant-api03-a1b2c3d4e5f6a7b8c9d0e1f2a3b4c5d6";
+    let host = format!("a host {HIDDEN}");
+    let f = Fleet::new(&format!("agents:\n{}", agent("writer")));
+    f.escadre().args(["apply", "--yes"]).assert().code(0);
+    edit_state(&f.project, |state| {
+        for resource in state["agents"]["writer"]["resources"]
+            .as_object_mut()
+            .unwrap()
+            .values_mut()
+        {
+            resource["host"] = json!(KEY);
+        }
+    });
+    f.take_down(KEY);
+    let (_, stdout, stderr) = run(f.escadre().arg("drift"));
+    clean(&stdout);
+    clean(&stderr);
+    assert!(
+        stderr.contains(&format!(
+            ": can't reach {host}: ssh: connect to host {host} port 22: Connection refused\n    → if {host} is gone for good, remove its resources from .escadre/state.json\n"
+        )),
+        "{stderr}"
+    );
+    let (_, stdout, _) = run(f.escadre().args(["drift", "--json"]));
+    clean(&stdout);
+    let document: Value = serde_json::from_str(&stdout).unwrap();
+    let d = &document["diagnostics"][0];
+    assert_eq!(
+        (&d["code"], &d["host"]),
+        (&json!("ssh/unreachable"), &json!(host))
+    );
+    for args in [
+        &["status"][..],
+        &["apply", "--yes"],
+        &["destroy", "--yes", "--json"],
+    ] {
+        let (_, stdout, stderr) = run(f.escadre().args(args));
+        clean(&stdout);
+        clean(&stderr);
+    }
+}
+
+/// DECISIONS 160 (c): a recorded agent whose name looks like a token never reaches its provider's
+/// `gateway_name` or `gateway_hint`, so neither a fix nor `applied[].hint` repeats it.
+#[test]
+fn never_asks_hermes_about_an_agent_name_that_looks_like_a_token() {
+    const NAME: &str = "sk-ant-api03-a1b2c3d4e5f6a7b8c9d0e1f2a3b4c5d6";
+    for args in [
+        &["plan"][..],
+        &["plan", "--json"],
+        &["apply", "--yes"],
+        &["apply", "--yes", "--json"],
+        &["destroy", "--yes"],
+        &["destroy", "--yes", "--json"],
+    ] {
+        let p = project_with("agents: {}\n");
+        std::fs::create_dir_all(p.path(".escadre")).unwrap();
+        let state = json!({
+            "version": 1,
+            "agents": {
+                NAME: {
+                    "provider": "hermes",
+                    "rights": { "allow": [], "ask": [], "deny": [] },
+                    "listens": ["help"],
+                    "resources": {}
+                }
+            }
+        });
+        std::fs::write(p.path(".escadre/state.json"), state.to_string()).unwrap();
+        let (_, stdout, stderr) = run(p.escadre().args(args));
+        clean(&stdout);
+        clean(&stderr);
+        assert!(!stdout.contains("hermes -p"), "{args:?}: {stdout}");
+        assert!(!stderr.contains("hermes -p"), "{args:?}: {stderr}");
+        if args.contains(&"--json") && args[0] != "plan" {
+            let document: Value = serde_json::from_str(&stdout).unwrap();
+            assert_eq!(document["applied"][0].get("hint"), None, "{args:?}");
+        }
+    }
 }

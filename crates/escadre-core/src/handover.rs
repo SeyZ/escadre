@@ -219,8 +219,8 @@ pub(crate) fn known(bot: &str, holders: &HashMap<String, Holder>, state: &State)
 /// else `the <provider> gateway for <agent>`, then ` on <host>` when remote (`host` as the caller
 /// shows it). A provider that isn't available gets the default; one that fails stops the plan.
 /// An agent and provider `recorded` in the state are shown as `shown` shows them, and the agent
-/// reaches `gateway_name` only when it's an agent name (DECISIONS 154 (b)): otherwise the
-/// default is used.
+/// reaches `gateway_name` only when it's an agent name that doesn't look like a secret
+/// (DECISIONS 154 (b), 160 (c)): otherwise the default is used.
 pub(crate) fn gateway(
     providers: &dyn ProviderResolver,
     provider: &str,
@@ -228,7 +228,7 @@ pub(crate) fn gateway(
     host: Option<&str>,
     recorded: bool,
 ) -> Result<String> {
-    let asks = !recorded || is_name(agent);
+    let asks = !recorded || shown::grammar_json(agent, is_name).is_some();
     let named = match asks {
         true => match providers.resolve_recorded(provider, recorded)? {
             Some(found) => found.gateway_name(agent)?,

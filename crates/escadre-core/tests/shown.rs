@@ -81,6 +81,9 @@ fn shows_a_provider_only_when_it_is_a_provider_name() {
         "",
         "@other/codex",
         SPLIT_TOKEN,
+        // DECISIONS 160 (d): a provider name that looks like a token is hidden too.
+        "sk-ant-api03-a1b2c3d4e5f6a7b8c9d0e1f2a3b4c5d6",
+        "@escadre/sk-ant-api03-a1b2c3d4e5f6a7b8c9d0e1f2a3b4c5d6",
     ] {
         assert_eq!(shown::provider(raw), "another provider", "{raw:?}");
         assert_eq!(shown::provider_json(raw), None, "{raw:?}");

@@ -428,6 +428,11 @@ const TOKEN: (&str, &str) = (
     "ghp_a1b2c3d4e5f6a7b8c9d0e1f2a3b4c5d6e7f8",
     "an agent (it looks like it holds a secret, so it isn't shown)",
 );
+/// A token that is also an agent name (DECISIONS 160 (c)), and how it's shown.
+const NAMED_TOKEN: (&str, &str) = (
+    "sk-ant-api03-a1b2c3d4e5f6a7b8c9d0e1f2a3b4c5d6",
+    "an agent (it looks like it holds a secret, so it isn't shown)",
+);
 
 /// `state` with `from`'s record under `map` renamed `to`.
 fn renamed(mut state: State, imported: bool, from: &str, to: &str) -> State {
@@ -577,6 +582,11 @@ fn names_a_holder_and_its_gateway_safely_and_asks_the_provider_only_for_agent_na
             TOKEN.1,
             format!("the bots gateway for {}", TOKEN.1),
         ),
+        (
+            NAMED_TOKEN.0,
+            NAMED_TOKEN.1,
+            format!("the bots gateway for {}", NAMED_TOKEN.1),
+        ),
     ] {
         let state = renamed(applied.clone(), false, "support", name);
         let (out, _) = site.plan_through(&after, &state, PlanMode::Online, &named);
@@ -607,6 +617,7 @@ fn names_a_destroyed_agents_gateway_restart_safely() {
         ("support", "support", vec!["agents", "support"]),
         (ESCAPED.0, ESCAPED.1, vec!["agents"]),
         (TOKEN.0, TOKEN.1, vec!["agents"]),
+        (NAMED_TOKEN.0, NAMED_TOKEN.1, vec!["agents"]),
     ] {
         let state = renamed(applied.clone(), false, "support", name);
         let hinting = resolver(vec![

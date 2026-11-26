@@ -7,7 +7,7 @@ use crate::ansi::{dim, red, yellow};
 use crate::api::id_in_account;
 use crate::grammar::is_variable_name;
 use crate::hosts::{Hosts, dedupe_unreachable, display_label, provider_context, provider_id};
-use crate::plan::{push_failure, read_only, seen, unavailable};
+use crate::plan::{foreign, push_failure, read_only, seen, unavailable};
 use crate::resolve::ProviderResolver;
 use crate::shown::{self, Kind};
 use crate::state::{State, hash_content, recorded_vars};
@@ -167,13 +167,24 @@ pub fn detect_drift_with(
                 items.push(item(DriftKind::Unchecked, unset));
                 continue;
             }
-            let read = match account {
-                Some(var) => hosts
-                    .account(provider.name(), var)
-                    .and_then(|ctx| read_only(provider.as_ref(), id_in_account(var, id), &ctx)),
-                None => provider_context(hosts, host, provider.as_ref(), &materialized)
-                    .and_then(|ctx| read_only(provider.as_ref(), provider_id(host, id), &ctx)),
+            // In an account, the id within it (DECISIONS 58). Checked as `plan` checks it before
+            // the provider reads it (DECISIONS 160 (a)).
+            let provider_side = match account {
+                Some(var) => id_in_account(var, id),
+                None => provider_id(host, id),
             };
+            if let Some(d) = foreign(provider.as_ref(), agent, provider_side, host) {
+                diagnostics.push(d);
+                if !unread.contains(agent) {
+                    unread.push(agent.clone());
+                }
+                continue;
+            }
+            let ctx = match account {
+                Some(var) => hosts.account(provider.name(), var),
+                None => provider_context(hosts, host, provider.as_ref(), &materialized),
+            };
+            let read = ctx.and_then(|ctx| read_only(provider.as_ref(), provider_side, &ctx));
             let kind = match read {
                 Ok(None) => DriftKind::Deleted,
                 Ok(Some(content))
@@ -183,7 +194,8 @@ pub fn detect_drift_with(
                 }
                 Ok(Some(_)) => continue,
                 Err(error) => {
-                    let mut d = shown::for_agent(error.into_diagnostic("provider/failed"), agent);
+                    let d = error.into_diagnostic("provider/failed");
+                    let mut d = shown::for_agent(shown::read_error(d, provider_side), agent);
                     if d.host.is_none() {
                         d.host = resource.host.as_deref().map(|h| shown::name(Kind::Host, h));
                     }
