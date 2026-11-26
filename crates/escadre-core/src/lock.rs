@@ -13,6 +13,8 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use escadre_provider::kit::import::looks_secret;
 use escadre_provider::{Diagnostic, Error, Result};
+
+use crate::git::sanitize_line;
 use serde::{Deserialize, Deserializer, Serialize};
 use sha2::{Digest, Sha256};
 
@@ -241,28 +243,30 @@ impl LockInfo {
         serde_json::to_string_pretty(self).expect("a lock record serializes") + "\n"
     }
 
-    /// `when` as messages show it, `2026-11-10 14:03 UTC`; as written when it isn't
-    /// `YYYY-MM-DDTHH:MM:SSZ`.
+    /// `when` as messages show it, in UTC: `2026-11-10 14:03 UTC`. A record read back may come
+    /// from a hand, so only an RFC 3339 time is shown; `None` for anything else.
     pub fn time(&self) -> Option<String> {
-        let when = self.when.as_deref()?;
-        let shape = b"0000-00-00T00:00:00Z";
-        let parses = when.len() == shape.len()
-            && when.bytes().zip(shape).all(|(c, s)| match s {
-                b'0' => c.is_ascii_digit(),
-                _ => c == *s,
-            });
-        Some(match parses {
-            true => format!("{} {} UTC", &when[..10], &when[11..16]),
-            false => when.to_string(),
-        })
+        let when = utc(rfc3339(self.when.as_deref()?)?);
+        Some(format!("{} {} UTC", &when[..10], &when[11..16]))
     }
 
-    /// `who`, or `an unknown user` when the record has none, a blank one, or one that looks like
-    /// a secret (§4.2, DECISIONS 134): a record read back may come from another run or a hand.
-    pub fn holder(&self) -> &str {
-        match self.who.as_deref() {
-            Some(who) if !who.trim().is_empty() && !looks_secret(who) => who,
-            _ => UNKNOWN_USER,
+    /// `who` without control or format characters, or `an unknown user` when the record has
+    /// none, a blank one, or one that looks like a secret (§4.2, DECISIONS 134, 140 (a)): a record
+    /// read back may come from another run or a hand, and a hidden character can split a token.
+    pub fn holder(&self) -> String {
+        match self.who.as_deref().map(sanitize_line) {
+            Some(who) if !who.trim().is_empty() && !looks_secret(&who) => who,
+            _ => UNKNOWN_USER.into(),
+        }
+    }
+
+    /// The run that holds the lock: `escadre apply`, or `another command` when the record's
+    /// `command` isn't one Escadre has (DECISIONS 140 (d)), so a record can't put words in a
+    /// message.
+    pub fn run(&self) -> String {
+        match COMMANDS.contains(&self.command.as_str()) {
+            true => format!("escadre {}", self.command),
+            false => "another command".into(),
         }
     }
 
@@ -275,12 +279,78 @@ impl LockInfo {
     /// the record has no `when`.
     pub fn taken(&self) -> String {
         let at = self.time().map(|t| format!(" at {t}")).unwrap_or_default();
-        format!(
-            "taken by {} for escadre {}{at}",
-            self.holder(),
-            self.command
-        )
+        format!("taken by {} for {}{at}", self.holder(), self.run())
     }
+}
+
+/// The commands a lock record names (§7.2), and `plan`.
+const COMMANDS: [&str; 5] = ["plan", "apply", "destroy", "import", "state push"];
+
+/// The seconds after the epoch of the RFC 3339 time `text` (`2026-11-10T16:03:22.5+02:00`),
+/// to the second; `None` for anything else or a time before the epoch.
+fn rfc3339(text: &str) -> Option<u64> {
+    let b = text.as_bytes();
+    let num = |at: usize, len: usize| -> Option<i64> {
+        let digits = b.get(at..at + len)?;
+        if !digits.iter().all(u8::is_ascii_digit) {
+            return None;
+        }
+        std::str::from_utf8(digits).ok()?.parse().ok()
+    };
+    let at = |i: usize, c: &[u8]| b.get(i).is_some_and(|x| c.contains(x));
+    let shape = at(4, b"-") && at(7, b"-") && at(10, b"Tt") && at(13, b":") && at(16, b":");
+    let (year, month, day) = (num(0, 4)?, num(5, 2)?, num(8, 2)?);
+    let (hour, minute, second) = (num(11, 2)?, num(14, 2)?, num(17, 2)?);
+    let mut rest = &b[19.min(b.len())..];
+    if let Some(fraction) = rest.strip_prefix(b".") {
+        let digits = fraction.iter().take_while(|c| c.is_ascii_digit()).count();
+        if digits == 0 {
+            return None;
+        }
+        rest = &fraction[digits..];
+    }
+    let offset = match rest {
+        b"Z" | b"z" => 0,
+        [sign @ (b'+' | b'-'), _, _, b':', _, _] => {
+            let (h, m) = (num(b.len() - 5, 2)?, num(b.len() - 2, 2)?);
+            if h >= 24 || m >= 60 {
+                return None;
+            }
+            let east = (h * 60 + m) * 60;
+            if *sign == b'-' { -east } else { east }
+        }
+        _ => return None,
+    };
+    let leap = year % 4 == 0 && (year % 100 != 0 || year % 400 == 0);
+    let days_in_month = match month {
+        2 if leap => 29,
+        2 => 28,
+        4 | 6 | 9 | 11 => 30,
+        _ => 31,
+    };
+    let valid = shape
+        && (1..=12).contains(&month)
+        && (1..=days_in_month).contains(&day)
+        && hour < 24
+        && minute < 60
+        // A leap second counts in its minute.
+        && second <= 60;
+    if !valid {
+        return None;
+    }
+    let secs = days(year, month, day) * 86_400 + hour * 3_600 + minute * 60 + second.min(59);
+    u64::try_from(secs - offset).ok()
+}
+
+/// The days from 1970-01-01 to `year`-`month`-`day`, [`civil`]'s inverse.
+fn days(year: i64, month: i64, day: i64) -> i64 {
+    let year = year - i64::from(month <= 2);
+    let era = year.div_euclid(400);
+    let year_of_era = year - era * 400;
+    let march_month = (month + 9) % 12;
+    let day_of_year = (153 * march_month + 2) / 5 + day - 1;
+    let day_of_era = year_of_era * 365 + year_of_era / 4 - year_of_era / 100 + day_of_year;
+    era * 146_097 + day_of_era - 719_468
 }
 
 /// `YYYY-MM-DDTHH:MM:SSZ` for `secs` seconds after the epoch.

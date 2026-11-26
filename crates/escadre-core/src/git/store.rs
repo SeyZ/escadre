@@ -4,6 +4,7 @@
 
 use std::path::{Component, Path, PathBuf};
 
+use escadre_provider::kit::import::{NOT_SHOWN, looks_secret};
 use escadre_provider::{Diagnostic, Error, Result};
 
 use super::{
@@ -191,20 +192,28 @@ impl<R: GitRunner> GitStore<R> {
             return Ok(None);
         }
         let (remote, state_ref) = (&self.remote, &self.state_ref);
-        // The remote wrote it: shown without control or format characters.
+        // The remote wrote it: shown without control or format characters, and judged once
+        // they're gone, so a hidden one can't split a token (DECISIONS 140 (a), (c)).
         let shown = sanitize_line(written);
+        let secret = looks_secret(&shown);
         if in_checkout(&repo.top_level, written) {
+            let file = match secret {
+                true => format!("another file of this checkout {NOT_SHOWN}"),
+                false => shown,
+            };
             return Err(state_error(
                 "state/other-config",
-                format!("{state_ref} on {remote} holds the state of {shown}"),
+                format!("{state_ref} on {remote} holds the state of {file}"),
                 "give this file its own state with prefix: refs/escadre/<name> under state",
             ));
         }
+        let moved = match secret {
+            true => format!("another file, which this checkout doesn't have {NOT_SHOWN}"),
+            false => format!("{shown}, which this checkout doesn't have"),
+        };
         Ok(Some(warning(
             "state/config-moved",
-            format!(
-                "{state_ref} on {remote} was written for {shown}, which this checkout doesn't have"
-            ),
+            format!("{state_ref} on {remote} was written for {moved}"),
             Some(
                 "if you moved that file, take the state over with escadre state push before you apply",
             ),
@@ -236,20 +245,20 @@ impl<R: GitRunner> GitStore<R> {
         })
     }
 
-    /// `state/in-use`: someone else holds the lock while this reads. The record's text comes
-    /// from the remote, so it's shown without control or format characters.
+    /// `state/in-use`: someone else holds the lock while this reads. The record comes from the
+    /// remote, so it shows only what [`LockInfo`] makes safe to show.
     fn in_use(&self, lock: &LockInfo) -> Diagnostic {
         let since = lock
             .time()
-            .map(|t| format!(" since {}", sanitize_line(&t)))
+            .map(|t| format!(" since {t}"))
             .unwrap_or_default();
         warning(
             "state/in-use",
             format!(
-                "escadre {} is using {}, for {}{since}, so it can change once that run finishes",
-                sanitize_line(&lock.command),
+                "{} is using {}, for {}{since}, so it can change once that run finishes",
+                lock.run(),
                 self.location(),
-                sanitize_line(lock.holder())
+                lock.holder()
             ),
             None,
         )

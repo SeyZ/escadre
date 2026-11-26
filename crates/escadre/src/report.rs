@@ -453,7 +453,7 @@ impl Report {
         ));
         let mut shown = lock.clone();
         if shown.who.is_some() {
-            shown.who = Some(lock.holder().to_string());
+            shown.who = Some(lock.holder());
         }
         self.document(|d| d.unlocked = Some(shown));
     }
