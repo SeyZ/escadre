@@ -6,7 +6,14 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 /// Every file an open source user reads, relative to the repository root.
-const PUBLIC_FILES: &[&str] = &["LICENSE", "README.md", "docs/providers.md"];
+const PUBLIC_FILES: &[&str] = &[
+    "LICENSE",
+    "README.md",
+    "docs/providers.md",
+    "CONTRIBUTING.md",
+    "SECURITY.md",
+    ".github/pull_request_template.md",
+];
 
 fn repo_root() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("../..")
@@ -346,4 +353,60 @@ fn provider_guide_lists_every_plugin_method() {
         listed, served,
         "docs/providers.md's method table and serve.rs differ"
     );
+}
+
+/// The script names after each `pnpm ` in `text`: `pnpm build` and `pnpm package:test` give
+/// `build` and `package:test`.
+fn pnpm_scripts(text: &str) -> BTreeSet<String> {
+    text.split("pnpm ")
+        .skip(1)
+        .filter_map(|rest| {
+            let name: String = rest
+                .chars()
+                .take_while(|c| c.is_ascii_alphanumeric() || matches!(c, ':' | '-' | '_'))
+                .collect();
+            (!name.is_empty()).then_some(name)
+        })
+        .collect()
+}
+
+#[test]
+fn pnpm_scripts_reads_each_script_name() {
+    let text = "Run `pnpm build && pnpm test`, then pnpm package:test.\n\nA pnpm workspace.";
+    assert_eq!(
+        pnpm_scripts(text),
+        BTreeSet::from(["build", "test", "package:test", "workspace"].map(String::from))
+    );
+}
+
+#[test]
+fn contributing_names_the_commands_it_promises() {
+    let contributing = read("CONTRIBUTING.md");
+    for promised in [
+        "corepack enable",
+        "pnpm build",
+        "pnpm test",
+        "pnpm typecheck",
+        "pnpm lint",
+        "pnpm package:test",
+        "pnpm examples:test",
+        "cargo build -p escadre-fake-tool",
+        "1.88",
+        "2.38",
+    ] {
+        assert!(
+            contributing.contains(promised),
+            "CONTRIBUTING.md lacks {promised:?}"
+        );
+    }
+    let package: serde_json::Value = serde_json::from_str(&read("package.json")).unwrap();
+    let scripts = package["scripts"]
+        .as_object()
+        .expect("package.json has scripts");
+    for name in pnpm_scripts(&contributing) {
+        assert!(
+            scripts.contains_key(&name),
+            "CONTRIBUTING.md runs pnpm {name}, which package.json doesn't define"
+        );
+    }
 }
