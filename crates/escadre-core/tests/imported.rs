@@ -501,3 +501,48 @@ fn shows_an_imported_holders_name_in_a_handover_without_hidden_characters_or_sec
         );
     }
 }
+
+#[test]
+fn shows_a_destroyed_agents_owner_and_provider_only_when_they_are_safe() {
+    let site = Site::new();
+    site.apply(OWNED);
+    let out = site.plan(
+        "agents: {}\n",
+        &read_state(site.dir.path()).unwrap(),
+        PlanMode::Online,
+    );
+    let line = |provider: &str, owner: &str| {
+        let mut plan = out.plan.clone();
+        plan.changes[0].provider = provider.into();
+        plan.changes[0].owner = Some(owner.into());
+        let columns = escadre_core::plan_columns(&plan);
+        (
+            escadre_core::render_plan(&plan, false, "escadre.yaml"),
+            escadre_core::render_apply_line(&plan.changes[0], &columns, false),
+        )
+    };
+    let shown = |provider: &str, owned: &str| {
+        (
+            format!("\n  - reviewer  {provider}  destroy{owned}\n\n  1 to destroy\n"),
+            format!("  ✓ reviewer  {provider}  destroyed"),
+        )
+    };
+    // Sanitized, as written when it follows the provider-name grammar.
+    assert_eq!(
+        line("fake", "@al\u{1b}[31mice"),
+        shown("fake", "  owned by @al[31mice")
+    );
+    assert_eq!(
+        line("@escadre/fake", "@alice"),
+        shown("@escadre/fake", "  owned by @alice")
+    );
+    // An owner that looks like a secret once its hidden characters are gone reads as missing
+    // (DECISIONS 133); any other provider is `another provider` (DECISIONS 153 (e)).
+    for provider in ["fa\u{1b}[2Jke", "Fake Provider", "@other/fake"] {
+        assert_eq!(
+            line(provider, "ghp\u{200b}_a1b2c3d4e5f6a7b8c9d0e1f2a3b4c5d6e7f8"),
+            shown("another provider", ""),
+            "{provider:?}"
+        );
+    }
+}

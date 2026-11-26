@@ -633,3 +633,34 @@ fn stops_on_an_agent_both_applied_and_imported() {
     assert_eq!(s.on_origin(STATE), Some(saved), "nothing saved");
     assert_eq!(s.on_origin(LOCK), None, "unlocked");
 }
+
+#[test]
+fn keeps_escadre_yaml_when_it_can_neither_remove_nor_empty_the_state_it_started() {
+    let s = Shared::new(CONFIG);
+    let tools = Tools::new(&["claude"]);
+    workspace(&s);
+    // origin takes the new state ref, then refuses every change to it.
+    s.hook(
+        "pre-receive",
+        "#!/bin/sh\nwhile read old new ref; do\n  if [ \"$ref\" = refs/escadre/state ]; then\n    case $old in *[!0]*) exit 1;; esac\n  fi\ndone\nexit 0\n",
+    );
+    let (code, _, stderr) = import_starting(&s, &tools, Some("final"));
+    // No word of an empty state, which never got there.
+    assert_eq!(
+        (code, stderr.as_str()),
+        (
+            Some(1),
+            "  ✕ import couldn't restore the state on origin, so it kept escadre.yaml as written\n    → please report this with escadre --version\n"
+        )
+    );
+    assert_eq!(
+        keys(&state(&s)["imported"]),
+        ["reviewer"],
+        "the state as saved"
+    );
+    assert!(
+        s.fleet.project.read("escadre.yaml").ends_with(ENTRY),
+        "kept, as the state says"
+    );
+    assert_eq!(s.on_origin(LOCK), None, "unlocked");
+}

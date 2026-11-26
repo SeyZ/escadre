@@ -1,7 +1,8 @@
 use std::borrow::Cow;
 
 use crate::ansi::{cyan, dim, green, red, yellow};
-use crate::git::shown_agent;
+use crate::git::{shown_agent, shown_unless_secret};
+use crate::grammar::is_name;
 use crate::hosts::display_label;
 use crate::plan::{AgentAction, AgentChange, Outside, Plan, PlanMode, ResourceAction, Sign};
 use crate::team::Audience;
@@ -17,7 +18,7 @@ pub fn plan_columns(plan: &Plan) -> Columns {
     let width = |len: fn(&AgentChange) -> usize| plan.changes.iter().map(len).max().unwrap_or(0);
     Columns {
         agent: width(|c| shown(c).chars().count()),
-        provider: width(|c| c.provider.chars().count()),
+        provider: width(|c| shown_provider(c).chars().count()),
     }
 }
 
@@ -27,6 +28,28 @@ fn shown(change: &AgentChange) -> Cow<'_, str> {
     match change.action {
         AgentAction::Destroy => Cow::Owned(shown_agent(&change.agent)),
         _ => Cow::Borrowed(&change.agent),
+    }
+}
+
+/// The provider as its line shows it. A destroyed agent's, read from the state, only when it is
+/// a provider name (`@escadre/<name>` or a plugin's name), else `another provider` (DECISIONS
+/// 153 (e)).
+fn shown_provider(change: &AgentChange) -> &str {
+    let provider = change.provider.as_str();
+    let named = is_name(provider) || provider.strip_prefix("@escadre/").is_some_and(is_name);
+    match change.action {
+        AgentAction::Destroy if !named => "another provider",
+        _ => provider,
+    }
+}
+
+/// The owner as its line shows it. A destroyed agent's, read from the state, is sanitized, and
+/// reads as missing when it then looks like a secret (DECISIONS 133, 153 (e)).
+fn shown_owner(change: &AgentChange) -> Option<Cow<'_, str>> {
+    let owner = change.owner.as_deref()?;
+    match change.action {
+        AgentAction::Destroy => shown_unless_secret(owner).map(Cow::Owned),
+        _ => Some(Cow::Borrowed(owner)),
     }
 }
 
@@ -51,13 +74,12 @@ fn on_target(change: &AgentChange, color: bool) -> String {
 /// `  owned by <owner>` when the change has an owner, then `  (private)` (dim) for a private
 /// audience (M9 spec §6.1).
 fn owned_by(change: &AgentChange, color: bool) -> String {
-    let mut suffix = change
-        .owner
-        .as_ref()
-        .map(|owner| format!("  owned by {owner}"))
-        .unwrap_or_default();
+    let Some(owner) = shown_owner(change) else {
+        return String::new();
+    };
+    let mut suffix = format!("  owned by {owner}");
     // Beside an owner only, as `--json` writes `audience` only with `owner`.
-    if change.owner.is_some() && change.audience == Audience::Private {
+    if change.audience == Audience::Private {
         suffix.push_str(&format!("  {}", dim(color, "(private)")));
     }
     suffix
@@ -101,7 +123,7 @@ pub fn render_plan(plan: &Plan, color: bool, config_name: &str) -> String {
             shown(change),
             dim(
                 color,
-                &format!("{:<pw$}", change.provider, pw = columns.provider)
+                &format!("{:<pw$}", shown_provider(change), pw = columns.provider)
             ),
             on_target(change, color),
             owned_by(change, color),
@@ -231,7 +253,7 @@ pub fn render_apply_line(change: &AgentChange, columns: &Columns, color: bool) -
         shown(change),
         dim(
             color,
-            &format!("{:<pw$}", change.provider, pw = columns.provider)
+            &format!("{:<pw$}", shown_provider(change), pw = columns.provider)
         ),
         on_target(change, color),
         aw = columns.agent,
