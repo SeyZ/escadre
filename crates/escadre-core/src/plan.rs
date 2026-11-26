@@ -396,6 +396,9 @@ pub struct Plan {
     pub refresh: IndexMap<String, IndexMap<String, String>>,
     /// M9: the engine that made it. An offline plan is never applied.
     pub mode: PlanMode,
+    /// M9: the agents whose record the plan took from `State.imported` (spec §7.7), which the
+    /// caller sets from `imported_view`. `apply_through` keeps each there until it records it.
+    pub imported: Vec<String>,
 }
 
 /// How a plan compares the config (M9 spec §6.2). `Online` reads each placement through its
@@ -866,6 +869,7 @@ pub fn compute_plan_with(
     }
 
     let released = released(&rendered_by, state);
+    let imported_bots = waiting_bots(state);
     // Records no configured agent renders under their own key, though one renders their file under
     // another key for the same machine: kept, and replaced by the change that writes that file.
     let mut superseded: HashMap<Place, Vec<&str>> = HashMap::new();
@@ -1098,6 +1102,14 @@ pub fn compute_plan_with(
                     (Some(_), None) => (ResourceAction::Update, Some(Outside::Deleted)),
                     (None, None) => (ResourceAction::Create, None),
                     (None, Some(_)) if released.contains(id.as_str()) || replaced.is_some() => {
+                        (ResourceAction::Create, None)
+                    }
+                    // A binding of the same bot an imported agent the config lacks holds: a
+                    // handover, which `channel/handover` refuses (M9 spec §7.7).
+                    (None, Some(_))
+                        if bot.is_some()
+                            && imported_bots.get(id.as_str()) == Some(&bot.as_deref()) =>
+                    {
                         (ResourceAction::Create, None)
                     }
                     // A later agent renders this id too; its duplicate says why.
@@ -1408,6 +1420,7 @@ pub fn compute_plan_with(
             stale_hashes,
             refresh,
             mode: PlanMode::Online,
+            imported: Vec::new(),
         },
         channel_diagnostics: by_location(channel_diagnostics),
         diagnostics,
@@ -2166,6 +2179,20 @@ fn released<'a>(
         }
     }
     ids
+}
+
+/// The channel resources of the `imported` records whose agent isn't in `agents` (M9 spec §7.7),
+/// by located id, with the bot each holds.
+fn waiting_bots(state: &State) -> HashMap<&str, Option<&str>> {
+    state
+        .imported
+        .iter()
+        .filter(|(name, _)| !state.agents.contains_key(*name))
+        .flat_map(|(_, agent)| agent.records())
+        .flat_map(|record| record.resources)
+        .filter(|(_, r)| r.bot.is_some())
+        .map(|(id, r)| (id.as_str(), r.bot.as_deref()))
+        .collect()
 }
 
 /// `provider/unavailable` for a managed agent whose provider can't be found.

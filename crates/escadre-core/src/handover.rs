@@ -35,6 +35,8 @@ pub(crate) struct Known {
     pub holder: Holder,
     /// A tombstone: an earlier apply released the bot.
     pub released: bool,
+    /// An `imported` record whose agent the config lacks (M9 spec §7.7): never released.
+    pub imported: bool,
 }
 
 /// What `--json` says about a handover: who held the bot. Names only.
@@ -82,10 +84,15 @@ pub(crate) fn file_of(id: &str) -> &str {
 }
 
 /// The holder of each bot in state, and `state/channel-held-twice` when two records hold one.
+/// `imported` records count too (M9 spec §7.7), after `agents`.
 pub(crate) fn holders(state: &State) -> (HashMap<String, Holder>, Vec<Diagnostic>) {
     let mut found: HashMap<String, Holder> = HashMap::new();
     let mut problems = Vec::new();
-    for (agent, recorded) in &state.agents {
+    let waiting = state
+        .imported
+        .iter()
+        .filter(|(agent, _)| !state.agents.contains_key(*agent));
+    for (agent, recorded) in state.agents.iter().chain(waiting) {
         for record in recorded.records() {
             // This record's bots, in state order.
             let mut bots: Vec<(String, Holder)> = Vec::new();
@@ -146,6 +153,8 @@ pub(crate) fn known(bot: &str, holders: &HashMap<String, Holder>, state: &State)
     let recorded = holders.get(bot).map(|holder| Known {
         holder: holder.clone(),
         released: false,
+        imported: !state.agents.contains_key(&holder.agent)
+            && state.imported.contains_key(&holder.agent),
     });
     let tombstone = state
         .released
@@ -164,6 +173,7 @@ pub(crate) fn known(bot: &str, holders: &HashMap<String, Holder>, state: &State)
                     files,
                 },
                 released: true,
+                imported: false,
             }
         });
     recorded.into_iter().chain(tombstone).collect()
@@ -190,7 +200,9 @@ pub(crate) fn gateway(
 }
 
 /// `channel/handover` for `channel`, whose bot `known` holds: a warning in `plan`, an error in
-/// `apply` without `--handover` (`refuse`). No agent: the message names the holder.
+/// `apply` without `--handover` (`refuse`). No agent: the message names the holder. A holder
+/// only `imported` records is never released (M9 spec §7.7, DECISIONS 131 (2)): always an
+/// error, which no `--handover` lifts.
 pub(crate) fn handover_diagnostic(
     channel: &str,
     bot: &str,
@@ -203,6 +215,16 @@ pub(crate) fn handover_diagnostic(
         "the bot behind {channel} ({bot}) is held by {}",
         Handover::from(known).holder()
     );
+    let path = vec![PathSegment::from("channels"), channel.into()];
+    if known.imported {
+        let fix = format!(
+            "merge the change that adds {}, or remove it from the state with escadre state push",
+            holder.agent
+        );
+        return Ok(Diagnostic::error("channel/handover", message)
+            .with_fix(fix)
+            .with_path(path));
+    }
     let stop = gateway(
         providers,
         &holder.provider,
@@ -216,6 +238,6 @@ pub(crate) fn handover_diagnostic(
     };
     Ok(
         d.with_fix(format!("stop {stop}, then run escadre apply --handover"))
-            .with_path(vec![PathSegment::from("channels"), channel.into()]),
+            .with_path(path),
     )
 }

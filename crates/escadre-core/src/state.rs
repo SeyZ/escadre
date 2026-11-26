@@ -15,6 +15,10 @@ pub struct State {
     /// Bots an apply took off their holder and nobody holds since (M4 spec §6.2), names only.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub released: Vec<Released>,
+    /// M9: agents `import --yes` brought in with the git backend, waiting for the commit that
+    /// adds them to `escadre.yaml` (spec §7.7). Nothing destroys a record here.
+    #[serde(default, skip_serializing_if = "IndexMap::is_empty")]
+    pub imported: IndexMap<String, AgentState>,
 }
 
 /// A tombstone: who held a bot until an apply released it.
@@ -185,6 +189,7 @@ impl State {
             version: 1,
             agents: IndexMap::new(),
             released: Vec::new(),
+            imported: IndexMap::new(),
         }
     }
 }

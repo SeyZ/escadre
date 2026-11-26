@@ -74,6 +74,15 @@ pub enum Command {
         /// import the one agent named under another name
         #[arg(long = "as", value_name = "name")]
         rename: Option<String>,
+        /// Owner of the imported agents
+        #[arg(long, value_name = "OWNER")]
+        owner: Option<String>,
+        /// Remove the lock an interrupted run left, then continue
+        #[arg(long, value_name = "ID", value_parser = lock_id, help_heading = "State")]
+        force_unlock: Option<String>,
+        /// Start the shared state from nothing (first apply only)
+        #[arg(long, help_heading = "State")]
+        init_state: bool,
     },
     /// Show every agent and whether it matches escadre.yaml
     Status,
@@ -141,6 +150,9 @@ impl Command {
             Command::Apply {
                 init_state: true,
                 ..
+            } | Command::Import {
+                init_state: true,
+                ..
             }
         )
     }
@@ -148,9 +160,9 @@ impl Command {
     /// The lock `--force-unlock` names.
     pub fn force_unlock(&self) -> Option<&str> {
         match self {
-            Command::Apply { force_unlock, .. } | Command::Destroy { force_unlock } => {
-                force_unlock.as_deref()
-            }
+            Command::Apply { force_unlock, .. }
+            | Command::Destroy { force_unlock }
+            | Command::Import { force_unlock, .. } => force_unlock.as_deref(),
             _ => None,
         }
     }

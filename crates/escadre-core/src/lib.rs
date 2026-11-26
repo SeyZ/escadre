@@ -17,6 +17,7 @@ mod grammar;
 mod handover;
 mod hosts;
 mod import;
+mod imported;
 mod init;
 mod inputs;
 mod load;
@@ -62,6 +63,7 @@ pub use import::{
     Action, Candidate, Formatting, ImportInputs, ImportRequest, Preview, Writes, preview_import,
     render_applied, render_hint as render_import_hint, render_preview,
 };
+pub use imported::{imported_diagnostics, imported_view};
 pub use init::{
     Found, STARTER_ROLE, STARTER_ROLE_PATH, create_files, detect_starters, existing, nested,
     render_example, render_init, starter_config,

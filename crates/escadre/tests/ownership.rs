@@ -436,9 +436,17 @@ fn records_an_adopted_agents_owner_and_audience_from_its_entry() {
     );
     let state: Value = serde_json::from_str(&p.read(".escadre/state.json")).unwrap();
     let record = &state["agents"]["docs-bot"];
+    // The file uses team features, so the record has its inputs too (M9 spec §7.8).
     assert_eq!(
         keys(record),
-        ["provider", "owner", "audience", "rights", "resources"]
+        [
+            "provider",
+            "owner",
+            "audience",
+            "rights",
+            "inputs",
+            "resources"
+        ]
     );
     assert_eq!(
         (&record["owner"], &record["audience"]),

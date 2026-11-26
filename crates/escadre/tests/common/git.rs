@@ -47,8 +47,10 @@ pub fn system_git() -> PathBuf {
 /// block per call, ended by `--`), fails `ls-remote` printing `<root>/fail-ls-remote` (a
 /// credential URL unless the file holds a line of its own) while that file exists, and counts
 /// the pushes of `refs/escadre/state` in `pushes`, logging each to `calls` next to the fake
-/// `ssh`'s lines and failing the one whose number `fail-push` holds. `root` (the fake `ssh`'s) is
-/// written into the script: git's allowlisted environment doesn't carry it.
+/// `ssh`'s lines and failing the one whose number `fail-push` holds, and right before the next
+/// push of `refs/escadre/lock` moves `refs/escadre/state` on `origin` to the commit `move-state`
+/// names (once). `root` (the fake `ssh`'s) is written into the script: git's allowlisted
+/// environment doesn't carry it.
 pub fn recording_git(root: &Path) -> String {
     RECORDING_GIT
         .replace("@ROOT@", &root.display().to_string())
@@ -67,6 +69,10 @@ case " $* " in
         echo "fatal: unable to access 'https://x-access-token:SECRET@example.com/canary-token-0001/': Could not resolve host" >&2
       fi
       exit 128
+    fi;;
+  *" push "*":refs/escadre/lock "*)
+    if [ -f "$root/move-state" ]; then
+      '@GIT@' push -q origin "+$(/bin/cat "$root/move-state"):refs/escadre/state" && /bin/rm "$root/move-state"
     fi;;
   *" push "*":refs/escadre/state "*)
     n=$(( $(/bin/cat "$root/pushes" 2>/dev/null || echo 0) + 1 ))
@@ -141,6 +147,17 @@ impl Shared {
     /// `escadre` in the checkout, as `Fleet` runs it, with git's isolation and `ESCADRE_WHO=ci`.
     pub fn escadre(&self) -> Command {
         self.escadre_in(self.dir())
+    }
+
+    /// `escadre()` with `tools` on `PATH` after the fake `ssh` (and anything `install` put
+    /// there), then `system_path()`.
+    pub fn escadre_with(&self, tools: &super::Tools) -> Command {
+        let mut cmd = self.escadre();
+        cmd.env(
+            "PATH",
+            tools.search_path(&format!("{}:", self.fleet.bin_path())),
+        );
+        cmd
     }
 
     /// `escadre` run in `dir`, a clone under `remote` or the checkout.
@@ -277,6 +294,16 @@ impl Shared {
     /// A parentless commit holding `file` with `content` and `message`, force-pushed to
     /// `refname` on `origin`. Returns its oid.
     pub fn put(&self, refname: &str, file: &str, content: &[u8], message: &str) -> String {
+        let commit = self.commit_object(file, content, message);
+        self.git(
+            self.dir(),
+            &["push", "-q", "origin", &format!("+{commit}:{refname}")],
+        );
+        commit
+    }
+
+    /// `put`'s commit, in the checkout only: nothing is pushed. Returns its oid.
+    pub fn commit_object(&self, file: &str, content: &[u8], message: &str) -> String {
         let dir = self.dir();
         let blob = self.git_input(dir, &["hash-object", "-w", "--stdin"], content);
         let entry = format!("100644 blob {}\t{file}\n", blob.trim_end());
@@ -286,12 +313,7 @@ impl Shared {
             &["commit-tree", tree.trim_end(), "-F", "-"],
             message.as_bytes(),
         );
-        let commit = commit.trim_end().to_string();
-        self.git(
-            dir,
-            &["push", "-q", "origin", &format!("+{commit}:{refname}")],
-        );
-        commit
+        commit.trim_end().to_string()
     }
 
     /// `record` as the lock on `origin`, as the run that took it wrote it.

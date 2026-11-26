@@ -814,8 +814,9 @@ impl<R: GitRunner> StateStore for GitStore<R> {
     /// this order: `state/in-use` (or an unreadable lock), `state/none`,
     /// `state/local-file-ignored`, `state/config-moved`, `state/ahead`.
     ///
-    /// Under this run's lock, `L` must still be its commit (`state/lock-lost`), a missing state
-    /// is `state/none` unless `init`, `init` with a state is `state/exists`, and a state written
+    /// Unlocked, a missing state is the `state/none` warning unless `init`. Under this run's
+    /// lock, `L` must still be its commit (`state/lock-lost`), a missing state is `state/none`
+    /// unless `init`, `init` with a state is `state/exists`, and a state written
     /// for a file this checkout lacks is `state/config-moved`, all errors.
     fn read(&mut self) -> Result<Snapshot> {
         let repo = self.repo()?;
@@ -849,7 +850,9 @@ impl<R: GitRunner> StateStore for GitStore<R> {
             Some(None) => diagnostics.push(as_warning(self.unreadable_lock())),
             None => {}
         }
-        if commit.is_none() && !locked {
+        // A run that starts the state (`--init-state`) expects none: `import --yes` reads before
+        // it locks (M9 spec §7.1).
+        if commit.is_none() && !locked && !self.init {
             diagnostics.push(self.none());
         }
         // Never read: that it's there is worth a warning.

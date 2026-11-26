@@ -7,12 +7,12 @@ use std::sync::{Arc, Mutex};
 use clap::Parser;
 use escadre_core::{
     Accounts, DriftKind, Hosts, LoadedConfig, LockInfo, PlanInputs, PlanMode, ProviderResolver,
-    Render, Resolution, Secrets, ShowLine, State, StateConfig, StateStore, StoreSetup,
+    Render, Resolution, Secrets, ShowLine, Snapshot, State, StateConfig, StateStore, StoreSetup,
     ThreadSleeper, ValueMode, Values, accounts_in_use, agent_statuses, apply_through,
     compute_plan_with, config_files, config_keys, config_not_found, core_order, detect_drift_with,
-    find_config, has_errors, known_hosts, load_config, open_store, owner_missing, plan_columns,
-    plan_texts, read_state, resolve_config_with, resolve_values, state_keys, status_exit_code,
-    values_of_names,
+    find_config, has_errors, imported_diagnostics, imported_view, known_hosts, load_config,
+    open_store, owner_missing, plan_columns, plan_texts, read_state, resolve_config_with,
+    resolve_values, state_keys, status_exit_code, values_of_names,
 };
 use escadre_provider::{Diagnostic, Error, HostInfo, ProviderContext};
 
@@ -73,6 +73,8 @@ pub fn main(args: impl IntoIterator<Item = OsString>) -> u8 {
             on,
             path,
             rename,
+            owner,
+            ..
         } => {
             let args = crate::import::Args {
                 names,
@@ -80,6 +82,7 @@ pub fn main(args: impl IntoIterator<Item = OsString>) -> u8 {
                 on: on.as_deref(),
                 paths: path,
                 rename: rename.as_deref(),
+                owner: owner.as_deref(),
             };
             crate::import::run(&cli, &args, env, &report, &masker)
         }
@@ -149,34 +152,15 @@ fn run(cli: &Cli, env: BTreeMap<String, String>, report: &Report, masker: &Maske
         report.valid(&config.file_name(), names.collect());
         return 0;
     }
-    let setup = match config.state_config() {
-        StateConfig::Local => StoreSetup {
-            env: &host.env,
-            hidden: Vec::new(),
-            init: false,
-            mask: None,
-        },
-        // The masker knows every value git must never see before git runs, so a line it prints
-        // is masked before it's cut (M9 spec §7.4). `plan --offline`'s secrets are the
-        // environment's only: `.env` stays closed (DECISIONS 129 R1).
-        StateConfig::Git { remote, .. } => {
-            report.shared_state(&remote, config.locate(&["state".into()]));
-            let hidden = git_hidden(
-                &config,
-                Some(&resolution),
-                &State::empty(),
-                providers,
-                &session.defaults,
-            );
-            masker.add_found(&values_of_names(&hidden, &session.secrets));
-            StoreSetup {
-                env: &host.env,
-                hidden,
-                init: cli.command.init_state(),
-                mask: Some(masking(masker)),
-            }
-        }
-    };
+    let setup = store_setup(
+        cli,
+        &config,
+        &resolution,
+        &session,
+        &host.env,
+        report,
+        masker,
+    );
     let mut store = Store::new(open_store(&config, setup));
     // M9 spec §7.1 steps 2 to 4, once the config is valid: `apply` and `destroy` lock before they
     // read the state, and hold the lock until they end, whatever the outcome.
@@ -192,6 +176,27 @@ fn run(cli: &Cli, env: BTreeMap<String, String>, report: &Report, masker: &Maske
             report.fail(*error);
             return store.release(1, report);
         }
+    };
+    // What `State.imported` holds (M9 spec §7.7): said right after the read, then every command
+    // but `destroy` plans on the view, where a configured agent's imported record is its own.
+    let configured: Vec<&str> = resolution
+        .agents
+        .iter()
+        .map(|a| a.spec.name.as_str())
+        .collect();
+    let git = matches!(config.state_config(), StateConfig::Git { .. });
+    let found = imported_diagnostics(&state, &configured, &store.inner.location(), git);
+    if has_errors(&found) {
+        if later {
+            report.diagnostics(&checks);
+        }
+        report.diagnostics(&found);
+        return store.release(1, report);
+    }
+    report.diagnostics(&found);
+    let (state, imported) = match cli.command {
+        Command::Destroy { .. } => (state, Vec::new()),
+        _ => imported_view(&state, &configured),
     };
     let state = &state;
     // Read as `plan` reads, through the store and unlocked; then nothing that could read `.env` or
@@ -219,6 +224,7 @@ fn run(cli: &Cli, env: BTreeMap<String, String>, report: &Report, masker: &Maske
         cli,
         config: &config,
         state,
+        imported: &imported,
         providers,
         hosts: &hosts,
         accounts: hosts.accounts(),
@@ -234,6 +240,43 @@ fn run(cli: &Cli, env: BTreeMap<String, String>, report: &Report, masker: &Maske
     };
     ssh.close(&hosts);
     store.release(code, report)
+}
+
+/// What `config`'s store is opened with: with the git backend, the masker knows every value git
+/// must never see before git runs, so a line it prints is masked before it's cut (M9 spec §7.4).
+/// `plan --offline`'s secrets are the environment's only: `.env` stays closed (DECISIONS 129 R1).
+pub(crate) fn store_setup<'a>(
+    cli: &Cli,
+    config: &LoadedConfig,
+    resolution: &Resolution,
+    session: &Session,
+    env: &'a BTreeMap<String, String>,
+    report: &Report,
+    masker: &Masker,
+) -> StoreSetup<'a> {
+    let StateConfig::Git { remote, .. } = config.state_config() else {
+        return StoreSetup {
+            env,
+            hidden: Vec::new(),
+            init: false,
+            mask: None,
+        };
+    };
+    report.shared_state(&remote, config.locate(&["state".into()]));
+    let hidden = git_hidden(
+        config,
+        Some(resolution),
+        &State::empty(),
+        &session.providers,
+        &session.defaults,
+    );
+    masker.add_found(&values_of_names(&hidden, &session.secrets));
+    StoreSetup {
+        env,
+        hidden,
+        init: cli.command.init_state(),
+        mask: Some(masking(masker)),
+    }
 }
 
 /// How the git backend shows a line git printed: through `masker`, before the line is cut.
@@ -271,13 +314,13 @@ pub(crate) fn load(cli: &Cli, report: &Report) -> Option<LoadedConfig> {
 /// The command's state store, which unlocks when it goes if the command locked it (M9 spec §7.1
 /// step 10): `release` reports how the unlock went, and dropping the store without it unlocks
 /// silently, so no early return or panic leaves this run's lock behind.
-struct Store {
-    inner: Box<dyn StateStore>,
+pub(crate) struct Store {
+    pub(crate) inner: Box<dyn StateStore>,
     locked: bool,
 }
 
 impl Store {
-    fn new(inner: Box<dyn StateStore>) -> Store {
+    pub(crate) fn new(inner: Box<dyn StateStore>) -> Store {
         Store {
             inner,
             locked: false,
@@ -293,10 +336,26 @@ impl Store {
         env: &BTreeMap<String, String>,
         report: &Report,
     ) -> bool {
-        if let Err(error) = self.inner.check_checkout(&config_files(config)) {
-            report.fail(error.into_diagnostic("state/git-failed"));
-            return false;
+        self.check_checkout(config, report)
+            && self.force_unlock(cli, report)
+            && self.lock(cli, env, report)
+    }
+
+    /// Step 2: the checkout `config` is read from (§7.5 steps 1 to 3). `false` once it failed,
+    /// reported.
+    pub(crate) fn check_checkout(&mut self, config: &LoadedConfig, report: &Report) -> bool {
+        match self.inner.check_checkout(&config_files(config)) {
+            Ok(()) => true,
+            Err(error) => {
+                report.fail(error.into_diagnostic("state/git-failed"));
+                false
+            }
         }
+    }
+
+    /// Step 3: removes the lock `--force-unlock` names, if given. `false` once it failed,
+    /// reported.
+    pub(crate) fn force_unlock(&mut self, cli: &Cli, report: &Report) -> bool {
         if let Some(id) = cli.command.force_unlock() {
             match self.inner.force_unlock(id) {
                 Ok(done) => report.diagnostics(&[done.diagnostic]),
@@ -306,6 +365,16 @@ impl Store {
                 }
             }
         }
+        true
+    }
+
+    /// Step 4: locks with this run's record. `false` once it failed, reported.
+    pub(crate) fn lock(
+        &mut self,
+        cli: &Cli,
+        env: &BTreeMap<String, String>,
+        report: &Report,
+    ) -> bool {
         match self.inner.lock(LockInfo::this_run(cli.command.name(), env)) {
             Ok(warnings) => {
                 self.locked = true;
@@ -323,6 +392,16 @@ impl Store {
     /// Step 5: the state now, with what the read warns about reported. Read under the lock, it's
     /// also checked for where it came from (§7.5 step 4). Err: the error to report.
     fn state(&mut self, report: &Report) -> Result<State, Box<Diagnostic>> {
+        self.snapshot(report, &[]).map(|snapshot| snapshot.state)
+    }
+
+    /// `state`, with the bytes and everything else the read found; what it warns about but
+    /// `said` holds already isn't reported again.
+    pub(crate) fn snapshot(
+        &mut self,
+        report: &Report,
+        said: &[Diagnostic],
+    ) -> Result<Snapshot, Box<Diagnostic>> {
         let snapshot = self.inner.read().map_err(|e| {
             let d = e.into_diagnostic("state/invalid");
             // The lock is someone else's now, or gone: this run has none left to remove.
@@ -331,18 +410,24 @@ impl Store {
             }
             Box::new(d)
         })?;
-        report.diagnostics(&snapshot.diagnostics);
+        let new: Vec<Diagnostic> = snapshot
+            .diagnostics
+            .iter()
+            .filter(|d| !said.contains(d))
+            .cloned()
+            .collect();
+        report.diagnostics(&new);
         if self.locked {
             self.inner
                 .check_source(&snapshot)
                 .map_err(|e| Box::new(e.into_diagnostic("state/git-failed")))?;
         }
-        Ok(snapshot.state)
+        Ok(snapshot)
     }
 
     /// Unlocks if this run locked, and returns `code`, or 1 when the unlock fails
     /// (`state/unlock-failed`, after everything else the command printed).
-    fn release(mut self, code: u8, report: &Report) -> u8 {
+    pub(crate) fn release(mut self, code: u8, report: &Report) -> u8 {
         if !std::mem::take(&mut self.locked) {
             return code;
         }
@@ -415,6 +500,8 @@ struct Run<'a> {
     cli: &'a Cli,
     config: &'a LoadedConfig,
     state: &'a State,
+    /// The agents whose record `state` took from `State.imported` (M9 spec §7.7).
+    imported: &'a [String],
     providers: &'a dyn ProviderResolver,
     hosts: &'a dyn Hosts,
     /// The accounts `hosts` reaches: they get the keys a command resolves.
@@ -553,7 +640,8 @@ impl Run<'_> {
             config: Some(config),
             ..PlanInputs::default()
         };
-        let out = compute_plan_with(agents, state, self.providers, self.hosts, &inputs);
+        let mut out = compute_plan_with(agents, state, self.providers, self.hosts, &inputs);
+        out.plan.imported = self.imported.to_vec();
         core.extend(out.channel_diagnostics.iter().cloned());
         // The recorded values and the keys are masked with too, so they're checked like the
         // others: in `destroy` too, which reads keys.
@@ -800,6 +888,7 @@ mod tests {
             cli: &cli,
             config: &config,
             state: &state,
+            imported: &[],
             providers: &providers,
             hosts: &hosts,
             accounts: hosts.accounts(),

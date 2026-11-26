@@ -1,5 +1,7 @@
 //! What `import --yes` writes (M7 spec §7.7): your files, then `escadre.yaml`, then state, under
-//! the state lock, each step checked, and every step undone in reverse when one fails.
+//! the state lock, each step checked, and every step undone in reverse when one fails. With the
+//! git backend the state is saved through the store, its records in `State.imported` (M9 spec
+//! §7.7).
 
 use std::collections::BTreeMap;
 use std::io::{ErrorKind, Write};
@@ -12,14 +14,15 @@ use crate::create::{create_new, create_parents, remove_created};
 use crate::edit::{NewEntry, add_entries};
 use crate::hosts::provider_context;
 use crate::import::{Adopted, ImportInputs, Preview, Seen, pairs, through_link};
+use crate::imported::imported_view;
 use crate::load::{LoadedConfig, RawConfig, load_config_source};
-use crate::lock::{ProcessCheck, StateLock};
 use crate::plan::{
     AgentAction, Placement, PlanInputs, PlanOutput, ResourceAction, compute_plan_with,
 };
 use crate::resolve::resolve_config;
 use crate::secrets::{Secrets, ValueMode, resolve_values};
 use crate::state::{State, write_state};
+use crate::store::{Snapshot, StateStore};
 
 /// Where a test makes `commit_import` fail (M7 spec §13, plan Decision 30): `dir`, `role`,
 /// `skill`, `config`, `state`, `final`, `restore-state`, `restore-config`, `remove` (every
@@ -102,7 +105,8 @@ fn check_seen(seen: &[Seen], inputs: &ImportInputs) -> Result<(), Box<Diagnostic
 }
 
 /// Every agent's plan, read only and with no value render, with the values `plan` uses (the
-/// config's, resolved in plan mode, and those state records) plus `extra`.
+/// config's, resolved in plan mode, and those state records) plus `extra`. Planned as `plan`
+/// plans, on `state` with the imported records of configured agents as theirs (M9 spec §7.7).
 fn plan_of(
     config: &LoadedConfig,
     state: &State,
@@ -110,6 +114,13 @@ fn plan_of(
     extra: &BTreeMap<String, String>,
 ) -> PlanOutput {
     let resolution = resolve_config(config, inputs.providers, inputs.host);
+    let configured: Vec<&str> = resolution
+        .agents
+        .iter()
+        .map(|a| a.spec.name.as_str())
+        .collect();
+    let (state, _) = imported_view(state, &configured);
+    let state = &state;
     let secrets = Secrets::new(inputs.env.clone(), config);
     let mut values = resolve_values(&resolution, config, &secrets, ValueMode::Plan);
     let _ = values.add_recorded(state, &secrets);
@@ -181,7 +192,7 @@ fn write_atomically(path: &Path, text: &str) -> std::io::Result<PathBuf> {
 }
 
 /// What `commit_import` did: the files it wrote for you, or why it stopped; and the warnings to
-/// print either way (a stale lock it took over, a file it created and couldn't remove).
+/// print either way (a file it created and couldn't remove).
 pub struct Commit {
     pub warnings: Vec<Diagnostic>,
     /// The files written for you, relative to the config's directory, in write order: role and
@@ -189,31 +200,27 @@ pub struct Commit {
     pub written: Result<Vec<String>, Box<Diagnostic>>,
 }
 
-/// §7.7: takes the lock, checks nothing changed since the preview, writes, checks again, and
-/// releases the lock. On any error after the first write, everything written is undone in
-/// reverse.
+/// §7.7, once the caller has locked `store` and read `locked` under the lock (M9 spec §7.1):
+/// checks nothing changed since the preview, writes, and checks again. On any error after the
+/// first write, everything written is undone in reverse. The caller unlocks.
 pub fn commit_import(
     preview: &Preview,
     inputs: &ImportInputs,
-    check: &dyn ProcessCheck,
+    locked: &Snapshot,
+    store: &mut dyn StateStore,
     fault: Fault,
 ) -> Commit {
     let mut warnings = Vec::new();
-    let written = match StateLock::acquire(&inputs.config.dir, "import", check) {
-        Ok((_lock, warning)) => {
-            warnings.extend(warning);
-            // The lock drops once this has run, rollback included.
-            locked(preview, inputs, fault, &mut warnings)
-        }
-        Err(e) => Err(Box::new(e.into_diagnostic("state/lock-failed"))),
-    };
+    let written = under_lock(preview, inputs, locked, store, fault, &mut warnings);
     Commit { warnings, written }
 }
 
-/// Everything `commit_import` does while it holds the lock.
-fn locked(
+/// Everything `commit_import` does while the lock is held.
+fn under_lock(
     preview: &Preview,
     inputs: &ImportInputs,
+    locked: &Snapshot,
+    store: &mut dyn StateStore,
     fault: Fault,
     warnings: &mut Vec<Diagnostic>,
 ) -> Result<Vec<String>, Box<Diagnostic>> {
@@ -234,9 +241,10 @@ fn locked(
     if read(&config.path) != writes.config_before {
         return Err(changed(&config.file_name()));
     }
-    let state_path = config.dir.join(STATE);
-    if read(&state_path) != writes.state_before {
-        return Err(changed(STATE));
+    // The state's bytes as read under the lock, against those the preview read (M9 spec §7.1).
+    let before = writes.state_before.as_deref().unwrap_or_default();
+    if locked.bytes != before.as_bytes() {
+        return Err(changed(&inputs.location));
     }
     // Your files the preview found identical, or read for an agent to adopt.
     for (shown, path, adopted) in &writes.adopted {
@@ -255,17 +263,23 @@ fn locked(
     // a preview never reaches a host or an account for an agent it doesn't import.
     let before = plan_of(config, inputs.state, inputs, &BTreeMap::new());
     let mut done = Done::default();
-    let error = match steps(preview, inputs, &before, fault, &mut done) {
+    let error = match steps(preview, inputs, &before, store, fault, &mut done) {
         Ok(written) => return Ok(written),
         Err(error) => error,
     };
-    match rollback(&done, &state_path, &config.dir, fault) {
+    // The state goes back as the preview read it: the file, or a save of that state.
+    let mut restore = |before: &Option<String>| match inputs.shared {
+        true => store.save(inputs.state).is_ok(),
+        false => restore_file(&config.dir.join(STATE), before),
+    };
+    match rollback(&done, &mut restore, &config.dir, fault) {
         Ok(left) => {
             warnings.extend(left);
             Err(error)
         }
         Err(Restore::State) => Err(internal(format!(
-            "import couldn't restore {STATE}, so it kept {} as written",
+            "import couldn't restore {}, so it kept {} as written",
+            inputs.location,
             config.file_name()
         ))),
         Err(Restore::Config) => Err(internal(format!(
@@ -292,6 +306,7 @@ fn steps(
     preview: &Preview,
     inputs: &ImportInputs,
     before: &PlanOutput,
+    store: &mut dyn StateStore,
     fault: Fault,
     done: &mut Done,
 ) -> Result<Vec<String>, Box<Diagnostic>> {
@@ -348,16 +363,24 @@ fn steps(
         written.push(name);
     }
     // Step 4: state, as apply would have left it, without the tombstones of the bots it holds.
+    // Shared, the records wait in `imported` for the commit that adds their agents (M9 §7.7).
     let mut state = inputs.state.clone();
     for (name, record) in &writes.records {
-        state.agents.insert(name.clone(), record.clone());
+        match inputs.shared {
+            true => state.imported.insert(name.clone(), record.clone()),
+            false => state.agents.insert(name.clone(), record.clone()),
+        };
     }
     state.released.retain(|r| !writes.bots.contains(&r.bot));
     done.state = Some(writes.state_before.clone());
     if fault("state") {
-        return Err(failed(STATE, injected()));
+        return Err(failed(&inputs.location, injected()));
     }
-    write_state(dir, &state).map_err(|e| Box::new(e.into_diagnostic("import/failed")))?;
+    let saved = match inputs.shared {
+        true => store.save(&state),
+        false => write_state(dir, &state),
+    };
+    saved.map_err(|e| Box::new(e.into_diagnostic("import/failed")))?;
     // Step 5: the final check.
     if fault("touch")
         && let Some(first) = writes
@@ -554,32 +577,36 @@ enum Restore {
     Changed,
 }
 
-/// Undoes `done` in reverse: state, then `escadre.yaml`, then the files and the directories
-/// import created, each that stays an `import/left-behind` warning, named relative to `dir`. A
-/// state or an `escadre.yaml` that can't be restored, or an `escadre.yaml` whose bytes are no
-/// longer what import wrote, stops it there (DECISIONS 84): what came before stays, so no agent
-/// is in state without being in `escadre.yaml`, and no role or skill file `escadre.yaml` names is
-/// missing.
+/// Puts the local state file back as it was `before` (`None`: there was none). Whether it could.
+fn restore_file(state_path: &Path, before: &Option<String>) -> bool {
+    let restored = match before {
+        Some(bytes) => write_atomically(state_path, bytes).map(drop),
+        None => match std::fs::remove_file(state_path) {
+            Err(e) if e.kind() != ErrorKind::NotFound => Err(e),
+            _ => Ok(()),
+        },
+    };
+    // A write that failed between its temp file and the rename leaves the temp file.
+    let _ = std::fs::remove_file(state_path.with_extension("json.tmp"));
+    restored.is_ok()
+}
+
+/// Undoes `done` in reverse: state (through `restore`, given the bytes before), then
+/// `escadre.yaml`, then the files and the directories import created, each that stays an
+/// `import/left-behind` warning, named relative to `dir`. A state or an `escadre.yaml` that can't
+/// be restored, or an `escadre.yaml` whose bytes are no longer what import wrote, stops it there
+/// (DECISIONS 84): what came before stays, so no agent is in state without being in
+/// `escadre.yaml`, and no role or skill file `escadre.yaml` names is missing.
 fn rollback(
     done: &Done,
-    state_path: &Path,
+    restore: &mut dyn FnMut(&Option<String>) -> bool,
     dir: &Path,
     fault: Fault,
 ) -> Result<Vec<Diagnostic>, Restore> {
-    if let Some(before) = &done.state {
-        if fault("restore-state") {
-            return Err(Restore::State);
-        }
-        let restored = match before {
-            Some(bytes) => write_atomically(state_path, bytes).map(drop),
-            None => match std::fs::remove_file(state_path) {
-                Err(e) if e.kind() != ErrorKind::NotFound => Err(e),
-                _ => Ok(()),
-            },
-        };
-        restored.map_err(|_| Restore::State)?;
-        // A write that failed between its temp file and the rename leaves the temp file.
-        let _ = std::fs::remove_file(state_path.with_extension("json.tmp"));
+    if let Some(before) = &done.state
+        && (fault("restore-state") || !restore(before))
+    {
+        return Err(Restore::State);
     }
     if let Some((target, before, after)) = &done.config {
         if read(target).as_ref() != Some(after) {
@@ -947,9 +974,9 @@ mod tests {
             ..Done::default()
         };
         std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o555)).unwrap();
-        let undone = rollback(&done, &project.path().join(STATE), project.path(), &|_| {
-            false
-        });
+        let state = project.path().join(STATE);
+        let mut restore = |before: &Option<String>| restore_file(&state, before);
+        let undone = rollback(&done, &mut restore, project.path(), &|_| false);
         std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o755)).unwrap();
         assert_eq!(undone.map(drop), Err(Restore::Config));
         assert_eq!(std::fs::read_to_string(&target).unwrap(), "new\n");
@@ -1021,6 +1048,9 @@ mod tests {
             env: &BTreeMap::new(),
             host: &HostInfo::default(),
             found: &found,
+            owner: None,
+            shared: false,
+            location: ".escadre/state.json".into(),
         };
         let seen = |provider: &str, id: &str, content: &str| Seen {
             provider: provider.into(),

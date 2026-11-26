@@ -73,8 +73,10 @@ pub fn apply_plan_with(
 ///    of the bots its record holds;
 /// 4. destroys, as M1: remove what's left, drop the record (the agent, or its `retiring` one);
 ///
-/// then, when `plan.refresh` names agents it left unchanged, one bookkeeping save recording the
-/// digests of their config inputs (M9 spec §7.1 step 9). A failed phase returns before it. A plan
+/// then, when `plan.refresh` names agents it left unchanged, or `plan.imported` agents no phase
+/// recorded, one bookkeeping save recording the digests of their config inputs and moving those
+/// records from `imported` into `agents` (M9 spec §7.1 step 9, §7.7); until then every save keeps
+/// them in `imported`. A failed phase returns before it. A plan
 /// without changes saves its refreshed records there too, so that save is its only write, and a
 /// plan with nothing to refresh saves nothing more.
 ///
@@ -132,11 +134,12 @@ fn run_phases(
     // A plan without changes saves these with its inputs, after the last phase (M9 spec §7.1).
     let unsaved = refreshed && plan.changes.is_empty();
     if refreshed && !unsaved {
-        save(&state)?;
+        save(&stored(&state, &plan.imported))?;
     }
     let mut run = Run {
         started: state.clone(),
         state,
+        pending: plan.imported.clone(),
         save,
         providers,
         hosts,
@@ -177,6 +180,18 @@ fn run_phases(
     }
     run.refresh(plan, unsaved)?;
     Ok(run.state)
+}
+
+/// What a save writes while the `pending` agents' records wait in `State.imported`, where the
+/// state read had them (M9 spec §7.7): `state` with each moved back from `agents`.
+fn stored(state: &State, pending: &[String]) -> State {
+    let mut stored = state.clone();
+    for name in pending {
+        if let Some(record) = stored.agents.shift_remove(name) {
+            stored.imported.insert(name.clone(), record);
+        }
+    }
+    stored
 }
 
 /// Refuses a plan that would write a resource holding variables without their values (a plan
@@ -308,6 +323,9 @@ fn written(change: &AgentChange, channel: bool) -> impl Iterator<Item = &Resourc
 /// One apply in progress.
 struct Run<'a> {
     state: State,
+    /// The agents whose record `state` took from `State.imported` (`Plan::imported`) and phase 1
+    /// hasn't recorded yet: each save keeps them there (M9 spec §7.7).
+    pending: Vec<String>,
     /// State as the apply found it: where each record's bots were held, before phase 1 records
     /// a move.
     started: State,
@@ -369,7 +387,7 @@ impl Run<'_> {
     }
 
     fn save(&mut self) -> Result<()> {
-        (self.save)(&self.state)
+        (self.save)(&stored(&self.state, &self.pending))
     }
 
     /// The report of `change`, now complete: its provider's note, then every warning its steps
@@ -516,6 +534,8 @@ impl Run<'_> {
                 retiring,
             },
         );
+        // Recorded under `agents` from this save on.
+        self.pending.retain(|name| name != &change.agent);
         self.record_writes(change, false);
         self.save()?;
         self.write_all(change, false, provider)?;
@@ -622,12 +642,14 @@ impl Run<'_> {
         self.save()
     }
 
-    /// After phase 4: record the inputs of the agents `plan` left unchanged, in one save, also
+    /// After phase 4: record the inputs of the agents `plan` left unchanged, and move into
+    /// `agents` the imported records no phase recorded (M9 spec §7.1 step 9), in one save, also
     /// when `unsaved` refreshed records wait for it.
     fn refresh(&mut self, plan: &Plan, unsaved: bool) -> Result<()> {
-        if plan.refresh.is_empty() && !unsaved {
+        if plan.refresh.is_empty() && !unsaved && self.pending.is_empty() {
             return Ok(());
         }
+        self.pending.clear();
         for (name, inputs) in &plan.refresh {
             if let Some(record) = self.state.agents.get_mut(name) {
                 record.inputs = inputs.clone();

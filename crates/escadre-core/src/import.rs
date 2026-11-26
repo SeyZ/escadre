@@ -30,6 +30,7 @@ use crate::plan::{
 use crate::resolve::{ProviderResolver, Resolution, ResolvedAgent, resolve_config};
 use crate::secrets::{Secrets, ValueMode, plan_texts, resolve_values};
 use crate::state::{AgentState, ResourceState, RightsState, State, hash_content};
+use crate::team::team_features;
 
 /// What `escadre import` was asked (§2).
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -214,6 +215,12 @@ pub struct ImportInputs<'a> {
     /// those a listing found right when its `list` returns, before anything else runs, and
     /// those it resolves. They mask everything printed from then on.
     pub found: &'a FoundValues<'a>,
+    /// M9 `--owner`: the owner each imported agent's entry and record get (spec §3.3, §7.7).
+    pub owner: Option<&'a str>,
+    /// M9: the state is shared (the git backend), so records go to `State.imported`.
+    pub shared: bool,
+    /// How messages name the state: `.escadre/state.json`, or `the state on origin` (§4.3).
+    pub location: String,
 }
 
 fn d(code: &str, message: impl Into<String>) -> Diagnostic {
@@ -946,7 +953,7 @@ impl<'a> Engine<'a> {
                 && (!by_name || a.spec.name == agent.name)
         });
         if let Some(existing) = same {
-            if state.agents.contains_key(&existing.spec.name) {
+            if recorded(state, &existing.spec.name) {
                 let mut c = self.blocked(&name_of, &agent, Vec::new());
                 c.name = existing.spec.name.clone();
                 c.action = Action::Managed;
@@ -958,7 +965,7 @@ impl<'a> Engine<'a> {
         // §7.5 rule 2: a free name.
         let in_file = config.raw.agents.get(&agent.name);
         let in_config = in_file.or_else(|| self.raw.agents.get(&agent.name));
-        if in_config.is_some() || state.agents.contains_key(&agent.name) {
+        if in_config.is_some() || recorded(state, &agent.name) {
             let fix = match agent.name_is_native {
                 true => format!(
                     "its name comes from {}, so rename the other agent in escadre.yaml first",
@@ -980,7 +987,7 @@ impl<'a> Engine<'a> {
                         .map(|w| format!(", {w}"))
                         .unwrap_or_default()
                 ),
-                None => format!("{} is already in .escadre/state.json", agent.name),
+                None => format!("{} is already in {}", agent.name, inputs.location),
             };
             let mut error = d("import/name-taken", message).with_fix(fix);
             if in_config.is_some() {
@@ -1315,7 +1322,12 @@ impl<'a> Engine<'a> {
             audience: resolved.audience,
             rights: rights_state.clone(),
             listens: listens.clone(),
-            inputs: indexmap::IndexMap::new(),
+            // What `plan --offline` compares with, once the config after the import uses team
+            // features (§7.8).
+            inputs: match team_features(&merged) {
+                true => crate::inputs::inputs(resolved, &merged, inputs.providers),
+                false => indexmap::IndexMap::new(),
+            },
             resources,
             retiring: None,
         };
@@ -1526,6 +1538,9 @@ impl<'a> Engine<'a> {
         let remote = matches!(self.placement, Placement::Host(_));
         let mut fields: Vec<(String, Field)> =
             vec![("provider".into(), Field::Scalar(name_of.to_string()))];
+        if let Some(owner) = self.inputs.owner {
+            fields.push(("owner".into(), Field::Scalar(owner.to_string())));
+        }
         if let Some(on) = &self.request.on {
             fields.push(("on".into(), Field::Scalar(on.clone())));
         }
@@ -1759,7 +1774,7 @@ impl<'a> Engine<'a> {
                 if let Some(holder) = self.holder(&id) {
                     reasons.push(Unsupported::new(
                         label.clone(),
-                        format!("is recorded for {holder} in .escadre/state.json"),
+                        format!("is recorded for {holder} in {}", self.inputs.location),
                     ));
                     continue;
                 }
@@ -1818,7 +1833,7 @@ impl<'a> Engine<'a> {
                     if !reasons.contains(&taken) {
                         self.diagnostics.push(d(
                             "import/channel-taken",
-                            format!("{bot} is recorded for {holder} in .escadre/state.json"),
+                            format!("{bot} is recorded for {holder} in {}", self.inputs.location),
                         ));
                         reasons.push(taken);
                     }
@@ -1865,20 +1880,14 @@ impl<'a> Engine<'a> {
 
     /// The agent another state record holding the located id `id` belongs to.
     fn holder(&self, id: &str) -> Option<&str> {
-        self.inputs
-            .state
-            .agents
-            .iter()
+        every_record(self.inputs.state)
             .find(|(_, agent)| agent.records().any(|r| r.resources.contains_key(id)))
             .map(|(name, _)| name.as_str())
     }
 
     /// The agent another state record holding the bot `bot` belongs to.
     fn bot_holder(&self, bot: &str) -> Option<&str> {
-        self.inputs
-            .state
-            .agents
-            .iter()
+        every_record(self.inputs.state)
             .find(|(_, agent)| {
                 agent
                     .records()
@@ -1886,6 +1895,16 @@ impl<'a> Engine<'a> {
             })
             .map(|(name, _)| name.as_str())
     }
+}
+
+/// Whether `state` records `name`, applied or imported (M9 spec §7.7).
+fn recorded(state: &State, name: &str) -> bool {
+    state.agents.contains_key(name) || state.imported.contains_key(name)
+}
+
+/// Every record of `state`: `agents`, then `imported`.
+fn every_record(state: &State) -> impl Iterator<Item = (&String, &AgentState)> {
+    state.agents.iter().chain(&state.imported)
 }
 
 /// What the round trip of one candidate found.
@@ -2373,6 +2392,9 @@ mod tests {
             env,
             host: &HostInfo::default(),
             found: &found,
+            owner: None,
+            shared: false,
+            location: ".escadre/state.json".into(),
         };
         let preview = preview_import(&inputs, request);
         (preview, seen)

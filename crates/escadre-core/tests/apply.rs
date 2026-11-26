@@ -75,6 +75,7 @@ fn creates_resources_and_records_them_in_state() {
         released: Vec::new(),
         version: 1,
         agents,
+        imported: indexmap::IndexMap::new(),
     };
     assert_eq!(read_state(dir.path()), Ok(expected.clone()));
     assert_eq!(next, expected);
