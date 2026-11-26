@@ -313,7 +313,20 @@ mod tests {
         });
         std::panic::set_hook(previous);
         assert!(outcome.is_err());
-        let text = String::from_utf8(written.0.lock().unwrap().clone()).unwrap();
+        let all = String::from_utf8(written.0.lock().unwrap().clone()).unwrap();
+        // The hook is process-wide, so a test panicking on another thread meanwhile writes here
+        // too: keep only this thread's message.
+        let own = "thread 'mask::tests::masks_panic_messages' ";
+        let text = all
+            .match_indices("thread '")
+            .map(|(i, _)| i)
+            .chain([all.len()])
+            .collect::<Vec<_>>()
+            .windows(2)
+            .map(|w| &all[w[0]..w[1]])
+            .find(|chunk| chunk.starts_with(own))
+            .unwrap_or_else(|| panic!("{all}"));
+        assert!(!all.contains("canary"));
         assert!(
             text.ends_with(":\ncan't parse ${SLACK_BOT_TOKEN}\n"),
             "{text}"
