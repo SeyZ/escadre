@@ -68,8 +68,7 @@ pub enum Command {
         /// look on a target instead of this machine
         #[arg(long, value_name = "target")]
         on: Option<String>,
-        /// also look in this workspace (claude-code and codex)
-        #[arg(long, value_name = "dir")]
+        #[arg(long, value_name = "dir", help = crate::import::path_help())]
         path: Vec<String>,
         /// import the one agent named under another name
         #[arg(long = "as", value_name = "name")]

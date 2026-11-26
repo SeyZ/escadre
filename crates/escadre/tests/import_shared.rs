@@ -240,6 +240,10 @@ fn refuses_a_bad_owner_flag_before_anything_and_takes_owner_on_import_only() {
             "--init-state",
             "Start the shared state from nothing (when there's none yet)",
         ),
+        (
+            "--path <dir>",
+            "also look in this workspace, with --provider set to claude-code, codex, gemini-cli, cursor, opencode, pi, kimi or grok-build",
+        ),
     ] {
         assert!(
             help.lines()
