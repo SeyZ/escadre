@@ -441,6 +441,9 @@ pub struct AgentChange {
     /// M9: the digests of the agent's config inputs to record (§7.8), for `Create` and `Update`
     /// when the file uses team features; empty otherwise. Never serialized.
     pub next_inputs: IndexMap<String, String>,
+    /// The agent's workspace on this machine, for a create or update there: a link at a managed
+    /// file inside it is replaced, not followed (DECISIONS 178 (b)). Never serialized.
+    pub workspace: Option<String>,
 }
 
 /// Like a derived `Default`, except that the record's inputs count as recorded, so a change
@@ -468,6 +471,7 @@ impl Default for AgentChange {
             materialized: Vec::new(),
             taken_over: Vec::new(),
             next_inputs: IndexMap::new(),
+            workspace: None,
         }
     }
 }
@@ -1514,6 +1518,11 @@ pub fn compute_plan_with(
             materialized: agent.materialized.clone(),
             taken_over,
             next_inputs,
+            workspace: agent
+                .target
+                .is_none()
+                .then(|| agent.spec.workspace.clone())
+                .flatten(),
         });
     }
 
@@ -1535,6 +1544,37 @@ pub fn compute_plan_with(
             }
         }
     }
+
+    // Every local removal, before anything is deleted (DECISIONS 178 (a)).
+    let project = inputs
+        .config
+        .map(|c| std::fs::canonicalize(&c.dir).unwrap_or_else(|_| c.dir.clone()));
+    for change in &changes {
+        let workspace = agents
+            .iter()
+            .find(|a| a.spec.name == change.agent)
+            .and_then(|a| a.spec.workspace.as_deref())
+            .map(Path::new);
+        let removed = change.resources.iter().filter(|r| {
+            r.action == ResourceAction::Delete && r.host.is_none() && r.account.is_none()
+        });
+        let found = removed.into_iter().find_map(|resource| {
+            let path = Path::new(file_path(&resource.id)?);
+            // Under the agent's workspace when it's known, else under the project.
+            let base = workspace
+                .filter(|w| path.starts_with(w))
+                .or(project.as_deref().filter(|d| path.starts_with(d)))?;
+            link_on_the_way(base, path)
+        });
+        if let Some(d) = found {
+            diagnostics.push(
+                d.with_agent(&change.agent)
+                    .with_path(vec!["agents".into(), change.agent.as_str().into()]),
+            );
+            blocked_agents.insert(change.agent.clone());
+        }
+    }
+    changes.retain(|c| !blocked_agents.contains(&c.agent));
 
     // Handovers, `listens` lines, restart warnings and hints, now that every change is known. A
     // provider that fails to name its gateway or give its hint stops the plan for that agent.
@@ -1961,34 +2001,47 @@ fn escadre_ids_on_host(
     Some(d)
 }
 
+/// The file a local `file:` id names, without its `#` part.
+pub(crate) fn file_path(id: &str) -> Option<&str> {
+    id.strip_prefix("file:")?.split('#').next()
+}
+
 /// `resource/through-link` for the first managed file under `spec`'s workspace whose path goes
 /// through a link below the workspace folder, which may itself be a link (DECISIONS 177 (b)):
 /// a write there would land wherever the link leads.
 fn through_workspace_link(spec: &AgentSpec, rendered: &[Resource]) -> Option<Diagnostic> {
     let workspace = Path::new(spec.workspace.as_deref()?);
     rendered.iter().find_map(|resource| {
-        let path = resource.id.strip_prefix("file:")?.split('#').next()?;
-        let relative = Path::new(path).strip_prefix(workspace).ok()?;
-        let mut at = workspace.to_path_buf();
-        for part in relative.parent()?.components() {
-            at.push(part);
-            if std::fs::symlink_metadata(&at).is_ok_and(|m| m.file_type().is_symlink()) {
-                let link = at.strip_prefix(workspace).ok()?;
-                return Some(
-                    Diagnostic::error(
-                        "resource/through-link",
-                        format!(
-                            "{} goes through a link at {}, so Escadre won't write there",
-                            relative.display(),
-                            link.display()
-                        ),
-                    )
-                    .with_fix("replace the link with a folder"),
-                );
-            }
-        }
-        None
+        let path = Path::new(file_path(&resource.id)?);
+        path.starts_with(workspace)
+            .then(|| link_on_the_way(workspace, path))
+            .flatten()
     })
+}
+
+/// `resource/through-link` when a folder between `base` (itself allowed to be a link) and the
+/// file `path` under it is a link; both paths are shown relative to `base`.
+fn link_on_the_way(base: &Path, path: &Path) -> Option<Diagnostic> {
+    let relative = path.strip_prefix(base).ok()?;
+    let mut at = base.to_path_buf();
+    for part in relative.parent()?.components() {
+        at.push(part);
+        if std::fs::symlink_metadata(&at).is_ok_and(|m| m.file_type().is_symlink()) {
+            let link = at.strip_prefix(base).ok()?;
+            return Some(
+                Diagnostic::error(
+                    "resource/through-link",
+                    format!(
+                        "{} goes through a link at {}, so Escadre won't write there",
+                        relative.display(),
+                        link.display()
+                    ),
+                )
+                .with_fix("replace the link with a folder"),
+            );
+        }
+    }
+    None
 }
 
 pub(crate) fn failed(error: Error, agent: &str, host: Option<&str>) -> Diagnostic {
@@ -2437,6 +2490,7 @@ pub(crate) fn destroy(
         materialized: recorded_vars(record.resources),
         taken_over: Vec::new(),
         next_inputs: IndexMap::new(),
+        workspace: None,
     })
 }
 

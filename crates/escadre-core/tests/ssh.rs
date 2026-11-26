@@ -766,3 +766,22 @@ fn shows_what_a_host_wrote_on_stderr_only_as_its_runner_does() {
     let masking = SpawnSsh::default().masking(Arc::new(|line: &str| line.replace("xoxb", "<x>")));
     assert_eq!(masking.show("xoxb-1"), "<x>-1");
 }
+
+#[test]
+fn keeps_the_mode_of_the_file_a_remote_write_replaces() {
+    use std::os::unix::fs::PermissionsExt;
+    let (_root, home, fs) = remote();
+    let path = home.join("ws/run.sh");
+    std::fs::create_dir_all(home.join("ws")).unwrap();
+    std::fs::write(&path, "old\n").unwrap();
+    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o750)).unwrap();
+    let shown = path.to_string_lossy().into_owned();
+    fs.write(&shown, "new\n").unwrap();
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), "new\n");
+    let mode = std::fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+    assert_eq!(mode, 0o750);
+    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
+    fs.write(&shown, "again\n").unwrap();
+    let mode = std::fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+    assert_eq!(mode, 0o600);
+}

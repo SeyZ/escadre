@@ -175,6 +175,40 @@ fn ends_what_a_community_provider_started_when_it_ends() {
     }
 }
 
+/// A plugin whose handshake fails has its group killed too, so what it started ends with it.
+#[cfg(unix)]
+#[test]
+fn ends_what_a_community_provider_started_when_its_handshake_fails() {
+    use std::os::unix::fs::PermissionsExt;
+    let (p, bin) = plugin_project();
+    let pid = p.path("child.pid");
+    let wrapper = bin.path().join("escadre-provider-example");
+    std::fs::write(
+        &wrapper,
+        format!(
+            "#!/bin/sh\n/bin/sleep 60 &\necho $! > '{}'\nread line\necho 'not json'\n",
+            pid.display()
+        ),
+    )
+    .unwrap();
+    std::fs::set_permissions(&wrapper, std::fs::Permissions::from_mode(0o755)).unwrap();
+    p.escadre()
+        .env("PATH", bin.path())
+        .arg("validate")
+        .assert()
+        .code(1);
+    let pid = std::fs::read_to_string(&pid).unwrap();
+    let pid = pid.trim();
+    let alive = outlives(pid);
+    if alive {
+        let _ = std::process::Command::new("/bin/kill").arg(pid).status();
+    }
+    assert!(
+        !alive,
+        "the plugin's child {pid} outlived a failed handshake"
+    );
+}
+
 #[test]
 fn still_names_unknown_providers() {
     let (p, bin) = plugin_project();

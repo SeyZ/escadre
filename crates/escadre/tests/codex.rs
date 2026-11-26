@@ -281,3 +281,43 @@ fn trusts_each_hosts_workspace_in_that_hosts_codex_home() {
     assert!(!f.home("ci-2.internal").join(".codex").exists());
     assert!(!f.project.home.path().join("local-codex").exists());
 }
+
+/// DECISIONS 178 (b): your Codex config kept as a link into a dotfiles folder is followed, as
+/// before M11: the link stays, its target gets the trust table and keeps its mode.
+#[test]
+fn writes_your_codex_config_through_its_link_and_keeps_its_mode() {
+    use std::os::unix::fs::PermissionsExt;
+    let p = project_with(&reviewer("codex"));
+    let dotfiles = p.home.path().join("dotfiles");
+    std::fs::create_dir_all(&dotfiles).unwrap();
+    std::fs::create_dir_all(p.home.path().join(".codex")).unwrap();
+    let target = dotfiles.join("codex.toml");
+    let yours = "[tui]\nanimations = false\n";
+    std::fs::write(&target, yours).unwrap();
+    std::fs::set_permissions(&target, std::fs::Permissions::from_mode(0o600)).unwrap();
+    let link = p.home.path().join(".codex/config.toml");
+    std::os::unix::fs::symlink("../dotfiles/codex.toml", &link).unwrap();
+    p.escadre().args(["apply", "--yes"]).assert().code(0);
+    assert!(
+        std::fs::symlink_metadata(&link)
+            .unwrap()
+            .file_type()
+            .is_symlink()
+    );
+    assert_eq!(
+        std::fs::read_to_string(&target).unwrap(),
+        trusted(yours, &workspace(&p))
+    );
+    let mode = std::fs::metadata(&target).unwrap().permissions().mode() & 0o777;
+    assert_eq!(mode, 0o600);
+    p.escadre().args(["destroy", "--yes"]).assert().code(0);
+    assert!(
+        std::fs::symlink_metadata(&link)
+            .unwrap()
+            .file_type()
+            .is_symlink()
+    );
+    assert_eq!(std::fs::read_to_string(&target).unwrap(), yours);
+    let mode = std::fs::metadata(&target).unwrap().permissions().mode() & 0o777;
+    assert_eq!(mode, 0o600);
+}

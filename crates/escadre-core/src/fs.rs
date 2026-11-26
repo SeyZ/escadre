@@ -102,10 +102,15 @@ impl FileSystem for LocalFs {
         }
     }
 
-    /// Missing parents are created, then a temp file is written and renamed over `path`, so a
-    /// link at `path` is replaced by a regular file and its target is never written.
+    /// A link at `path` is followed (a dotfiles setup keeps its link): its target is written
+    /// through a temp file in the target's folder and a rename, keeping the target's mode.
+    /// Missing parents are created. The core replaces a link in an agent's workspace before it
+    /// writes there (DECISIONS 178 (b)).
     fn write(&self, path: &str, content: &str) -> Result<()> {
-        replace(path, content, Modes::Default, |_| Ok(()))
+        let target = followed(Path::new(path));
+        replace(&target.to_string_lossy(), content, Modes::Default, |_| {
+            Ok(())
+        })
     }
 
     fn remove(&self, path: &str, prune_up_to: Option<&str>) -> Result<()> {
@@ -184,6 +189,19 @@ impl FileSystem for LocalFs {
         entries.sort_by(|a, b| a.name.as_bytes().cmp(b.name.as_bytes()));
         Ok(Some(entries))
     }
+}
+
+/// Where `path` leads when it is a link, followed to the end as written (dangling or not), else
+/// `path`. More than 40 links stop at the last one, whose write then fails.
+fn followed(path: &Path) -> std::path::PathBuf {
+    let mut at = path.to_path_buf();
+    for _ in 0..40 {
+        match std::fs::read_link(&at) {
+            Ok(target) => at = at.parent().unwrap_or(Path::new("/")).join(target),
+            Err(_) => break,
+        }
+    }
+    at
 }
 
 /// Removes empty parents of `path` strictly inside `boundary`, nearest first, stopping at the

@@ -271,6 +271,7 @@ fn write(
         .cloned()
         .unwrap_or_default();
     let (ctx, id) = reach(change, resource, provider, hosts)?;
+    unlink_in_workspace(change, resource, id)?;
     let to_write = Resource {
         id: id.to_string(),
         label: resource.label.clone(),
@@ -279,6 +280,31 @@ fn write(
         uploads: resource.uploads.clone(),
     };
     provider.write(&to_write, &ctx)
+}
+
+/// Removes a link at the local file `id` names when it sits in `change`'s workspace, so the
+/// write replaces it with a regular file instead of following it (DECISIONS 178 (b)). Outside
+/// the workspace (the tool's own config in your home) the link is left for the write to follow.
+fn unlink_in_workspace(change: &AgentChange, resource: &ResourceChange, id: &str) -> Result<()> {
+    if resource.host.is_some() || resource.account.is_some() {
+        return Ok(());
+    }
+    let (Some(workspace), Some(path)) = (change.workspace.as_deref(), crate::plan::file_path(id))
+    else {
+        return Ok(());
+    };
+    let path = std::path::Path::new(path);
+    if !path.starts_with(workspace)
+        || !std::fs::symlink_metadata(path).is_ok_and(|m| m.file_type().is_symlink())
+    {
+        return Ok(());
+    }
+    std::fs::remove_file(path).map_err(|e| {
+        escadre_provider::Error::Message(format!(
+            "can't replace the link at {}: {e}",
+            path.display()
+        ))
+    })
 }
 
 /// The context of the host or account `resource`, of `change`, lives on, and its id as the

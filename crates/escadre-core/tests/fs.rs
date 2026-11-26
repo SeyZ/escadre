@@ -152,40 +152,54 @@ fn exists_returns_false_when_a_path_component_is_a_file() {
     assert_eq!(LocalFs.exists(&path(&dir, "a/b/c")), Ok(false));
 }
 
+/// DECISIONS 178 (b): a link at the path is followed, as for your dotfiles: its target is
+/// replaced in its own folder and keeps its mode; the link stays. (The core replaces a link in an
+/// agent's workspace before it writes there.)
 #[test]
-fn replaces_a_link_at_the_path_instead_of_writing_through_it() {
-    let dir = write_fixture(&[("outside/victim.txt", "mine\n"), ("ws/keep", "")]);
-    let link = dir.path().join("ws/CLAUDE.md");
-    std::os::unix::fs::symlink(dir.path().join("outside/victim.txt"), &link).unwrap();
+fn writes_a_links_target_in_place_and_keeps_its_mode() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = write_fixture(&[("dotfiles/codex.toml", "mine\n"), ("home/.codex/keep", "")]);
+    let target = dir.path().join("dotfiles/codex.toml");
+    std::fs::set_permissions(&target, std::fs::Permissions::from_mode(0o600)).unwrap();
+    let link = dir.path().join("home/.codex/config.toml");
+    std::os::unix::fs::symlink("../../dotfiles/codex.toml", &link).unwrap();
     LocalFs
-        .write(&path(&dir, "ws/CLAUDE.md"), "managed\n")
+        .write(&path(&dir, "home/.codex/config.toml"), "managed\n")
         .unwrap();
-    assert_eq!(
-        std::fs::read_to_string(dir.path().join("outside/victim.txt")).unwrap(),
-        "mine\n"
-    );
-    let meta = std::fs::symlink_metadata(&link).unwrap();
-    assert!(meta.file_type().is_file());
-    assert_eq!(std::fs::read_to_string(&link).unwrap(), "managed\n");
-    assert!(!dir.path().join("ws/CLAUDE.md.escadre-tmp").exists());
-}
-
-#[test]
-fn replaces_a_dangling_link_and_a_leftover_temp_file_without_creating_the_target() {
-    let dir = write_fixture(&[("ws/CLAUDE.md.escadre-tmp", "half a write")]);
-    let link = dir.path().join("ws/CLAUDE.md");
-    std::os::unix::fs::symlink(dir.path().join("outside/new.txt"), &link).unwrap();
-    LocalFs
-        .write(&path(&dir, "ws/CLAUDE.md"), "managed\n")
-        .unwrap();
-    assert!(!dir.path().join("outside").exists());
     assert!(
         std::fs::symlink_metadata(&link)
             .unwrap()
             .file_type()
-            .is_file()
+            .is_symlink()
     );
-    assert!(!dir.path().join("ws/CLAUDE.md.escadre-tmp").exists());
+    assert_eq!(std::fs::read_to_string(&target).unwrap(), "managed\n");
+    assert_eq!(mode(&target.to_string_lossy()), 0o600);
+    assert!(!dir.path().join("dotfiles/codex.toml.escadre-tmp").exists());
+    assert!(
+        !dir.path()
+            .join("home/.codex/config.toml.escadre-tmp")
+            .exists()
+    );
+}
+
+#[test]
+fn writes_where_a_dangling_link_leads() {
+    let dir = write_fixture(&[("home/.codex/keep", "")]);
+    let link = dir.path().join("home/.codex/config.toml");
+    std::os::unix::fs::symlink(dir.path().join("dotfiles/new.toml"), &link).unwrap();
+    LocalFs
+        .write(&path(&dir, "home/.codex/config.toml"), "managed\n")
+        .unwrap();
+    assert!(
+        std::fs::symlink_metadata(&link)
+            .unwrap()
+            .file_type()
+            .is_symlink()
+    );
+    assert_eq!(
+        std::fs::read_to_string(dir.path().join("dotfiles/new.toml")).unwrap(),
+        "managed\n"
+    );
 }
 
 #[test]

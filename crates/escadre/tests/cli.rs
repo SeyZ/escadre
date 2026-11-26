@@ -980,3 +980,65 @@ fn writes_through_a_workspace_folder_that_is_itself_a_link() {
     );
     assert!(p.path("real-ws/.claude/settings.json").is_file());
 }
+
+/// DECISIONS 178 (a): an update that drops a skill folder refuses a link on the way, before
+/// anything is deleted, however deep the link sits.
+#[test]
+fn refuses_to_remove_a_skill_through_a_link_in_the_workspace() {
+    let p = project(&format!("{REVIEWER}    skills: [./skills/code-review]\n"));
+    std::fs::create_dir_all(p.path("skills/code-review")).unwrap();
+    std::fs::write(
+        p.path("skills/code-review/SKILL.md"),
+        "---\nname: code-review\ndescription: Review code.\n---\n\nReview it.\n",
+    )
+    .unwrap();
+    p.escadre().args(["apply", "--yes"]).assert().code(0);
+    let outside = p.home.path().join("outside/s2");
+    std::fs::create_dir_all(outside.join("code-review")).unwrap();
+    std::fs::write(outside.join("code-review/SKILL.md"), "victim's own skill\n").unwrap();
+    std::fs::remove_dir_all(p.path("ws/.claude/skills")).unwrap();
+    std::os::unix::fs::symlink(&outside, p.path("ws/.claude/skills")).unwrap();
+    std::fs::write(
+        p.path("escadre.yaml"),
+        format!("{TOOLS}agents:\n  reviewer:\n{REVIEWER}"),
+    )
+    .unwrap();
+    let error = "  ✕ reviewer: .claude/skills/code-review/SKILL.md goes through a link at .claude/skills, so Escadre won't write there\n    → replace the link with a folder\n";
+    for args in [&["plan"][..], &["apply", "--yes"]] {
+        p.escadre()
+            .args(args)
+            .assert()
+            .code(1)
+            .stdout("")
+            .stderr(error);
+    }
+    assert_eq!(
+        std::fs::read_to_string(outside.join("code-review/SKILL.md")).unwrap(),
+        "victim's own skill\n"
+    );
+}
+
+/// DECISIONS 178 (a): destroy refuses a link on the way to a file it removes.
+#[test]
+fn refuses_to_destroy_through_a_link_in_the_workspace() {
+    let p = project(REVIEWER);
+    p.escadre().args(["apply", "--yes"]).assert().code(0);
+    let yours = p.home.path().join(".claude");
+    std::fs::create_dir_all(&yours).unwrap();
+    std::fs::write(yours.join("settings.json"), "{\"mine\": true}\n").unwrap();
+    std::fs::remove_dir_all(p.path("ws/.claude")).unwrap();
+    std::os::unix::fs::symlink(&yours, p.path("ws/.claude")).unwrap();
+    let out = p.escadre().args(["destroy", "--yes"]).output().unwrap();
+    assert_eq!(
+        (out.status.code(), String::from_utf8(out.stderr).unwrap()),
+        (
+            Some(1),
+            "  ✕ reviewer: ws/.claude/settings.json goes through a link at ws/.claude, so Escadre won't write there\n    → replace the link with a folder\n".to_string()
+        )
+    );
+    assert_eq!(
+        std::fs::read_to_string(yours.join("settings.json")).unwrap(),
+        "{\"mine\": true}\n"
+    );
+    assert!(p.path("ws/CLAUDE.md").exists());
+}

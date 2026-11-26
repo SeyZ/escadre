@@ -431,9 +431,19 @@ impl SshFs {
         let p = shell_quote(path);
         let temp = shell_quote(&format!("{path}.escadre-tmp"));
         let error_msg = shell_quote(&format!("{path}: is a directory"));
-        let umask = if private { "umask 077 && " } else { "" };
+        // A private file is 600. Any other keeps the mode of the file it replaces, read from
+        // `ls` (portable, unlike `stat`) and given to `chmod` in symbolic form.
+        let (umask, keep) = match private {
+            true => ("umask 077 && ", String::new()),
+            false => (
+                "",
+                format!(
+                    " && {{ [ ! -f {p} ] || {{ m=$(ls -lLd -- {p} | cut -c2-10) && chmod \"u=$(printf %s \"$m\" | cut -c1-3 | tr -d 'ST-'),g=$(printf %s \"$m\" | cut -c4-6 | tr -d 'ST-'),o=$(printf %s \"$m\" | cut -c7-9 | tr -d 'ST-')\" {temp}; }}; }}"
+                ),
+            ),
+        };
         let command = format!(
-            "if [ -d {p} ]; then echo {error_msg} >&2; exit 1; fi; {umask}mkdir -p {} && rm -f {temp} && (set -C && cat > {temp}) && mv -f {temp} {p} || {{ rm -f {temp}; exit 1; }}",
+            "if [ -d {p} ]; then echo {error_msg} >&2; exit 1; fi; {umask}mkdir -p {} && rm -f {temp} && (set -C && cat > {temp}){keep} && mv -f {temp} {p} || {{ rm -f {temp}; exit 1; }}",
             shell_quote(dir)
         );
         self.exec(&command, Some(content), &[0]).map(|_| ())
