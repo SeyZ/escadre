@@ -15,7 +15,7 @@ use crate::grammar::{
     RESERVED_TOOL_NAMES, VariableForm, is_name, malformed_variable, parse_budget, variable_form,
 };
 use crate::load::{LoadedConfig, RawAgent, RawTarget, RawTool, dotted};
-use crate::paths::resolve_path;
+use crate::paths::{normalize, resolve_path};
 use crate::rights::parse_right;
 use crate::targets::{BadHost, Host, ResolvedTarget, parse_host};
 use crate::team::{self, Audience};
@@ -856,6 +856,16 @@ impl<'a> Resolver<'a> {
             .with_fix(format!("use workspace: ~/agents/{name}"));
             self.push(d, at(&["workspace".into()]));
         }
+        if let Some(workspace) = &raw.workspace
+            && is_home(workspace, on_hosts, &self.config.dir, home)
+        {
+            let d = Diagnostic::error(
+                "workspace/home",
+                "its workspace is your home folder, so Escadre would write your own settings as the agent's",
+            )
+            .with_fix(format!("use a folder under your home, such as ~/agents/{name}"));
+            self.push(d, at(&["workspace".into()]));
+        }
         // The channels it listens to, in `listens` order, and what its provider can't do with them.
         // Like tools, a channel listed twice is used once.
         let mut seen_channels: HashSet<String> = HashSet::new();
@@ -1467,4 +1477,31 @@ fn walk(
         }
     }
     Ok(())
+}
+
+/// Whether the workspace `written` is the home: `~` itself (taken as written elsewhere), or a
+/// path that leads there after `~/` is expanded and `.` and `..` are resolved. On this machine
+/// it is also compared with links resolved, so `$HOME` written out or a link to the home count;
+/// on a host (`on_hosts`) only the `~/` forms can be told before the host is reached.
+fn is_home(written: &str, on_hosts: bool, dir: &Path, home: &str) -> bool {
+    if written == "~" {
+        return !on_hosts;
+    }
+    if on_hosts {
+        // A stand-in home deep enough that `~/..` can't lead back to it.
+        const HOME: &str = "/escadre/stand-in/home";
+        return written.starts_with("~/")
+            && resolve_path(written, Path::new("/"), HOME) == Path::new(HOME);
+    }
+    let workspace = resolve_path(written, dir, home);
+    if workspace == normalize(Path::new(home)) {
+        return true;
+    }
+    match (
+        std::fs::canonicalize(&workspace),
+        std::fs::canonicalize(home),
+    ) {
+        (Ok(workspace), Ok(home)) => workspace == home,
+        _ => false,
+    }
 }

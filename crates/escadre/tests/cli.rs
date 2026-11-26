@@ -913,3 +913,32 @@ fn replaces_a_committed_link_at_a_managed_file_instead_of_writing_through_it() {
         .code(0)
         .stdout("\n  No drift. Everything matches the last apply.\n");
 }
+
+#[test]
+fn refuses_a_workspace_that_is_your_home_before_writing_anything() {
+    for workspace in ["~", "~/", "HOME", "LINK"] {
+        let p = project(REVIEWER);
+        let home = p.home.path().to_string_lossy().into_owned();
+        let link = p.path("home-link");
+        std::os::unix::fs::symlink(p.home.path(), &link).unwrap();
+        let workspace = workspace
+            .replace("HOME", &home)
+            .replace("LINK", &link.to_string_lossy());
+        std::fs::write(
+            p.path("escadre.yaml"),
+            format!(
+                "{TOOLS}agents:\n  reviewer:\n{}",
+                REVIEWER.replace("./ws", &format!("\"{workspace}\""))
+            ),
+        )
+        .unwrap();
+        let before = p.home_snapshot();
+        for args in [&["validate"][..], &["plan"], &["apply", "--yes"]] {
+            p.escadre().args(args).assert().code(1).stdout("").stderr(
+                "  ✕ reviewer: its workspace is your home folder, so Escadre would write your own settings as the agent's  escadre.yaml:9:5\n    → use a folder under your home, such as ~/agents/reviewer\n",
+            );
+        }
+        assert_eq!(p.home_snapshot(), before, "{workspace}");
+        assert!(!p.path(".escadre").exists());
+    }
+}
