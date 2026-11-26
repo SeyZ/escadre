@@ -226,21 +226,20 @@ fn follows_a_dangling_symlink_to_where_it_would_write() {
     }
     assert!(!Path::new(&t.path("other/created.md")).exists());
     assert!(!Path::new(&t.path("other/missing")).exists());
-    // A dangling link that points under the root is written through.
+    // A dangling link that points under the root is allowed, and replaced by the write.
     std::os::unix::fs::symlink(t.path("root/later.md"), t.path("root/inside")).unwrap();
     fs.write(&t.path("root/inside"), "x\n").unwrap();
-    assert_eq!(
-        std::fs::read_to_string(t.path("root/later.md")).unwrap(),
-        "x\n"
-    );
+    assert_eq!(fs.read(&t.path("root/inside")), Ok(Some("x\n".into())));
+    assert!(!Path::new(&t.path("root/later.md")).exists());
     // A relative link counts from where it stands.
     std::os::unix::fs::symlink("sub/new.md", t.path("root/relative-inside")).unwrap();
     std::fs::create_dir(t.path("root/sub")).unwrap();
     fs.write(&t.path("root/relative-inside"), "y\n").unwrap();
     assert_eq!(
-        std::fs::read_to_string(t.path("root/sub/new.md")).unwrap(),
-        "y\n"
+        fs.read(&t.path("root/relative-inside")),
+        Ok(Some("y\n".into()))
     );
+    assert!(!Path::new(&t.path("root/sub/new.md")).exists());
 }
 
 #[test]
@@ -340,8 +339,6 @@ fn resolves_a_relative_symlink_from_the_directory_it_stands_in() {
     let inside = t.path("root/dir/in");
     fs.write(&inside, "kept\n").unwrap();
     assert_eq!(fs.read(&inside), Ok(Some("kept\n".into())));
-    assert_eq!(
-        std::fs::read_to_string(t.path("root/kept/notes.md")).unwrap(),
-        "kept\n"
-    );
+    // The write replaced the link, so its target was never created.
+    assert!(!Path::new(&t.path("root/kept/notes.md")).exists());
 }

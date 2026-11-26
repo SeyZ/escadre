@@ -151,3 +151,73 @@ fn exists_returns_false_when_a_path_component_is_a_file() {
     assert_eq!(LocalFs.exists(&path(&dir, "a/b")), Ok(false));
     assert_eq!(LocalFs.exists(&path(&dir, "a/b/c")), Ok(false));
 }
+
+#[test]
+fn replaces_a_link_at_the_path_instead_of_writing_through_it() {
+    let dir = write_fixture(&[("outside/victim.txt", "mine\n"), ("ws/keep", "")]);
+    let link = dir.path().join("ws/CLAUDE.md");
+    std::os::unix::fs::symlink(dir.path().join("outside/victim.txt"), &link).unwrap();
+    LocalFs
+        .write(&path(&dir, "ws/CLAUDE.md"), "managed\n")
+        .unwrap();
+    assert_eq!(
+        std::fs::read_to_string(dir.path().join("outside/victim.txt")).unwrap(),
+        "mine\n"
+    );
+    let meta = std::fs::symlink_metadata(&link).unwrap();
+    assert!(meta.file_type().is_file());
+    assert_eq!(std::fs::read_to_string(&link).unwrap(), "managed\n");
+    assert!(!dir.path().join("ws/CLAUDE.md.escadre-tmp").exists());
+}
+
+#[test]
+fn replaces_a_dangling_link_and_a_leftover_temp_file_without_creating_the_target() {
+    let dir = write_fixture(&[("ws/CLAUDE.md.escadre-tmp", "half a write")]);
+    let link = dir.path().join("ws/CLAUDE.md");
+    std::os::unix::fs::symlink(dir.path().join("outside/new.txt"), &link).unwrap();
+    LocalFs
+        .write(&path(&dir, "ws/CLAUDE.md"), "managed\n")
+        .unwrap();
+    assert!(!dir.path().join("outside").exists());
+    assert!(
+        std::fs::symlink_metadata(&link)
+            .unwrap()
+            .file_type()
+            .is_file()
+    );
+    assert!(!dir.path().join("ws/CLAUDE.md.escadre-tmp").exists());
+}
+
+#[test]
+fn refuses_a_link_planted_at_the_temp_path() {
+    let dir = write_fixture(&[("outside/victim.txt", "mine\n"), ("ws/keep", "")]);
+    std::os::unix::fs::symlink(
+        dir.path().join("outside/victim.txt"),
+        dir.path().join("ws/CLAUDE.md.escadre-tmp"),
+    )
+    .unwrap();
+    LocalFs
+        .write(&path(&dir, "ws/CLAUDE.md"), "managed\n")
+        .unwrap();
+    assert_eq!(
+        std::fs::read_to_string(dir.path().join("outside/victim.txt")).unwrap(),
+        "mine\n"
+    );
+    assert_eq!(
+        LocalFs.read(&path(&dir, "ws/CLAUDE.md")),
+        Ok(Some("managed\n".into()))
+    );
+}
+
+#[test]
+fn keeps_the_mode_of_the_file_it_replaces() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = write_fixture(&[("ws/run.sh", "old\n")]);
+    let script = path(&dir, "ws/run.sh");
+    std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o750)).unwrap();
+    LocalFs.write(&script, "new\n").unwrap();
+    assert_eq!(mode(&script), 0o750);
+    let fresh = path(&dir, "ws/new.md");
+    LocalFs.write(&fresh, "x\n").unwrap();
+    assert_eq!(mode(&fresh) & 0o600, 0o600);
+}

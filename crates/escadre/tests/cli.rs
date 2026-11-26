@@ -883,3 +883,33 @@ fn reads_no_env_file_for_masking_when_no_plugin_starts() {
     assert!(made.success());
     as_before(&run);
 }
+
+#[test]
+fn replaces_a_committed_link_at_a_managed_file_instead_of_writing_through_it() {
+    let p = project(REVIEWER);
+    p.escadre().args(["apply", "--yes"]).assert().code(0);
+    // A file outside the project that the run may reach (the jail allows the home).
+    let victim = p.home.path().join("victim.txt");
+    std::fs::write(&victim, "mine\n").unwrap();
+    let managed = p.path("ws/CLAUDE.md");
+    std::fs::remove_file(&managed).unwrap();
+    std::os::unix::fs::symlink(&victim, &managed).unwrap();
+    p.escadre()
+        .args(["apply", "--yes"])
+        .assert()
+        .code(0)
+        .stdout(contains("  ✓ reviewer  claude-code  updated"));
+    assert_eq!(std::fs::read_to_string(&victim).unwrap(), "mine\n");
+    assert!(
+        std::fs::symlink_metadata(&managed)
+            .unwrap()
+            .file_type()
+            .is_file()
+    );
+    assert!(p.read("ws/CLAUDE.md").contains("Review pull requests."));
+    p.escadre()
+        .arg("drift")
+        .assert()
+        .code(0)
+        .stdout("\n  No drift. Everything matches the last apply.\n");
+}
