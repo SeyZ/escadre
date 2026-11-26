@@ -573,3 +573,68 @@ fn never_asks_a_community_provider_to_inspect_render_or_read() {
     );
     assert!(read(&log).contains("\"method\":\"render\""));
 }
+
+/// `plan --offline --json` when the recorded state names a provider that isn't installed: no
+/// `changes`.
+const UNAVAILABLE: &str = r#"{
+  "version": 1,
+  "command": "plan",
+  "offline": true,
+  "ok": false,
+  "diagnostics": [
+    {
+      "severity": "error",
+      "code": "provider/unavailable",
+      "message": "provider \"nonexistent\" isn't available for ghost",
+      "fix": "install escadre-provider-nonexistent, or remove ghost from .escadre/state.json",
+      "agent": "ghost"
+    }
+  ]
+}
+"#;
+
+/// Exit codes as `plan`'s: an error offline finds prints no plan and exits 1, so a pull
+/// request's check fails.
+#[test]
+fn fails_like_plan_when_offline_finds_an_error() {
+    let p = project_with(
+        "agents:\n  reviewer:\n    provider: claude-code\n    owner: \"@alice\"\n    workspace: ./ws\n    role: ./reviewer.md\n",
+    );
+    p.escadre().args(["apply", "--yes"]).assert().success();
+    // A record of a provider that isn't installed here.
+    let mut state: Value = serde_json::from_str(&p.read(".escadre/state.json")).unwrap();
+    let rights = state["agents"]["reviewer"]["rights"].clone();
+    state["agents"]["ghost"] =
+        json!({ "provider": "nonexistent", "rights": rights, "resources": {} });
+    std::fs::write(
+        p.path(".escadre/state.json"),
+        serde_json::to_string_pretty(&state).unwrap(),
+    )
+    .unwrap();
+    p.escadre()
+        .args(["plan", "--offline"])
+        .assert()
+        .code(1)
+        .stdout("")
+        .stderr("  ✕ ghost: provider \"nonexistent\" isn't available for ghost\n    → install escadre-provider-nonexistent, or remove ghost from .escadre/state.json\n");
+    p.escadre()
+        .args(["plan", "--offline", "--json"])
+        .assert()
+        .code(1)
+        .stderr("")
+        .stdout(UNAVAILABLE);
+}
+
+/// Offline keeps the config's channel warnings and `owner/missing`, in `plan`'s order.
+#[test]
+fn keeps_the_configs_channel_warnings_and_owner_missing_offline() {
+    let p = project_with(
+        "people: {}\nchannels:\n  alerts:\n    type: telegram\n    token: ${ALERTS_BOT_TOKEN}\n    users: [123456789]\nagents:\n  support:\n    provider: hermes\n    role: ./reviewer.md\n    listens: [alerts]\n",
+    );
+    p.escadre()
+        .args(["plan", "--offline"])
+        .assert()
+        .code(0)
+        .stdout("\n  + support  hermes  create\n      + listens  alerts\n\n  1 to create\n  Offline: compared escadre.yaml with the recorded state only. No host, account or file was read.\n")
+        .stderr("  ! support: hermes support for channels through one gateway per profile is experimental  escadre.yaml:11:15\n    → test it after apply, or remove alerts from listens\n  ! support has no owner  escadre.yaml:8:3\n    → add owner: \"@you\" or owner: you@example.com to each agent\n");
+}
