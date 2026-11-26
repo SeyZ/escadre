@@ -1,4 +1,4 @@
-//! The local state lock (M7 spec §10): `apply`, `destroy` and `import --yes` hold
+//! The local state lock (M7 spec §10): `apply`, `destroy`, `import --yes` and `state push` hold
 //! `<config dir>/.escadre/state.lock` while they read and write state, so two of them on one
 //! machine never write it at once. M9 spec §7.2 and §7.3: the record also says who took it, when
 //! and on which machine, a lock taken on another machine is never judged by a local pid, and a
@@ -805,10 +805,10 @@ enum Attempt {
 }
 
 impl StateLock {
-    /// Takes the lock for `command` (`apply`, `destroy`, `import`), before state is read, with
-    /// `create_new`. A live lock is `state/locked`; a stale one is taken over (and the warning
-    /// `state/stale-lock` returned) only while holding `state.lock.takeover`, so two commands
-    /// that find the same stale lock can't both take it.
+    /// Takes the lock for `command` (`apply`, `destroy`, `import`, `state push`), before state is
+    /// read, with `create_new`. A live lock is `state/locked`; a stale one is taken over (and the
+    /// warning `state/stale-lock` returned) only while holding `state.lock.takeover`, so two
+    /// commands that find the same stale lock can't both take it.
     pub fn acquire(
         dir: &Path,
         command: &str,

@@ -1404,14 +1404,17 @@ fn shown_name(name: &str) -> String {
 
 /// `state/dirty` naming `first` (as shown), and how many `more` files aren't committed.
 fn dirty(first: &str, more: usize) -> Error {
-    let files = match more {
-        0 => format!("{first} isn't"),
-        more => format!("{first} and {more} more aren't"),
+    let (files, fix) = match more {
+        0 => (format!("{first} isn't"), "commit and push it, then rerun"),
+        more => (
+            format!("{first} and {more} more aren't"),
+            "commit and push them, then rerun",
+        ),
     };
     state_error(
         "state/dirty",
         format!("{files} committed, so the state couldn't name the commit it came from"),
-        "commit and push it, then rerun",
+        fix,
     )
 }
 

@@ -606,7 +606,9 @@ fn check_shared_state(
         checks.found("state", d.clone(), None);
     }
     let configured: Vec<&str> = r.agents.iter().map(|a| a.spec.name.as_str()).collect();
-    for d in imported_diagnostics(&snapshot.state, &configured, &store.location(), true) {
+    let file = config.file_name();
+    let found = imported_diagnostics(&snapshot.state, &configured, &store.location(), true, &file);
+    for d in found {
         checks.found("state", d, None);
     }
     imported_view(&snapshot.state, &configured).0

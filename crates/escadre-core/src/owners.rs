@@ -107,7 +107,7 @@ pub fn code_owners(
                         "{shown} goes through a link, so a CODEOWNERS line can't cover what it points to"
                     ),
                 )
-                .with_fix("point escadre.yaml at the real path"),
+                .with_fix(format!("point {} at the real path", config.file_name())),
                 Err(Skip::Case(disk)) => {
                     let disk = shown::name(Kind::File, &disk);
                     Diagnostic::warning(

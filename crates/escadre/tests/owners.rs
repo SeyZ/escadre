@@ -444,7 +444,7 @@ fn refuses_an_add_value_that_isnt_an_owner_before_reading_any_config() {
         (
             Some(1),
             String::new(),
-            "  ✕ \"alice\" (from --add) isn't an email, a @handle or a @org/team\n    → write owner: \"@alice\", with the quotes\n  ✕ \"not one\" (from --add) isn't an email, a @handle or a @org/team\n    → use an email, or a quoted \"@handle\" or \"@org/team\"\n".to_string()
+            "  ✕ \"alice\" (from --add) isn't an email, a @handle or a @org/team\n    → pass it quoted, for example --add '@alice'\n  ✕ \"not one\" (from --add) isn't an email, a @handle or a @org/team\n    → use an email, or a quoted \"@handle\" or \"@org/team\"\n".to_string()
         )
     );
     let expected = serde_json::json!({
@@ -455,7 +455,7 @@ fn refuses_an_add_value_that_isnt_an_owner_before_reading_any_config() {
             "severity": "error",
             "code": "owner/format",
             "message": "\"alice\" (from --add) isn't an email, a @handle or a @org/team",
-            "fix": "write owner: \"@alice\", with the quotes"
+            "fix": "pass it quoted, for example --add '@alice'"
         }]
     });
     assert_eq!(

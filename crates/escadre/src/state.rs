@@ -125,7 +125,8 @@ fn push(
     }
     // The file as written on the command line names it in every message, cleaned like a value
     // read from the state (DECISIONS 156 (e)).
-    let shown = shown::name(Kind::File, &file.display().to_string());
+    let typed = file.display().to_string();
+    let shown = shown::name(Kind::File, &typed);
     let fix = format!("fix {shown}, then rerun escadre state push");
     let bytes = match std::fs::read(file) {
         Ok(bytes) => bytes,
@@ -156,14 +157,8 @@ fn push(
     }
     let snapshot = match store.snapshot(report, &[]) {
         Ok(snapshot) => snapshot,
-        Err(mut error) => {
-            // Apply's fix says to apply again; here it's the push to run again.
-            if error.code == "state/lock-lost" {
-                error.fix = Some(
-                    "run escadre plan to check the state, then run escadre state push again".into(),
-                );
-            }
-            report.fail(*error);
+        Err(error) => {
+            report.fail(push_again(*error));
             return store.release(1, report);
         }
     };
@@ -208,15 +203,37 @@ fn push(
             return store.release(0, report);
         }
     }
-    if let Err(error) = store.inner.save(&pushed) {
-        report.fail(error.into_diagnostic("state/write-failed"));
+    if let Err(error) = store.save(&pushed) {
+        report.fail(push_again(*error));
         return store.release(1, report);
     }
-    report.state_pushed(&shown, agents, previous, &location);
+    report.state_pushed(
+        &shown,
+        shown::name_json(&typed),
+        agents,
+        previous,
+        &location,
+    );
     store.release(0, report)
 }
 
 /// The agents a state holds: applied and imported.
 fn agents_in(state: &State) -> usize {
     state.agents.len() + state.imported.len()
+}
+
+/// `error` with the fix `state push` gives (DECISIONS 155 (b)): where apply's says to apply
+/// again, the push is what to run again.
+fn push_again(mut error: Diagnostic) -> Diagnostic {
+    error.fix = match error.code.as_str() {
+        "state/lock-lost" => {
+            Some("run escadre plan to check the state, then run escadre state push again".into())
+        }
+        "state/conflict" => Some(
+            "someone removed the lock with --force-unlock: run escadre plan, then run escadre state push again"
+                .into(),
+        ),
+        _ => error.fix,
+    };
+    error
 }

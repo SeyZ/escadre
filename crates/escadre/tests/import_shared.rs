@@ -217,7 +217,7 @@ fn refuses_a_bad_owner_flag_before_anything_and_takes_owner_on_import_only() {
         (
             Some(1),
             String::new(),
-            "  ✕ \"alice\" (from --owner) isn't an email, a @handle or a @org/team\n    → write owner: \"@alice\", with the quotes\n".to_string()
+            "  ✕ \"alice\" (from --owner) isn't an email, a @handle or a @org/team\n    → pass it quoted, for example --owner '@alice'\n".to_string()
         )
     );
     assert_eq!(s.fleet.project.read("escadre.yaml"), config);
@@ -238,7 +238,7 @@ fn refuses_a_bad_owner_flag_before_anything_and_takes_owner_on_import_only() {
         ),
         (
             "--init-state",
-            "Start the shared state from nothing (first apply only)",
+            "Start the shared state from nothing (when there's none yet)",
         ),
     ] {
         assert!(

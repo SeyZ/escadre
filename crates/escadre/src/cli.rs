@@ -80,7 +80,7 @@ pub enum Command {
         /// Remove the lock an interrupted run left, then continue
         #[arg(long, value_name = "ID", value_parser = lock_id, help_heading = "State")]
         force_unlock: Option<String>,
-        /// Start the shared state from nothing (first apply only)
+        /// Start the shared state from nothing (when there's none yet)
         #[arg(long, help_heading = "State")]
         init_state: bool,
     },
@@ -114,12 +114,12 @@ pub enum StateCommand {
         #[arg(value_name = "FILE")]
         file: PathBuf,
         /// Remove the lock an interrupted run left, then continue
-        #[arg(long, value_name = "ID", value_parser = lock_id)]
+        #[arg(long, value_name = "ID", value_parser = lock_id, help_heading = "State")]
         force_unlock: Option<String>,
     },
     /// Remove a lock an interrupted run left
     Unlock {
-        /// the lock's id, as the message about it names it
+        /// The lock's id, as the message about it names it
         #[arg(value_name = "ID", value_parser = lock_id)]
         id: String,
     },

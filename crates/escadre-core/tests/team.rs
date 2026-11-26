@@ -326,8 +326,12 @@ fn names_the_flag_a_bad_owner_came_from() {
                 "owner/format",
                 "\"alice\" (from --add) isn't an email, a @handle or a @org/team"
             )
-            .with_fix("write owner: \"@alice\", with the quotes")
+            .with_fix("pass it quoted, for example --add '@alice'")
         )
+    );
+    assert_eq!(
+        check_owner("alice", Some("--owner")).and_then(|d| d.fix),
+        Some("pass it quoted, for example --owner '@alice'".to_string())
     );
     assert_eq!(
         check_owner("alice smith", Some("--owner")),
@@ -867,6 +871,20 @@ fn refuses_an_unknown_state_backend() {
                 .with_path(path(&["state", "backend"]))
                 .with_location(at(2, 3))
         ]
+    );
+}
+
+#[test]
+fn quotes_an_unknown_state_backend_like_every_other_value() {
+    // DECISIONS 129 R7: escaped, and hidden when it looks like a secret.
+    let backend = |value: &str| {
+        let config = format!("state:\n  backend: '{value}'\n{AGENTS}");
+        load(&config).diagnostics[0].message.clone()
+    };
+    assert_eq!(backend("s\"3"), "unknown state backend \"s\\\"3\"");
+    assert_eq!(
+        backend("ghp_0123456789abcdefghijABCDEFGHIJ012345"),
+        "unknown state backend (it looks like it holds a secret, so it isn't shown)"
     );
 }
 

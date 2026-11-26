@@ -186,7 +186,13 @@ fn run(cli: &Cli, env: BTreeMap<String, String>, report: &Report, masker: &Maske
         .map(|a| a.spec.name.as_str())
         .collect();
     let git = matches!(config.state_config(), StateConfig::Git { .. });
-    let found = imported_diagnostics(&state, &configured, &store.inner.location(), git);
+    let found = imported_diagnostics(
+        &state,
+        &configured,
+        &store.inner.location(),
+        git,
+        &config.file_name(),
+    );
     if has_errors(&found) {
         if later {
             report.diagnostics(&checks);
@@ -347,6 +353,8 @@ impl Store {
     /// Step 2: the checkout `config` is read from (§7.5 steps 1 to 3). `false` once it failed,
     /// reported.
     pub(crate) fn check_checkout(&mut self, config: &LoadedConfig, report: &Report) -> bool {
+        // The files checked are the ones read only because `load` canonicalizes the config path
+        // first: keep that for any new caller.
         match self.inner.check_checkout(&config_files(config)) {
             Ok(()) => true,
             Err(error) => {
@@ -408,14 +416,10 @@ impl Store {
         report: &Report,
         said: &[Diagnostic],
     ) -> Result<Snapshot, Box<Diagnostic>> {
-        let snapshot = self.inner.read().map_err(|e| {
-            let d = e.into_diagnostic("state/invalid");
-            // The lock is someone else's now, or gone: this run has none left to remove.
-            if d.code == "state/lock-lost" {
-                self.locked = false;
-            }
-            Box::new(d)
-        })?;
+        let snapshot = self
+            .inner
+            .read()
+            .map_err(|e| self.failed(e.into_diagnostic("state/invalid")))?;
         let new: Vec<Diagnostic> = snapshot
             .diagnostics
             .iter()
@@ -429,6 +433,23 @@ impl Store {
                 .map_err(|e| Box::new(e.into_diagnostic("state/git-failed")))?;
         }
         Ok(snapshot)
+    }
+
+    /// Saves `state` under the lock. Err: the error to report; after `state/lock-lost` this run
+    /// has no lock left to remove, as after a read.
+    pub(crate) fn save(&mut self, state: &State) -> Result<(), Box<Diagnostic>> {
+        self.inner
+            .save(state)
+            .map_err(|e| self.failed(e.into_diagnostic("state/write-failed")))
+    }
+
+    /// `d`, boxed, from a read or save under the lock. After `state/lock-lost` the lock is
+    /// someone else's now, or gone: this run has none left to remove.
+    fn failed(&mut self, d: Diagnostic) -> Box<Diagnostic> {
+        if d.code == "state/lock-lost" {
+            self.locked = false;
+        }
+        Box::new(d)
     }
 
     /// Unlocks if this run locked, and returns `code`, or 1 when the unlock fails
@@ -1057,8 +1078,8 @@ mod tests {
         }
     }
 
-    /// A store that only counts its unlocks.
-    struct Unlocks(Arc<Mutex<u32>>);
+    /// A store that only counts its unlocks, and whose save finds the lock lost when `.1`.
+    struct Unlocks(Arc<Mutex<u32>>, bool);
 
     impl StateStore for Unlocks {
         fn location(&self) -> String {
@@ -1077,6 +1098,11 @@ mod tests {
             Ok(())
         }
         fn save(&mut self, _state: &State) -> Result<()> {
+            if self.1 {
+                return Err(
+                    Diagnostic::error("state/lock-lost", "this run's lock was removed").into(),
+                );
+            }
             Ok(())
         }
         fn remove_started(&mut self) -> std::result::Result<(), Box<Diagnostic>> {
@@ -1094,7 +1120,7 @@ mod tests {
     /// A `Store` over `Unlocks`, locked or not, and its count.
     fn counted(locked: bool) -> (Store, Arc<Mutex<u32>>) {
         let count = Arc::new(Mutex::new(0));
-        let mut store = Store::new(Box::new(Unlocks(count.clone())));
+        let mut store = Store::new(Box::new(Unlocks(count.clone(), false)));
         store.locked = locked;
         (store, count)
     }
@@ -1123,5 +1149,19 @@ mod tests {
         }));
         assert!(unwound.is_err());
         assert_eq!(*count.lock().unwrap(), 1, "unwound while locked");
+    }
+
+    /// DECISIONS 155 (b): a save that finds the lock lost leaves this run no lock to remove, as a
+    /// read that finds it lost does.
+    #[test]
+    fn keeps_no_lock_after_a_save_finds_it_lost() {
+        let count = Arc::new(Mutex::new(0));
+        let mut store = Store::new(Box::new(Unlocks(count.clone(), true)));
+        store.locked = true;
+        let error = store.save(&State::empty()).unwrap_err();
+        assert_eq!(error.code, "state/lock-lost");
+        let report = Report::json("state push", Masker::default());
+        assert_eq!(store.release(1, &report), 1);
+        assert_eq!(*count.lock().unwrap(), 0, "nothing to unlock");
     }
 }

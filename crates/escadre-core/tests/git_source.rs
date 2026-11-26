@@ -61,6 +61,7 @@ const REVIEWER: &str =
     "agents:\n  reviewer:\n    provider: claude-code\n    role: ./roles/reviewer.md\n";
 
 const COMMIT_IT: &str = "commit and push it, then rerun";
+const COMMIT_THEM: &str = "commit and push them, then rerun";
 
 fn state(json: &str) -> State {
     serde_json::from_str(json).unwrap()
@@ -262,8 +263,13 @@ fn state_error(code: &str, message: &str, fix: &str) -> Diagnostic {
         .with_path(vec!["state".into()])
 }
 
+/// `state/dirty` with `message`; a message naming more than one file says to commit them.
 fn dirty(message: &str) -> Diagnostic {
-    state_error("state/dirty", message, COMMIT_IT)
+    let fix = match message.contains(" more aren't committed") {
+        true => COMMIT_THEM,
+        false => COMMIT_IT,
+    };
+    state_error("state/dirty", message, fix)
 }
 
 fn outside_repo(path: &str) -> Diagnostic {

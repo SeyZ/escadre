@@ -110,9 +110,11 @@ pub fn check_owner(owner: &str, flag: Option<&str>) -> Option<Diagnostic> {
             let from = flag
                 .map(|flag| format!(" (from {flag})"))
                 .unwrap_or_default();
-            let fix = match owner_kind(&format!("@{owner}")) {
-                Some(_) => format!("write owner: \"@{owner}\", with the quotes"),
-                None => GENERAL.to_string(),
+            // A flag's value is fixed on the command line, where the shell takes the quotes.
+            let fix = match (owner_kind(&format!("@{owner}")), flag) {
+                (Some(_), Some(flag)) => format!("pass it quoted, for example {flag} '@{owner}'"),
+                (Some(_), None) => format!("write owner: \"@{owner}\", with the quotes"),
+                (None, _) => GENERAL.to_string(),
             };
             (format!("{quoted}{from} {WHAT}"), fix)
         }
@@ -391,7 +393,7 @@ const PERSON_FORMAT: &str = "use an email, or a quoted \"@handle\"";
 
 /// `text` in double quotes, `\\` and `"` escaped (DECISIONS 130 (e)), or `None` when it
 /// [`looks_secret`] and mustn't be shown (DECISIONS 129 R7).
-fn quoted(text: &str) -> Option<String> {
+pub(crate) fn quoted(text: &str) -> Option<String> {
     (!looks_secret(text)).then(|| escaped(text))
 }
 

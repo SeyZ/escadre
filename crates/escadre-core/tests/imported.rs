@@ -199,7 +199,13 @@ fn takes_the_imported_record_of_a_configured_agent_as_its_record() {
     );
     assert_eq!(out.plan.imported, ["reviewer"]);
     assert_eq!(
-        imported_diagnostics(&state, &["reviewer"], "the state on origin", true),
+        imported_diagnostics(
+            &state,
+            &["reviewer"],
+            "the state on origin",
+            true,
+            "escadre.yaml"
+        ),
         vec![]
     );
 }
@@ -217,12 +223,36 @@ fn leaves_an_imported_agent_the_config_lacks_alone_and_warns_once() {
     )
     .with_fix("merge the change that adds it, or remove it from the state with escadre state push");
     assert_eq!(
-        imported_diagnostics(&state, &["reviewer"], "the state on origin", true),
+        imported_diagnostics(
+            &state,
+            &["reviewer"],
+            "the state on origin",
+            true,
+            "escadre.yaml"
+        ),
         vec![warning.clone().with_path(vec!["state".into()])]
     );
     assert_eq!(
-        imported_diagnostics(&state, &["reviewer"], ".escadre/state.json", false),
+        imported_diagnostics(
+            &state,
+            &["reviewer"],
+            ".escadre/state.json",
+            false,
+            "escadre.yaml"
+        ),
         vec![warning]
+    );
+    // The config file it names is the one this run read (`--config fleets/eu.yaml`).
+    assert_eq!(
+        imported_diagnostics(
+            &state,
+            &["reviewer"],
+            ".escadre/state.json",
+            false,
+            "eu.yaml"
+        )[0]
+        .message,
+        "writer was imported, and waits for a commit that adds it to eu.yaml"
     );
     let saves = site.apply(OWNED);
     assert!(
@@ -244,7 +274,13 @@ fn refuses_an_agent_both_applied_and_imported() {
         .imported
         .insert("reviewer".into(), state.agents["reviewer"].clone());
     assert_eq!(
-        imported_diagnostics(&state, &["reviewer"], "the state on origin", true),
+        imported_diagnostics(
+            &state,
+            &["reviewer"],
+            "the state on origin",
+            true,
+            "escadre.yaml"
+        ),
         vec![
             Diagnostic::error(
                 "state/imported-twice",
@@ -454,7 +490,7 @@ fn shows_agent_names_from_the_state_without_hidden_characters_or_secrets() {
         // `state/imported` and `state/imported-twice`.
         let mut state = renamed(site.import_by_hand("reviewer"), true, "reviewer", name);
         escadre_core::write_state(site.dir.path(), &applied).unwrap();
-        let found = imported_diagnostics(&state, &[], "the state on origin", false);
+        let found = imported_diagnostics(&state, &[], "the state on origin", false, "escadre.yaml");
         assert_eq!(
             found[0].message,
             format!("{shown} was imported, and waits for a commit that adds it to escadre.yaml")
@@ -462,7 +498,7 @@ fn shows_agent_names_from_the_state_without_hidden_characters_or_secrets() {
         state
             .agents
             .insert(name.into(), state.imported[name].clone());
-        let found = imported_diagnostics(&state, &[], "the state on origin", false);
+        let found = imported_diagnostics(&state, &[], "the state on origin", false, "escadre.yaml");
         assert_eq!(
             found[0].message,
             format!("the state on origin lists {shown} both as applied and as imported")

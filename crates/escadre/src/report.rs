@@ -92,7 +92,8 @@ struct Document {
 /// agents it holds, and how many the state it replaced held (`null` when there was none).
 #[derive(Serialize)]
 struct StatePush {
-    file: String,
+    /// `null` when the text hides it (§4.2).
+    file: Option<String>,
     agents: usize,
     previous: Option<usize>,
 }
@@ -524,9 +525,16 @@ impl Report {
         self.document(|d| d.unlocked = Some(lock.shown()));
     }
 
-    /// `state push` saved `file`, holding `agents` agents, as `location`, which held `previous`
-    /// (M9 spec §7.10).
-    pub fn state_pushed(&self, file: &str, agents: usize, previous: Option<usize>, location: &str) {
+    /// `state push` saved `file` (as shown; `file_json` in `--json`), holding `agents` agents, as
+    /// `location`, which held `previous` (M9 spec §7.10).
+    pub fn state_pushed(
+        &self,
+        file: &str,
+        file_json: Option<String>,
+        agents: usize,
+        previous: Option<usize>,
+        location: &str,
+    ) {
         self.out(&format!(
             "\n  {} Saved {file} as {location} ({}).\n",
             self.check_mark(),
@@ -534,7 +542,7 @@ impl Report {
         ));
         self.document(|d| {
             d.state_push = Some(StatePush {
-                file: file.to_string(),
+                file: file_json,
                 agents,
                 previous,
             })

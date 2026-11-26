@@ -1,7 +1,10 @@
 //! The shape of `escadre.yaml`, used by the validator and the JSON Schema generator.
 
 use escadre_provider::Diagnostic;
+use escadre_provider::kit::import::NOT_SHOWN;
 use serde_json::{Map, Value as Json, json};
+
+use crate::team::quoted;
 
 #[derive(Clone)]
 pub enum Shape {
@@ -148,11 +151,11 @@ const STATE: Shape = Shape::Union(&Union {
         ),
     ],
     unknown: |backend| {
-        Diagnostic::error(
-            "state/unknown-backend",
-            format!("unknown state backend \"{backend}\""),
-        )
-        .with_fix("use local or git")
+        let message = match quoted(backend) {
+            Some(backend) => format!("unknown state backend {backend}"),
+            None => format!("unknown state backend {NOT_SHOWN}"),
+        };
+        Diagnostic::error("state/unknown-backend", message).with_fix("use local or git")
     },
 });
 

@@ -28,12 +28,14 @@ pub fn imported_view(state: &State, configured: &[&str]) -> (State, Vec<String>)
 /// What `state`'s `imported` map says with `configured` agents, each in `imported` order:
 /// `state/imported-twice` errors for agents in both maps, then a `state/imported` warning for
 /// each `imported` agent the config lacks. `location` names the state (§4.3); `located` puts the
-/// diagnostics at the config's `state` key (the git backend).
+/// diagnostics at the config's `state` key (the git backend); `config_file` is the file this run
+/// read.
 pub fn imported_diagnostics(
     state: &State,
     configured: &[&str],
     location: &str,
     located: bool,
+    config_file: &str,
 ) -> Vec<Diagnostic> {
     let twice = state
         .imported
@@ -57,7 +59,7 @@ pub fn imported_diagnostics(
             Diagnostic::warning(
                 "state/imported",
                 format!(
-                    "{} was imported, and waits for a commit that adds it to escadre.yaml",
+                    "{} was imported, and waits for a commit that adds it to {config_file}",
                     shown::agent(name)
                 ),
             )

@@ -223,6 +223,32 @@ fn prints_state_push_as_json() {
 }
 
 #[test]
+fn names_a_pushed_file_it_doesnt_show_as_null_in_json() {
+    // M9 spec §4.2: a value not shown is `null` in `--json`, and the text says why.
+    let s = site();
+    let secret = "ghp_0123456789abcdefghijABCDEFGHIJ012345";
+    std::fs::rename(s.dir().join("state.json"), s.dir().join(secret)).unwrap();
+    let (code, stdout, _) = run(s
+        .escadre()
+        .args(["state", "push", secret, "--yes", "--json"]));
+    assert_eq!(code, Some(0));
+    let document: Value = serde_json::from_str(&stdout).unwrap();
+    assert_eq!(
+        document["statePush"],
+        json!({ "file": null, "agents": 1, "previous": 1 })
+    );
+    assert!(!stdout.contains(secret), "{stdout}");
+    let (code, stdout, _) = run(s.escadre().args(["state", "push", secret, "--yes"]));
+    assert_eq!(
+        (code, stdout.as_str()),
+        (
+            Some(0),
+            "\n  ✓ Saved a file (it looks like it holds a secret, so it isn't shown) as the state on origin (1 agent).\n"
+        )
+    );
+}
+
+#[test]
 fn saves_the_reserialized_state_not_the_files_bytes() {
     let s = site();
     let value: Value = serde_json::from_str(&s.state_json().unwrap()).unwrap();
@@ -439,7 +465,23 @@ fn describes_state_push_in_help() {
         help.contains("Usage: escadre state push [OPTIONS] <FILE>"),
         "{help}"
     );
-    assert!(help.contains("--force-unlock <ID>"), "{help}");
+    // Under the State heading, as on apply, destroy and import.
+    assert!(
+        help.contains("\nState:\n      --force-unlock <ID>  Remove the lock an interrupted run left, then continue\n"),
+        "{help}"
+    );
+    let help = String::from_utf8(
+        p.escadre()
+            .args(["state", "unlock", "--help"])
+            .output()
+            .unwrap()
+            .stdout,
+    )
+    .unwrap();
+    assert!(
+        help.contains("\n  <ID>  The lock's id, as the message about it names it\n"),
+        "{help}"
+    );
     let out = p.escadre().args(["state", "push"]).output().unwrap();
     assert_eq!(out.status.code(), Some(1));
 }
@@ -779,4 +821,29 @@ fn says_when_it_cant_write_the_local_state() {
         .code(1)
         .stdout("")
         .stderr("  ✕ can't write .escadre/state.json: Is a directory (os error 21)\n");
+}
+
+#[test]
+fn says_to_push_again_when_the_state_moved_under_its_lock() {
+    let s = site();
+    edit(&s, |v| v["agents"]["reviewer"]["owner"] = json!("@bob"));
+    let mut child = on_a_terminal(&s, &["state", "push", "state.json"]);
+    read_until(&mut child, "(y/N) ");
+    // Another run saves while this one waits at the prompt, holding the lock.
+    let moved = s.put_state(&s.state_json().unwrap());
+    child.stdin.as_mut().unwrap().write_all(b"y\n").unwrap();
+    let mut rest = String::new();
+    child
+        .stdout
+        .take()
+        .unwrap()
+        .read_to_string(&mut rest)
+        .unwrap();
+    assert_eq!(child.wait().unwrap().code(), Some(1), "{rest}");
+    assert!(
+        rest.contains("the state on origin changed while this run held the lock  escadre.yaml:1:1\r\n    → someone removed the lock with --force-unlock: run escadre plan, then run escadre state push again\r\n"),
+        "{rest:?}"
+    );
+    assert_eq!(s.on_origin(STATE), Some(moved), "nothing saved");
+    assert_eq!(s.on_origin(LOCK), None, "unlocked");
 }

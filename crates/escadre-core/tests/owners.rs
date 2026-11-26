@@ -571,6 +571,26 @@ fn skips_paths_that_go_through_a_link() {
     );
 }
 
+#[cfg(unix)]
+#[test]
+fn names_the_config_file_it_read_in_the_link_fix() {
+    use std::os::unix::fs::symlink;
+    let dir = repository(&[
+        ("shared/support.md", "Help.\n"),
+        (
+            "fleets/eu.yaml",
+            "agents:\n  support:\n    provider: fake\n    owner: \"@acme/support\"\n    role: ./support.md\n",
+        ),
+    ]);
+    symlink("../shared/support.md", dir.path().join("fleets/support.md")).unwrap();
+    let out = owners_of(dir.path(), "fleets/eu.yaml", &[]);
+    assert_eq!(out.diagnostics.len(), 1, "{:?}", out.diagnostics);
+    assert_eq!(
+        out.diagnostics[0].fix.as_deref(),
+        Some("point eu.yaml at the real path")
+    );
+}
+
 /// Whether the filesystem holding `dir` finds a file by a name spelled in another case.
 fn ignores_case(dir: &Path) -> bool {
     std::fs::write(dir.join("Probe"), "").unwrap();
