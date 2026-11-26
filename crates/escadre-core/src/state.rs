@@ -5,6 +5,8 @@ use indexmap::IndexMap;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
+use crate::team::Audience;
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct State {
     pub version: u32,
@@ -36,6 +38,12 @@ pub struct AgentState {
     /// The target the agent was applied to; unset for this machine.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub target: Option<String>,
+    /// M9: its owner as `escadre.yaml` wrote it when it was applied.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub owner: Option<String>,
+    /// M9: written only when private.
+    #[serde(default, skip_serializing_if = "Audience::is_shared")]
+    pub audience: Audience,
     pub rights: RightsState,
     /// The channels it listens to, in config order.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]

@@ -46,7 +46,8 @@ pub fn apply_plan(
 /// Runs `plan` in four phases (M4 spec §6.4), so a bot is never bound to two holders on disk:
 ///
 /// 1. each create and update, in plan order: record the agent (a switch moves the old record
-///    under `retiring`) with its non-channel hashes, what it takes over first, and save, write
+///    under `retiring`) with its owner and audience (M9) and its non-channel hashes, what it
+///    takes over first, and save, write
 ///    its non-channel resources, drop what it took over from `retiring` and save (M8 spec §3.4),
 ///    then remove its deleted non-channel ones, dropping each and saving, unless it also releases
 ///    channel resources;
@@ -466,6 +467,8 @@ impl Run<'_> {
             AgentState {
                 provider: change.provider.clone(),
                 target: change.target.clone(),
+                owner: change.owner.clone(),
+                audience: change.audience,
                 rights: change.next_rights.clone().unwrap_or_default(),
                 listens: change.next_listens.clone(),
                 resources,

@@ -68,9 +68,9 @@ pub use lock::{
     takeover_status,
 };
 pub use plan::{
-    AgentAction, AgentChange, Level, ListensChange, Outside, Placement, Plan, PlanInputs,
-    PlanOutput, ResourceAction, ResourceChange, RightsChange, Sign, StaleHash, Summary,
-    agent_placements, compute_plan, compute_plan_with, diff_rights, inspect_on,
+    AgentAction, AgentChange, Level, ListensChange, Outside, OwnershipChange, OwnershipKey,
+    Placement, Plan, PlanInputs, PlanOutput, ResourceAction, ResourceChange, RightsChange, Sign,
+    StaleHash, Summary, agent_placements, compute_plan, compute_plan_with, diff_rights, inspect_on,
 };
 pub use probe::{LocalProbe, VERSION_TIMEOUT};
 pub use render::{

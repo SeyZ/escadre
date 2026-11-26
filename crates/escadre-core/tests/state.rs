@@ -341,6 +341,7 @@ fn records_channels_and_released_bots_by_name_in_order() {
             )]
             .into(),
         }),
+        ..AgentState::default()
     };
     let state = State {
         version: 1,

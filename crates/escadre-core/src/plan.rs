@@ -3,12 +3,13 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fmt;
 use std::path::Path;
 
+use escadre_provider::kit::import::looks_secret;
 use escadre_provider::{
     AgentSpec, ChangeAction, Diagnostic, Error, HostInfo, InspectState, PathSegment, Provider,
     ProviderContext, ReadOnlyFs, Resource, Rights, Secret, Upload, mask,
 };
 use indexmap::IndexMap;
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 
 use crate::api::{account_id, agent_account, id_in_account};
 use crate::handover::{
@@ -27,6 +28,7 @@ use crate::state::{
     AgentState, Record, ResourceState, RightsState, State, hash_content, recorded_vars,
 };
 use crate::targets::Host;
+use crate::team::Audience;
 
 // The plan types serialize to the `changes` of `--json` (M2 spec §6).
 
@@ -199,46 +201,117 @@ pub struct RightsChange {
     pub right: String,
 }
 
-#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize)]
-#[serde(rename_all = "camelCase")]
+/// What an ownership line is about (M9 spec §6.1).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum OwnershipKey {
+    Owner,
+    Audience,
+}
+
+impl OwnershipKey {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            OwnershipKey::Owner => "owner",
+            OwnershipKey::Audience => "audience",
+        }
+    }
+}
+
+/// One ownership line of an update or a provider switch's create (M9 spec §6.1).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct OwnershipChange {
+    /// `+`, `-` or `~`, serialized as a one-character string.
+    pub sign: char,
+    pub key: OwnershipKey,
+    /// The new value; for `-`, the one the record had.
+    pub value: String,
+    /// The record's value, for `~`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub was: Option<String>,
+}
+
+/// Serialized as `JsonChange` (M2 spec §6, M9 spec §6.3).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct AgentChange {
     pub agent: String,
     pub provider: String,
     /// The target the agent is on after the change (before it, for a destroy); `None` on this machine.
-    #[serde(skip_serializing_if = "Option::is_none")]
     pub target: Option<String>,
+    /// M9: from the config for a create or update, from the agent's state record for a destroy.
+    pub owner: Option<String>,
+    /// M9: from the same place as `owner`.
+    pub audience: Audience,
     pub action: AgentAction,
     /// A destroy of the previous provider's resources, run after the new provider's create.
     pub after_create: bool,
+    /// M9: owner and audience lines, against the agent's record, for an update or a switch's
+    /// create.
+    pub ownership: Vec<OwnershipChange>,
     pub rights: Vec<RightsChange>,
-    #[serde(skip_serializing_if = "Vec::is_empty")]
     pub listens: Vec<ListensChange>,
     pub resources: Vec<ResourceChange>,
     /// The line `apply` prints after this change, from the provider's `gateway_hint`, with
     /// `on <host>: ` in front for a remote placement. Never serialized.
-    #[serde(skip)]
     pub hint: Option<String>,
     /// The rights to record, for `Create` and `Update`. Never serialized.
-    #[serde(skip)]
     pub next_rights: Option<RightsState>,
     /// The channels to record as listened to, for `Create` and `Update`. Never serialized.
-    #[serde(skip)]
     pub next_listens: Vec<String>,
     /// State records of files this change writes under another key for the same machine (the
     /// host entry changed, `ci-1.internal` to `deploy@ci-1.internal`). Apply drops them in the
     /// same save that records the change, instead of removing the file. Never serialized.
-    #[serde(skip)]
     pub replaces: Vec<String>,
     /// The variables the agent materializes (for a destroy, those its record holds), which this
     /// machine's `env_present` leaves out. Never serialized.
-    #[serde(skip)]
     pub materialized: Vec<String>,
     /// M8: the resources a switch takes over from the record it leaves, changed or not, in
     /// render order, with their placeholder render: recorded under the new provider first, then
     /// dropped from that record once written. The changed ones are in `resources` too. Never
     /// serialized.
-    #[serde(skip)]
     pub taken_over: Vec<ResourceChange>,
+}
+
+/// An `AgentChange` in `--json`: `owner` when the change has one, and `audience` exactly then,
+/// so a change without an owner reads as before M9.
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct JsonChange<'a> {
+    agent: &'a str,
+    provider: &'a str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    target: Option<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    owner: Option<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    audience: Option<Audience>,
+    action: AgentAction,
+    after_create: bool,
+    #[serde(skip_serializing_if = "<[_]>::is_empty")]
+    ownership: &'a [OwnershipChange],
+    rights: &'a [RightsChange],
+    #[serde(skip_serializing_if = "<[_]>::is_empty")]
+    listens: &'a [ListensChange],
+    resources: &'a [ResourceChange],
+}
+
+impl Serialize for AgentChange {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        JsonChange {
+            agent: &self.agent,
+            provider: &self.provider,
+            target: self.target.as_deref(),
+            owner: self.owner.as_deref(),
+            audience: self.owner.as_ref().map(|_| self.audience),
+            action: self.action,
+            after_create: self.after_create,
+            ownership: &self.ownership,
+            rights: &self.rights,
+            listens: &self.listens,
+            resources: &self.resources,
+        }
+        .serialize(serializer)
+    }
 }
 
 /// A resource that already holds the desired content but was recorded otherwise: with another
@@ -356,6 +429,46 @@ pub fn diff_rights(previous: &RightsState, next: &RightsState) -> Vec<RightsChan
         }
     }
     changes
+}
+
+/// The ownership lines of an agent configured with `owner` and `audience` against its record
+/// (M9 spec §6.1): `+`, `-` or `~ owner` (owners compared as strings, so a change of case
+/// counts), then `~ audience` when it changes.
+pub(crate) fn diff_ownership(
+    previous: &AgentState,
+    owner: Option<&str>,
+    audience: Audience,
+) -> Vec<OwnershipChange> {
+    let line = |sign, key, value: &str, was: Option<&str>| OwnershipChange {
+        sign,
+        key,
+        value: value.to_string(),
+        was: was.map(str::to_string),
+    };
+    let mut changes = Vec::new();
+    match (recorded_owner(previous), owner) {
+        (None, Some(new)) => changes.push(line('+', OwnershipKey::Owner, new, None)),
+        (Some(old), None) => changes.push(line('-', OwnershipKey::Owner, old, None)),
+        (Some(old), Some(new)) if old != new => {
+            changes.push(line('~', OwnershipKey::Owner, new, Some(old)));
+        }
+        _ => {}
+    }
+    if previous.audience != audience {
+        changes.push(line(
+            '~',
+            OwnershipKey::Audience,
+            audience.as_str(),
+            Some(previous.audience.as_str()),
+        ));
+    }
+    changes
+}
+
+/// The owner `record` holds. `escadre.yaml` refuses one that looks like a secret (DECISIONS 130
+/// (b)), so one in a state file was written by hand: it reads as missing, and is never shown.
+fn recorded_owner(record: &AgentState) -> Option<&str> {
+    record.owner.as_deref().filter(|owner| !looks_secret(owner))
 }
 
 /// The resources an agent renders on one placement.
@@ -1036,9 +1149,9 @@ pub fn compute_plan_with(
         // The other record (the one being switched from, or still retiring) goes once this
         // agent's files are written. What it takes over is rendered, so kept; an id the agent's
         // record holds too (an apply stopped in between) is that record's (M8 spec §3.4).
-        if let Some(old) = old {
+        if let (Some(old), Some(previous)) = (old, previous) {
             let outlives = same_provider.map(|r| r.resources);
-            match destroy(name, old, true, &desired, outlives, providers) {
+            match destroy(name, previous, old, true, &desired, outlives, providers) {
                 Ok(change) => after_create.push(change),
                 Err(d) => {
                     diagnostics.push(*d);
@@ -1081,6 +1194,10 @@ pub fn compute_plan_with(
             .collect();
         // Reordering `listens` alone is no change.
         let relistened = previous.is_some_and(|p| !same_members(&p.listens, &listens));
+        // A switch's create is diffed against the record it leaves, like rights.
+        let ownership = previous
+            .map(|p| diff_ownership(p, agent.owner.as_deref(), agent.audience))
+            .unwrap_or_default();
         // Switching back always shows, so apply swaps the records, and so does taking a file
         // over, whose record would otherwise go with `retiring`.
         if action == AgentAction::Update
@@ -1090,6 +1207,7 @@ pub fn compute_plan_with(
             && !swapped
             && !relistened
             && taken_over.is_empty()
+            && ownership.is_empty()
         {
             continue;
         }
@@ -1097,8 +1215,11 @@ pub fn compute_plan_with(
             agent: name.clone(),
             provider: agent.spec.provider.clone(),
             target,
+            owner: agent.owner.clone(),
+            audience: agent.audience,
             action,
             after_create: false,
+            ownership,
             rights,
             listens: Vec::new(),
             resources,
@@ -1120,7 +1241,7 @@ pub fn compute_plan_with(
         // removes what both hold (M8 spec §3.4).
         for record in previous.records().rev() {
             let outlives = record.retiring.then_some(&previous.resources);
-            match destroy(name, record, false, &desired, outlives, providers) {
+            match destroy(name, previous, record, false, &desired, outlives, providers) {
                 Ok(change) => changes.push(change),
                 Err(d) => {
                     diagnostics.push(*d);
@@ -1843,9 +1964,11 @@ fn matches_pieces(actual: &[u8], pieces: &[&str]) -> bool {
 
 /// Deletes every resource `record` holds except the files `keep` still renders and the ids
 /// `outlives` (the record that outlives it) holds, through its provider, which must still be
-/// available.
+/// available. `record` is `agent`'s own or its retiring one; the change takes `agent`'s owner and
+/// audience.
 fn destroy(
     name: &str,
+    agent: &AgentState,
     record: Record,
     after_create: bool,
     keep: &Desired<'_>,
@@ -1876,8 +1999,11 @@ fn destroy(
         agent: name.to_string(),
         provider: record.provider.to_string(),
         target: record.target.map(str::to_string),
+        owner: recorded_owner(agent).map(str::to_string),
+        audience: agent.audience,
         action: AgentAction::Destroy,
         after_create,
+        ownership: Vec::new(),
         rights: Vec::new(),
         listens: Vec::new(),
         resources,

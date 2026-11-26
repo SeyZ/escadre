@@ -1,6 +1,7 @@
 use crate::ansi::{cyan, dim, green, red, yellow};
 use crate::hosts::display_label;
 use crate::plan::{AgentAction, AgentChange, Outside, Plan, ResourceAction, Sign};
+use crate::team::Audience;
 
 /// Widths of the agent and provider columns, shared by the plan and the apply progress.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -41,7 +42,21 @@ fn on_target(change: &AgentChange, color: bool) -> String {
         .unwrap_or_default()
 }
 
-/// M1 spec §8, with M2's targets and host labels.
+/// `  owned by <owner>` when the change has an owner, then `  (private)` (dim) for a private
+/// audience (M9 spec §6.1).
+fn owned_by(change: &AgentChange, color: bool) -> String {
+    let mut suffix = change
+        .owner
+        .as_ref()
+        .map(|owner| format!("  owned by {owner}"))
+        .unwrap_or_default();
+    if change.audience == Audience::Private {
+        suffix.push_str(&format!("  {}", dim(color, "(private)")));
+    }
+    suffix
+}
+
+/// M1 spec §8, with M2's targets and host labels, and M9's owners.
 pub fn render_plan(plan: &Plan, color: bool, config_name: &str) -> String {
     if plan.changes.is_empty() {
         return format!("\n  No changes. Your agents match {config_name}.\n");
@@ -58,7 +73,7 @@ pub fn render_plan(plan: &Plan, color: bool, config_name: &str) -> String {
             AgentAction::Destroy => ('-', "destroy".to_string()),
         };
         out.push_str(&format!(
-            "  {} {:<aw$}  {}  {word}{}\n",
+            "  {} {:<aw$}  {}  {word}{}{}\n",
             sign(color, symbol),
             change.agent,
             dim(
@@ -66,10 +81,24 @@ pub fn render_plan(plan: &Plan, color: bool, config_name: &str) -> String {
                 &format!("{:<pw$}", change.provider, pw = columns.provider)
             ),
             on_target(change, color),
+            owned_by(change, color),
             aw = columns.agent,
         ));
         if change.action == AgentAction::Destroy {
             continue;
+        }
+        for line in &change.ownership {
+            let was = line
+                .was
+                .as_ref()
+                .map(|was| format!("  {}", dim(color, &format!("(was {was})"))))
+                .unwrap_or_default();
+            out.push_str(&format!(
+                "      {} {}  {}{was}\n",
+                sign(color, line.sign),
+                line.key.as_str(),
+                line.value
+            ));
         }
         for right in &change.rights {
             let symbol = if right.sign == Sign::Plus { '+' } else { '-' };
