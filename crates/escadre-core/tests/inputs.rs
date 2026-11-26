@@ -468,6 +468,7 @@ fn never_hashes_a_value_or_lets_one_into_a_spec_it_hashes() {
         refuse_handovers: false,
         for_apply: false,
         config: Some(&config),
+        ..PlanInputs::default()
     };
     let out = compute_plan_with(&agents, &State::empty(), &providers, &hosts, &with_values);
     assert_eq!(out.diagnostics, vec![]);
@@ -532,6 +533,7 @@ fn plan_on(yaml: &str, state: &State, fs: &MemoryFs) -> (TempDir, LoadedConfig, 
         refuse_handovers: false,
         for_apply: true,
         config: Some(&config),
+        ..PlanInputs::default()
     };
     let out = compute_plan_with(&agents, state, &providers, &ctx_for(fs), &plan_inputs);
     assert_eq!(out.diagnostics, vec![]);

@@ -329,6 +329,13 @@ impl Secrets {
         Secrets::at(env, config.dir.join(".env"), display)
     }
 
+    /// `env` alone: `.env` is never opened (M9 `plan --offline`, DECISIONS 129 R1).
+    pub fn env_only(env: BTreeMap<String, String>) -> Secrets {
+        let secrets = Secrets::at(env, PathBuf::new(), String::new());
+        let _ = secrets.file.set(Ok(None));
+        secrets
+    }
+
     /// Reads `dotenv` (named `display` in locations) after `env`.
     pub fn at(env: BTreeMap<String, String>, dotenv: PathBuf, display: String) -> Secrets {
         Secrets {

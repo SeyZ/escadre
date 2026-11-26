@@ -94,7 +94,41 @@ impl<'a> Session<'a> {
         report: &Report,
         masker: &Masker,
     ) -> Session<'a> {
-        let secrets = Arc::new(Secrets::new(env.clone(), config));
+        Session::with(
+            config,
+            state,
+            Secrets::new(env.clone(), config),
+            report,
+            masker,
+        )
+    }
+
+    /// `plan --offline`'s: values come from this process's environment only, so neither a plugin
+    /// start nor anything else opens `.env` (DECISIONS 129 R1).
+    pub(crate) fn offline(
+        config: &'a LoadedConfig,
+        state: Option<&'a State>,
+        env: &BTreeMap<String, String>,
+        report: &Report,
+        masker: &Masker,
+    ) -> Session<'a> {
+        Session::with(
+            config,
+            state,
+            Secrets::env_only(env.clone()),
+            report,
+            masker,
+        )
+    }
+
+    fn with(
+        config: &'a LoadedConfig,
+        state: Option<&'a State>,
+        secrets: Secrets,
+        report: &Report,
+        masker: &Masker,
+    ) -> Session<'a> {
+        let secrets = Arc::new(secrets);
         let defaults = default_keys(&registry());
         let providers = Providers::new(
             std::env::var_os("PATH"),

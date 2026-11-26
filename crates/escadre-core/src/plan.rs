@@ -231,7 +231,7 @@ pub struct OwnershipChange {
 }
 
 /// Serialized as `JsonChange` (M2 spec §6, M9 spec §6.3).
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct AgentChange {
     pub agent: String,
     pub provider: String,
@@ -247,6 +247,11 @@ pub struct AgentChange {
     /// M9: owner and audience lines, against the agent's record, for an update or a switch's
     /// create.
     pub ownership: Vec<OwnershipChange>,
+    /// M9, offline only: the keys of `INPUT_KEYS` whose digest differs from the record's, in that
+    /// order (§6.2).
+    pub inputs: Vec<String>,
+    /// M9, offline only: `false` for an update whose record has no inputs to compare with.
+    pub inputs_recorded: bool,
     pub rights: Vec<RightsChange>,
     pub listens: Vec<ListensChange>,
     pub resources: Vec<ResourceChange>,
@@ -274,8 +279,38 @@ pub struct AgentChange {
     pub next_inputs: IndexMap<String, String>,
 }
 
+/// Like a derived `Default`, except that the record's inputs count as recorded, so a change
+/// built from it serializes as before M9.
+impl Default for AgentChange {
+    fn default() -> AgentChange {
+        AgentChange {
+            agent: String::new(),
+            provider: String::new(),
+            target: None,
+            owner: None,
+            audience: Audience::default(),
+            action: AgentAction::default(),
+            after_create: false,
+            ownership: Vec::new(),
+            inputs: Vec::new(),
+            inputs_recorded: true,
+            rights: Vec::new(),
+            listens: Vec::new(),
+            resources: Vec::new(),
+            hint: None,
+            next_rights: None,
+            next_listens: Vec::new(),
+            replaces: Vec::new(),
+            materialized: Vec::new(),
+            taken_over: Vec::new(),
+            next_inputs: IndexMap::new(),
+        }
+    }
+}
+
 /// An `AgentChange` in `--json`: `owner` when the change has one, and `audience` exactly then,
-/// so a change without an owner reads as before M9.
+/// so a change without an owner reads as before M9; offline, the differing `inputs`, and
+/// `inputsRecorded` only when it's `false` (§6.3).
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
 struct JsonChange<'a> {
@@ -291,6 +326,10 @@ struct JsonChange<'a> {
     after_create: bool,
     #[serde(skip_serializing_if = "<[_]>::is_empty")]
     ownership: &'a [OwnershipChange],
+    #[serde(skip_serializing_if = "<[_]>::is_empty")]
+    inputs: &'a [String],
+    #[serde(skip_serializing_if = "Option::is_none")]
+    inputs_recorded: Option<bool>,
     rights: &'a [RightsChange],
     #[serde(skip_serializing_if = "<[_]>::is_empty")]
     listens: &'a [ListensChange],
@@ -308,6 +347,8 @@ impl Serialize for AgentChange {
             action: self.action,
             after_create: self.after_create,
             ownership: &self.ownership,
+            inputs: &self.inputs,
+            inputs_recorded: (!self.inputs_recorded).then_some(false),
             rights: &self.rights,
             listens: &self.listens,
             resources: &self.resources,
@@ -353,6 +394,19 @@ pub struct Plan {
     /// others, with the ones `apply` records in its bookkeeping save (§7.1 step 9), in config
     /// order. Empty when the file uses no team features. Never serialized.
     pub refresh: IndexMap<String, IndexMap<String, String>>,
+    /// M9: the engine that made it. An offline plan is never applied.
+    pub mode: PlanMode,
+}
+
+/// How a plan compares the config (M9 spec §6.2). `Online` reads each placement through its
+/// provider. `Offline` compares the config with the recorded state only: it never calls a
+/// provider's `inspect`, `render` or `read`, never reaches `Hosts`, reads no value, and needs
+/// `PlanInputs::config`, without which no record's inputs can be compared.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum PlanMode {
+    #[default]
+    Online,
+    Offline,
 }
 
 /// How many agent lines a plan has, by action.
@@ -399,6 +453,8 @@ pub struct PlanInputs<'a> {
     pub for_apply: bool,
     /// Locates the core's diagnostics, and `inspect`'s for agents that listen to channels.
     pub config: Option<&'a LoadedConfig>,
+    /// M9: the engine that runs. Left out of `Debug`, which shows what the plan knows.
+    pub mode: PlanMode,
 }
 
 impl fmt::Debug for PlanInputs<'_> {
@@ -505,7 +561,7 @@ fn recorded_place(located: &str, recorded: &ResourceState) -> Place {
 
 /// What the configured agents render, by located id and by `Place`, since two host keys can
 /// reach one machine.
-struct Desired<'h> {
+pub(crate) struct Desired<'h> {
     ids: HashSet<String>,
     places: HashSet<Place>,
     /// The agents rendering each place, with their provider.
@@ -514,7 +570,7 @@ struct Desired<'h> {
 }
 
 impl<'h> Desired<'h> {
-    fn new(hosts: &'h dyn Hosts) -> Desired<'h> {
+    pub(crate) fn new(hosts: &'h dyn Hosts) -> Desired<'h> {
         Desired {
             ids: HashSet::new(),
             places: HashSet::new(),
@@ -607,7 +663,8 @@ pub fn compute_plan(
 /// compared through their placeholder render, and, for `apply` (`inputs.for_apply`), get their
 /// value render to write when every value they need is resolved. Handovers, restarts and
 /// `switch/model` go to `channel_diagnostics` (M4 spec §6.1, §6.5), located when `inputs.config`
-/// is given.
+/// is given. With `PlanMode::Offline`, the offline plan (M9 spec §6.2), which leaves `hosts` and
+/// the values alone.
 pub fn compute_plan_with(
     agents: &[ResolvedAgent],
     state: &State,
@@ -615,6 +672,9 @@ pub fn compute_plan_with(
     hosts: &dyn Hosts,
     inputs: &PlanInputs,
 ) -> PlanOutput {
+    if inputs.mode == PlanMode::Offline {
+        return crate::offline::offline_plan(agents, state, providers, inputs.config);
+    }
     let mut changes = Vec::new();
     let mut after_create = Vec::new();
     let mut stale_hashes = Vec::new();
@@ -1230,6 +1290,8 @@ pub fn compute_plan_with(
             action,
             after_create: false,
             ownership,
+            inputs: Vec::new(),
+            inputs_recorded: true,
             rights,
             listens: Vec::new(),
             resources,
@@ -1302,11 +1364,7 @@ pub fn compute_plan_with(
             continue;
         }
         if change.next_rights.is_some() {
-            let was = state
-                .agents
-                .get(&change.agent)
-                .map_or(&[][..], |p| p.listens.as_slice());
-            change.listens = listens_lines(change, was, &handovers);
+            change.listens = listens_lines(change, state, &handovers);
         }
         let restarted = restarts(change, state, providers, &sides, inputs.config);
         let hinted = restarted.and_then(|found| {
@@ -1324,37 +1382,14 @@ pub fn compute_plan_with(
             }
         }
     }
-    // A handover goes ahead on both sides or on neither, so no bot is left with two holders: when
-    // an error stops or blocks either side, the other leaves the plan too. A blocked agent's
-    // handovers were never planned, but its channels still tie it to whoever holds their bots.
-    let mut pairs: Vec<[String; 2]> = handovers
-        .iter()
-        .map(|(wanted, found)| [wanted.holder.agent.clone(), found.holder.agent.clone()])
-        .collect();
-    for agent in agents
-        .iter()
-        .filter(|a| blocked_agents.contains(&a.spec.name))
-    {
-        for channel in &agent.spec.channels {
-            for found in known(channel.bot(), &held, state) {
-                pairs.push([agent.spec.name.clone(), found.holder.agent]);
-            }
-        }
-    }
-    loop {
-        let before = stopped.len();
-        for pair in &pairs {
-            if pair
-                .iter()
-                .any(|agent| stopped.contains(agent) || blocked_agents.contains(agent))
-            {
-                stopped.extend(pair.iter().cloned());
-            }
-        }
-        if stopped.len() == before {
-            break;
-        }
-    }
+    stop_both_sides(
+        &handovers,
+        agents,
+        &blocked_agents,
+        &held,
+        state,
+        &mut stopped,
+    );
     changes.retain(|c| !stopped.contains(&c.agent));
     channel_diagnostics.extend(
         warnings
@@ -1362,13 +1397,7 @@ pub fn compute_plan_with(
             .filter(|(agent, _)| !stopped.contains(agent))
             .map(|(_, d)| d),
     );
-    if let Some(config) = inputs.config {
-        for d in &mut channel_diagnostics {
-            if d.location.is_none() && !d.path.is_empty() {
-                d.location = Some(config.locate(&d.path));
-            }
-        }
-    }
+    locate_diagnostics(&mut channel_diagnostics, inputs.config);
     dedupe_unreachable(&mut diagnostics);
     let mut blocked: Vec<String> = blocked_agents.into_iter().chain(stopped).collect();
     blocked.sort();
@@ -1378,10 +1407,50 @@ pub fn compute_plan_with(
             changes,
             stale_hashes,
             refresh,
+            mode: PlanMode::Online,
         },
         channel_diagnostics: by_location(channel_diagnostics),
         diagnostics,
         blocked,
+    }
+}
+
+/// A handover goes ahead on both sides or on neither, so no bot is left with two holders: when an
+/// error stops (`stopped`) or blocks (`blocked`) either side, the other is stopped too. A blocked
+/// agent's handovers were never planned, but its channels still tie it to whoever holds their
+/// bots (`held`, and the tombstones in `state`).
+pub(crate) fn stop_both_sides(
+    handovers: &[(Wanted, Known)],
+    agents: &[ResolvedAgent],
+    blocked: &HashSet<String>,
+    held: &HashMap<String, Holder>,
+    state: &State,
+    stopped: &mut HashSet<String>,
+) {
+    let mut pairs: Vec<[String; 2]> = handovers
+        .iter()
+        .map(|(wanted, found)| [wanted.holder.agent.clone(), found.holder.agent.clone()])
+        .collect();
+    for agent in agents.iter().filter(|a| blocked.contains(&a.spec.name)) {
+        for channel in &agent.spec.channels {
+            for found in known(channel.bot(), held, state) {
+                pairs.push([agent.spec.name.clone(), found.holder.agent]);
+            }
+        }
+    }
+    loop {
+        let before = stopped.len();
+        for pair in &pairs {
+            if pair
+                .iter()
+                .any(|agent| stopped.contains(agent) || blocked.contains(agent))
+            {
+                stopped.extend(pair.iter().cloned());
+            }
+        }
+        if stopped.len() == before {
+            break;
+        }
     }
 }
 
@@ -1406,23 +1475,39 @@ fn files_of(rendered: &[Resource], channel: &str) -> Vec<String> {
     files
 }
 
+/// Gives each of `diagnostics` that has a path but no location its place in `config`.
+pub(crate) fn locate_diagnostics(diagnostics: &mut [Diagnostic], config: Option<&LoadedConfig>) {
+    let Some(config) = config else {
+        return;
+    };
+    for d in diagnostics {
+        if d.location.is_none() && !d.path.is_empty() {
+            d.location = Some(config.locate(&d.path));
+        }
+    }
+}
+
 /// Whether `a` and `b` hold the same channels, in any order.
-fn same_members(a: &[String], b: &[String]) -> bool {
+pub(crate) fn same_members(a: &[String], b: &[String]) -> bool {
     let (mut a, mut b) = (a.to_vec(), b.to_vec());
     a.sort();
     b.sort();
     a == b
 }
 
-/// The `listens` lines of a create or update (M4 spec §6.5), against what the agent listened to
-/// (`was`): `-` for each channel it stops listening to (state order), then, in config order, `+`
-/// for each new one and `~` for one it keeps that changes hands. A switch's create diffs against
-/// the old record, like rights.
-fn listens_lines(
+/// The `listens` lines of a create or update (M4 spec §6.5), against what the agent's record
+/// listened to: `-` for each channel it stops listening to (state order), then, in config order,
+/// `+` for each new one and `~` for one it keeps that changes hands. A switch's create diffs
+/// against the old record, like rights. Both engines share this.
+pub(crate) fn listens_lines(
     change: &AgentChange,
-    was: &[String],
+    state: &State,
     handovers: &[(Wanted, Known)],
 ) -> Vec<ListensChange> {
+    let was = state
+        .agents
+        .get(&change.agent)
+        .map_or(&[][..], |p| p.listens.as_slice());
     let mut lines: Vec<ListensChange> = was
         .iter()
         .filter(|c| !change.next_listens.contains(c))
@@ -1459,7 +1544,7 @@ fn listens_lines(
 /// `switch/model` when `spec` moves from `old` to another provider with `model` set and either
 /// provider declares channels: model ids differ between them. Switches between providers without
 /// channels say nothing, as in M3.
-fn switch_model(
+pub(crate) fn switch_model(
     spec: &AgentSpec,
     old: &str,
     providers: &dyn ProviderResolver,
@@ -1607,7 +1692,7 @@ pub(crate) fn change_action(action: AgentAction) -> ChangeAction {
 }
 
 /// `provider/failed` for `agent`, on `host` unless the error names its own.
-fn failed(error: Error, agent: &str, host: Option<&str>) -> Diagnostic {
+pub(crate) fn failed(error: Error, agent: &str, host: Option<&str>) -> Diagnostic {
     let mut d = error.into_diagnostic("provider/failed").with_agent(agent);
     if d.host.is_none() {
         d.host = host.map(str::to_string);
@@ -1978,7 +2063,7 @@ fn matches_pieces(actual: &[u8], pieces: &[&str]) -> bool {
 /// `outlives` (the record that outlives it) holds, through its provider, which must still be
 /// available. `record` is `agent`'s own or its retiring one; the change takes `agent`'s owner and
 /// audience.
-fn destroy(
+pub(crate) fn destroy(
     name: &str,
     agent: &AgentState,
     record: Record,
@@ -2016,6 +2101,8 @@ fn destroy(
         action: AgentAction::Destroy,
         after_create,
         ownership: Vec::new(),
+        inputs: Vec::new(),
+        inputs_recorded: true,
         rights: Vec::new(),
         listens: Vec::new(),
         resources,
@@ -2030,7 +2117,11 @@ fn destroy(
 }
 
 /// `state/switch-in-progress` when `provider` is neither side of a switch `previous` hasn't finished.
-fn switch_in_progress(name: &str, previous: &AgentState, provider: &str) -> Option<Diagnostic> {
+pub(crate) fn switch_in_progress(
+    name: &str,
+    previous: &AgentState,
+    provider: &str,
+) -> Option<Diagnostic> {
     let retiring = previous.retiring.as_ref()?;
     if provider == previous.provider || provider == retiring.provider {
         return None;

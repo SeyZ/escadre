@@ -120,6 +120,7 @@ impl Fleet {
             refuse_handovers: refuse,
             for_apply: true,
             config: Some(&config),
+            ..PlanInputs::default()
         };
         compute_plan_with(
             &resolution.agents,

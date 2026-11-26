@@ -38,7 +38,11 @@ pub enum Command {
         strict: bool,
     },
     /// Preview changes
-    Plan,
+    Plan {
+        /// Compare with the recorded state only, without reaching any host or account
+        #[arg(long)]
+        offline: bool,
+    },
     /// Apply changes
     Apply {
         /// hand bots to their new agents (stop the old gateways first)
@@ -78,7 +82,7 @@ impl Command {
         match self {
             Command::Init { .. } => "init",
             Command::Validate { .. } => "validate",
-            Command::Plan => "plan",
+            Command::Plan { .. } => "plan",
             Command::Apply { .. } => "apply",
             Command::Drift => "drift",
             Command::Import { .. } => "import",

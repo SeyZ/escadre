@@ -6,14 +6,14 @@ use std::sync::{Arc, Mutex};
 
 use clap::Parser;
 use escadre_core::{
-    Accounts, DriftKind, Hosts, LoadedConfig, PlanInputs, ProviderResolver, Resolution, Secrets,
-    State, StateLock, ThreadSleeper, ValueMode, Values, accounts_in_use, agent_statuses,
-    apply_plan_with, compute_plan_with, config_keys, config_not_found, core_order,
+    Accounts, DriftKind, Hosts, LoadedConfig, PlanInputs, PlanMode, ProviderResolver, Render,
+    Resolution, Secrets, State, StateLock, ThreadSleeper, ValueMode, Values, accounts_in_use,
+    agent_statuses, apply_plan_with, compute_plan_with, config_keys, config_not_found, core_order,
     detect_drift_with, find_config, has_errors, known_hosts, load_config, owner_missing,
-    plan_columns, plan_texts, read_state, resolve_config, resolve_values, state_keys,
+    plan_columns, plan_texts, read_state, resolve_config_with, resolve_values, state_keys,
     status_exit_code, system_processes,
 };
-use escadre_provider::{Diagnostic, HostInfo};
+use escadre_provider::{Diagnostic, Error, HostInfo, ProviderContext};
 
 use crate::api::UreqConnector;
 use crate::cli::{Cli, Command};
@@ -56,6 +56,9 @@ pub fn main(args: impl IntoIterator<Item = OsString>) -> u8 {
         let color = color_enabled(&env, std::io::stdout().is_terminal());
         Report::text(color, masker.clone())
     };
+    if cli.command == (Command::Plan { offline: true }) {
+        report.mark_offline();
+    }
     // Every plugin is stopped, and its stderr read to the end, when `run` returns: only then
     // does the `--json` document get printed.
     let code = match &cli.command {
@@ -126,12 +129,22 @@ fn run(cli: &Cli, env: BTreeMap<String, String>, report: &Report, masker: &Maske
         env,
     };
     let state = read_state(&config.dir);
-    let session = Session::new(&config, state.as_ref().ok(), &host.env, report, masker);
+    // `plan --offline` reads no value, `.env` included, and renders nothing (M9 spec §6.2).
+    let offline = cli.command == (Command::Plan { offline: true });
+    let (session, render) = if offline {
+        let session = Session::offline(&config, state.as_ref().ok(), &host.env, report, masker);
+        (session, Render::No)
+    } else {
+        let session = Session::new(&config, state.as_ref().ok(), &host.env, report, masker);
+        (session, Render::Yes)
+    };
     let providers = &session.providers;
-    let mut resolution = resolve_config(&config, providers, &host);
+    let mut resolution = resolve_config_with(&config, providers, &host, render);
     // `owner/missing` (M9 spec §3.3) comes after the config's other diagnostics.
-    if let Command::Validate { .. } | Command::Plan | Command::Apply { .. } | Command::Destroy =
-        cli.command
+    if let Command::Validate { .. }
+    | Command::Plan { .. }
+    | Command::Apply { .. }
+    | Command::Destroy = cli.command
     {
         let strict = matches!(cli.command, Command::Validate { strict: true });
         resolution
@@ -143,7 +156,7 @@ fn run(cli: &Cli, env: BTreeMap<String, String>, report: &Report, masker: &Maske
     // §3's order.
     let later = matches!(
         cli.command,
-        Command::Plan | Command::Apply { .. } | Command::Status
+        Command::Plan { .. } | Command::Apply { .. } | Command::Status
     ) && !has_errors(&checks);
     if !later {
         report.diagnostics(&checks);
@@ -165,6 +178,10 @@ fn run(cli: &Cli, env: BTreeMap<String, String>, report: &Report, masker: &Maske
             return report.fail(error.clone().into_diagnostic("state/invalid"));
         }
     };
+    // Before `ssh`, accounts or this machine's context exist.
+    if offline {
+        return plan_offline(&config, &resolution, state, providers, report);
+    }
     let ssh = session.ssh(&config, &resolution, state, masker, &host.env);
     // Every account the command may reach, each with its own client (M6 spec §3.5). Base URL
     // overrides and proxies come from this process's environment, never from `.env`.
@@ -200,6 +217,52 @@ fn run(cli: &Cli, env: BTreeMap<String, String>, report: &Report, masker: &Maske
     };
     ssh.close(&hosts);
     code
+}
+
+/// `plan --offline` (M9 spec §6.2): the config against the recorded state only, through hosts that
+/// refuse everything. Its diagnostics come in `plan`'s order (M4 spec §3), without the secret
+/// checks, since it reads no value.
+fn plan_offline(
+    config: &LoadedConfig,
+    r: &Resolution,
+    state: &State,
+    providers: &dyn ProviderResolver,
+    report: &Report,
+) -> u8 {
+    let inputs = PlanInputs {
+        config: Some(config),
+        mode: PlanMode::Offline,
+        ..PlanInputs::default()
+    };
+    let out = compute_plan_with(&r.agents, state, providers, &NoHosts, &inputs);
+    let mut core = r.channel_diagnostics.clone();
+    core.extend(out.channel_diagnostics.iter().cloned());
+    let mut found = core_order(core, &config.display_path);
+    found.extend(r.diagnostics.iter().cloned());
+    found.extend(out.diagnostics.iter().cloned());
+    report.diagnostics(&found);
+    if has_errors(&found) {
+        return 1;
+    }
+    report.plan(&out.plan, &config.file_name());
+    0
+}
+
+/// The hosts `plan --offline` can reach: none, this machine included.
+struct NoHosts;
+
+impl Hosts for NoHosts {
+    fn context(
+        &self,
+        host: Option<&str>,
+        _env_keys: &[String],
+        _presence_keys: &[String],
+    ) -> escadre_provider::Result<ProviderContext<'_>> {
+        Err(Error::Message(format!(
+            "plan --offline doesn't reach {}",
+            host.unwrap_or("this machine")
+        )))
+    }
 }
 
 /// What a command after `validate` works with.
@@ -264,6 +327,7 @@ impl Run<'_> {
             refuse_handovers: false,
             for_apply: false,
             config: Some(config),
+            ..PlanInputs::default()
         };
         let plan = compute_plan_with(&r.agents, state, self.providers, self.hosts, &inputs);
         core.extend(plan.channel_diagnostics.iter().cloned());
@@ -341,6 +405,7 @@ impl Run<'_> {
             refuse_handovers: apply && !handover,
             for_apply: apply,
             config: Some(config),
+            ..PlanInputs::default()
         };
         let out = compute_plan_with(agents, state, self.providers, self.hosts, &inputs);
         core.extend(out.channel_diagnostics.iter().cloned());
@@ -358,7 +423,7 @@ impl Run<'_> {
             return 1;
         }
         report.plan(&out.plan, &config.file_name());
-        if cli.command == Command::Plan {
+        if matches!(cli.command, Command::Plan { .. }) {
             return 0;
         }
         // With no changes there's nothing to confirm or report, but the hashes of files that
@@ -434,7 +499,7 @@ mod tests {
 
     use escadre_core::{
         AgentState, ApiAuth, ApiClient, ApiService, Connector, HostPool, ResourceState, SshOutput,
-        SshRunner, hash_content,
+        SshRunner, hash_content, resolve_config,
     };
     use escadre_provider::http::{HttpResponse, Method};
     use escadre_provider::testing::MemoryFs;
@@ -704,7 +769,11 @@ mod tests {
             headers: Vec::new(),
             body: Vec::new(),
         };
-        for command in [Command::Plan, Command::Drift, Command::Status] {
+        for command in [
+            Command::Plan { offline: false },
+            Command::Drift,
+            Command::Status,
+        ] {
             let accounts = accounts_for(
                 &command,
                 Accounts::new(

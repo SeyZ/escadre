@@ -1,6 +1,6 @@
 use crate::ansi::{cyan, dim, green, red, yellow};
 use crate::hosts::display_label;
-use crate::plan::{AgentAction, AgentChange, Outside, Plan, ResourceAction, Sign};
+use crate::plan::{AgentAction, AgentChange, Outside, Plan, PlanMode, ResourceAction, Sign};
 use crate::team::Audience;
 
 /// Widths of the agent and provider columns, shared by the plan and the apply progress.
@@ -57,9 +57,25 @@ fn owned_by(change: &AgentChange, color: bool) -> String {
     suffix
 }
 
-/// M1 spec §8, with M2's targets and host labels, and M9's owners.
+/// The line that ends an offline plan (M9 spec §6.2), dim.
+fn offline_line(config_name: &str, color: bool) -> String {
+    let text = format!(
+        "Offline: compared {config_name} with the recorded state only. No host, account or file was read."
+    );
+    format!("  {}\n", dim(color, &text))
+}
+
+/// M1 spec §8, with M2's targets and host labels, and M9's owners. An offline plan (M9 spec
+/// §6.2) shows input lines instead of resource lines, and ends with its `Offline:` line.
 pub fn render_plan(plan: &Plan, color: bool, config_name: &str) -> String {
+    let offline = plan.mode == PlanMode::Offline;
     if plan.changes.is_empty() {
+        if offline {
+            return format!(
+                "\n  No changes. {config_name} matches the recorded state.\n{}",
+                offline_line(config_name, color)
+            );
+        }
         return format!("\n  No changes. Your agents match {config_name}.\n");
     }
     let columns = plan_columns(plan);
@@ -130,6 +146,16 @@ pub fn render_plan(plan: &Plan, color: bool, config_name: &str) -> String {
                 listens.channel
             ));
         }
+        for key in &change.inputs {
+            out.push_str(&format!("      {} {key}\n", sign(color, '~')));
+        }
+        if !change.inputs_recorded {
+            out.push_str(&format!(
+                "      {} inputs  {}\n",
+                dim(color, "?"),
+                dim(color, "(not recorded by the last apply)")
+            ));
+        }
         if change.action == AgentAction::Update {
             for resource in &change.resources {
                 let symbol = match resource.action {
@@ -180,6 +206,9 @@ pub fn render_plan(plan: &Plan, color: bool, config_name: &str) -> String {
     .map(|(action, words)| format!("{} {words}", count(action)))
     .collect();
     out.push_str(&format!("\n  {}\n", parts.join(", ")));
+    if offline {
+        out.push_str(&offline_line(config_name, color));
+    }
     out
 }
 

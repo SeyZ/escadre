@@ -20,6 +20,7 @@ mod init;
 mod inputs;
 mod load;
 mod lock;
+mod offline;
 mod paths;
 mod plan;
 mod probe;
@@ -71,8 +72,9 @@ pub use lock::{
 };
 pub use plan::{
     AgentAction, AgentChange, Level, ListensChange, Outside, OwnershipChange, OwnershipKey,
-    Placement, Plan, PlanInputs, PlanOutput, ResourceAction, ResourceChange, RightsChange, Sign,
-    StaleHash, Summary, agent_placements, compute_plan, compute_plan_with, diff_rights, inspect_on,
+    Placement, Plan, PlanInputs, PlanMode, PlanOutput, ResourceAction, ResourceChange,
+    RightsChange, Sign, StaleHash, Summary, agent_placements, compute_plan, compute_plan_with,
+    diff_rights, inspect_on,
 };
 pub use probe::{LocalProbe, VERSION_TIMEOUT};
 pub use render::{
@@ -80,8 +82,8 @@ pub use render::{
     render_valid,
 };
 pub use resolve::{
-    ProviderResolver, Resolution, ResolvedAgent, by_location, core_order, resolve_config,
-    strip_front_matter,
+    ProviderResolver, Render, Resolution, ResolvedAgent, by_location, core_order, resolve_config,
+    resolve_config_with, strip_front_matter,
 };
 pub use rights::{format_right, parse_right};
 pub use schema::config_json_schema;

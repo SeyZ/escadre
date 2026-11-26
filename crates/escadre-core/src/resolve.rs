@@ -41,7 +41,8 @@ pub struct ResolvedAgent {
     pub provider: Arc<dyn Provider>,
     /// `provider.render(&spec, host)` for a local agent, with this machine's `host`, or for an
     /// agent in a provider account, with `HostInfo::default()`: the placeholder render. Empty for
-    /// an agent on a target with hosts, which is rendered per host at plan time.
+    /// an agent on a target with hosts, which is rendered per host at plan time, and for every
+    /// agent resolved with `Render::No`.
     pub resources: Vec<Resource>,
     /// The target the agent runs on; `None` for this machine, or for an agent on an API provider,
     /// its provider's default account.
@@ -109,6 +110,16 @@ pub fn by_location(mut diagnostics: Vec<Diagnostic>) -> Vec<Diagnostic> {
     diagnostics
 }
 
+/// Whether resolving renders the agents that don't run on a target with hosts.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Render {
+    /// Each local agent's and API agent's placeholder render, as `plan` and `apply` use it.
+    Yes,
+    /// None (M9 spec §6.2): `plan --offline` never calls a provider's `render`, so it also skips
+    /// the checks that need one (`resource/duplicate`, `provider/bad-channel-resource`).
+    No,
+}
+
 /// Checks the config and builds each agent's spec. `host` is this machine: `~/` expands against
 /// its home, and local agents render for it, seeing only the variables their provider declares.
 /// Agents in a provider account render for a host with neither home nor environment.
@@ -116,6 +127,17 @@ pub fn resolve_config(
     config: &LoadedConfig,
     providers: &dyn ProviderResolver,
     host: &HostInfo,
+) -> Resolution {
+    resolve_config_with(config, providers, host, Render::Yes)
+}
+
+/// `resolve_config`, rendering only with `Render::Yes`. With `Render::No` every agent comes back
+/// without resources, and no provider's `render` is called.
+pub fn resolve_config_with(
+    config: &LoadedConfig,
+    providers: &dyn ProviderResolver,
+    host: &HostInfo,
+    render: Render,
 ) -> Resolution {
     let home = host.home.as_str();
     let channel_builtins: Vec<(String, ChannelSupport)> = providers
@@ -142,6 +164,7 @@ pub fn resolve_config(
             .collect(),
         channel_builtins,
         key_owners: Vec::new(),
+        render,
     };
     r.push_all(team::state_diagnostics(config.raw.state.as_ref()));
     let mut targets = Vec::new();
@@ -192,6 +215,7 @@ struct Resolver<'a> {
     channel_builtins: Vec<(String, ChannelSupport)>,
     /// Each API key variable in use and the provider whose agents use it first (config order).
     key_owners: Vec<(String, String)>,
+    render: Render,
 }
 
 impl<'a> Resolver<'a> {
@@ -941,7 +965,7 @@ impl<'a> Resolver<'a> {
             .map(|n| (n.clone(), Secret::placeholder(n)))
             .collect();
         let (owner, audience) = ownership?;
-        if on_hosts {
+        if on_hosts || self.render == Render::No {
             return Some(ResolvedAgent {
                 spec,
                 provider,

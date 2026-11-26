@@ -32,6 +32,9 @@ pub struct Report {
 struct Document {
     version: u32,
     command: &'static str,
+    /// M9: `plan --offline` documents only.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    offline: bool,
     ok: bool,
     diagnostics: Vec<Diagnostic>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -189,6 +192,7 @@ impl Report {
         let document = Document {
             version: 1,
             command,
+            offline: false,
             ok: true,
             diagnostics: Vec::new(),
             agents: None,
@@ -232,6 +236,11 @@ impl Report {
 
     pub fn is_json(&self) -> bool {
         self.json.is_some()
+    }
+
+    /// The command is `plan --offline`: its document says so (M9 spec §6.3).
+    pub fn mark_offline(&self) {
+        self.document(|d| d.offline = true);
     }
 
     fn document(&self, update: impl FnOnce(&mut Document)) {

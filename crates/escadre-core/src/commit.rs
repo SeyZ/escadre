@@ -125,6 +125,7 @@ fn plan_of(
         refuse_handovers: false,
         for_apply: false,
         config: Some(config),
+        ..PlanInputs::default()
     };
     compute_plan_with(
         &resolution.agents,
