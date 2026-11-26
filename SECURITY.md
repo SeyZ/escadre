@@ -21,11 +21,11 @@ These are goals, not guarantees:
 
 ## Supported Versions
 
-Escadre is below 1.0, so only the latest release gets security fixes. Upgrade before you report, and say so if the issue is new in that release.
+Escadre is below 1.0, so only the latest release gets security fixes. Upgrade before you report, and say so if the issue is new in that release. Until the first release, report against `main`.
 
 ## Scope
 
-Escadre is a CLI and a state file. It writes your agents' configuration (the files a tool reads, over SSH when the agent runs on another machine, or API objects in a provider account) and records what it manages in a state file. It never runs your agents and hosts nothing. Secrets come from your environment or `.env`: the state never holds a secret value or anything derived from one, and no value reaches your repository or Escadre's output.
+Escadre is a CLI and a state file. It writes your agents' configuration (the files a tool reads, over SSH when the agent runs on another machine, or API objects in a provider account) and records what it manages in a state file. It never runs your agents and hosts nothing. Secrets come from your environment or `.env`: the state never holds a secret value or anything derived from one, and no value reaches your repository or Escadre's output. A channel token has to reach the tool that serves the channel, so providers that run a gateway, such as OpenClaw and Hermes, write it into that tool's own configuration on the host, with permissions only its user can read.
 
 In scope, for example:
 

@@ -45,6 +45,17 @@ cargo test -p escadre-codex
 
 Run `cargo fmt --all` before you commit.
 
+## Running Your Build
+
+Escadre isn't published yet, so run the binary you built:
+
+```bash
+cargo build --locked
+./target/debug/escadre --help
+```
+
+Put `target/debug` on your `PATH` to run it as `escadre` from any directory.
+
 ## Repository Layout
 
 - `crates/escadre`: the CLI, and the end-to-end tests in `crates/escadre/tests`.
