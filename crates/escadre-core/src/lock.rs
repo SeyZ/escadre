@@ -183,7 +183,7 @@ pub struct ShownLock {
     pid: u32,
     command: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    id: Option<String>,
+    id: Option<Option<String>>,
     #[serde(skip_serializing_if = "Option::is_none")]
     who: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -193,7 +193,22 @@ pub struct ShownLock {
     #[serde(skip_serializing_if = "Option::is_none")]
     machine: Option<Option<String>>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    escadre: Option<String>,
+    escadre: Option<Option<String>>,
+}
+
+/// Whether `text` is a lock id (§7.2): 12 lowercase hex digits.
+pub fn is_lock_id(text: &str) -> bool {
+    text.len() == 12 && text.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+}
+
+/// Whether `text` is a version: 1 to 64 of `0-9`, `A-Z`, `a-z`, `.`, `+` and `-` (DECISIONS 141
+/// (b)), and not one that looks like a secret (`sk-proj-…` has that shape too).
+fn is_version(text: &str) -> bool {
+    (1..=64).contains(&text.len())
+        && text
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'+' | b'-'))
+        && !looks_secret(text)
 }
 
 /// `text` without control or format characters, or `None` when it then looks like a secret.
@@ -307,7 +322,7 @@ impl LockInfo {
         ShownLock {
             pid: self.pid,
             command: self.known_command().then(|| self.command.clone()),
-            id: self.id.clone(),
+            id: self.id.as_ref().map(|_| self.lock_id().map(str::to_string)),
             who: self.who.as_ref().map(|_| self.holder()),
             when: self
                 .when
@@ -315,8 +330,17 @@ impl LockInfo {
                 .map(|when| rfc3339(when).map(|_| when.clone())),
             host: self.host.as_deref().map(safe),
             machine: self.machine.as_deref().map(safe),
-            escadre: self.escadre.clone(),
+            escadre: self
+                .escadre
+                .as_ref()
+                .map(|v| is_version(v).then(|| v.clone())),
         }
+    }
+
+    /// The record's `id` when it is a lock id (DECISIONS 141 (b)): a record read back may come
+    /// from a hand, and any other `id` reads as none.
+    pub fn lock_id(&self) -> Option<&str> {
+        self.id.as_deref().filter(|id| is_lock_id(id))
     }
 
     /// M7's name for the holder: `escadre apply (pid 4242)`.
@@ -655,7 +679,7 @@ pub fn no_lock() -> Diagnostic {
 /// it gets `without_id` as its fix: how to delete it by hand.
 pub fn unlock_mismatch(lock: &LockInfo, id: &str, without_id: &str) -> Diagnostic {
     let taken = lock.taken();
-    match &lock.id {
+    match lock.lock_id() {
         Some(theirs) => Diagnostic::error(
             "state/unlock-mismatch",
             format!("the lock is {theirs}, {taken}, not {id}"),
@@ -675,7 +699,7 @@ pub fn force_unlocked(lock: &LockInfo) -> Diagnostic {
         "state/force-unlocked",
         format!(
             "removed lock {}, {}",
-            lock.id.as_deref().unwrap_or_default(),
+            lock.lock_id().unwrap_or_default(),
             lock.taken()
         ),
     )

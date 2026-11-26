@@ -101,8 +101,7 @@ pub enum StateCommand {
 
 /// A lock id (M9 spec §7.2): 12 lowercase hex digits.
 fn lock_id(value: &str) -> Result<String, String> {
-    let hex = |b: u8| matches!(b, b'0'..=b'9' | b'a'..=b'f');
-    if value.len() == 12 && value.bytes().all(hex) {
+    if escadre_core::is_lock_id(value) {
         Ok(value.to_string())
     } else {
         Err("a lock id is 12 lowercase hex digits, e.g. 3f9a1c07b2de".into())

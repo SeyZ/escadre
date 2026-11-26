@@ -74,8 +74,8 @@ pub use load::{
 };
 pub use lock::{
     LockInfo, LockStatus, ProcFs, ProcessCheck, Ps, ShownLock, StateLock, force_unlock,
-    force_unlock_with, force_unlocked, host_name, lock_lost, lock_status, locked, machine_id,
-    machine_id_from, no_lock, system_processes, takeover_status, unlock_mismatch, who,
+    force_unlock_with, force_unlocked, host_name, is_lock_id, lock_lost, lock_status, locked,
+    machine_id, machine_id_from, no_lock, system_processes, takeover_status, unlock_mismatch, who,
 };
 pub use plan::{
     AgentAction, AgentChange, Level, ListensChange, Outside, OwnershipChange, OwnershipKey,

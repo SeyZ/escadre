@@ -446,7 +446,7 @@ impl Report {
     /// `state unlock` removed `lock` (M9 spec §7.10): its line, and the record as `unlocked`,
     /// with only the values it can safely show (DECISIONS 134, 141).
     pub fn unlocked(&self, lock: &LockInfo) {
-        let id = lock.id.as_deref().unwrap_or_default();
+        let id = lock.lock_id().unwrap_or_default();
         self.out(&format!(
             "\n  {} Removed lock {id}, {}.\n",
             self.check_mark(),
