@@ -270,8 +270,13 @@ pub fn git_line(stderr: &str) -> String {
             .unwrap_or(line),
         None => lines.first().copied().unwrap_or_default(),
     };
-    // Controls go before the userinfo is found, so one can't split a URL in two; the cap comes
-    // after, so it can't cut a userinfo off its `@`.
+    shown_line(line)
+}
+
+/// One line of git or remote text as messages show it: sanitized (`sanitize_line`), every URL's
+/// userinfo `***`. Controls go before the userinfo is found, so one can't split a URL in two; the
+/// cap comes after, so it can't cut a userinfo off its `@`.
+fn shown_line(line: &str) -> String {
     sanitize_line(&hide_userinfo(&strip_unprintable(line)))
 }
 

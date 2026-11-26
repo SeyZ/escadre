@@ -1,19 +1,30 @@
 //! The shared state on a git remote (M9 spec §7.4): `<prefix>/state` points to a commit holding
 //! `state.json`, `<prefix>/lock` to one holding the lock record. Reading fetches the objects it
-//! lacks into the repository's object store, and never writes a ref, `FETCH_HEAD` or a file.
+//! lacks into the repository's object store; locking, saving and unlocking are pushes whose
+//! leases make each one atomic on the remote. Nothing here writes a ref, `FETCH_HEAD` or a file.
 
 use std::path::{Component, Path, PathBuf};
 
 use escadre_provider::kit::import::{NOT_SHOWN, looks_secret};
-use escadre_provider::{Diagnostic, Error, Result};
+use escadre_provider::{Diagnostic, Error, PathSegment, Result, Severity};
 
 use super::{
     GitOutput, GitRunner, RepoInfo, check_git_version, check_remote, git_line, is_oid, repo_info,
-    sanitize_line, state_error,
+    sanitize_line, shown_line, state_error,
 };
-use crate::lock::LockInfo;
-use crate::state::{State, parse_state};
+use crate::lock::{LockInfo, force_unlocked, lock_lost, no_lock, unlock_mismatch};
+use crate::state::{State, parse_state, state_json};
 use crate::store::{Snapshot, StateStore, Unlocked};
+
+/// The summary of a push whose lease no longer holds.
+const STALE: &str = "[rejected] (stale info)";
+
+/// The summaries that make a save `state/conflict`: the state isn't the one this run read.
+const CONFLICTS: [&str; 3] = [
+    STALE,
+    "[rejected] (fetch first)",
+    "[rejected] (non-fast-forward)",
+];
 
 /// The state of one config file, kept on `remote` under `prefix`.
 pub struct GitStore<R: GitRunner> {
@@ -23,11 +34,58 @@ pub struct GitStore<R: GitRunner> {
     state_ref: String,
     lock_ref: String,
     /// `--init-state`: a locking command may start a missing state.
-    #[allow(dead_code)]
     init: bool,
     run: R,
     /// G2's answer, once G1 to G3 have passed.
     repo: Option<RepoInfo>,
+    /// The lock this store took, until it unlocks.
+    held: Option<Held>,
+    /// The state commit last read or pushed: the parent and the lease of the next save.
+    base: Option<String>,
+    /// The bytes last read or saved: a save of the same bytes pushes nothing.
+    stored: Option<Vec<u8>>,
+}
+
+/// A lock this store holds.
+struct Held {
+    /// `escadre <command>`'s command, the first line of every save.
+    command: String,
+    /// The record's `who` as shown (`LockInfo::holder`): every commit's `Who`.
+    who: String,
+    /// The record's id: every save's `Lock`.
+    id: String,
+    /// The commit `L` points to while this run holds it.
+    commit: String,
+    /// The config file's path from the top level: every save's `Config`.
+    config: String,
+    /// `HEAD` when the lock was taken (G17): every save's `Source`.
+    source: String,
+}
+
+/// What a git call was part of, as `state/git-failed` says it.
+#[derive(Clone, Copy)]
+enum Op {
+    Read,
+    Lock,
+    Save,
+}
+
+impl Op {
+    fn doing(self) -> &'static str {
+        match self {
+            Op::Read => "read the state from",
+            Op::Lock => "lock the state on",
+            Op::Save => "save the state to",
+        }
+    }
+}
+
+/// How a push went for the ref it pushed (§7.4 "Push results").
+enum Pushed {
+    /// The flag and summary (as shown) of its porcelain line.
+    Line(char, String),
+    /// No line for it: the transport failed, with git's `<line>`.
+    Failed(String),
 }
 
 /// What a state commit holds.
@@ -60,6 +118,9 @@ impl<R: GitRunner> GitStore<R> {
             init,
             run,
             repo: None,
+            held: None,
+            base: None,
+            stored: None,
         }
     }
 
@@ -79,20 +140,11 @@ impl<R: GitRunner> GitStore<R> {
         Ok(repo)
     }
 
-    /// `state/git-failed` for a read: git's `<line>`, or how `git <command>` exited when it
-    /// printed none.
-    fn read_failed(&self, command: &str, out: &GitOutput) -> Error {
-        let mut line = git_line(&out.stderr);
-        if line.is_empty() {
-            line = format!("git {command} exited with code {}", out.code);
-        }
-        self.git_failed(&line)
-    }
-
-    fn git_failed(&self, line: &str) -> Error {
+    /// `state/git-failed` for `op`, with `line` as the reason.
+    fn failed(&self, op: Op, line: &str) -> Error {
         state_error(
             "state/git-failed",
-            format!("can't read the state from {}: {line}", self.remote),
+            format!("can't {} {}: {line}", op.doing(), self.remote),
             format!(
                 "check that git ls-remote {} works in this directory",
                 self.remote
@@ -100,8 +152,13 @@ impl<R: GitRunner> GitStore<R> {
         )
     }
 
+    /// `failed` with what `git <command>` printed.
+    fn exited(&self, op: Op, command: &str, out: &GitOutput) -> Error {
+        self.failed(op, &line(command, out))
+    }
+
     /// G4: the commits `S` and `L` point to on the remote, from the lines naming exactly them.
-    fn refs(&self) -> Result<(Option<String>, Option<String>)> {
+    fn refs(&self, op: Op) -> Result<(Option<String>, Option<String>)> {
         let args = [
             "ls-remote",
             "--refs",
@@ -111,7 +168,7 @@ impl<R: GitRunner> GitStore<R> {
         ];
         let out = self.git(&args)?;
         if out.code != 0 {
-            return Err(self.read_failed("ls-remote", &out));
+            return Err(self.exited(op, "ls-remote", &out));
         }
         let (mut state, mut lock) = (None, None);
         for line in String::from_utf8_lossy(&out.stdout).lines() {
@@ -127,9 +184,10 @@ impl<R: GitRunner> GitStore<R> {
             };
             // Every oid becomes an argument of a later call, so it must be one (DECISIONS 137 (f)).
             if !is_oid(oid) {
-                return Err(self.git_failed(&format!(
-                    "git ls-remote printed an unexpected object id for {name}"
-                )));
+                return Err(self.failed(
+                    op,
+                    &format!("git ls-remote printed an unexpected object id for {name}"),
+                ));
             }
             *slot = Some(oid.to_string());
         }
@@ -137,7 +195,7 @@ impl<R: GitRunner> GitStore<R> {
     }
 
     /// G5, then G6 when the commit `oid` isn't in the repository yet.
-    fn fetch(&self, oid: &str) -> Result<()> {
+    fn fetch(&self, oid: &str, op: Op) -> Result<()> {
         let here = self.git(&["cat-file", "-e", &format!("{oid}^{{commit}}")])?;
         if here.code == 0 {
             return Ok(());
@@ -152,15 +210,15 @@ impl<R: GitRunner> GitStore<R> {
             oid,
         ])?;
         if out.code != 0 {
-            return Err(self.read_failed("fetch", &out));
+            return Err(self.exited(op, "fetch", &out));
         }
         Ok(())
     }
 
     /// G5 to G8 for the state commit `oid`: its trailers, checked against this file's path,
-    /// then `state.json`.
-    fn state_commit(&self, oid: &str, repo: &RepoInfo) -> Result<StateCommit> {
-        self.fetch(oid)?;
+    /// then `state.json`. `locked`: read under this run's lock.
+    fn state_commit(&self, oid: &str, repo: &RepoInfo, locked: bool) -> Result<StateCommit> {
+        self.fetch(oid, Op::Read)?;
         let commit = self.git(&["cat-file", "commit", oid])?;
         if commit.code != 0 {
             // `S` points to something else than a commit, which holds no `state.json`.
@@ -168,7 +226,7 @@ impl<R: GitRunner> GitStore<R> {
         }
         let trailers = trailers(&commit.stdout);
         let moved = match trailer(&trailers, "Config") {
-            Some(written) => self.check_config(written, repo)?,
+            Some(written) => self.check_config(written, repo, locked)?,
             None => None,
         };
         let blob = self.git(&["cat-file", "blob", &format!("{oid}:state.json")])?;
@@ -186,8 +244,14 @@ impl<R: GitRunner> GitStore<R> {
     }
 
     /// One state per file: a `Config` trailer naming another path is `state/other-config` when
-    /// that file is in this checkout, else `state/config-moved`, a warning for reading.
-    fn check_config(&self, written: &str, repo: &RepoInfo) -> Result<Option<Diagnostic>> {
+    /// that file is in this checkout, else `state/config-moved`: a warning for reading, an error
+    /// under the lock.
+    fn check_config(
+        &self,
+        written: &str,
+        repo: &RepoInfo,
+        locked: bool,
+    ) -> Result<Option<Diagnostic>> {
         if written == format!("{}{}", repo.prefix, self.config_file) {
             return Ok(None);
         }
@@ -211,9 +275,20 @@ impl<R: GitRunner> GitStore<R> {
             true => format!("another file, which this checkout doesn't have {NOT_SHOWN}"),
             false => format!("{shown}, which this checkout doesn't have"),
         };
+        let message = format!("{state_ref} on {remote} was written for {moved}");
+        if locked {
+            return Err(state_error(
+                "state/config-moved",
+                message,
+                format!(
+                    "take the state over with escadre state push if you moved {}, else give this file its own prefix",
+                    self.config_file
+                ),
+            ));
+        }
         Ok(Some(warning(
             "state/config-moved",
-            format!("{state_ref} on {remote} was written for {moved}"),
+            message,
             Some(
                 "if you moved that file, take the state over with escadre state push before you apply",
             ),
@@ -236,8 +311,8 @@ impl<R: GitRunner> GitStore<R> {
     }
 
     /// G5, G6 and G8 for the lock commit `oid`: its record, `None` when it holds none.
-    fn lock_record(&self, oid: &str) -> Result<Option<LockInfo>> {
-        self.fetch(oid)?;
+    fn lock_record(&self, oid: &str, op: Op) -> Result<Option<LockInfo>> {
+        self.fetch(oid, op)?;
         let blob = self.git(&["cat-file", "blob", &format!("{oid}:lock.json")])?;
         Ok(match blob.code {
             0 => LockInfo::parse(&blob.stdout),
@@ -245,34 +320,219 @@ impl<R: GitRunner> GitStore<R> {
         })
     }
 
-    /// `state/in-use`: someone else holds the lock while this reads. The record comes from the
-    /// remote, so it shows only what [`LockInfo`] makes safe to show.
-    fn in_use(&self, lock: &LockInfo) -> Diagnostic {
+    /// `escadre apply is using the state on origin, for alice@laptop since 2026-11-10 14:03 UTC`.
+    /// The record comes from the remote, so it shows only what [`LockInfo`] makes safe to show,
+    /// with §4.2's fallbacks for what it lacks.
+    fn using(&self, lock: &LockInfo) -> String {
         let since = lock
             .time()
             .map(|t| format!(" since {t}"))
             .unwrap_or_default();
-        warning(
-            "state/in-use",
-            format!(
-                "{} is using {}, for {}{since}, so it can change once that run finishes",
-                lock.run(),
-                self.location(),
-                lock.holder()
-            ),
-            None,
+        format!(
+            "{} is using {}, for {}{since}",
+            lock.run(),
+            self.location(),
+            lock.holder()
         )
     }
 
-    /// `state/locked`'s unreadable text, as a warning: reading goes on.
+    /// `state/in-use`: someone else holds the lock while this reads.
+    fn in_use(&self, lock: &LockInfo) -> Diagnostic {
+        let message = format!(
+            "{}, so it can change once that run finishes",
+            self.using(lock)
+        );
+        warning("state/in-use", message, None)
+    }
+
+    /// `state/locked`: someone else holds the lock this run wants. A record without a lock id
+    /// can't be named by `--force-unlock`.
+    fn locked(&self, lock: &LockInfo) -> Error {
+        let using = self.using(lock);
+        match lock.lock_id() {
+            Some(id) => state_error(
+                "state/locked",
+                format!("{using} (lock {id})"),
+                format!(
+                    "wait for it to finish, or if that run was interrupted, rerun with --force-unlock {id}"
+                ),
+            ),
+            None => state_error("state/locked", using, self.delete_by_hand()),
+        }
+    }
+
+    /// How to remove a lock no id names.
+    fn delete_by_hand(&self) -> String {
+        format!(
+            "if no escadre is running, delete it with git push {} :{}",
+            self.remote, self.lock_ref
+        )
+    }
+
+    /// `state/locked` for a lock that holds no record: an error, which a read turns into a
+    /// warning.
     fn unreadable_lock(&self) -> Diagnostic {
         let (remote, lock_ref) = (&self.remote, &self.lock_ref);
-        let fix = format!("if no escadre is running, delete it with git push {remote} :{lock_ref}");
-        warning(
+        Diagnostic::error(
             "state/locked",
             format!("{lock_ref} on {remote} can't be read, so Escadre treats it as in use"),
-            Some(&fix),
         )
+        .with_fix(self.delete_by_hand())
+        .with_path(state_path())
+    }
+
+    /// `state/locked` for the lock commit `oid` someone else pushed, read with G5, G6 and G8.
+    fn held_elsewhere(&self, oid: &str) -> Error {
+        match self.lock_record(oid, Op::Lock) {
+            Ok(Some(lock)) => self.locked(&lock),
+            Ok(None) => self.unreadable_lock().into(),
+            Err(error) => error,
+        }
+    }
+
+    /// `state/none` for a locking command: it never starts from nothing by itself (§7.6).
+    fn no_state(&self) -> Error {
+        state_error(
+            "state/none",
+            format!("{} has no state at {}", self.remote, self.state_ref),
+            "for your first apply with shared state, rerun with --init-state; to bring .escadre/state.json, run escadre state push .escadre/state.json",
+        )
+    }
+
+    fn state_exists(&self) -> Error {
+        state_error(
+            "state/exists",
+            format!(
+                "--init-state starts a new state, but {} already has one at {}",
+                self.remote, self.state_ref
+            ),
+            "rerun without --init-state",
+        )
+    }
+
+    fn conflict(&self) -> Error {
+        state_error(
+            "state/conflict",
+            format!("{} changed while this run held the lock", self.location()),
+            "someone removed the lock with --force-unlock: run escadre plan, then apply again",
+        )
+    }
+
+    fn unlock_failed(&self, id: &str, line: &str) -> Error {
+        state_error(
+            "state/unlock-failed",
+            format!("can't remove lock {id}: {line}"),
+            format!(
+                "remove it with escadre state unlock {id} once {} accepts it",
+                self.remote
+            ),
+        )
+    }
+
+    fn mismatch(&self, lock: &LockInfo, id: &str) -> Error {
+        unlock_mismatch(lock, id, &self.delete_by_hand())
+            .with_path(state_path())
+            .into()
+    }
+
+    /// A call that prints one object id (G9 to G11, G17): that oid, checked before it becomes an
+    /// argument (DECISIONS 139), or `state/git-failed` for `op`.
+    fn object(&self, op: Op, args: &[&str], input: Option<&[u8]>) -> Result<String> {
+        let command = args.first().copied().unwrap_or_default();
+        let out = self.run.run(args, input)?;
+        if out.code != 0 {
+            return Err(self.exited(op, command, &out));
+        }
+        let oid = String::from_utf8_lossy(&out.stdout).trim_end().to_string();
+        if !is_oid(&oid) {
+            let line = format!("git {command} printed an unexpected object id");
+            return Err(self.failed(op, &line));
+        }
+        Ok(oid)
+    }
+
+    /// G9 to G11: a commit whose tree holds `file` (mode `100644`) with `content`, on `parent`.
+    fn write_commit(
+        &self,
+        op: Op,
+        file: &str,
+        content: &[u8],
+        parent: Option<&str>,
+        message: &str,
+    ) -> Result<String> {
+        let blob = self.object(op, &["hash-object", "-w", "--stdin"], Some(content))?;
+        let entry = format!("100644 blob {blob}\t{file}\n");
+        let tree = self.object(op, &["mktree"], Some(entry.as_bytes()))?;
+        let mut args = vec!["commit-tree", tree.as_str()];
+        if let Some(parent) = parent {
+            args.extend(["-p", parent]);
+        }
+        args.extend(["-F", "-"]);
+        self.object(op, &args, Some(message.as_bytes()))
+    }
+
+    /// `push --porcelain --force-with-lease=<lease> <remote> <refspec>`, read for `target`.
+    fn push(&self, lease: &str, refspec: &str, target: &str) -> Result<Pushed> {
+        let lease = format!("--force-with-lease={lease}");
+        let out = self.git(&["push", "--porcelain", &lease, &self.remote, refspec])?;
+        Ok(match porcelain(&out.stdout, target) {
+            Some((flag, summary)) => Pushed::Line(flag, summary),
+            None => Pushed::Failed(line("push", &out)),
+        })
+    }
+
+    /// G12 for the lock commit `commit`, as §7.4's table reads its result.
+    fn push_lock(&self, commit: &str) -> Result<()> {
+        let lease = format!("{}:", self.lock_ref);
+        let refspec = format!("{commit}:{}", self.lock_ref);
+        let mut retried = false;
+        loop {
+            match self.push(&lease, &refspec, &self.lock_ref)? {
+                Pushed::Line('*' | '=', _) => return Ok(()),
+                Pushed::Line('!', summary) => match self.refs(Op::Lock)?.1 {
+                    Some(oid) if oid == commit => return Ok(()),
+                    Some(oid) => return Err(self.held_elsewhere(&oid)),
+                    // Refused while no lock is there: once more, then the refusal stands.
+                    None if retried => return Err(self.failed(Op::Lock, &summary)),
+                    None => retried = true,
+                },
+                Pushed::Line(_, summary) => return Err(self.failed(Op::Lock, &summary)),
+                // The push may have landed before the connection dropped.
+                Pushed::Failed(line) => {
+                    return match self.refs(Op::Lock) {
+                        Ok((_, Some(oid))) if oid == commit => Ok(()),
+                        _ => Err(self.failed(Op::Lock, &line)),
+                    };
+                }
+            }
+        }
+    }
+
+    /// G14: deletes `L` if it still points to `oid`, the lock `id`. `false` when it no longer
+    /// does (`[rejected] (stale info)`).
+    fn delete_lock(&self, oid: &str, id: &str) -> Result<bool> {
+        let lease = format!("{}:{oid}", self.lock_ref);
+        let refspec = format!(":{}", self.lock_ref);
+        match self.push(&lease, &refspec, &self.lock_ref)? {
+            Pushed::Line('-', _) => Ok(true),
+            Pushed::Line('!', summary) if summary == STALE => Ok(false),
+            Pushed::Line(_, line) | Pushed::Failed(line) => Err(self.unlock_failed(id, &line)),
+        }
+    }
+
+    /// G4, then G5, G6 and G8 for `L`: its commit and record when the record's id is `id`.
+    /// `None`: there's no lock. Err: `state/locked` (unreadable), `state/unlock-mismatch`.
+    fn named_lock(&self, id: &str) -> Result<Option<(String, LockInfo)>> {
+        let Some(oid) = self.refs(Op::Read)?.1 else {
+            return Ok(None);
+        };
+        let Some(lock) = self.lock_record(&oid, Op::Read)? else {
+            return Err(self.unreadable_lock().into());
+        };
+        if lock.lock_id() != Some(id) {
+            return Err(self.mismatch(&lock, id));
+        }
+        Ok(Some((oid, lock)))
     }
 
     fn none(&self) -> Diagnostic {
@@ -299,7 +559,7 @@ impl<R: GitRunner> GitStore<R> {
         )
     }
 
-    /// For the stubs of what locking commands need.
+    /// For the stubs of the checks Task 12 adds.
     fn not_yet(&self, what: &str) -> Error {
         Error::Message(format!("can't {what} {} yet", self.location()))
     }
@@ -313,25 +573,43 @@ impl<R: GitRunner> StateStore for GitStore<R> {
     /// G1 to G3 once, then G4 and the commits it names: the state with its bytes and `Source`,
     /// and the lock someone holds. Warnings, in this order: `state/in-use` (or an unreadable
     /// lock), `state/none`, `state/local-file-ignored`, `state/config-moved`.
+    ///
+    /// Under this run's lock, `L` must still be its commit (`state/lock-lost`), a missing state
+    /// is `state/none` unless `init`, `init` with a state is `state/exists`, and a state written
+    /// for a file this checkout lacks is `state/config-moved`, all errors.
     fn read(&mut self) -> Result<Snapshot> {
         let repo = self.repo()?;
-        let (state_oid, lock_oid) = self.refs()?;
+        let (state_oid, lock_oid) = self.refs(Op::Read)?;
+        let locked = self.held.is_some();
+        if let Some(held) = &self.held {
+            if lock_oid.as_deref() != Some(held.commit.as_str()) {
+                return Err(lock_replaced(&held.id));
+            }
+            match (&state_oid, self.init) {
+                (None, false) => return Err(self.no_state()),
+                (Some(_), true) => return Err(self.state_exists()),
+                _ => {}
+            }
+        }
         let commit = state_oid
             .as_deref()
-            .map(|oid| self.state_commit(oid, &repo))
+            .map(|oid| self.state_commit(oid, &repo, locked))
             .transpose()?;
-        // `Some(None)`: `L` exists but holds no record.
-        let lock = lock_oid
-            .as_deref()
-            .map(|oid| self.lock_record(oid))
-            .transpose()?;
+        // `Some(None)`: `L` exists but holds no record. This run's own lock is no one else's.
+        let lock = match locked {
+            true => None,
+            false => lock_oid
+                .as_deref()
+                .map(|oid| self.lock_record(oid, Op::Read))
+                .transpose()?,
+        };
         let mut diagnostics = Vec::new();
         match &lock {
             Some(Some(record)) => diagnostics.push(self.in_use(record)),
-            Some(None) => diagnostics.push(self.unreadable_lock()),
+            Some(None) => diagnostics.push(as_warning(self.unreadable_lock())),
             None => {}
         }
-        if commit.is_none() {
+        if commit.is_none() && !locked {
             diagnostics.push(self.none());
         }
         // Never read: that it's there is worth a warning.
@@ -346,6 +624,8 @@ impl<R: GitRunner> StateStore for GitStore<R> {
             }
             None => (State::empty(), Vec::new(), None),
         };
+        self.base = state_oid;
+        self.stored = Some(bytes.clone());
         Ok(Snapshot {
             state,
             bytes,
@@ -359,33 +639,154 @@ impl<R: GitRunner> StateStore for GitStore<R> {
         Err(self.not_yet("check the checkout for"))
     }
 
-    fn lock(&mut self, _lock: LockInfo) -> Result<Vec<Diagnostic>> {
-        Err(self.not_yet("lock"))
+    /// G17 for `Source`, G9 to G11 for a parentless commit holding `lock.json` (`lock`'s record),
+    /// then G12. The read under the lock is the next `read`. `who` reaches the remote only as
+    /// `LockInfo::holder` shows it (DECISIONS 129 R7, 134), so it can't add a trailer.
+    fn lock(&mut self, lock: LockInfo) -> Result<Vec<Diagnostic>> {
+        let Some(id) = lock.lock_id().map(str::to_string) else {
+            // A bug in the caller: only a record with a lock id can be named to remove it.
+            return Err(Error::Message("a lock record needs an id".into()));
+        };
+        let repo = self.repo()?;
+        // G17 before the lock commit, so a checkout without a commit pushes nothing.
+        let head = ["rev-parse", "--verify", "HEAD^{commit}"];
+        let source = self.object(Op::Lock, &head, None)?;
+        let who = lock.holder();
+        let message = format!("escadre lock {id}\n\nWho: {who}\n");
+        let json = lock.to_json();
+        let commit = self.write_commit(Op::Lock, "lock.json", json.as_bytes(), None, &message)?;
+        self.push_lock(&commit)?;
+        self.held = Some(Held {
+            command: lock.command.clone(),
+            who,
+            id,
+            commit,
+            config: format!("{}{}", repo.prefix, self.config_file),
+            source,
+        });
+        Ok(Vec::new())
     }
 
     fn check_source(&mut self, _snapshot: &Snapshot) -> Result<()> {
         Err(self.not_yet("check the source of"))
     }
 
-    /// Nothing can hold the lock yet, so there's nothing to save under it.
-    fn save(&mut self, _state: &State) -> Result<()> {
-        // A bug in the caller (§5).
-        Err(Error::Message("state saved without a lock".into()))
+    /// G9 to G11 for a commit holding `state.json` on the last state commit read or pushed,
+    /// with §7.4's message, then G13. Nothing runs when the bytes are the last ones read or
+    /// saved.
+    fn save(&mut self, state: &State) -> Result<()> {
+        let Some(held) = &self.held else {
+            // A bug in the caller (§5).
+            return Err(Error::Message("state saved without a lock".into()));
+        };
+        let json = state_json(state)?;
+        if self.stored.as_deref() == Some(json.as_bytes()) {
+            return Ok(());
+        }
+        let message = format!(
+            "escadre {}\n\nWho: {}\nLock: {}\nConfig: {}\nSource: {}\n",
+            held.command, held.who, held.id, held.config, held.source
+        );
+        let base = self.base.as_deref();
+        let commit = self.write_commit(Op::Save, "state.json", json.as_bytes(), base, &message)?;
+        let lease = format!("{}:{}", self.state_ref, base.unwrap_or_default());
+        let refspec = format!("{commit}:{}", self.state_ref);
+        match self.push(&lease, &refspec, &self.state_ref)? {
+            Pushed::Line(' ' | '+' | '*' | '=', _) => {}
+            Pushed::Line('!', summary) if CONFLICTS.contains(&summary.as_str()) => {
+                return Err(self.conflict());
+            }
+            Pushed::Line(_, line) | Pushed::Failed(line) => {
+                return Err(self.failed(Op::Save, &line));
+            }
+        }
+        self.base = Some(commit);
+        self.stored = Some(json.into_bytes());
+        Ok(())
     }
 
-    /// Nothing can hold the lock yet, so there's nothing to remove.
+    /// G14 with this run's lock commit; the store forgets its lock either way. Without a lock,
+    /// nothing to do.
     fn unlock(&mut self) -> Result<Vec<Diagnostic>> {
-        Ok(Vec::new())
+        let Some(held) = self.held.take() else {
+            return Ok(Vec::new());
+        };
+        Ok(match self.delete_lock(&held.commit, &held.id)? {
+            true => Vec::new(),
+            false => vec![lock_lost(&held.id).with_path(state_path())],
+        })
     }
 
-    fn force_unlock(&mut self, _id: &str) -> Result<Unlocked> {
-        Err(self.not_yet("unlock"))
+    /// G1 to G4, the lock's record (G5, G6, G8), then G14 with the commit read when its id is
+    /// `id`. A lock that changed in between is read again.
+    fn force_unlock(&mut self, id: &str) -> Result<Unlocked> {
+        self.repo()?;
+        let none = || Unlocked {
+            diagnostic: no_lock().with_path(state_path()),
+            lock: None,
+        };
+        let Some((oid, lock)) = self.named_lock(id)? else {
+            return Ok(none());
+        };
+        if self.delete_lock(&oid, id)? {
+            return Ok(Unlocked {
+                diagnostic: force_unlocked(&lock).with_path(state_path()),
+                lock: Some(lock),
+            });
+        }
+        match self.named_lock(id)? {
+            None => Ok(none()),
+            Some((_, lock)) => Err(self.mismatch(&lock, id)),
+        }
+    }
+}
+
+/// `state/lock-lost` under the lock: `L` isn't this run's commit any more.
+fn lock_replaced(id: &str) -> Error {
+    state_error(
+        "state/lock-lost",
+        format!("this run's lock ({id}) was replaced while it ran"),
+        "run escadre plan to check the state, then apply again",
+    )
+}
+
+/// Git's `<line>` from what `git <command>` printed, or how it exited when it printed none.
+fn line(command: &str, out: &GitOutput) -> String {
+    let line = git_line(&out.stderr);
+    match line.is_empty() {
+        true => format!("git {command} exited with code {}", out.code),
+        false => line,
+    }
+}
+
+/// The flag and summary of the porcelain line `<flag>\t<from>:<to>\t<summary>` whose `<to>` is
+/// `target`. The summary can carry the remote's words, so it comes as `shown_line` shows it.
+fn porcelain(stdout: &[u8], target: &str) -> Option<(char, String)> {
+    String::from_utf8_lossy(stdout).lines().find_map(|line| {
+        let mut fields = line.splitn(3, '\t');
+        let flag = fields.next()?.chars().next()?;
+        let (_, to) = fields.next()?.split_once(':')?;
+        let summary = fields.next()?;
+        (to == target).then(|| (flag, shown_line(summary)))
+    })
+}
+
+/// Where the CLI locates git-backend state diagnostics.
+fn state_path() -> Vec<PathSegment> {
+    vec!["state".into()]
+}
+
+/// `diagnostic` as a warning, for a reading command that goes on.
+fn as_warning(diagnostic: Diagnostic) -> Diagnostic {
+    Diagnostic {
+        severity: Severity::Warning,
+        ..diagnostic
     }
 }
 
 /// A git-backend state warning: path `["state"]`, no agent.
 fn warning(code: &str, message: String, fix: Option<&str>) -> Diagnostic {
-    let warning = Diagnostic::warning(code, message).with_path(vec!["state".into()]);
+    let warning = Diagnostic::warning(code, message).with_path(state_path());
     match fix {
         Some(fix) => warning.with_fix(fix),
         None => warning,
@@ -395,7 +796,7 @@ fn warning(code: &str, message: String, fix: Option<&str>) -> Diagnostic {
 /// `parse_state`'s diagnostics with the git backend's path.
 fn at_state(error: Error) -> Error {
     match error {
-        Error::Diagnostic(diagnostic) => diagnostic.with_path(vec!["state".into()]).into(),
+        Error::Diagnostic(diagnostic) => diagnostic.with_path(state_path()).into(),
         other => other,
     }
 }

@@ -225,8 +225,9 @@ pub fn fake_git(script: &str) -> TempDir {
 }
 
 /// A `GitRunner` that logs each call's arguments (after the fixed options) and hands the call to
-/// `inner`, unless a fault set with `fail` or `pause` matches it. A fault matches the `nth` call
-/// (from 1) whose arguments start with its `args`, so `&["push"]` counts every push.
+/// `inner`, unless a fault set with `fail`, `answer`, `fail_after` or `pause` matches it. A fault
+/// matches the `nth` call (from 1) whose arguments start with its `args`, counted from when the
+/// fault is set, so `&["push"]` counts every later push.
 pub struct RecordingGit<R> {
     inner: R,
     calls: Mutex<Vec<Vec<String>>>,
@@ -241,7 +242,10 @@ struct Fault {
 }
 
 enum Action {
+    /// Answer this instead of running.
     Fail(GitOutput),
+    /// Run, then answer this instead of what the call gave.
+    After(GitOutput),
     Pause(Box<dyn FnOnce() + Send>),
 }
 
@@ -261,15 +265,23 @@ impl<R: GitRunner> RecordingGit<R> {
 
     /// The matching call answers `code` and `stderr` (stdout empty) without running.
     pub fn fail(&self, args: &[&str], nth: usize, code: i32, stderr: &str) {
-        self.add(
-            args,
-            nth,
-            Action::Fail(GitOutput {
-                code,
-                stdout: Vec::new(),
-                stderr: stderr.into(),
-            }),
-        );
+        self.answer(args, nth, failure(code, stderr));
+    }
+
+    /// The matching call answers `out` without running.
+    pub fn answer(&self, args: &[&str], nth: usize, out: GitOutput) {
+        self.add(args, nth, Action::Fail(out));
+    }
+
+    /// The matching call runs, then answers `code` and `stderr` (stdout empty), as a push whose
+    /// connection dropped after the remote took it.
+    pub fn fail_after(&self, args: &[&str], nth: usize, code: i32, stderr: &str) {
+        self.answer_after(args, nth, failure(code, stderr));
+    }
+
+    /// The matching call runs, then answers `out` instead of what it gave.
+    pub fn answer_after(&self, args: &[&str], nth: usize, out: GitOutput) {
+        self.add(args, nth, Action::After(out));
     }
 
     /// `before` runs right before the matching call, which then runs as usual.
@@ -302,16 +314,26 @@ impl<R: GitRunner> GitRunner for RecordingGit<R> {
                 }
             }
         }
-        let mut failure = None;
+        let (mut answer, mut after) = (None, None);
         for action in fired {
             match action {
                 Action::Pause(before) => before(),
-                Action::Fail(out) => failure = failure.or(Some(out)),
+                Action::Fail(out) => answer = answer.or(Some(out)),
+                Action::After(out) => after = after.or(Some(out)),
             }
         }
-        match failure {
-            Some(out) => Ok(out),
-            None => self.inner.run(args, input),
+        if let Some(out) = answer {
+            return Ok(out);
         }
+        let out = self.inner.run(args, input)?;
+        Ok(after.unwrap_or(out))
+    }
+}
+
+fn failure(code: i32, stderr: &str) -> GitOutput {
+    GitOutput {
+        code,
+        stdout: Vec::new(),
+        stderr: stderr.into(),
     }
 }
