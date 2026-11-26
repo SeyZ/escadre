@@ -67,8 +67,9 @@ pub use load::{
     load_import_config,
 };
 pub use lock::{
-    LockStatus, ProcFs, ProcessCheck, Ps, StateLock, lock_status, locked, system_processes,
-    takeover_status,
+    LockInfo, LockStatus, ProcFs, ProcessCheck, Ps, StateLock, force_unlock, force_unlocked,
+    host_name, lock_lost, lock_status, locked, machine_id, machine_id_from, no_lock,
+    system_processes, takeover_status, unlock_mismatch, who,
 };
 pub use plan::{
     AgentAction, AgentChange, Level, ListensChange, Outside, OwnershipChange, OwnershipKey,
