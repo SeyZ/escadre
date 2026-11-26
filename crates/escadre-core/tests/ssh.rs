@@ -94,6 +94,27 @@ fn round_trips_paths_with_spaces_and_single_quotes() {
 }
 
 #[test]
+fn replaces_a_link_planted_at_the_temp_path_instead_of_writing_through_it() {
+    let (_root, home, fs) = remote();
+    let ws = home.join("agents/reviewer");
+    std::fs::create_dir_all(&ws).unwrap();
+    let victim = home.join("victim");
+    std::fs::write(&victim, "mine\n").unwrap();
+    let path = ws.join("CLAUDE.md").to_string_lossy().into_owned();
+    std::os::unix::fs::symlink("../../victim", format!("{path}.escadre-tmp")).unwrap();
+    fs.write(&path, "managed\n").unwrap();
+    assert_eq!(std::fs::read_to_string(&victim).unwrap(), "mine\n");
+    assert_eq!(fs.read(&path), Ok(Some("managed\n".into())));
+    assert!(
+        std::fs::symlink_metadata(&path)
+            .unwrap()
+            .file_type()
+            .is_file()
+    );
+    assert!(!std::path::Path::new(&format!("{path}.escadre-tmp")).exists());
+}
+
+#[test]
 fn prunes_empty_parents_only_up_to_the_boundary() {
     let (_root, home, fs) = remote();
     let ws = home.join("it's ws");

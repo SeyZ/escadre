@@ -409,7 +409,8 @@ impl SshFs {
         self.exec_bounded("true", &[0]).map(drop)
     }
 
-    /// Writes a file atomically through a temp file, with optional mode 600 and directory 700.
+    /// Writes a file atomically through a temp file created exclusively (so a link planted at the
+    /// temp path is never followed), with optional mode 600 and directory 700.
     fn replace(&self, path: &str, content: &str, private: bool) -> Result<()> {
         let path = absolute(path)?;
         let dir = match path.rsplit_once('/') {
@@ -419,17 +420,11 @@ impl SshFs {
         let p = shell_quote(path);
         let temp = shell_quote(&format!("{path}.escadre-tmp"));
         let error_msg = shell_quote(&format!("{path}: is a directory"));
-        let command = if private {
-            format!(
-                "if [ -d {p} ]; then echo {error_msg} >&2; exit 1; fi; umask 077 && mkdir -p {} && rm -f {temp} && (set -C && cat > {temp}) && mv -f {temp} {p} || {{ rm -f {temp}; exit 1; }}",
-                shell_quote(dir)
-            )
-        } else {
-            format!(
-                "if [ -d {p} ]; then echo {error_msg} >&2; exit 1; fi; mkdir -p {} && cat > {temp} && mv -f {temp} {p} || {{ rm -f {temp}; exit 1; }}",
-                shell_quote(dir)
-            )
-        };
+        let umask = if private { "umask 077 && " } else { "" };
+        let command = format!(
+            "if [ -d {p} ]; then echo {error_msg} >&2; exit 1; fi; {umask}mkdir -p {} && rm -f {temp} && (set -C && cat > {temp}) && mv -f {temp} {p} || {{ rm -f {temp}; exit 1; }}",
+            shell_quote(dir)
+        );
         self.exec(&command, Some(content), &[0]).map(|_| ())
     }
 }
