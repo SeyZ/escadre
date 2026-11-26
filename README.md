@@ -382,7 +382,7 @@ Each skill becomes a custom skill in the agent's account, and Escadre deletes th
 
 Escadre sends the key only in the `authorization` header, over HTTPS. Behind a proxy, set `HTTPS_PROXY` or `ALL_PROXY`: Escadre opens a tunnel through it, so the proxy sees the host name but never the key. It honors `NO_PROXY`, ignores `HTTP_PROXY` and refuses SOCKS proxies. It also ignores `ANTHROPIC_BASE_URL`, so a gateway you set up for Claude Code never sees the key. To reach the API at another URL, set `ESCADRE_ANTHROPIC_BASE_URL`: it takes `https://` URLs, and `http://` only on `127.0.0.1` or `[::1]`.
 
-Official providers ship inside the `escadre` binary. You can name one by its package too, as in `provider: "@escadre/codex"` (keep the quotes, YAML reserves a leading `@`). Anyone can publish one: `provider: acme` runs `escadre-provider-acme` from your `PATH`. A guide is coming.
+Official providers ship inside the `escadre` binary. You can name one by its package too, as in `provider: "@escadre/codex"` (keep the quotes, YAML reserves a leading `@`). Anyone can publish one: `provider: acme` runs `escadre-provider-acme` from your `PATH`. To write one, see the [provider guide](docs/providers.md).
 
 ## CLI
 
@@ -438,3 +438,9 @@ An agent in a provider account belongs to the state that created it: another che
 ## Contributing
 
 Escadre is early, and design feedback is the most useful contribution right now. Open an issue, especially if you know a provider's internals well.
+
+[CONTRIBUTING.md](CONTRIBUTING.md) explains how to build and test Escadre and what a good pull request contains. To add a provider, start with the [provider guide](docs/providers.md). To report a vulnerability, follow [SECURITY.md](SECURITY.md) instead of opening an issue.
+
+## License
+
+Escadre is released under the [MIT License](LICENSE).

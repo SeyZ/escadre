@@ -19,6 +19,7 @@ const PUBLIC_FILES: &[&str] = &[
     ".github/ISSUE_TEMPLATE/bug_report.yml",
     ".github/ISSUE_TEMPLATE/new_provider.yml",
     ".github/ISSUE_TEMPLATE/feature_request.yml",
+    ".github/workflows/ci.yml",
 ];
 
 fn repo_root() -> PathBuf {
@@ -679,4 +680,143 @@ fn issue_forms_parse_and_have_what_github_needs() {
         links[0].get("url").and_then(Yaml::text),
         Some("https://github.com/escadre/escadre/blob/main/docs/providers.md")
     );
+}
+
+/// Whether a `uses:` value pins an action by full commit SHA, with its version or `stable` in a
+/// comment: `owner/repo@<40 hex> # v1.2.3`.
+fn is_pinned_action(value: &str) -> bool {
+    let is_name = |s: &str| {
+        !s.is_empty()
+            && s.chars()
+                .all(|c| c.is_ascii_alphanumeric() || "_.-".contains(c))
+    };
+    let is_version = |v: &str| {
+        v == "stable"
+            || v.strip_prefix('v').is_some_and(|numbers| {
+                numbers
+                    .split('.')
+                    .all(|n| !n.is_empty() && n.chars().all(|c| c.is_ascii_digit()))
+            })
+    };
+    let Some((action, version)) = value.split_once(" # ") else {
+        return false;
+    };
+    let Some((repo, sha)) = action.split_once('@') else {
+        return false;
+    };
+    let Some((owner, name)) = repo.split_once('/') else {
+        return false;
+    };
+    is_name(owner)
+        && is_name(name)
+        && sha.len() == 40
+        && sha.chars().all(|c| matches!(c, '0'..='9' | 'a'..='f'))
+        && is_version(version)
+}
+
+/// The value of every `uses:` key in a workflow, comment included.
+fn action_uses(workflow: &str) -> Vec<&str> {
+    workflow
+        .lines()
+        .filter_map(|line| {
+            let line = line.trim_start();
+            let line = line.strip_prefix("- ").unwrap_or(line);
+            line.strip_prefix("uses:").map(str::trim)
+        })
+        .collect()
+}
+
+#[test]
+fn is_pinned_action_accepts_only_a_commit_and_its_version() {
+    let sha = "3d3c42e5aac5ba805825da76410c181273ba90b1";
+    for pinned in [
+        format!("actions/checkout@{sha} # v7.0.1"),
+        format!("actions/setup-node@{sha} # v6"),
+        format!("dtolnay/rust-toolchain@{sha} # stable"),
+        format!("Swatinem/rust-cache@{sha} # v2.8.2"),
+    ] {
+        assert!(is_pinned_action(&pinned), "{pinned}");
+    }
+    for unpinned in [
+        "actions/checkout@v5".to_string(),
+        "dtolnay/rust-toolchain@stable".to_string(),
+        format!("actions/checkout@{sha}"),
+        format!("actions/checkout@{sha} #v7"),
+        format!("actions/checkout@{sha} # 7.0.1"),
+        format!("actions/checkout@{sha} # v7."),
+        format!("actions/checkout@{sha} # main"),
+        format!("actions/checkout@{} # v7", &sha[..39]),
+        format!("actions/checkout@{} # v7", sha.to_uppercase()),
+        format!("checkout@{sha} # v7"),
+        format!("actions/checkout/sub@{sha} # v7"),
+    ] {
+        assert!(!is_pinned_action(&unpinned), "{unpinned}");
+    }
+}
+
+#[test]
+fn action_uses_reads_every_uses_key() {
+    let workflow =
+        "steps:\n  - uses: a/b@v1\n  - name: x\n    uses: c/d@v2 # v2\n  - run: echo uses: no\n";
+    assert_eq!(action_uses(workflow), ["a/b@v1", "c/d@v2 # v2"]);
+}
+
+#[test]
+fn ci_pins_every_action_by_commit() {
+    let ci = read(".github/workflows/ci.yml");
+    let uses = action_uses(&ci);
+    assert!(!uses.is_empty(), "ci.yml uses no action");
+    for value in uses {
+        assert!(
+            is_pinned_action(value),
+            "ci.yml doesn't pin {value:?} by commit with its version"
+        );
+    }
+    let workflow = parse_yaml(&ci).unwrap_or_else(|e| panic!("ci.yml: {e}"));
+    assert_eq!(
+        workflow
+            .get("permissions")
+            .and_then(|p| p.get("contents"))
+            .and_then(Yaml::text),
+        Some("read"),
+        "ci.yml lacks top-level permissions: contents: read"
+    );
+    for promised in [
+        "ubuntu-latest",
+        "macos-latest",
+        "pnpm build",
+        "pnpm test",
+        "pnpm typecheck",
+        "pnpm lint",
+        "pnpm package:test",
+        "pnpm examples:test",
+        "git --version",
+    ] {
+        assert!(ci.contains(promised), "ci.yml lacks {promised:?}");
+    }
+}
+
+#[test]
+fn readme_links_the_policies_and_states_the_license() {
+    let readme = read("README.md");
+    let links = relative_links(&readme);
+    for target in [
+        "CONTRIBUTING.md",
+        "SECURITY.md",
+        "docs/providers.md",
+        "LICENSE",
+    ] {
+        assert!(
+            links.iter().any(|link| link == target),
+            "README.md doesn't link {target}: {links:?}"
+        );
+    }
+    let heading = |title: &str| readme.lines().position(|line| line == title);
+    let contributing = heading("## Contributing").expect("README.md has no ## Contributing");
+    let license = heading("## License").expect("README.md has no ## License");
+    assert!(
+        contributing < license,
+        "## License comes before ## Contributing"
+    );
+    assert!(readme.contains("Escadre is released under the [MIT License](LICENSE)."));
 }
