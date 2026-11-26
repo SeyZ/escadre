@@ -29,6 +29,7 @@ use crate::plan::{
 };
 use crate::resolve::{ProviderResolver, Resolution, ResolvedAgent, resolve_config};
 use crate::secrets::{Secrets, ValueMode, plan_texts, resolve_values};
+use crate::shown;
 use crate::state::{AgentState, ResourceState, RightsState, State, hash_content};
 use crate::team::team_features;
 
@@ -1774,7 +1775,11 @@ impl<'a> Engine<'a> {
                 if let Some(holder) = self.holder(&id) {
                     reasons.push(Unsupported::new(
                         label.clone(),
-                        format!("is recorded for {holder} in {}", self.inputs.location),
+                        format!(
+                            "is recorded for {} in {}",
+                            shown::agent(holder),
+                            self.inputs.location
+                        ),
                     ));
                     continue;
                 }
@@ -1833,7 +1838,11 @@ impl<'a> Engine<'a> {
                     if !reasons.contains(&taken) {
                         self.diagnostics.push(d(
                             "import/channel-taken",
-                            format!("{bot} is recorded for {holder} in {}", self.inputs.location),
+                            format!(
+                                "{bot} is recorded for {} in {}",
+                                shown::agent(holder),
+                                self.inputs.location
+                            ),
                         ));
                         reasons.push(taken);
                     }

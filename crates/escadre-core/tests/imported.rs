@@ -87,8 +87,19 @@ impl Site {
     }
 
     fn plan_and_view(&self, yaml: &str, state: &State, mode: PlanMode) -> (PlanOutput, State) {
+        self.plan_through(yaml, state, mode, &Site::providers())
+    }
+
+    /// `plan_and_view` through `providers`.
+    fn plan_through(
+        &self,
+        yaml: &str,
+        state: &State,
+        mode: PlanMode,
+        providers: &common::FakeResolver,
+    ) -> (PlanOutput, State) {
         let config = self.config(yaml);
-        let resolution = resolve_config(&config, &Site::providers(), &test_host());
+        let resolution = resolve_config(&config, providers, &test_host());
         assert_eq!(resolution.all_diagnostics(), vec![]);
         let configured: Vec<&str> = resolution
             .agents
@@ -107,13 +118,7 @@ impl Site {
             config: Some(&config),
             mode,
         };
-        let mut out = compute_plan_with(
-            &resolution.agents,
-            &view,
-            &Site::providers(),
-            &self.hosts,
-            &inputs,
-        );
+        let mut out = compute_plan_with(&resolution.agents, &view, providers, &self.hosts, &inputs);
         out.plan.imported = moved;
         (out, view)
     }
@@ -545,4 +550,151 @@ fn shows_a_destroyed_agents_owner_and_provider_only_when_they_are_safe() {
             "{provider:?}"
         );
     }
+}
+
+/// U9, DECISIONS 154 (b): a holder read from the state, in a handover's message and fix. Its name
+/// reaches the provider's `gateway_name` only when it's an agent name.
+#[test]
+fn names_a_holder_and_its_gateway_safely_and_asks_the_provider_only_for_agent_names() {
+    let site = Site::new();
+    let before = format!("{CHANNELS}agents:\n{}", agent("support", "bots", "support"));
+    site.apply(&before);
+    let applied = read_state(site.dir.path()).unwrap();
+    let after = format!("{CHANNELS}agents:\n{}", agent("oncall", "bots", "support"));
+    let named = resolver(vec![
+        fake().arc(),
+        bots("bots").with_gateway_name("the Bots gateway").arc(),
+    ]);
+    for (name, shown, stop) in [
+        ("support", "support", "the Bots gateway".to_string()),
+        (
+            ESCAPED.0,
+            ESCAPED.1,
+            format!("the bots gateway for {}", ESCAPED.1),
+        ),
+        (
+            TOKEN.0,
+            TOKEN.1,
+            format!("the bots gateway for {}", TOKEN.1),
+        ),
+    ] {
+        let state = renamed(applied.clone(), false, "support", name);
+        let (out, _) = site.plan_through(&after, &state, PlanMode::Online, &named);
+        let handover = out
+            .channel_diagnostics
+            .iter()
+            .find(|d| d.code == "channel/handover")
+            .unwrap();
+        assert_eq!(
+            handover.message,
+            format!("the bot behind support (SLACK_BOT_TOKEN) is held by {shown} on bots")
+        );
+        assert_eq!(
+            handover.fix.as_deref(),
+            Some(format!("stop {stop}, then run escadre apply --handover").as_str())
+        );
+    }
+}
+
+/// U14: a destroyed holder's `channel/restart`, its path without a name it can't show.
+#[test]
+fn names_a_destroyed_agents_gateway_restart_safely() {
+    let site = Site::new();
+    let before = format!("{CHANNELS}agents:\n{}", agent("support", "bots", "support"));
+    site.apply(&before);
+    let applied = read_state(site.dir.path()).unwrap();
+    for (name, shown, path) in [
+        ("support", "support", vec!["agents", "support"]),
+        (ESCAPED.0, ESCAPED.1, vec!["agents"]),
+        (TOKEN.0, TOKEN.1, vec!["agents"]),
+    ] {
+        let state = renamed(applied.clone(), false, "support", name);
+        let hinting = resolver(vec![
+            fake().arc(),
+            bots("bots").with_gateway_hint("restart the gateway").arc(),
+        ]);
+        let (out, _) = site.plan_through("agents: {}\n", &state, PlanMode::Online, &hinting);
+        // DECISIONS 154 (b): only an agent name reaches the provider's `gateway_hint`.
+        let hint = out.plan.changes[0].hint.as_deref();
+        match shown {
+            "support" => assert_eq!(hint, Some("restart the gateway")),
+            _ => assert_eq!(hint, None, "{name:?}"),
+        }
+        let restart = out
+            .channel_diagnostics
+            .iter()
+            .find(|d| d.code == "channel/restart")
+            .unwrap();
+        assert_eq!(
+            restart.message,
+            format!("{shown}'s gateway keeps answering on support until it restarts")
+        );
+        assert_eq!(
+            restart.fix.as_deref(),
+            Some(format!("restart the bots gateway for {shown} right after apply").as_str())
+        );
+        let path: Vec<escadre_provider::PathSegment> = path.into_iter().map(Into::into).collect();
+        assert_eq!(restart.path, path, "{name:?}");
+    }
+}
+
+/// U10: two records the state says hold one bot.
+#[test]
+fn names_two_holders_of_one_bot_safely() {
+    let site = Site::new();
+    let before = format!("{CHANNELS}agents:\n{}", agent("support", "bots", "support"));
+    site.apply(&before);
+    let mut state = renamed(
+        read_state(site.dir.path()).unwrap(),
+        false,
+        "support",
+        ESCAPED.0,
+    );
+    state
+        .imported
+        .insert(TOKEN.0.into(), state.agents[ESCAPED.0].clone());
+    let out = site.plan(&before, &state, PlanMode::Offline);
+    let twice: Vec<&str> = out
+        .channel_diagnostics
+        .iter()
+        .filter(|d| d.code == "state/channel-held-twice")
+        .map(|d| d.message.as_str())
+        .collect();
+    assert_eq!(
+        twice,
+        [format!(
+            ".escadre/state.json says {} and {} both hold SLACK_BOT_TOKEN",
+            ESCAPED.1, TOKEN.1
+        )]
+    );
+}
+
+/// U11: a switch the state says is still going, between providers the config doesn't name.
+#[test]
+fn names_the_providers_of_a_switch_in_progress_only_when_they_are_provider_names() {
+    let site = Site::new();
+    site.apply(OWNED);
+    let mut state = read_state(site.dir.path()).unwrap();
+    let record = state.agents.get_mut("reviewer").unwrap();
+    record.provider = "fa\u{1b}[2Jke".into();
+    record.retiring = Some(
+        serde_json::from_value(serde_json::json!({ "provider": "ghp_a1b2c3d4e5f6a7b8c9d0e1f2a3b4c5d6e7f8", "resources": {} }))
+            .unwrap(),
+    );
+    let out = site.plan(&OWNED.replace("fake", "bots"), &state, PlanMode::Online);
+    let d = out
+        .diagnostics
+        .iter()
+        .find(|d| d.code == "state/switch-in-progress")
+        .unwrap();
+    assert_eq!(
+        d.message,
+        "reviewer is still switching from another provider to another provider"
+    );
+    assert_eq!(
+        d.fix.as_deref(),
+        Some(
+            "set provider: another provider (or another provider) and apply to finish that switch first"
+        )
+    );
 }

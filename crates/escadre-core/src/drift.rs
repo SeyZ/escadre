@@ -5,9 +5,11 @@ use serde::Serialize;
 
 use crate::ansi::{dim, red, yellow};
 use crate::api::id_in_account;
+use crate::grammar::is_variable_name;
 use crate::hosts::{Hosts, dedupe_unreachable, display_label, provider_context, provider_id};
 use crate::plan::{push_failure, read_only, seen, unavailable};
 use crate::resolve::ProviderResolver;
+use crate::shown::{self, Kind};
 use crate::state::{State, hash_content, recorded_vars};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
@@ -19,21 +21,72 @@ pub enum DriftKind {
     Unchecked,
 }
 
-/// One `drift` entry of `--json` (M2 spec §6).
-#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+/// One `drift` entry of `--json` (M2 spec §6). Every value comes from the state, so it's
+/// printed as `shown` shows it: `shown_agent` and `shown_label` in text, `null` in `--json`
+/// for a value that isn't shown.
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct DriftItem {
     pub agent: String,
     /// The host key of a remote resource; `None` on this machine.
-    #[serde(skip_serializing_if = "Option::is_none")]
     pub host: Option<String>,
     /// M6: the key variable of the account an API resource lives in.
-    #[serde(skip_serializing_if = "Option::is_none")]
     pub account: Option<String>,
     pub label: String,
     pub kind: DriftKind,
     /// For `Unchecked`: the variables it holds that aren't set, in state order. Names only.
-    #[serde(skip_serializing_if = "Vec::is_empty")]
     pub unset: Vec<String>,
+}
+
+impl DriftItem {
+    pub fn shown_agent(&self) -> String {
+        shown::agent(&self.agent)
+    }
+
+    /// `<host>:<label>`, or the label alone on this machine.
+    pub fn shown_label(&self) -> String {
+        let host = self.host.as_deref().map(|h| shown::name(Kind::Host, h));
+        display_label(host.as_deref(), &shown::name(Kind::Label, &self.label))
+    }
+
+    /// The variables that aren't set, joined with `, `.
+    fn shown_unset(&self) -> String {
+        let names: Vec<String> = self
+            .unset
+            .iter()
+            .map(|v| shown::grammar(Kind::Variable, v, is_variable_name))
+            .collect();
+        names.join(", ")
+    }
+}
+
+impl Serialize for DriftItem {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        #[derive(Serialize)]
+        struct JsonDrift {
+            agent: Option<String>,
+            #[serde(skip_serializing_if = "Option::is_none")]
+            host: Option<Option<String>>,
+            #[serde(skip_serializing_if = "Option::is_none")]
+            account: Option<Option<String>>,
+            label: Option<String>,
+            kind: DriftKind,
+            #[serde(skip_serializing_if = "Vec::is_empty")]
+            unset: Vec<Option<String>>,
+        }
+        JsonDrift {
+            agent: shown::name_json(&self.agent),
+            host: self.host.as_deref().map(shown::name_json),
+            account: self.account.as_deref().map(shown::name_json),
+            label: shown::name_json(&self.label),
+            kind: self.kind,
+            unset: self
+                .unset
+                .iter()
+                .map(|v| shown::grammar_json(v, is_variable_name))
+                .collect(),
+        }
+        .serialize(serializer)
+    }
 }
 
 pub struct DriftOutput {
@@ -74,7 +127,7 @@ pub fn detect_drift_with(
     // once fails the same way for every resource in it.
     let mut failed_accounts: HashSet<(String, String, String)> = HashSet::new();
     for (agent, recorded) in &state.agents {
-        let provider = match providers.resolve(&recorded.provider) {
+        let provider = match providers.resolve_recorded(&recorded.provider, true) {
             Ok(Some(provider)) => provider,
             Ok(None) => {
                 diagnostics.push(unavailable(agent, &recorded.provider));
@@ -82,7 +135,10 @@ pub fn detect_drift_with(
                 continue;
             }
             Err(error) => {
-                diagnostics.push(error.into_diagnostic("provider/failed").with_agent(agent));
+                diagnostics.push(shown::for_agent(
+                    error.into_diagnostic("provider/failed"),
+                    agent,
+                ));
                 unread.push(agent.clone());
                 continue;
             }
@@ -127,9 +183,9 @@ pub fn detect_drift_with(
                 }
                 Ok(Some(_)) => continue,
                 Err(error) => {
-                    let mut d = error.into_diagnostic("provider/failed").with_agent(agent);
+                    let mut d = shown::for_agent(error.into_diagnostic("provider/failed"), agent);
                     if d.host.is_none() {
-                        d.host = resource.host.clone();
+                        d.host = resource.host.as_deref().map(|h| shown::name(Kind::Host, h));
                     }
                     push_failure(&mut diagnostics, &mut failed_accounts, account, d);
                     if !unread.contains(agent) {
@@ -155,18 +211,12 @@ pub fn render_drift(items: &[DriftItem], color: bool) -> String {
     if items.is_empty() {
         return "\n  No drift. Everything matches the last apply.\n".to_string();
     }
-    let labels: Vec<String> = items
-        .iter()
-        .map(|i| display_label(i.host.as_deref(), &i.label))
-        .collect();
-    let agent_width = items
-        .iter()
-        .map(|i| i.agent.chars().count())
-        .max()
-        .unwrap_or(0);
+    let labels: Vec<String> = items.iter().map(DriftItem::shown_label).collect();
+    let agents: Vec<String> = items.iter().map(DriftItem::shown_agent).collect();
+    let agent_width = agents.iter().map(|a| a.chars().count()).max().unwrap_or(0);
     let label_width = labels.iter().map(|l| l.chars().count()).max().unwrap_or(0);
     let mut out = String::from("\n");
-    for (item, label) in items.iter().zip(&labels) {
+    for ((item, label), agent) in items.iter().zip(&labels).zip(&agents) {
         let (symbol, what) = match item.kind {
             DriftKind::Changed => (yellow(color, "~"), "changed outside Escadre".to_string()),
             DriftKind::Deleted => (red(color, "-"), "deleted outside Escadre".to_string()),
@@ -176,13 +226,12 @@ pub fn render_drift(items: &[DriftItem], color: bool) -> String {
                 } else {
                     "aren't"
                 };
-                let names = item.unset.join(", ");
+                let names = item.shown_unset();
                 (dim(color, "?"), format!("not checked, {names} {verb} set"))
             }
         };
         out.push_str(&format!(
-            "  {symbol} {:<agent_width$}  {label:<label_width$}  {what}\n",
-            item.agent
+            "  {symbol} {agent:<agent_width$}  {label:<label_width$}  {what}\n"
         ));
     }
     let unchecked = items

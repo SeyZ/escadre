@@ -10,6 +10,7 @@ use escadre_provider::http::{HttpRequest, HttpResponse, HttpTransport, Method, i
 use escadre_provider::{Account, Diagnostic, Error, FileSystem, ProviderContext, Result, Secret};
 
 use crate::resolve::{ProviderResolver, ResolvedAgent};
+use crate::shown::{self, Kind};
 use crate::state::State;
 use crate::targets::ResolvedTarget;
 
@@ -565,7 +566,14 @@ impl Accounts {
             .slots
             .iter()
             .find(|s| s.account.service.provider == provider && s.account.key_var == key_var)
-            .ok_or_else(|| Error::Message(format!("{key_var} isn't a known {provider} account")))?;
+            .ok_or_else(|| {
+                // A key no account has comes from a state record the config lost (DECISIONS 154).
+                Error::Message(format!(
+                    "{} isn't a known {} account",
+                    shown::name(Kind::Account, key_var),
+                    shown::provider(provider)
+                ))
+            })?;
         let base_url = slot.base_url.clone().map_err(|d| Error::from(*d))?;
         let key = self
             .keys

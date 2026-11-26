@@ -335,9 +335,10 @@ impl LockInfo {
         self.id.as_deref().filter(|id| is_lock_id(id))
     }
 
-    /// M7's name for the holder: `escadre apply (pid 4242)`.
+    /// M7's name for the holder: `escadre apply (pid 4242)`, or `another command (pid 4242)`
+    /// when the record's `command` isn't one Escadre has, as `run` (DECISIONS 140 (d), 154).
     fn process(&self) -> String {
-        format!("escadre {} (pid {})", self.command, self.pid)
+        format!("{} (pid {})", self.run(), self.pid)
     }
 
     /// `taken by alice@laptop for escadre apply at 2026-11-10 14:03 UTC`, without ` at …` when

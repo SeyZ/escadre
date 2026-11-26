@@ -55,6 +55,20 @@ impl Checks<'_> {
         });
     }
 
+    /// A check that didn't run, and why: never counted.
+    fn skip(&mut self, check: &'static str, text: String) {
+        self.report.doctor_skip(check, &text);
+        self.json.push(JsonCheck {
+            check,
+            status: "skipped",
+            message: text,
+            fix: None,
+            agent: None,
+            host: None,
+            provider: None,
+        });
+    }
+
     fn found(&mut self, check: &'static str, d: Diagnostic, provider: Option<&str>) {
         self.found_on(check, d, provider, None);
     }
@@ -163,9 +177,18 @@ pub fn run(cli: &Cli, env: BTreeMap<String, String>, report: &Report, masker: &M
         None => path.as_deref().is_some_and(names_git_backend),
     };
     let state = (!git).then(|| read_state(&dir));
+    // Check 2 with git and a config with errors: its `state` section may be what's wrong, so
+    // git never runs (DECISIONS 157 (a), (b)).
+    let skipped = |checks: &mut Checks, name: &str| {
+        checks.skip("state", format!("skipped, since {name} has errors"));
+    };
     let Some(config) = config else {
-        if let Some(state) = &state {
-            check_state(&mut checks, &dir, state);
+        match &state {
+            Some(state) => check_state(&mut checks, &dir, state),
+            None => skipped(
+                &mut checks,
+                &display_path(&cwd, path.as_deref().unwrap_or(&dir)),
+            ),
         }
         return checks.finish();
     };
@@ -203,7 +226,10 @@ pub fn run(cli: &Cli, env: BTreeMap<String, String>, report: &Report, masker: &M
             &env,
             masker,
         )),
-        None => None,
+        None => {
+            skipped(&mut checks, &config.display_path);
+            None
+        }
     };
     if !valid {
         return checks.finish();
@@ -521,7 +547,7 @@ fn check_shared_state(
     masker: &Masker,
 ) -> State {
     let StateConfig::Git { remote, prefix } = config.state_config() else {
-        return State::empty();
+        unreachable!("check_shared_state runs with the git backend only");
     };
     checks
         .report

@@ -1,9 +1,9 @@
 use std::borrow::Cow;
 
 use crate::ansi::{cyan, dim, green, red, yellow};
-use crate::git::{self, shown_agent, shown_unless_secret};
-use crate::hosts::display_label;
+use crate::grammar::is_name;
 use crate::plan::{AgentAction, AgentChange, Outside, Plan, PlanMode, ResourceAction, Sign};
+use crate::shown::{self, Kind};
 use crate::team::Audience;
 
 /// Widths of the agent and provider columns, shared by the plan and the apply progress.
@@ -25,7 +25,7 @@ pub fn plan_columns(plan: &Plan) -> Columns {
 /// or another run may have written (DECISIONS 153 (c)).
 fn shown(change: &AgentChange) -> Cow<'_, str> {
     match change.action {
-        AgentAction::Destroy => Cow::Owned(shown_agent(&change.agent)),
+        AgentAction::Destroy => Cow::Owned(shown::agent(&change.agent)),
         _ => Cow::Borrowed(&change.agent),
     }
 }
@@ -35,17 +35,17 @@ fn shown(change: &AgentChange) -> Cow<'_, str> {
 /// 153 (e)).
 fn shown_provider(change: &AgentChange) -> &str {
     match change.action {
-        AgentAction::Destroy => git::shown_provider(&change.provider),
+        AgentAction::Destroy => shown::provider(&change.provider),
         _ => &change.provider,
     }
 }
 
 /// The owner as its line shows it. A destroyed agent's, read from the state, is sanitized, and
-/// reads as missing when it then looks like a secret (DECISIONS 133, 153 (e)).
+/// reads as missing when it then looks like a secret or is blank (DECISIONS 133, 153 (e)).
 fn shown_owner(change: &AgentChange) -> Option<Cow<'_, str>> {
     let owner = change.owner.as_deref()?;
     match change.action {
-        AgentAction::Destroy => shown_unless_secret(owner).map(Cow::Owned),
+        AgentAction::Destroy => shown::name_json(owner).map(Cow::Owned),
         _ => Some(Cow::Borrowed(owner)),
     }
 }
@@ -59,12 +59,17 @@ fn sign(color: bool, symbol: char) -> String {
     }
 }
 
-/// `  on <target>` (dim) after an agent line, when the agent is on a target (M2 spec §5).
+/// `  on <target>` (dim) after an agent line, when the agent is on a target (M2 spec §5). A
+/// destroyed agent's comes from the state, and is shown only when it's a target name.
 fn on_target(change: &AgentChange, color: bool) -> String {
+    let shown = |target: &str| match change.action {
+        AgentAction::Destroy => shown::grammar(Kind::Target, target, is_name),
+        _ => target.to_string(),
+    };
     change
         .target
-        .as_ref()
-        .map(|target| format!("  {}", dim(color, &format!("on {target}"))))
+        .as_deref()
+        .map(|target| format!("  {}", dim(color, &format!("on {}", shown(target)))))
         .unwrap_or_default()
 }
 
@@ -131,15 +136,14 @@ pub fn render_plan(plan: &Plan, color: bool, config_name: &str) -> String {
         }
         for line in &change.ownership {
             let was = line
-                .was
-                .as_ref()
+                .shown_was()
                 .map(|was| format!("  {}", dim(color, &format!("(was {was})"))))
                 .unwrap_or_default();
             out.push_str(&format!(
                 "      {} {}  {}{was}\n",
                 sign(color, line.sign),
                 line.key.as_str(),
-                line.value
+                line.shown_value()
             ));
         }
         for right in &change.rights {
@@ -148,7 +152,7 @@ pub fn render_plan(plan: &Plan, color: bool, config_name: &str) -> String {
                 "      {} {:<5}  {}\n",
                 sign(color, symbol),
                 right.level.as_str(),
-                right.right
+                right.shown()
             ));
         }
         for listens in &change.listens {
@@ -168,7 +172,7 @@ pub fn render_plan(plan: &Plan, color: bool, config_name: &str) -> String {
             out.push_str(&format!(
                 "      {} listens  {}{note}\n",
                 sign(color, symbol),
-                listens.channel
+                listens.shown()
             ));
         }
         for key in &change.inputs {
@@ -215,7 +219,7 @@ pub fn render_plan(plan: &Plan, color: bool, config_name: &str) -> String {
                 out.push_str(&format!(
                     "      {} {}{note}\n",
                     sign(color, symbol),
-                    display_label(resource.host.as_deref(), &resource.label)
+                    resource.shown_label()
                 ));
             }
         }

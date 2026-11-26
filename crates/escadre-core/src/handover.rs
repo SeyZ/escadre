@@ -6,9 +6,10 @@ use std::collections::HashMap;
 use escadre_provider::{Diagnostic, PathSegment, Result};
 use serde::Serialize;
 
-use crate::git::shown_agent;
+use crate::grammar::is_name;
 use crate::hosts::provider_id;
 use crate::resolve::ProviderResolver;
+use crate::shown::{self, Kind};
 use crate::state::State;
 
 /// Who serves a bot: an agent's record on one host, its channel and the files its channel
@@ -40,16 +41,44 @@ pub(crate) struct Known {
     pub imported: bool,
 }
 
-/// What `--json` says about a handover: who held the bot. Names only.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+/// What `--json` says about a handover: who held the bot. Names only, all from the state, so
+/// each is serialized as `shown` shows it (`null` when it isn't).
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Handover {
     pub agent: String,
     pub provider: String,
-    #[serde(skip_serializing_if = "Option::is_none")]
     pub target: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
     pub host: Option<String>,
     pub released: bool,
+}
+
+impl Serialize for Handover {
+    fn serialize<S: serde::Serializer>(
+        &self,
+        serializer: S,
+    ) -> std::result::Result<S::Ok, S::Error> {
+        #[derive(Serialize)]
+        struct JsonHandover {
+            agent: Option<String>,
+            provider: Option<String>,
+            #[serde(skip_serializing_if = "Option::is_none")]
+            target: Option<Option<String>>,
+            #[serde(skip_serializing_if = "Option::is_none")]
+            host: Option<Option<String>>,
+            released: bool,
+        }
+        JsonHandover {
+            agent: shown::name_json(&self.agent),
+            provider: shown::provider_json(&self.provider),
+            target: self
+                .target
+                .as_deref()
+                .map(|t| shown::grammar_json(t, is_name)),
+            host: self.host.as_deref().map(shown::name_json),
+            released: self.released,
+        }
+        .serialize(serializer)
+    }
 }
 
 impl From<&Known> for Handover {
@@ -67,9 +96,13 @@ impl From<&Known> for Handover {
 impl Handover {
     /// `support on openclaw`, then ` at <host>` when remote and `, removed earlier` for a tombstone.
     pub fn holder(&self) -> String {
-        let mut out = format!("{} on {}", shown_agent(&self.agent), self.provider);
+        let mut out = format!(
+            "{} on {}",
+            shown::agent(&self.agent),
+            shown::provider(&self.provider)
+        );
         if let Some(host) = &self.host {
-            out.push_str(&format!(" at {host}"));
+            out.push_str(&format!(" at {}", shown::name(Kind::Host, host)));
         }
         if self.released {
             out.push_str(", removed earlier");
@@ -128,8 +161,10 @@ pub(crate) fn holders(state: &State) -> (HashMap<String, Holder>, Vec<Diagnostic
                         Diagnostic::error(
                             "state/channel-held-twice",
                             format!(
-                                ".escadre/state.json says {} and {} both hold {bot}",
-                                other.agent, holder.agent
+                                ".escadre/state.json says {} and {} both hold {}",
+                                shown::agent(&other.agent),
+                                shown::agent(&holder.agent),
+                                shown::name(Kind::Bot, &bot)
                             ),
                         )
                         .with_fix(
@@ -181,19 +216,34 @@ pub(crate) fn known(bot: &str, holders: &HashMap<String, Holder>, state: &State)
 }
 
 /// What serves `agent`'s channels on `provider`: its `gateway_name` (`the OpenClaw gateway`),
-/// else `the <provider> gateway for <agent>`, then ` on <host>` when remote. A provider that
-/// isn't available gets the default; one that fails stops the plan.
+/// else `the <provider> gateway for <agent>`, then ` on <host>` when remote (`host` as the caller
+/// shows it). A provider that isn't available gets the default; one that fails stops the plan.
+/// An agent and provider `recorded` in the state are shown as `shown` shows them, and the agent
+/// reaches `gateway_name` only when it's an agent name (DECISIONS 154 (b)): otherwise the
+/// default is used.
 pub(crate) fn gateway(
     providers: &dyn ProviderResolver,
     provider: &str,
     agent: &str,
     host: Option<&str>,
+    recorded: bool,
 ) -> Result<String> {
-    let named = match providers.resolve(provider)? {
-        Some(found) => found.gateway_name(agent)?,
-        None => None,
+    let asks = !recorded || is_name(agent);
+    let named = match asks {
+        true => match providers.resolve_recorded(provider, recorded)? {
+            Some(found) => found.gateway_name(agent)?,
+            None => None,
+        },
+        false => None,
     };
-    let mut out = named.unwrap_or_else(|| format!("the {provider} gateway for {agent}"));
+    let mut out = named.unwrap_or_else(|| match recorded {
+        true => format!(
+            "the {} gateway for {}",
+            shown::provider(provider),
+            shown::agent(agent)
+        ),
+        false => format!("the {provider} gateway for {agent}"),
+    });
     if let Some(host) = host {
         out.push_str(&format!(" on {host}"));
     }
@@ -220,17 +270,19 @@ pub(crate) fn handover_diagnostic(
     if known.imported {
         let fix = format!(
             "merge the change that adds {}, or remove it from the state with escadre state push",
-            shown_agent(&holder.agent)
+            shown::agent(&holder.agent)
         );
         return Ok(Diagnostic::error("channel/handover", message)
             .with_fix(fix)
             .with_path(path));
     }
+    let host = holder.host.as_deref().map(|h| shown::name(Kind::Host, h));
     let stop = gateway(
         providers,
         &holder.provider,
         &holder.agent,
-        holder.host.as_deref(),
+        host.as_deref(),
+        true,
     )?;
     let d = if refuse {
         Diagnostic::error("channel/handover", message)

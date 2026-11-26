@@ -289,6 +289,39 @@ fn never_runs_git_or_reads_the_local_file_for_a_config_with_errors() {
     }
 }
 
+/// DECISIONS 157 (b), review-task-17 m2: check 2 still prints a line when the config has
+/// errors, and a file that isn't YAML at all is never taken as the local backend.
+#[test]
+fn skips_the_state_check_when_escadre_yaml_has_errors() {
+    for config in [
+        "state:\n  backend: git\n  prefix: nope\nagents:\n  reviewer:\n    provider: claude-code\n    workspace: ./ws\n    role: ./reviewer.md\n",
+        "state:\n  backend: git\nagents:\n  reviewer:\n    provider: claude-code\n    workspace: ./ws\n    role: ./reviewer.md\n    colour: blue\n",
+        // Not YAML at all: it may say git, so `.escadre/state.json` stays unread.
+        "state: [backend: git\nagents: {\n",
+    ] {
+        let s = Shared::new(config);
+        s.record_git();
+        let tools = Tools::new(&["claude"]);
+        std::fs::create_dir_all(s.dir().join(".escadre")).unwrap();
+        std::fs::write(s.dir().join(".escadre/state.json"), "{ not json").unwrap();
+        let (code, stdout, _) = doctor(&s, &tools, &[]);
+        assert_eq!(code, Some(1), "{stdout}");
+        assert!(
+            stdout.contains("\n  - state: skipped, since escadre.yaml has errors\n"),
+            "{stdout}"
+        );
+        assert!(!stdout.contains("state.json"), "{stdout}");
+        let (_, stdout, _) = doctor(&s, &tools, &["--json"]);
+        assert_eq!(
+            state_checks(&stdout),
+            [
+                json!({ "check": "state", "status": "skipped", "message": "skipped, since escadre.yaml has errors" })
+            ]
+        );
+        assert_eq!(s.git_env(), "", "no git ran: {stdout}");
+    }
+}
+
 #[test]
 fn writes_nothing_and_takes_no_lock() {
     let (s, tools) = applied();
@@ -304,9 +337,45 @@ fn writes_nothing_and_takes_no_lock() {
     s.git(s.dir(), &["push", "-q", "origin", &format!(":{LOCK}")]);
     doctor(&s, &tools, &[]);
     assert_eq!(s.origin_refs(), origin, "no new ref, no lock");
+    let origin_refs_after = s.origin_refs();
     assert_eq!(s.git(s.dir(), &["for-each-ref"]), work);
     assert_eq!(s.git(s.dir(), &["status", "--porcelain"]), status);
     assert!(!s.dir().join(".escadre").exists());
+    // Review-task-17 m1: a fresh clone lacks the state objects, so the read fetches them, and
+    // still writes no ref, no `FETCH_HEAD` and no index.
+    let clone = s.remote.path().join("clone");
+    let origin = s.origin().display().to_string();
+    s.git(s.remote.path(), &["clone", "-q", &origin, "clone"]);
+    let git_dir = clone.join(".git");
+    let (refs, index) = (
+        s.git(&clone, &["for-each-ref"]),
+        std::fs::metadata(git_dir.join("index"))
+            .unwrap()
+            .modified()
+            .unwrap(),
+    );
+    let out = s
+        .escadre_in(&clone)
+        .env(
+            "PATH",
+            tools.search_path(&format!("{}:", s.fleet.bin_path())),
+        )
+        .arg("doctor")
+        .output()
+        .unwrap();
+    let stdout = String::from_utf8(out.stdout).unwrap();
+    assert!(stdout.contains(READABLE), "{stdout}");
+    assert!(!git_dir.join("FETCH_HEAD").exists());
+    assert_eq!(s.git(&clone, &["for-each-ref"]), refs);
+    assert_eq!(
+        std::fs::metadata(git_dir.join("index"))
+            .unwrap()
+            .modified()
+            .unwrap(),
+        index
+    );
+    assert!(!clone.join(".escadre").exists());
+    assert_eq!(s.origin_refs(), origin_refs_after);
 }
 
 #[test]

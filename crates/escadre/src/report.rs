@@ -6,6 +6,7 @@ use std::cell::RefCell;
 use std::io::Write;
 use std::sync::{Arc, Mutex, PoisonError};
 
+use escadre_core::shown::{self, Kind};
 use escadre_core::{
     AgentAction, AgentChange, AgentStatus, ChangeReport, Columns, DriftItem, DriftKind, Found,
     LockInfo, Plan, ShownLock, StatusLine, Summary, format_diagnostic, has_errors,
@@ -132,7 +133,7 @@ struct JsonFormatting {
 pub struct JsonCheck {
     /// `config`, `state`, `variables`, `ssh`, `provider` or `agents`.
     pub check: &'static str,
-    /// `ok`, `warning` or `failed`.
+    /// `ok`, `warning`, `failed` or `skipped`.
     pub status: &'static str,
     pub message: String,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -149,8 +150,9 @@ pub struct JsonCheck {
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
 struct JsonStatus {
-    agent: String,
-    provider: String,
+    /// `null` for a name read from the state that isn't shown (DECISIONS 158).
+    agent: Option<String>,
+    provider: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     target: Option<String>,
     state: AgentStatus,
@@ -159,15 +161,15 @@ struct JsonStatus {
     resources: Vec<JsonDrift>,
 }
 
-/// One of those resources.
+/// One of those resources, read from the state: each value is `null` when it isn't shown.
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
 struct JsonDrift {
-    label: String,
+    label: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    host: Option<String>,
+    host: Option<Option<String>>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    account: Option<String>,
+    account: Option<Option<String>>,
     kind: DriftKind,
 }
 
@@ -185,8 +187,8 @@ struct JsonDetection {
 /// A change `apply` or `destroy` completed.
 #[derive(Serialize)]
 struct Applied {
-    agent: String,
-    provider: String,
+    agent: Option<String>,
+    provider: Option<String>,
     action: AgentAction,
     /// The hint line's text after `→ `.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -361,9 +363,17 @@ impl Report {
         }
         self.diagnostics(&after.warnings);
         self.document(|d| {
+            // A destroy's agent and provider come from its state record.
+            let recorded = change.action == AgentAction::Destroy;
             d.applied.get_or_insert_with(Vec::new).push(Applied {
-                agent: change.agent.clone(),
-                provider: change.provider.clone(),
+                agent: match recorded {
+                    true => shown::name_json(&change.agent),
+                    false => Some(change.agent.clone()),
+                },
+                provider: match recorded {
+                    true => shown::provider_json(&change.provider),
+                    false => Some(change.provider.clone()),
+                },
                 action: change.action,
                 hint: change.hint.clone(),
                 note: after.note.clone(),
@@ -403,17 +413,18 @@ impl Report {
                 lines
                     .iter()
                     .map(|l| JsonStatus {
-                        agent: l.agent.clone(),
-                        provider: l.provider.clone(),
+                        // An agent only in state has its name and provider shown already.
+                        agent: shown::named_json(Kind::Agent, &l.agent),
+                        provider: shown::provider_json(&l.provider),
                         target: l.target.clone(),
                         state: l.state,
                         resources: l
                             .resources
                             .iter()
                             .map(|r| JsonDrift {
-                                label: r.label.clone(),
-                                host: r.host.clone(),
-                                account: r.account.clone(),
+                                label: shown::name_json(&r.label),
+                                host: r.host.as_deref().map(shown::name_json),
+                                account: r.account.as_deref().map(shown::name_json),
                                 kind: r.kind,
                             })
                             .collect(),
@@ -484,6 +495,12 @@ impl Report {
         } else {
             "✓"
         }
+    }
+
+    /// A check that didn't run: `  - <check>: <text>` (`-` dim).
+    pub fn doctor_skip(&self, check: &str, text: &str) {
+        let mark = if self.color { "\x1b[2m-\x1b[22m" } else { "-" };
+        self.out(&format!("  {mark} {check}: {text}\n"));
     }
 
     /// A passing check: `  ✓ <text>` (`✓` green).

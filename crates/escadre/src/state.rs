@@ -12,6 +12,8 @@ use escadre_core::{
 };
 use escadre_provider::{Diagnostic, HostInfo};
 
+use escadre_core::shown::{self, Kind};
+
 use crate::cli::{Cli, StateCommand};
 use crate::mask::Masker;
 use crate::prompt::confirm;
@@ -121,8 +123,9 @@ fn push(
     if has_errors(&checks) {
         return 1;
     }
-    // The file as written on the command line names it in every message.
-    let shown = file.display().to_string();
+    // The file as written on the command line names it in every message, cleaned like a value
+    // read from the state (DECISIONS 156 (e)).
+    let shown = shown::name(Kind::File, &file.display().to_string());
     let fix = format!("fix {shown}, then rerun escadre state push");
     let bytes = match std::fs::read(file) {
         Ok(bytes) => bytes,

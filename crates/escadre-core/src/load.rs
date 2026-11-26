@@ -310,13 +310,15 @@ pub fn load_config_source(source: &str, path: &Path, display_path: &str) -> Load
 
 /// Whether the config at `path` keeps its state in git (`state.backend: git`), read from its
 /// YAML alone, so a file that doesn't load still says where its state lives: `doctor` then never
-/// reads `.escadre/state.json` for it (M9 spec §7.9).
+/// reads `.escadre/state.json` for it (M9 spec §7.9). A file that isn't YAML counts as one that
+/// does (review-task-17 m2).
 pub fn names_git_backend(path: &Path) -> bool {
     let Ok(source) = std::fs::read_to_string(path) else {
         return false;
     };
+    // A file that isn't YAML may say git, so it's taken as saying it (fails closed).
     let Ok(root) = yaml::parse(source.strip_prefix('\u{feff}').unwrap_or(&source)) else {
-        return false;
+        return true;
     };
     fn entry<'a>(node: &'a Node, key: &str) -> Option<&'a Node> {
         match &node.value {

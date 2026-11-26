@@ -26,6 +26,13 @@ pub trait ProviderResolver {
     fn builtins(&self) -> Vec<String>;
     /// `Ok(None)` when no provider has this name.
     fn resolve(&self, name: &str) -> Result<Option<Arc<dyn Provider>>>;
+    /// A provider a state record names, when `recorded`, else `resolve`'s (DECISIONS 154 (a)):
+    /// with shared state, only a built-in or a plugin `escadre.yaml` declares, so a state file
+    /// can't start a program the config never names. `resolve` unless overridden.
+    fn resolve_recorded(&self, name: &str, recorded: bool) -> Result<Option<Arc<dyn Provider>>> {
+        let _ = recorded;
+        self.resolve(name)
+    }
     /// The API service the CLI registered for `provider` (M6 spec §3.1); `None` for every
     /// provider that runs on a machine, plugins included.
     fn api_service(&self, _provider: &str) -> Option<ApiService> {

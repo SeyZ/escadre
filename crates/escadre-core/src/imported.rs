@@ -4,7 +4,7 @@
 
 use escadre_provider::Diagnostic;
 
-use crate::git::shown_agent;
+use crate::shown;
 use crate::state::State;
 
 /// `state` as `plan` and `apply` see it with `configured` agents: each `imported` record whose
@@ -44,7 +44,7 @@ pub fn imported_diagnostics(
                 "state/imported-twice",
                 format!(
                     "{location} lists {} both as applied and as imported",
-                    shown_agent(name)
+                    shown::agent(name)
                 ),
             )
             .with_fix("remove one of the two with escadre state push")
@@ -58,7 +58,7 @@ pub fn imported_diagnostics(
                 "state/imported",
                 format!(
                     "{} was imported, and waits for a commit that adds it to escadre.yaml",
-                    shown_agent(name)
+                    shown::agent(name)
                 ),
             )
             .with_fix(

@@ -32,6 +32,7 @@ mod resolve;
 mod rights;
 mod schema;
 mod secrets;
+pub mod shown;
 mod ssh;
 mod state;
 mod status;

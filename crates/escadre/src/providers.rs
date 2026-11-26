@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, Once};
@@ -77,6 +77,10 @@ pub struct Providers<'a> {
     /// and never read when none does.
     known: Box<dyn Fn() -> Vec<(String, String)> + 'a>,
     knows: Once,
+    /// With shared state, the plugins `escadre.yaml` declares: the only ones a provider named in
+    /// the state may resolve to (DECISIONS 154 (a)). `None` locally, where the state is this
+    /// machine's own file.
+    declared: Option<HashSet<String>>,
 }
 
 impl<'a> Providers<'a> {
@@ -95,7 +99,14 @@ impl<'a> Providers<'a> {
             masker,
             known,
             knows: Once::new(),
+            declared: None,
         }
+    }
+
+    /// Providers named in the state resolve only to built-ins and `declared` (DECISIONS 154 (a)).
+    pub fn declaring(mut self, declared: impl IntoIterator<Item = String>) -> Self {
+        self.declared = Some(declared.into_iter().collect());
+        self
     }
 }
 
@@ -132,6 +143,14 @@ impl ProviderResolver for Providers<'_> {
         };
         started.insert(name.to_string(), outcome.clone());
         outcome
+    }
+
+    fn resolve_recorded(&self, name: &str, recorded: bool) -> Result<Option<Arc<dyn Provider>>> {
+        let builtin = self.builtins.iter().any(|p| p.name() == name);
+        match &self.declared {
+            Some(declared) if recorded && !builtin && !declared.contains(name) => Ok(None),
+            _ => self.resolve(name),
+        }
     }
 
     fn api_service(&self, provider: &str) -> Option<ApiService> {

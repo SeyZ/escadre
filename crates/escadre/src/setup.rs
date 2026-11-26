@@ -10,7 +10,7 @@ use std::time::Duration;
 
 use escadre_core::{
     Host, HostPool, LoadedConfig, ProviderResolver, Registry, Resolution, Secrets, SpawnSsh,
-    SshRunner, State, VERSION_TIMEOUT, key_variables, known_values, referenced_names,
+    SshRunner, State, StateConfig, VERSION_TIMEOUT, key_variables, known_values, referenced_names,
     ssh_exit_args, values_of_names, written_names,
 };
 use escadre_provider::{Diagnostic, FileSystem, ProviderContext};
@@ -136,6 +136,14 @@ impl<'a> Session<'a> {
             masker.clone(),
             Box::new(known(config, state, secrets.clone(), defaults.clone())),
         );
+        // With shared state, a provider only the state names is a built-in or one the config
+        // declares (DECISIONS 154 (a)).
+        let providers = match config.state_config() {
+            StateConfig::Git { .. } => {
+                providers.declaring(config.raw.agents.values().map(|a| a.provider.clone()))
+            }
+            StateConfig::Local => providers,
+        };
         Session {
             secrets,
             defaults,

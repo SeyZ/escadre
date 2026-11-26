@@ -5,10 +5,10 @@ use serde::Serialize;
 
 use crate::ansi::{dim, green, red, yellow};
 use crate::drift::{DriftItem, DriftKind, DriftOutput};
-use crate::git::{shown_agent, shown_provider, shown_unless_secret};
 use crate::grammar::is_name;
 use crate::plan::{AgentAction, PlanOutput};
 use crate::resolve::ResolvedAgent;
+use crate::shown;
 use crate::state::State;
 
 /// §8.1's states, in precedence order: the first that applies wins.
@@ -140,15 +140,15 @@ pub fn agent_statuses(
 /// it's a provider name.
 fn state_line(line: StatusLine) -> StatusLine {
     StatusLine {
-        agent: shown_agent(&line.agent),
-        provider: shown_provider(&line.provider).to_string(),
+        agent: shown::agent(&line.agent),
+        provider: shown::provider(&line.provider).to_string(),
         ..line
     }
 }
 
 /// A target read from the state, shown only when it's a name (M2's grammar), else left out.
 fn shown_target(target: Option<&str>) -> Option<String> {
-    target.and_then(shown_unless_secret).filter(|t| is_name(t))
+    target.and_then(|t| shown::grammar_json(t, is_name))
 }
 
 /// §8.1's word for one agent: the first state that applies, in precedence order. `recorded` is

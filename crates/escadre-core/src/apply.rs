@@ -12,6 +12,7 @@ use crate::plan::{
     AgentAction, AgentChange, Plan, ResourceAction, ResourceChange, change_action, unavailable,
 };
 use crate::resolve::ProviderResolver;
+use crate::shown;
 use crate::state::{
     AgentState, Released, ResourceState, RetiringState, State, hash_content, write_state,
 };
@@ -375,14 +376,18 @@ impl Run<'_> {
                 Error::Diagnostic(d) if d.host.is_some() || d.code.starts_with("state/") => *d,
                 error => Diagnostic::error("apply/failed", error.to_string()),
             };
-            Error::from(d.with_agent(&change.agent))
+            // A destroy's agent comes from its state record.
+            Error::from(match change.action {
+                AgentAction::Destroy => shown::for_agent(d, &change.agent),
+                _ => d.with_agent(&change.agent),
+            })
         })
     }
 
     /// The provider of `change`, which must be available.
     fn provider(&self, change: &AgentChange) -> Result<Arc<dyn Provider>> {
         self.providers
-            .resolve(&change.provider)?
+            .resolve_recorded(&change.provider, change.action == AgentAction::Destroy)?
             .ok_or_else(|| Error::from(unavailable(&change.agent, &change.provider)))
     }
 

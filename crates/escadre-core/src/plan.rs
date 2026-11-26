@@ -11,6 +11,7 @@ use indexmap::IndexMap;
 use serde::{Deserialize, Serialize};
 
 use crate::api::{account_id, agent_account, id_in_account};
+use crate::grammar::{is_name, is_variable_name};
 use crate::handover::{
     Handover, Holder, Known, Wanted, file_of, gateway, handover_diagnostic, holders, known,
 };
@@ -23,6 +24,7 @@ use crate::paths::resolve_path;
 use crate::resolve::{ProviderResolver, ResolvedAgent, by_location, channel_marks, escadre_ids};
 use crate::rights::format_right;
 use crate::secrets::value_char;
+use crate::shown::{self, Kind};
 use crate::state::{
     AgentState, Record, ResourceState, RightsState, State, hash_content, recorded_vars,
 };
@@ -72,14 +74,42 @@ pub enum Sign {
     Tilde,
 }
 
-/// One `listens` line of a create or update (M4 spec §6.5). Names only.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+/// One `listens` line of a create or update (M4 spec §6.5). Names only. A dropped channel comes
+/// from the state record, and is serialized as `shown::name_json` shows it.
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ListensChange {
     pub sign: Sign,
     pub channel: String,
     /// Who held the bot, when the channel changes hands.
-    #[serde(skip_serializing_if = "Option::is_none")]
     pub handover: Option<Handover>,
+}
+
+impl ListensChange {
+    /// The channel as its line shows it: a dropped one comes from the state record.
+    pub fn shown(&self) -> Cow<'_, str> {
+        match self.sign {
+            Sign::Minus => Cow::Owned(shown::name(Kind::Channel, &self.channel)),
+            _ => Cow::Borrowed(&self.channel),
+        }
+    }
+}
+
+impl Serialize for ListensChange {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        #[derive(Serialize)]
+        struct JsonListens<'a> {
+            sign: Sign,
+            channel: Option<Cow<'a, str>>,
+            #[serde(skip_serializing_if = "Option::is_none")]
+            handover: Option<&'a Handover>,
+        }
+        JsonListens {
+            sign: self.sign,
+            channel: json_name(self.sign == Sign::Minus, &self.channel),
+            handover: self.handover.as_ref(),
+        }
+        .serialize(serializer)
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
@@ -122,43 +152,110 @@ impl RightsState {
 }
 
 /// `Debug` shows `values` by length only, since it holds secret values, and `uploads` by count.
-#[derive(Clone, Default, PartialEq, Eq, Serialize)]
+/// Serialized as `JsonResource`.
+#[derive(Clone, Default, PartialEq, Eq)]
 pub struct ResourceChange {
     /// The located id, the resource's key in state.
     pub id: String,
     /// The host key of a remote resource; `None` on this machine.
-    #[serde(skip_serializing_if = "Option::is_none")]
     pub host: Option<String>,
     /// M6: the key variable of the account an API resource lives in.
-    #[serde(skip_serializing_if = "Option::is_none")]
     pub account: Option<String>,
     /// The provider's label; output shows `<host>:<label>` for a remote resource.
     pub label: String,
     pub action: ResourceAction,
-    #[serde(skip_serializing_if = "Option::is_none")]
     pub outside: Option<Outside>,
     /// For `Outside::Unchecked`: the variables it holds that aren't set, in `vars` order.
-    #[serde(skip_serializing_if = "Vec::is_empty")]
     pub unset: Vec<String>,
     /// The channel a channel resource binds its agent to.
-    #[serde(skip_serializing_if = "Option::is_none")]
     pub channel: Option<String>,
     /// For `Create` and `Update`: the placeholder render, what state hashes. Never serialized.
-    #[serde(skip)]
     pub content: Option<String>,
     /// The value render, what `apply` writes, when the resource holds variables and every one is
     /// resolved. Never serialized.
-    #[serde(skip)]
     pub values: Option<String>,
     /// That channel's bot (its token's variable name). Never serialized.
-    #[serde(skip)]
     pub bot: Option<String>,
     /// The materialized variables it holds. Never serialized.
-    #[serde(skip)]
     pub vars: Vec<String>,
     /// M6: the files the provider uploads when it writes the resource. Never serialized.
-    #[serde(skip)]
     pub uploads: Vec<Upload>,
+}
+
+impl ResourceChange {
+    /// `<host>:<label>`, or the label alone on this machine, as a plan line shows it. A deleted
+    /// resource's come from its state record, so they're shown as `shown::name` shows them.
+    pub fn shown_label(&self) -> String {
+        match self.action {
+            ResourceAction::Delete => display_label(
+                self.host
+                    .as_deref()
+                    .map(|h| shown::name(Kind::Host, h))
+                    .as_deref(),
+                &shown::name(Kind::Label, &self.label),
+            ),
+            _ => display_label(self.host.as_deref(), &self.label),
+        }
+    }
+}
+
+/// A `ResourceChange` in `--json` (M2 spec §6). A deleted resource's values come from its state
+/// record: each is `null` when it isn't shown (DECISIONS 158).
+#[derive(Serialize)]
+struct JsonResource<'a> {
+    id: Option<Cow<'a, str>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    host: Option<Option<Cow<'a, str>>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    account: Option<Option<Cow<'a, str>>>,
+    label: Option<Cow<'a, str>>,
+    action: ResourceAction,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    outside: Option<Outside>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    unset: Vec<Option<Cow<'a, str>>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    channel: Option<Option<Cow<'a, str>>>,
+}
+
+/// `raw` as `--json` shows it: through `shown::name_json` when it was read from the state
+/// (`recorded`), else as it is.
+fn json_name(recorded: bool, raw: &str) -> Option<Cow<'_, str>> {
+    match recorded {
+        true => shown::name_json(raw).map(Cow::Owned),
+        false => Some(Cow::Borrowed(raw)),
+    }
+}
+
+/// `json_name` for a value with a grammar, through `shown::grammar_json`.
+fn json_grammar(recorded: bool, raw: &str, ok: fn(&str) -> bool) -> Option<Cow<'_, str>> {
+    match recorded {
+        true => shown::grammar_json(raw, ok).map(Cow::Owned),
+        false => Some(Cow::Borrowed(raw)),
+    }
+}
+
+impl Serialize for ResourceChange {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        let recorded = self.action == ResourceAction::Delete;
+        let named = |raw| json_name(recorded, raw);
+        let grammar = |raw, ok| json_grammar(recorded, raw, ok);
+        JsonResource {
+            id: named(&self.id),
+            host: self.host.as_deref().map(named),
+            account: self.account.as_deref().map(named),
+            label: named(&self.label),
+            action: self.action,
+            outside: self.outside,
+            unset: self
+                .unset
+                .iter()
+                .map(|v| grammar(v, is_variable_name))
+                .collect(),
+            channel: self.channel.as_deref().map(named),
+        }
+        .serialize(serializer)
+    }
 }
 
 impl fmt::Debug for ResourceChange {
@@ -193,11 +290,39 @@ impl fmt::Debug for ResourceChange {
     }
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+/// Serialized with a removed right, read from the state record, as `shown::name_json` shows it.
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct RightsChange {
     pub sign: Sign,
     pub level: Level,
     pub right: String,
+}
+
+impl RightsChange {
+    /// The right as its line shows it: a removed one comes from the state record.
+    pub fn shown(&self) -> Cow<'_, str> {
+        match self.sign {
+            Sign::Minus => Cow::Owned(shown::name(Kind::Right, &self.right)),
+            _ => Cow::Borrowed(&self.right),
+        }
+    }
+}
+
+impl Serialize for RightsChange {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        #[derive(Serialize)]
+        struct JsonRight<'a> {
+            sign: Sign,
+            level: Level,
+            right: Option<Cow<'a, str>>,
+        }
+        JsonRight {
+            sign: self.sign,
+            level: self.level,
+            right: json_name(self.sign == Sign::Minus, &self.right),
+        }
+        .serialize(serializer)
+    }
 }
 
 /// What an ownership line is about (M9 spec §6.1).
@@ -217,8 +342,10 @@ impl OwnershipKey {
     }
 }
 
-/// One ownership line of an update or a provider switch's create (M9 spec §6.1).
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+/// One ownership line of an update or a provider switch's create (M9 spec §6.1). The record's
+/// values (`-`'s value, `was`) come from the state, and are serialized as `shown::name_json`
+/// shows them.
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
 pub struct OwnershipChange {
     /// `+`, `-` or `~`, serialized as a one-character string.
     pub sign: char,
@@ -226,8 +353,43 @@ pub struct OwnershipChange {
     /// The new value; for `-`, the one the record had.
     pub value: String,
     /// The record's value, for `~`.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(default)]
     pub was: Option<String>,
+}
+
+impl OwnershipChange {
+    /// The value as its line shows it: for `-`, the record's.
+    pub fn shown_value(&self) -> Cow<'_, str> {
+        match self.sign {
+            '-' => Cow::Owned(shown::name(Kind::Owner, &self.value)),
+            _ => Cow::Borrowed(&self.value),
+        }
+    }
+
+    /// The record's value, for `~`, as its line shows it.
+    pub fn shown_was(&self) -> Option<String> {
+        self.was.as_deref().map(|was| shown::name(Kind::Owner, was))
+    }
+}
+
+impl Serialize for OwnershipChange {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        #[derive(Serialize)]
+        struct JsonOwnership<'a> {
+            sign: char,
+            key: OwnershipKey,
+            value: Option<Cow<'a, str>>,
+            #[serde(skip_serializing_if = "Option::is_none")]
+            was: Option<Option<String>>,
+        }
+        JsonOwnership {
+            sign: self.sign,
+            key: self.key,
+            value: json_name(self.sign == '-', &self.value),
+            was: self.was.as_deref().map(shown::name_json),
+        }
+        .serialize(serializer)
+    }
 }
 
 /// Serialized as `JsonChange` (M2 spec §6, M9 spec §6.3).
@@ -314,12 +476,12 @@ impl Default for AgentChange {
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
 struct JsonChange<'a> {
-    agent: &'a str,
-    provider: &'a str,
+    agent: Option<Cow<'a, str>>,
+    provider: Option<Cow<'a, str>>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    target: Option<&'a str>,
+    target: Option<Option<Cow<'a, str>>>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    owner: Option<&'a str>,
+    owner: Option<Option<Cow<'a, str>>>,
     #[serde(skip_serializing_if = "Option::is_none")]
     audience: Option<Audience>,
     action: AgentAction,
@@ -338,11 +500,20 @@ struct JsonChange<'a> {
 
 impl Serialize for AgentChange {
     fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        // A destroy's agent, provider, target and owner come from its state record.
+        let recorded = self.action == AgentAction::Destroy;
+        let provider = match recorded {
+            true => shown::provider_json(&self.provider).map(Cow::Owned),
+            false => Some(Cow::Borrowed(self.provider.as_str())),
+        };
         JsonChange {
-            agent: &self.agent,
-            provider: &self.provider,
-            target: self.target.as_deref(),
-            owner: self.owner.as_deref(),
+            agent: json_name(recorded, &self.agent),
+            provider,
+            target: self
+                .target
+                .as_deref()
+                .map(|t| json_grammar(recorded, t, is_name)),
+            owner: self.owner.as_deref().map(|o| json_name(recorded, o)),
             audience: self.owner.as_ref().map(|_| self.audience),
             action: self.action,
             after_create: self.after_create,
@@ -1569,14 +1740,14 @@ pub(crate) fn switch_model(
         return None;
     }
     // A provider that can't be resolved is reported where its records are planned.
-    let channels = |name: &str| {
+    let channels = |name: &str, recorded: bool| {
         providers
-            .resolve(name)
+            .resolve_recorded(name, recorded)
             .ok()
             .flatten()
             .is_some_and(|p| p.capabilities().channels.is_some())
     };
-    if !channels(old) && !channels(&spec.provider) {
+    if !channels(old, true) && !channels(&spec.provider, false) {
         return None;
     }
     let name = spec.name.as_str();
@@ -1594,6 +1765,15 @@ pub(crate) fn switch_model(
     )
 }
 
+/// `["agents", <agent>]`, or `["agents"]` for an agent `recorded` in the state whose name isn't an
+/// agent name, so a path never holds a value `shown` wouldn't show (DECISIONS 154).
+pub(crate) fn agent_path(agent: &str, recorded: bool) -> Vec<PathSegment> {
+    match !recorded || shown::grammar_json(agent, is_name).is_some() {
+        true => vec!["agents".into(), agent.into()],
+        false => vec!["agents".into()],
+    }
+}
+
 /// `channel/restart` for each channel whose resources `change` updates, or removes without a
 /// handover (`sides` holds both sides of every handover): a running gateway keeps what it loaded
 /// (M4 spec §3). Once per channel; no agent, since the message names it.
@@ -1609,6 +1789,7 @@ fn restarts(
         .get(&change.agent)
         .and_then(|a| a.records().find(|r| r.provider == change.provider));
     let agent = &change.agent;
+    let recorded = change.action == AgentAction::Destroy;
     let removed = |id: &String| {
         change
             .resources
@@ -1644,17 +1825,37 @@ fn restarts(
                     .filter(|(_, recorded)| recorded.channel.as_deref() == Some(channel))
                     .all(|(id, _)| removed(id))
             });
-        let message = if released {
-            format!("{agent}'s gateway keeps answering on {channel} until it restarts")
+        // A destroy's agent and provider, and a removed resource's channel and host, come from
+        // the state.
+        let (who, place) = if recorded || resource.action == ResourceAction::Delete {
+            (
+                shown::name(Kind::Channel, channel),
+                resource.host.as_deref().map(|h| shown::name(Kind::Host, h)),
+            )
         } else {
-            format!("{agent}'s gateway keeps the old settings of {channel} until it restarts")
+            (channel.to_string(), resource.host.clone())
         };
-        let restart = gateway(providers, &change.provider, agent, resource.host.as_deref())?;
+        let name = match recorded {
+            true => shown::agent(agent),
+            false => agent.clone(),
+        };
+        let message = if released {
+            format!("{name}'s gateway keeps answering on {who} until it restarts")
+        } else {
+            format!("{name}'s gateway keeps the old settings of {who} until it restarts")
+        };
+        let restart = gateway(
+            providers,
+            &change.provider,
+            agent,
+            place.as_deref(),
+            recorded,
+        )?;
         let declared = config.is_some_and(|c| c.raw.channels.contains_key(channel));
         let path: Vec<PathSegment> = if declared {
             vec!["channels".into(), channel.into()]
         } else {
-            vec!["agents".into(), agent.as_str().into()]
+            agent_path(agent, recorded)
         };
         found.push(
             Diagnostic::warning("channel/restart", message)
@@ -1684,7 +1885,13 @@ fn hint(
     if !configured && !recorded {
         return Ok(None);
     }
-    let Some(provider) = providers.resolve(&change.provider)? else {
+    // A destroy's agent, provider and hosts come from its state record: its agent reaches the
+    // provider only when it's an agent name (DECISIONS 154 (b)).
+    let recorded = change.action == AgentAction::Destroy;
+    if recorded && !is_name(&change.agent) {
+        return Ok(None);
+    }
+    let Some(provider) = providers.resolve_recorded(&change.provider, recorded)? else {
         return Ok(None);
     };
     let Some(text) = provider.gateway_hint(&change.agent, change_action(change.action))? else {
@@ -1692,6 +1899,7 @@ fn hint(
     };
     let host = change.resources.iter().find_map(|r| r.host.as_deref());
     Ok(Some(match host {
+        Some(host) if recorded => format!("on {}: {text}", shown::name(Kind::Host, host)),
         Some(host) => format!("on {host}: {text}"),
         None => text,
     }))
@@ -1751,8 +1959,18 @@ fn refuse_foreign(
             None => provider_id(host, &resource.id),
         };
         if !provider.owns(id) {
-            let message = format!("{} doesn't manage {id}", provider.name());
-            return Err(Box::new(failed(Error::Message(message), agent, host)));
+            // The id, the agent and the host come from the state record.
+            let message = format!(
+                "{} doesn't manage {}",
+                provider.name(),
+                shown::name(Kind::Id, id)
+            );
+            let mut d = shown::for_agent(
+                Error::Message(message).into_diagnostic("provider/failed"),
+                agent,
+            );
+            d.host = host.map(|h| shown::name(Kind::Host, h));
+            return Err(Box::new(d));
         }
     }
     Ok(())
@@ -2105,16 +2323,17 @@ pub(crate) fn destroy(
     outlives: Option<&IndexMap<String, ResourceState>>,
     providers: &dyn ProviderResolver,
 ) -> Result<AgentChange, Box<Diagnostic>> {
-    let provider = match providers.resolve(record.provider) {
+    let provider = match providers.resolve_recorded(record.provider, true) {
         Ok(Some(p)) => p,
         Ok(None) if record.retiring => {
             return Err(Box::new(retiring_unavailable(name, record.provider)));
         }
         Ok(None) => return Err(Box::new(unavailable(name, record.provider))),
         Err(error) => {
-            return Err(Box::new(
-                error.into_diagnostic("provider/failed").with_agent(name),
-            ));
+            return Err(Box::new(shown::for_agent(
+                error.into_diagnostic("provider/failed"),
+                name,
+            )));
         }
     };
     let resources: Vec<ResourceChange> = record
@@ -2163,12 +2382,14 @@ pub(crate) fn switch_in_progress(
         "state/switch-in-progress",
         format!(
             "{name} is still switching from {} to {}",
-            retiring.provider, previous.provider
+            shown::provider(&retiring.provider),
+            shown::provider(&previous.provider)
         ),
     )
     .with_fix(format!(
         "set provider: {} (or {}) and apply to finish that switch first",
-        previous.provider, retiring.provider
+        shown::provider(&previous.provider),
+        shown::provider(&retiring.provider)
     ))
     .with_agent(name)
     .with_path(vec!["agents".into(), name.into(), "provider".into()]);
@@ -2215,24 +2436,39 @@ fn waiting_bots(state: &State) -> HashMap<&str, Option<&str>> {
         .collect()
 }
 
-/// `provider/unavailable` for a managed agent whose provider can't be found.
+/// `provider/unavailable` for a managed agent whose provider can't be found. Both come from its
+/// state record: the provider is named only when it's a provider name (DECISIONS 154).
 pub(crate) fn unavailable(agent: &str, provider: &str) -> Diagnostic {
-    Diagnostic::error(
+    unavailable_with(agent, provider, "")
+}
+
+/// `unavailable`, its fix naming `entry` (`the retiring entry of `) before the agent.
+fn unavailable_with(agent: &str, provider: &str, entry: &str) -> Diagnostic {
+    let name = shown::agent(agent);
+    let (which, install) = match shown::is_provider(provider) {
+        true => (
+            format!("provider \"{provider}\""),
+            format!("install escadre-provider-{provider}"),
+        ),
+        false => (
+            "another provider".to_string(),
+            "install its provider".to_string(),
+        ),
+    };
+    let d = Diagnostic::error(
         "provider/unavailable",
-        format!("provider \"{provider}\" isn't available for {agent}"),
+        format!("{which} isn't available for {name}"),
     )
     .with_fix(format!(
-        "install escadre-provider-{provider}, or remove {agent} from .escadre/state.json"
-    ))
-    .with_agent(agent)
+        "{install}, or remove {entry}{name} from .escadre/state.json"
+    ));
+    shown::about_agent(d, agent)
 }
 
 /// `provider/unavailable` for the provider a pending switch is retiring. Dropping that record
 /// alone lets the switch finish; dropping the whole agent would leave its new files unmanaged.
 fn retiring_unavailable(agent: &str, provider: &str) -> Diagnostic {
-    unavailable(agent, provider).with_fix(format!(
-        "install escadre-provider-{provider}, or remove the retiring entry of {agent} from .escadre/state.json"
-    ))
+    unavailable_with(agent, provider, "the retiring entry of ")
 }
 
 #[cfg(test)]

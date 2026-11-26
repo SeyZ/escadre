@@ -14,7 +14,6 @@ use std::sync::Arc;
 use escadre_provider::kit::import::{NOT_SHOWN, looks_secret};
 use escadre_provider::{Diagnostic, Error, Result};
 
-use crate::grammar::is_name;
 use crate::probe::find_executable;
 
 mod store;
@@ -308,7 +307,7 @@ pub(crate) fn shown_line(line: &str, mask: &dyn Fn(&str) -> String) -> String {
 }
 
 /// The most characters a git line keeps.
-const LINE_MAX: usize = 200;
+pub(crate) const LINE_MAX: usize = 200;
 
 /// A line of git or remote text made safe to print (DECISIONS 135 (e), 137 (d), 142 (a)):
 /// without C0 and C1 control characters (ESC, CR, BEL, DEL, …), so a remote can't send terminal
@@ -328,20 +327,6 @@ pub(crate) fn shown_unless_secret(line: &str) -> Option<String> {
     (!looks_secret(&line)).then(|| line.chars().take(LINE_MAX).collect())
 }
 
-/// An agent name read from the state, which a hand or another run may have written, as
-/// messages show it: sanitized, and hidden when it then looks like a secret (DECISIONS 153 (c)).
-/// A name the config gives is shown as it is, since its grammar keeps it plain.
-pub(crate) fn shown_agent(name: &str) -> String {
-    shown_unless_secret(name).unwrap_or_else(|| format!("an agent {NOT_SHOWN}"))
-}
-
-/// A provider read from the state, as messages show it: only when it's a provider name
-/// (`@escadre/<name>` or a plugin's name), else `another provider` (DECISIONS 153 (e)).
-pub(crate) fn shown_provider(provider: &str) -> &str {
-    let named = is_name(provider) || provider.strip_prefix("@escadre/").is_some_and(is_name);
-    if named { provider } else { "another provider" }
-}
-
 /// Whether `text` holds nothing `sanitize_line` strips: no control, format or other invisible
 /// character.
 pub(crate) fn is_printable(text: &str) -> bool {
@@ -350,7 +335,7 @@ pub(crate) fn is_printable(text: &str) -> bool {
         .any(|c| c.is_control() || is_format(c) || is_invisible(c))
 }
 
-fn strip_unprintable(line: &str) -> String {
+pub(crate) fn strip_unprintable(line: &str) -> String {
     line.chars()
         .filter(|c| !c.is_control() && !is_format(*c) && !is_invisible(*c))
         .collect()
