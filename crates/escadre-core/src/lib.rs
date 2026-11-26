@@ -12,6 +12,7 @@ mod diagnostics;
 mod drift;
 mod edit;
 mod fs;
+mod git;
 mod grammar;
 mod handover;
 mod hosts;
@@ -50,6 +51,10 @@ pub use edit::{Field, NewEntry, Section, add_entries, scalar};
 #[cfg(debug_assertions)]
 pub use fs::JailedFs;
 pub use fs::LocalFs;
+pub use git::{
+    GIT_ENV_ALLOWLIST, GitOutput, GitRunner, RepoInfo, SpawnGit, check_git_version, check_remote,
+    git_line, repo_info,
+};
 pub use grammar::{is_name, variables_in};
 pub use handover::Handover;
 pub use hosts::{HostPool, Hosts, display_label, known_hosts, located_id, provider_id};

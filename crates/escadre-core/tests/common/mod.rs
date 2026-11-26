@@ -1,5 +1,7 @@
 #![allow(dead_code, unused_imports)]
 
+pub mod git;
+
 use tempfile::TempDir;
 
 /// A temp dir holding `files` (path relative to the dir, content), parents created.

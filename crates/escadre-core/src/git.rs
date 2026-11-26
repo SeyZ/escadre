@@ -1,0 +1,373 @@
+//! Running git for the shared state (M9 spec §7.4): every call gets the same fixed options and
+//! only an allowlisted environment (DECISIONS 131 (1)), so no secret and no caller's git context
+//! reaches it, and its output is captured, never printed. Then the checks every git-backed
+//! command starts with: the version (G1), the repository (G2) and the remote (G3).
+
+use std::collections::BTreeMap;
+use std::ffi::OsStr;
+use std::io::Write;
+use std::os::unix::ffi::OsStrExt;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+use std::sync::Arc;
+
+use escadre_provider::{Diagnostic, Error, Result};
+
+use crate::probe::find_executable;
+
+/// What one git call gave.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct GitOutput {
+    pub code: i32,
+    pub stdout: Vec<u8>,
+    pub stderr: String,
+}
+
+pub trait GitRunner: Send + Sync {
+    /// Runs git with the fixed options and environment of §7.4. Err only when git can't be
+    /// started (`state/no-git`).
+    fn run(&self, args: &[&str], input: Option<&[u8]>) -> Result<GitOutput>;
+}
+
+impl<R: GitRunner + ?Sized> GitRunner for &R {
+    fn run(&self, args: &[&str], input: Option<&[u8]>) -> Result<GitOutput> {
+        (**self).run(args, input)
+    }
+}
+
+impl<R: GitRunner + ?Sized> GitRunner for Box<R> {
+    fn run(&self, args: &[&str], input: Option<&[u8]>) -> Result<GitOutput> {
+        (**self).run(args, input)
+    }
+}
+
+impl<R: GitRunner + ?Sized> GitRunner for Arc<R> {
+    fn run(&self, args: &[&str], input: Option<&[u8]>) -> Result<GitOutput> {
+        (**self).run(args, input)
+    }
+}
+
+/// The `-c` options of every call: no local hook, no signing, no maintenance.
+const FIXED_OPTIONS: [&str; 6] = [
+    "core.hooksPath=/dev/null",
+    "gc.auto=0",
+    "maintenance.auto=false",
+    "commit.gpgSign=false",
+    "push.gpgSign=false",
+    "protocol.version=2",
+];
+
+/// The only variables of the environment it's handed that git gets (DECISIONS 131 (1)). An entry
+/// ending in `_` is a prefix (`LC_ALL`, `GIT_AUTHOR_DATE`); the others are exact names. So no
+/// secret, no `ANTHROPIC_*` and none of §7.4's `GIT_DIR`, `GIT_CONFIG_PARAMETERS`,
+/// `GIT_CONFIG_KEY_<n>`, … ever reach git, and neither does a variable no hide list can know of.
+pub const GIT_ENV_ALLOWLIST: &[&str] = &[
+    "PATH",
+    "HOME",
+    "LANG",
+    "LC_",
+    "TMPDIR",
+    "SSH_AUTH_SOCK",
+    "GIT_SSH_COMMAND",
+    "GIT_SSH",
+    "GIT_ASKPASS",
+    "SSH_ASKPASS",
+    "GIT_CONFIG_GLOBAL",
+    "GIT_CONFIG_NOSYSTEM",
+    "GIT_AUTHOR_",
+    "GIT_COMMITTER_",
+];
+
+/// Set on every call over whatever was handed: git fails instead of prompting, and only these
+/// transports run, so `ext::` never starts a command (DECISIONS 130 (f)).
+const ALWAYS_SET: [(&str, &str); 3] = [
+    ("GIT_TERMINAL_PROMPT", "0"),
+    ("GIT_ALLOW_PROTOCOL", "file:git:http:https:ssh"),
+    ("GIT_PROTOCOL_FROM_USER", "0"),
+];
+
+/// Who `commit-tree` names as author and committer.
+const IDENTITY: [(&str, &str); 4] = [
+    ("GIT_AUTHOR_NAME", "escadre"),
+    ("GIT_AUTHOR_EMAIL", "escadre@invalid"),
+    ("GIT_COMMITTER_NAME", "escadre"),
+    ("GIT_COMMITTER_EMAIL", "escadre@invalid"),
+];
+
+fn allowed(name: &str) -> bool {
+    GIT_ENV_ALLOWLIST.iter().any(|entry| {
+        if entry.ends_with('_') {
+            name.starts_with(entry)
+        } else {
+            name == *entry
+        }
+    })
+}
+
+/// The `git` found on the `PATH` of the environment it's given, run in the config dir. It never
+/// reads this process's environment.
+pub struct SpawnGit {
+    dir: PathBuf,
+    program: Option<PathBuf>,
+    env: BTreeMap<String, String>,
+}
+
+impl SpawnGit {
+    /// Runs the first `git` on `env`'s `PATH` with the allowlisted part of `env`, minus `scrub`
+    /// (the materialized variables and account keys in use).
+    pub fn new(config_dir: &Path, env: BTreeMap<String, String>, scrub: Vec<String>) -> SpawnGit {
+        let program = env
+            .get("PATH")
+            .and_then(|path| find_executable(OsStr::new(path), "git"));
+        let env = env
+            .into_iter()
+            .filter(|(name, _)| allowed(name) && !scrub.contains(name))
+            .collect();
+        SpawnGit {
+            dir: config_dir.to_path_buf(),
+            program,
+            env,
+        }
+    }
+}
+
+impl GitRunner for SpawnGit {
+    /// `git -C <dir> -c … <args>`, stdin the input or empty, stdout and stderr captured. A run
+    /// ended by a signal, or one Escadre couldn't wait for, has code -1.
+    fn run(&self, args: &[&str], input: Option<&[u8]>) -> Result<GitOutput> {
+        let Some(program) = &self.program else {
+            return Err(no_git());
+        };
+        let mut command = Command::new(program);
+        command.arg("-C").arg(&self.dir);
+        for option in FIXED_OPTIONS {
+            command.args(["-c", option]);
+        }
+        command
+            .args(args)
+            .env_clear()
+            .envs(&self.env)
+            .envs(ALWAYS_SET);
+        if args.first() == Some(&"commit-tree") {
+            command.envs(IDENTITY);
+        }
+        let stdin = if input.is_some() {
+            Stdio::piped()
+        } else {
+            Stdio::null()
+        };
+        let mut child = command
+            .stdin(stdin)
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .map_err(|_| no_git())?;
+        // Fed from another thread so a large input never waits on a full stdout pipe; git may
+        // exit before reading it all, and that write error is expected.
+        let writer = child.stdin.take().map(|mut stdin| {
+            let input = input.unwrap_or_default().to_vec();
+            std::thread::spawn(move || {
+                let _ = stdin.write_all(&input);
+            })
+        });
+        let output = child.wait_with_output();
+        if let Some(writer) = writer {
+            let _ = writer.join();
+        }
+        Ok(match output {
+            Ok(out) => GitOutput {
+                code: out.status.code().unwrap_or(-1),
+                stdout: out.stdout,
+                stderr: String::from_utf8_lossy(&out.stderr).into_owned(),
+            },
+            Err(e) => GitOutput {
+                code: -1,
+                stdout: Vec::new(),
+                stderr: format!("can't wait for git: {e}"),
+            },
+        })
+    }
+}
+
+/// A git-backend state error: path `["state"]`, which the CLI locates in `escadre.yaml`.
+fn state_error(code: &str, message: impl Into<String>, fix: impl Into<String>) -> Error {
+    Diagnostic::error(code, message)
+        .with_fix(fix)
+        .with_path(vec!["state".into()])
+        .into()
+}
+
+fn no_git() -> Error {
+    state_error(
+        "state/no-git",
+        "state.backend is git, but git isn't installed",
+        "install git 2.30 or newer",
+    )
+}
+
+/// The `<line>` of a git failure (§7.4): the first non-empty stderr line that doesn't start with
+/// `remote:`, without a leading `fatal: ` or `error: `; when every line starts with `remote:`,
+/// the first one, prefix kept; empty when stderr has no line. Every URL's userinfo becomes
+/// `***`. Secret values are the CLI masker's to hide.
+pub fn git_line(stderr: &str) -> String {
+    let lines: Vec<&str> = stderr
+        .lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty())
+        .collect();
+    let line = match lines.iter().find(|l| !l.starts_with("remote:")) {
+        Some(line) => ["fatal: ", "error: "]
+            .iter()
+            .find_map(|prefix| line.strip_prefix(prefix))
+            .unwrap_or(line),
+        None => lines.first().copied().unwrap_or_default(),
+    };
+    hide_userinfo(line)
+}
+
+/// `scheme://user:password@host/…` becomes `scheme://***@host/…`. The authority ends at the
+/// first `/`, `?` or `#` (RFC 3986), whitespace or a quote.
+fn hide_userinfo(line: &str) -> String {
+    let mut out = String::with_capacity(line.len());
+    let mut rest = line;
+    while let Some(at) = rest.find("://") {
+        let (before, after) = rest.split_at(at + 3);
+        out.push_str(before);
+        let end = after
+            .find(|c: char| {
+                matches!(c, '/' | '?' | '#' | '\'' | '"' | '`' | '<' | '>') || c.is_whitespace()
+            })
+            .unwrap_or(after.len());
+        let (authority, tail) = after.split_at(end);
+        match authority.rfind('@') {
+            Some(i) if i > 0 => {
+                out.push_str("***");
+                out.push_str(&authority[i..]);
+            }
+            _ => out.push_str(authority),
+        }
+        rest = tail;
+    }
+    out.push_str(rest);
+    out
+}
+
+/// G1, once per run: `git version` must print `git version X.Y…` with `X.Y` at least 2.30
+/// (`state/git-version`). Only the word after `git version ` counts, so Apple's
+/// `git version 2.50.1 (Apple Git-155)` is 2.50.1. A git that fails or prints anything else is
+/// `state/no-git`.
+pub fn check_git_version(run: &dyn GitRunner) -> Result<()> {
+    let out = run.run(&["version"], None)?;
+    if out.code != 0 {
+        return Err(no_git());
+    }
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let version = stdout
+        .lines()
+        .next()
+        .and_then(|line| line.strip_prefix("git version "))
+        .and_then(|rest| rest.split_whitespace().next());
+    let Some((version, found)) = version.and_then(|v| Some((v, major_minor(v)?))) else {
+        return Err(no_git());
+    };
+    if found < (2, 30) {
+        return Err(state_error(
+            "state/git-version",
+            format!("state.backend git needs git 2.30 or newer (found {version})"),
+            "upgrade git",
+        ));
+    }
+    Ok(())
+}
+
+/// The leading numbers of the first two dot-separated parts: `2.39.5` and `2.39rc0` give 2, 39.
+fn major_minor(version: &str) -> Option<(u32, u32)> {
+    let mut parts = version.split('.');
+    let mut number = || {
+        let part = parts.next()?;
+        let digits = part.bytes().take_while(u8::is_ascii_digit).count();
+        part[..digits].parse().ok()
+    };
+    Some((number()?, number()?))
+}
+
+/// Where the config dir sits in its repository (G2).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RepoInfo {
+    /// The working tree's top level, as git prints it (symlinks resolved).
+    pub top_level: PathBuf,
+    /// The config dir's path from the top level, with a trailing `/`; empty at the top.
+    pub prefix: String,
+    /// Whether the clone is shallow.
+    pub shallow: bool,
+}
+
+/// G2, once: `rev-parse --git-dir --show-toplevel --show-prefix --is-shallow-repository`. A
+/// failure, or an answer that isn't those four lines, is `state/not-a-repo`, naming
+/// `config_file` (the config file's name).
+pub fn repo_info(run: &dyn GitRunner, config_file: &str) -> Result<RepoInfo> {
+    let out = run.run(
+        &[
+            "rev-parse",
+            "--git-dir",
+            "--show-toplevel",
+            "--show-prefix",
+            "--is-shallow-repository",
+        ],
+        None,
+    )?;
+    if out.code != 0 {
+        return Err(not_a_repo(config_file));
+    }
+    let mut lines = out.stdout.split(|b| *b == b'\n').skip(1);
+    let (Some(top_level), Some(prefix), Some(shallow)) = (lines.next(), lines.next(), lines.next())
+    else {
+        return Err(not_a_repo(config_file));
+    };
+    let shallow = match shallow {
+        b"true" => true,
+        b"false" => false,
+        _ => return Err(not_a_repo(config_file)),
+    };
+    if top_level.is_empty() {
+        return Err(not_a_repo(config_file));
+    }
+    Ok(RepoInfo {
+        top_level: PathBuf::from(OsStr::from_bytes(top_level)),
+        prefix: String::from_utf8_lossy(prefix).into_owned(),
+        shallow,
+    })
+}
+
+fn not_a_repo(config_file: &str) -> Error {
+    state_error(
+        "state/not-a-repo",
+        format!("{config_file} isn't in a git repository, so its state can't be kept in git"),
+        format!(
+            "run Escadre from a checkout of your repository, or remove state from {config_file}"
+        ),
+    )
+}
+
+/// G3, once: when `remote` is a remote name (`/^[A-Za-z0-9][A-Za-z0-9._-]*$/`), `remote get-url
+/// <remote>` must succeed (`state/unknown-remote`). A URL or a path runs nothing.
+pub fn check_remote(run: &dyn GitRunner, remote: &str) -> Result<()> {
+    if !is_remote_name(remote) {
+        return Ok(());
+    }
+    let out = run.run(&["remote", "get-url", remote], None)?;
+    if out.code != 0 {
+        return Err(state_error(
+            "state/unknown-remote",
+            format!("this repository has no remote named \"{remote}\""),
+            format!("add it with git remote add {remote} <url>, or set state.remote"),
+        ));
+    }
+    Ok(())
+}
+
+fn is_remote_name(remote: &str) -> bool {
+    let mut bytes = remote.bytes();
+    bytes.next().is_some_and(|b| b.is_ascii_alphanumeric())
+        && bytes.all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
+}
