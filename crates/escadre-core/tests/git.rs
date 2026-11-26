@@ -1242,3 +1242,53 @@ fn a_local_state_remote_is_judged_by_where_it_really_is() {
     // Judging a path runs no git.
     assert_eq!(git.calls().len(), 1);
 }
+
+fn remote_with_a_tilde() -> Diagnostic {
+    state_error(
+        "state/bad-remote",
+        "state.remote starts with ~, and git expands that to a folder Escadre can't check",
+        "write the full path, or use a remote name like origin",
+    )
+}
+
+#[test]
+fn a_state_remote_starting_with_a_tilde_is_refused_before_git_expands_it() {
+    let fixture = GitFixture::new();
+    let root = fixture.dir.path().canonicalize().unwrap();
+    let markers = root.join("markers");
+    std::fs::create_dir_all(&markers).unwrap();
+    let evil = fixture.work.join("evil.git");
+    hooked_bare_repo(&evil, &markers, &fixture.origin);
+    fixture.commit(&fixture.work, "Add a fixture repository");
+    // Taken by name, `~/..` climbs out of the checkout, but git reads `~` as HOME, climbs from
+    // there to `/` and lands on the committed repository (M9 Task 9 fix round 2 review C-1).
+    let depth = fixture.home.components().count() - 1;
+    let climb = format!("~/{}{}", "../".repeat(depth), &evil.to_str().unwrap()[1..]);
+    let git = fixture.spawn();
+    assert_eq!(
+        diagnostic(run_like_a_store(&git, &climb)),
+        remote_with_a_tilde(),
+        "{climb}"
+    );
+    assert_eq!(markers_in(&markers), Vec::<String>::new());
+    let git = RecordingGit::new(fixture.spawn());
+    let info = repo_info(&git, "escadre.yaml").unwrap();
+    for remote in ["~", "~/", "~/state.git", "~user/state.git", "~user"] {
+        assert_eq!(
+            diagnostic(check_remote(&git, &info, remote)),
+            remote_with_a_tilde(),
+            "{remote}"
+        );
+    }
+    // git expands `~` only at the start of a path, never in a `file://` URL.
+    let r = root.display();
+    for remote in [
+        format!("{r}/~tilde.git"),
+        format!("file://~{r}/outside.git"),
+        format!("file://{r}/~/outside.git"),
+        "~host:state.git".into(),
+    ] {
+        check_remote(&git, &info, &remote).unwrap_or_else(|e| panic!("{remote}: {e:?}"));
+    }
+    assert_eq!(git.calls().len(), 1);
+}

@@ -470,11 +470,17 @@ fn not_a_repo(config_file: &str) -> Error {
 /// (`/^[A-Za-z0-9][A-Za-z0-9._-]*$/`), `remote get-url <remote>` must succeed
 /// (`state/unknown-remote`). A path or a `file://` URL runs nothing, and must not lie inside
 /// `repo`'s work tree (`state/bad-remote`, DECISIONS 137 (a)): git doesn't hand its `-c` options
-/// to a local `receive-pack`, so pushing there would run hooks a pull request can commit. Any
-/// other URL runs nothing.
+/// to a local `receive-pack`, so pushing there would run hooks a pull request can commit. A path
+/// starting with `~` is refused too (DECISIONS 138), since git expands it where Escadre can't
+/// check. Any other URL runs nothing.
 pub fn check_remote(run: &dyn GitRunner, repo: &RepoInfo, remote: &str) -> Result<()> {
     if !is_remote_name(remote) {
         return match local_path(remote) {
+            Some(path) if starts_with_a_tilde(&path) => Err(state_error(
+                "state/bad-remote",
+                "state.remote starts with ~, and git expands that to a folder Escadre can't check",
+                "write the full path, or use a remote name like origin",
+            )),
             Some(path) if inside_work_tree(repo, &path) => Err(state_error(
                 "state/bad-remote",
                 "state.remote is inside your checkout, so a pull request could change the hooks git runs when it pushes there",
@@ -517,6 +523,12 @@ fn local_path(remote: &str) -> Option<PathBuf> {
         (Some(colon), slash) => slash.is_some_and(|slash| slash < colon),
     };
     local.then(|| PathBuf::from(remote))
+}
+
+/// Whether git expands `path` as `~` (HOME) or `~user` (that user's home), which Escadre doesn't
+/// try to match (DECISIONS 138). A `file://` path starts with `/`, which git never expands.
+fn starts_with_a_tilde(path: &Path) -> bool {
+    path.as_os_str().as_bytes().starts_with(b"~")
 }
 
 /// `%XX` (two hex digits) becomes its byte; anything else stays.
