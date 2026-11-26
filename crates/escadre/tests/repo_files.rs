@@ -16,36 +16,96 @@ fn read(path: &str) -> String {
     fs::read_to_string(&full).unwrap_or_else(|e| panic!("read {}: {e}", full.display()))
 }
 
-/// Targets of `[text](target)` and `<a href="target">`, skipping absolute URLs, `mailto:` and links
-/// to an anchor in the same file.
+/// Targets of `[text](target)`, `[ref]: target` and `<a href="target">`, outside code blocks and
+/// inline code, without a link title or `<>`. Skips external links (any `scheme:` or `//host`) and
+/// links to an anchor in the same file.
 fn relative_links(markdown: &str) -> Vec<String> {
-    let markdown_targets = markdown
+    let mut targets = Vec::new();
+    let mut fence = None;
+    for line in markdown.lines() {
+        let trimmed = line.trim_start();
+        if let Some(marker) = fence {
+            if trimmed.starts_with(marker) {
+                fence = None;
+            }
+            continue;
+        }
+        fence = ["```", "~~~"]
+            .into_iter()
+            .find(|marker| trimmed.starts_with(marker));
+        if fence.is_none() {
+            let line = without_inline_code(line);
+            let relative = line_targets(&line)
+                .map(strip_title)
+                .filter(|target| {
+                    !target.is_empty() && !target.starts_with('#') && !is_external(target)
+                })
+                .map(String::from);
+            targets.extend(relative);
+        }
+    }
+    targets
+}
+
+/// `line` with every backtick span removed.
+fn without_inline_code(line: &str) -> String {
+    line.split('`').step_by(2).collect()
+}
+
+/// The raw link targets on one line, titles and brackets included.
+fn line_targets(line: &str) -> impl Iterator<Item = &str> {
+    let inline = line
         .split("](")
         .skip(1)
         .filter_map(|rest| rest.split_once(')').map(|(target, _)| target));
-    let html_targets = markdown
+    let html = line
         .split("href=\"")
         .skip(1)
         .filter_map(|rest| rest.split_once('"').map(|(target, _)| target));
-    markdown_targets
-        .chain(html_targets)
-        .map(str::trim)
-        .filter(|target| {
-            !target.is_empty()
-                && !target.starts_with('#')
-                && !["http://", "https://", "mailto:"]
-                    .iter()
-                    .any(|scheme| target.starts_with(scheme))
-        })
-        .map(String::from)
-        .collect()
+    let reference = line
+        .trim_start()
+        .strip_prefix('[')
+        .and_then(|rest| rest.split_once("]:"))
+        .filter(|(label, _)| !label.contains(']'))
+        .map(|(_, target)| target);
+    inline.chain(html).chain(reference)
 }
 
-/// Relative links in `markdown` whose target, without its `#anchor`, doesn't exist under `dir`.
-fn broken_links(dir: &Path, markdown: &str) -> Vec<String> {
+/// The destination of `target`: what `<>` encloses, otherwise its first word (dropping a title).
+fn strip_title(target: &str) -> &str {
+    let target = target.trim();
+    match target.strip_prefix('<') {
+        Some(rest) => rest.split('>').next().unwrap_or(rest),
+        None => target.split_whitespace().next().unwrap_or(""),
+    }
+}
+
+/// Whether `target` starts with `//` or a URL scheme such as `https:` or `mailto:`, in any case.
+fn is_external(target: &str) -> bool {
+    if target.starts_with("//") {
+        return true;
+    }
+    target.split_once(':').is_some_and(|(scheme, _)| {
+        scheme.starts_with(|c: char| c.is_ascii_alphabetic())
+            && scheme
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || matches!(c, '+' | '.' | '-'))
+    })
+}
+
+/// Relative links in `markdown` whose path, without its `?query` or `#anchor`, doesn't exist. A
+/// leading `/` resolves against `root` (as GitHub does), anything else against `dir`.
+fn broken_links(root: &Path, dir: &Path, markdown: &str) -> Vec<String> {
     relative_links(markdown)
         .into_iter()
-        .filter(|link| !dir.join(link.split('#').next().unwrap()).exists())
+        .filter(|link| {
+            let path = link.split(['?', '#']).next().unwrap_or_default();
+            let full = match path.strip_prefix('/') {
+                Some(from_root) => root.join(from_root),
+                None => dir.join(path),
+            };
+            !full.exists()
+        })
         .collect()
 }
 
@@ -67,7 +127,7 @@ fn every_public_file_exists() {
 fn relative_links_point_at_existing_files() {
     for path in PUBLIC_FILES.iter().filter(|path| path.ends_with(".md")) {
         let file = repo_root().join(path);
-        let broken = broken_links(file.parent().unwrap(), &read(path));
+        let broken = broken_links(&repo_root(), file.parent().unwrap(), &read(path));
         assert!(
             broken.is_empty(),
             "{path} links to missing paths: {broken:?}"
@@ -101,16 +161,110 @@ fn broken_links_keeps_only_missing_targets() {
     let markdown = "[a](docs/x.md#y) [b](examples/github-actions/) [c](docs/z.md#y) \
                     <a href=\"examples/gone/\"> [d](https://e.com/missing)";
     assert_eq!(
-        broken_links(dir.path(), markdown),
+        broken_links(dir.path(), dir.path(), markdown),
         ["docs/z.md#y", "examples/gone/"]
     );
 }
 
-/// An em dash or an emoji. The CLI's own marks `✓` and `✕` are allowed, since the README quotes
-/// its output verbatim.
+#[test]
+fn relative_links_reads_reference_definitions() {
+    assert_eq!(
+        relative_links("[a][r] and [b][s]\n\n[r]: docs/x.md\n   [s]: <docs/y.md> \"Title\"\n"),
+        ["docs/x.md", "docs/y.md"]
+    );
+}
+
+#[test]
+fn relative_links_skips_fenced_blocks_and_inline_code() {
+    let markdown =
+        "```rust\nv[0](x)\n```\n~~~\n[a](tilde.md)\n~~~\nsee `[b](inline.md)` and [c](kept.md)";
+    assert_eq!(relative_links(markdown), ["kept.md"]);
+}
+
+#[test]
+fn relative_links_strips_titles_and_angle_brackets() {
+    assert_eq!(relative_links("[a](docs/x.md \"Title\")"), ["docs/x.md"]);
+    assert_eq!(relative_links("[a](<docs/x y.md>)"), ["docs/x y.md"]);
+}
+
+#[test]
+fn relative_links_skips_any_scheme_or_host() {
+    for link in [
+        "HTTPS://e.com",
+        "Mailto:x@y",
+        "ftp://e.com/f",
+        "tel:+1",
+        "//e.com/x",
+    ] {
+        assert!(relative_links(&format!("[a]({link})")).is_empty(), "{link}");
+    }
+    assert_eq!(relative_links("[a](docs/a:b.md)"), ["docs/a:b.md"]);
+}
+
+#[test]
+fn broken_links_strips_query_and_anchor() {
+    let dir = tempfile::tempdir().unwrap();
+    fs::write(dir.path().join("x.md"), "").unwrap();
+    let markdown = "[a](x.md?plain=1#L3) [b](x.md?plain=1) [c](gone.md?plain=1#L3)";
+    assert_eq!(
+        broken_links(dir.path(), dir.path(), markdown),
+        ["gone.md?plain=1#L3"]
+    );
+}
+
+#[test]
+fn broken_links_resolves_a_leading_slash_against_the_root() {
+    let root = tempfile::tempdir().unwrap();
+    fs::create_dir_all(root.path().join("docs")).unwrap();
+    fs::write(root.path().join("LICENSE"), "").unwrap();
+    let markdown = "[a](/LICENSE) [b](/docs/LICENSE) [c](/etc)";
+    assert_eq!(
+        broken_links(root.path(), &root.path().join("docs"), markdown),
+        ["/docs/LICENSE", "/etc"]
+    );
+}
+
+#[test]
+fn is_forbidden_flags_flags_arrows_symbols_and_the_variation_selector() {
+    for c in [
+        '\u{1F1E6}',
+        '\u{1F1FF}',
+        '\u{2B00}',
+        '\u{2B50}',
+        '\u{2BFF}',
+        '\u{2300}',
+        '\u{231B}',
+        '\u{23FF}',
+        '\u{FE0F}',
+    ] {
+        assert!(is_forbidden(c), "{c:?}");
+    }
+    for c in [
+        '\u{1F1E5}',
+        '\u{22FF}',
+        '\u{2400}',
+        '\u{2AFF}',
+        '\u{2C00}',
+        '\u{FE0E}',
+    ] {
+        assert!(!is_forbidden(c), "{c:?}");
+    }
+}
+
+/// An em dash or an emoji (pictographs, flags, symbol blocks, the emoji variation selector). The
+/// CLI's own marks `✓` and `✕` are allowed, since the README quotes its output verbatim.
 fn is_forbidden(c: char) -> bool {
     !matches!(c, '✓' | '✕')
-        && matches!(c, '\u{2014}' | '\u{1F300}'..='\u{1FAFF}' | '\u{2600}'..='\u{27BF}')
+        && matches!(
+            c,
+            '\u{2014}'
+                | '\u{FE0F}'
+                | '\u{1F1E6}'..='\u{1F1FF}'
+                | '\u{1F300}'..='\u{1FAFF}'
+                | '\u{2300}'..='\u{23FF}'
+                | '\u{2600}'..='\u{27BF}'
+                | '\u{2B00}'..='\u{2BFF}'
+        )
 }
 
 #[test]
