@@ -265,6 +265,7 @@ dependencies = [
  "escadre-pi",
  "escadre-provider",
  "predicates",
+ "saphyr-parser",
  "serde",
  "serde_json",
  "tempfile",

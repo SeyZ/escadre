@@ -31,5 +31,6 @@ assert_cmd.workspace = true
 escadre-claude-managed-agents = { workspace = true, features = ["testing"] }
 escadre-provider = { workspace = true, features = ["testing"] }
 predicates.workspace = true
+saphyr-parser.workspace = true
 serde_json.workspace = true
 tempfile.workspace = true
