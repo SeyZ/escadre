@@ -97,11 +97,24 @@ test("keeps Markdown in names and labels from turning into links or bold text", 
     resources: [{ action: "update", label: "[x](https://e) _i_ ~s~ #1 ![p] \\" }],
   })]));
   const row = body.split("\n").find((line) => line.startsWith("| ~ |"));
-  assert.ok(row.includes("| &#42;&#42;b&#42;&#42; |"), row);
+  assert.ok(row.includes("| <code>&#42;&#42;b&#42;&#42;</code> |"), row);
   assert.ok(row.includes("<code>&#126; &#91;x&#93;&#40;https&#58;//e&#41; &#95;i&#95; &#126;s&#126; &#35;1 &#33;&#91;p&#93; &#92;</code>"), row);
   for (const c of "*_[]()~\\#:!`") {
     assert.ok(!row.slice("| ~ |".length).replace(/&#\d+;/g, "").includes(c), `${c} in ${row}`);
   }
+});
+
+test("shows agent and provider names as code, so mentions and links stay plain text", () => {
+  const body = render(plan([update({ agent: "@octocat www.example.com", provider: "@team/x", target: "#1" })]));
+  const row = body.split("\n").find((line) => line.startsWith("| ~ |"));
+  assert.ok(row.includes("| <code>@octocat www.example.com</code> |"), row);
+  assert.ok(row.includes("| <code>@team/x on &#35;1</code> |"), row);
+});
+
+test("names an agent the plan doesn't show", () => {
+  const body = render(plan([update({ agent: null, provider: null })]));
+  const row = body.split("\n").find((line) => line.startsWith("| ~ |"));
+  assert.ok(row.includes("| an agent Escadre doesn't show | another provider |"), row);
 });
 
 const TOO_LONG = "The plan is too long for a comment. See the job log.";

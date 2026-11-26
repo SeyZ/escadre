@@ -97,11 +97,15 @@ function render(doc) {
   } else {
     out.push("| | Agent | Provider | Owner | Changes |", "|---|---|---|---|---|");
     for (const c of changes) {
-      const provider = c.target ? `${c.provider} on ${c.target}` : c.provider;
+      // A name read from the state can be hidden (null in --json); code() keeps any other name,
+      // mentions and links included, as plain text.
+      let provider = "another provider";
+      if (c.provider != null) provider = code(c.target ? `${c.provider} on ${c.target}` : c.provider);
+      const agent = c.agent == null ? "an agent Escadre doesn't show" : code(c.agent);
       const owner = c.owner ? code(c.owner) + (c.audience === "private" ? " (private)" : "") : "none";
       const action = c.afterCreate ? "destroy (after create)" : c.action;
       const details = [esc(action), ...lines(c).map(code)].join("<br>");
-      out.push(`| ${SIGNS[c.action]} | ${esc(c.agent)} | ${esc(provider)} | ${owner} | ${details} |`);
+      out.push(`| ${SIGNS[c.action]} | ${agent} | ${provider} | ${owner} | ${details} |`);
     }
     const { create, update, destroy } = doc.summary;
     const parts = [];
