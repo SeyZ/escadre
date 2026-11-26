@@ -1,11 +1,12 @@
 //! The repository's public files: the license, every relative link in the public Markdown, and the
 //! text rules (no em dash, no emoji).
 
+use std::collections::BTreeSet;
 use std::fs;
 use std::path::{Path, PathBuf};
 
 /// Every file an open source user reads, relative to the repository root.
-const PUBLIC_FILES: &[&str] = &["LICENSE", "README.md"];
+const PUBLIC_FILES: &[&str] = &["LICENSE", "README.md", "docs/providers.md"];
 
 fn repo_root() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("../..")
@@ -293,4 +294,56 @@ fn public_text_has_no_em_dash_or_emoji() {
             }
         }
     }
+}
+
+/// The backticked names in the first column of the first table after the line `heading`.
+fn first_column_names(markdown: &str, heading: &str) -> BTreeSet<String> {
+    markdown
+        .lines()
+        .skip_while(|line| *line != heading)
+        .map(str::trim)
+        .skip_while(|line| !line.starts_with('|'))
+        .map_while(|line| line.strip_prefix('|'))
+        .filter_map(|row| row.split('|').next())
+        .filter_map(|cell| {
+            let name = cell.trim().strip_prefix('`')?.strip_suffix('`')?;
+            Some(name.to_string())
+        })
+        .collect()
+}
+
+/// The methods `serve` answers: each `"<name>" =>` arm in `serve.rs`.
+fn served_methods(source: &str) -> BTreeSet<String> {
+    source
+        .lines()
+        .filter_map(|line| line.trim().strip_prefix('"')?.split_once("\" =>"))
+        .map(|(name, _)| name.to_string())
+        .collect()
+}
+
+#[test]
+fn first_column_names_reads_the_first_table_after_the_heading() {
+    let markdown = "## A\n\n| Method | When |\n|---|---|\n| `x` | y |\n\n## Plugins\n\nText `t`.\n\n| Method | When |\n|---|---|\n| `check` | `z` |\n| `render` | w |\n| plain | v |\n\n| `read` | other table |\n";
+    let names = first_column_names(markdown, "## Plugins");
+    assert_eq!(names, BTreeSet::from(["check", "render"].map(String::from)));
+}
+
+#[test]
+fn served_methods_reads_each_match_arm() {
+    let source = "    match method {\n        \"initialize\" => {\n        \"takeWarnings\" => to_value(x),\n        other => Err(e),\n    let a = \"no\";\n";
+    assert_eq!(
+        served_methods(source),
+        BTreeSet::from(["initialize", "takeWarnings"].map(String::from))
+    );
+}
+
+#[test]
+fn provider_guide_lists_every_plugin_method() {
+    let served = served_methods(&read("crates/escadre-provider/src/plugin/serve.rs"));
+    assert!(served.contains("render"), "no method found in serve.rs");
+    let listed = first_column_names(&read("docs/providers.md"), "## Plugins");
+    assert_eq!(
+        listed, served,
+        "docs/providers.md's method table and serve.rs differ"
+    );
 }
