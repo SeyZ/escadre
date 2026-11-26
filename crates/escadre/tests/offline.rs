@@ -311,95 +311,9 @@ fn plans_a_pull_request_offline_without_reaching_a_host_an_account_or_env() {
     assert!(!stderr.contains("xoxb-canary-0c1d"), "{stderr}");
 }
 
-/// §6.2's plan as `plan --offline --json` prints it.
-const DOCUMENT: &str = r#"{
-  "version": 1,
-  "command": "plan",
-  "offline": true,
-  "ok": true,
-  "diagnostics": [
-    {
-      "severity": "warning",
-      "code": "claude-managed-agents/experimental",
-      "message": "claude-managed-agents support for rights, which a session can override, is experimental",
-      "fix": "start sessions with the agent's id and no agent_with_overrides, so they use its latest version",
-      "agent": "researcher",
-      "path": [
-        "agents",
-        "researcher",
-        "rights"
-      ],
-      "location": {
-        "file": "escadre.yaml",
-        "line": 37,
-        "col": 5
-      }
-    }
-  ],
-  "changes": [
-    {
-      "agent": "reviewer",
-      "provider": "claude-code",
-      "target": "ops",
-      "owner": "@alice",
-      "audience": "shared",
-      "action": "update",
-      "afterCreate": false,
-      "ownership": [
-        {
-          "sign": "~",
-          "key": "audience",
-          "value": "shared",
-          "was": "private"
-        }
-      ],
-      "inputs": [
-        "role"
-      ],
-      "rights": [],
-      "resources": []
-    },
-    {
-      "agent": "researcher",
-      "provider": "claude-managed-agents",
-      "owner": "@acme/research",
-      "audience": "shared",
-      "action": "update",
-      "afterCreate": false,
-      "rights": [
-        {
-          "sign": "+",
-          "level": "allow",
-          "right": "files.read"
-        }
-      ],
-      "resources": []
-    },
-    {
-      "agent": "triager",
-      "provider": "claude-code",
-      "target": "ops",
-      "owner": "bob@acme.com",
-      "audience": "shared",
-      "action": "create",
-      "afterCreate": false,
-      "rights": [
-        {
-          "sign": "+",
-          "level": "deny",
-          "right": "shell"
-        }
-      ],
-      "resources": []
-    }
-  ],
-  "summary": {
-    "create": 1,
-    "update": 2,
-    "destroy": 0
-  }
-}
-"#;
+/// §6.2's plan as `plan --offline --json` prints it, the document the example's comment script is
+/// tested on (§11).
+const DOCUMENT: &str = include_str!("../../../scripts/fixtures/plan.json");
 
 #[test]
 fn says_offline_true_right_after_command_in_json() {

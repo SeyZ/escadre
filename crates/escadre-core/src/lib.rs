@@ -75,7 +75,7 @@ pub use inputs::{INPUT_KEYS, inputs};
 pub use load::{
     LoadOutcome, LoadedConfig, RawAgent, RawChannel, RawConfig, RawId, RawPerson, RawRights,
     RawState, RawTarget, RawTool, config_not_found, find_config, load_config, load_config_source,
-    load_import_config, names_git_backend,
+    load_import_config, names_git_backend, parse_yaml,
 };
 pub use lock::{
     LockInfo, LockStatus, ProcFs, ProcessCheck, Ps, ShownLock, StateLock, force_unlock,

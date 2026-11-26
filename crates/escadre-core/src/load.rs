@@ -620,6 +620,12 @@ fn closest<'a>(unknown: &str, known: impl Iterator<Item = &'a str>) -> Option<&'
         .map(|(_, candidate)| candidate)
 }
 
+/// `source` read as the config is (YAML 1.2, so `on` is a string, never `true`), as JSON; `None`
+/// when it doesn't parse. The example's tests read its GitHub workflow with it (M9 spec §11).
+pub fn parse_yaml(source: &str) -> Option<Json> {
+    yaml::parse(source).ok().map(|root| to_json(&root))
+}
+
 fn to_json(node: &Node) -> Json {
     match &node.value {
         Value::Null => Json::Null,

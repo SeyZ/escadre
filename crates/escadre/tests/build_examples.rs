@@ -62,6 +62,31 @@ fn embeds_each_examples_own_files_and_skips_dotfiles_and_its_readme() {
     assert_eq!(files[0].1, r.join("basic/escadre.yaml"));
 }
 
+/// An example holding `.github` is a repository root to copy, with a workflow and a script that
+/// `init --example` must never write (M9 spec §10).
+#[test]
+fn skips_an_example_that_holds_a_github_directory() {
+    let root = TempDir::new().unwrap();
+    let r = root.path();
+    write(r, "basic/escadre.yaml", "version: 1\n");
+    write(r, "github-actions/escadre.yaml", "version: 1\n");
+    write(r, "github-actions/roles/reviewer.md", "Review.\n");
+    write(
+        r,
+        "github-actions/.github/workflows/escadre.yml",
+        "name: escadre\n",
+    );
+    write(
+        r,
+        "github-actions/.github/escadre/plan-comment.js",
+        "module.exports = 1;\n",
+    );
+    assert_eq!(
+        names(r).unwrap(),
+        [("basic".to_string(), "escadre.yaml".to_string())]
+    );
+}
+
 #[test]
 fn refuses_a_symlink_anywhere_in_an_example() {
     let outside = TempDir::new().unwrap();
