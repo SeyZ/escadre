@@ -1002,6 +1002,17 @@ fn sanitize_line_strips_control_characters_and_caps_the_length() {
             "zero\u{200b}width\u{200c}non\u{200d}joiner\u{200e}marks\u{200f} bom\u{feff} wj\u{2060} shy\u{ad} tag\u{e0041}\u{e007f} arabic\u{61c}\u{600}",
             "zerowidthnonjoinermarks bom wj shy tag arabic".to_string(),
         ),
+        // So can the other default-ignorable code points, line and paragraph separators and
+        // private use (DECISIONS 142 (a)).
+        (
+            "cgj\u{34f} hangul\u{115f}\u{1160}\u{3164}\u{ffa0} khmer\u{17b4}\u{17b5} mongolian\u{180b}\u{180f} vs\u{fe00}\u{fe0f}\u{e0100}\u{e01ef} tags\u{e0000}\u{e0fff} music\u{1d173} short\u{1bca0} spare\u{fff0}\u{fff8} invisible\u{2065} lines\u{2028}\u{2029} private\u{e000}\u{f8ff}\u{f0000}\u{ffffd}\u{100000}\u{10fffd}",
+            "cgj hangul khmer mongolian vs tags music short spare invisible lines private"
+                .to_string(),
+        ),
+        (
+            "kept \u{2027}\u{202f}\u{3163}\u{ffa1}\u{f900}\u{ffef}\u{fffc}\u{1d172}",
+            "kept \u{2027}\u{202f}\u{3163}\u{ffa1}\u{f900}\u{ffef}\u{fffc}\u{1d172}".to_string(),
+        ),
         ("✓ café, 日本語 stay", "✓ café, 日本語 stay".to_string()),
         (&"x".repeat(200), "x".repeat(200)),
         (&"é".repeat(250), "é".repeat(200)),

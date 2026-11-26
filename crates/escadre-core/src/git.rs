@@ -278,18 +278,43 @@ pub fn git_line(stderr: &str) -> String {
 /// The most characters a git line keeps.
 const LINE_MAX: usize = 200;
 
-/// A line of git or remote text made safe to print (DECISIONS 135 (e), 137 (d)): without C0
-/// and C1 control characters (ESC, CR, BEL, DEL, …), so a remote can't send terminal escapes,
-/// without format characters (bidi overrides and isolates, zero-width ones), so it can't reorder
-/// or hide text in a log or a comment, and at most 200 characters long, so it can't flood a log.
+/// A line of git or remote text made safe to print (DECISIONS 135 (e), 137 (d), 142 (a)):
+/// without C0 and C1 control characters (ESC, CR, BEL, DEL, …), so a remote can't send terminal
+/// escapes, without format characters (bidi overrides and isolates, zero-width ones) and the
+/// other characters that render as nothing (default-ignorable code points, line and paragraph
+/// separators, private use), so it can't reorder or hide text in a log or a comment or split a
+/// token past `looks_secret`, and at most 200 characters long, so it can't flood a log.
 pub fn sanitize_line(line: &str) -> String {
     strip_unprintable(line).chars().take(LINE_MAX).collect()
 }
 
 fn strip_unprintable(line: &str) -> String {
     line.chars()
-        .filter(|c| !c.is_control() && !is_format(*c))
+        .filter(|c| !c.is_control() && !is_format(*c) && !is_invisible(*c))
         .collect()
+}
+
+/// Characters outside Cf that render as nothing: the rest of Unicode's
+/// `Default_Ignorable_Code_Point` set (combining grapheme joiner, Hangul fillers, variation
+/// selectors, tags, …), the line and paragraph separators (Zl, Zp) and private use (Co).
+fn is_invisible(c: char) -> bool {
+    matches!(
+        c,
+        '\u{34f}'
+            | '\u{115f}'..='\u{1160}'
+            | '\u{17b4}'..='\u{17b5}'
+            | '\u{180b}'..='\u{180f}'
+            | '\u{2028}'..='\u{2029}'
+            | '\u{2065}'
+            | '\u{3164}'
+            | '\u{e000}'..='\u{f8ff}'
+            | '\u{fe00}'..='\u{fe0f}'
+            | '\u{ffa0}'
+            | '\u{fff0}'..='\u{fff8}'
+            | '\u{e0000}'..='\u{e0fff}'
+            | '\u{f0000}'..='\u{ffffd}'
+            | '\u{100000}'..='\u{10fffd}'
+    )
 }
 
 /// Unicode's format characters (general category Cf).

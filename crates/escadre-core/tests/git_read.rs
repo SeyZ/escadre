@@ -808,6 +808,21 @@ fn names_whoever_holds_the_lock_with_state_in_use() {
     }
 }
 
+/// Characters that render as nothing (DECISIONS 142 (a)): default-ignorable code points outside
+/// Cf (a combining grapheme joiner, a variation selector, Hangul fillers), a line separator and
+/// private use. A token split by one still reads as the whole token.
+const INVISIBLE: [char; 9] = [
+    '\u{34f}',
+    '\u{fe0f}',
+    '\u{3164}',
+    '\u{115f}',
+    '\u{ffa0}',
+    '\u{e0100}',
+    '\u{2028}',
+    '\u{e000}',
+    '\u{10fffd}',
+];
+
 #[test]
 fn never_shows_a_secret_looking_holder_even_split_by_a_hidden_character() {
     let fixture = GitFixture::new();
@@ -820,7 +835,10 @@ fn never_shows_a_secret_looking_holder_even_split_by_a_hidden_character() {
         token.replacen('p', "\u{7}p", 1),
         key.replacen('-', "\u{1b}-", 1),
         key.to_string(),
-    ] {
+    ]
+    .into_iter()
+    .chain(INVISIBLE.map(|c| token.replacen('h', &format!("h{c}"), 1)))
+    {
         push_lock(
             &fixture,
             &LockInfo {
@@ -1165,7 +1183,10 @@ fn never_shows_a_secret_looking_config_trailer() {
         format!("old/{token}.yaml"),
         format!("old/{}.yaml", token.replacen('h', "h\u{200b}", 1)),
         format!("old/{}.yaml", token.replacen('p', "\u{1b}p", 1)),
-    ] {
+    ]
+    .into_iter()
+    .chain(INVISIBLE.map(|c| format!("old/{}.yaml", token.replacen('h', &format!("h{c}"), 1))))
+    {
         push_state(&fixture, ONE_AGENT, &saved(&written));
         let snapshot = store_in(&fixture.work, fixture.spawn()).read().unwrap();
         assert_eq!(snapshot.diagnostics, vec![moved.clone()], "{written:?}");
@@ -1222,7 +1243,10 @@ fn a_remote_lock_record_shows_in_json_only_with_safe_values() {
         (token, token.replacen('h', "h\u{200b}", 1)),
         (token, token.replacen('p', "\u{7}p", 1)),
         (key, key.replacen('-', "\u{1b}-", 1)),
-    ] {
+    ]
+    .into_iter()
+    .chain(INVISIBLE.map(|c| (token, token.replacen('h', &format!("h{c}"), 1))))
+    {
         for value in [secret.to_string(), format!("octocat {secret}"), split] {
             let lock = LockInfo {
                 command: value.clone(),

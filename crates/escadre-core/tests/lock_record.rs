@@ -355,6 +355,8 @@ fn time_shows_an_rfc_3339_when_in_utc_and_nothing_else() {
         ("2026-12-31T20:15:00-05:30", "2027-01-01 01:45 UTC"),
         ("2024-02-29T12:00:00-00:00", "2024-02-29 12:00 UTC"),
         ("2016-12-31T23:59:60Z", "2016-12-31 23:59 UTC"),
+        ("2000-02-29T08:00:00Z", "2000-02-29 08:00 UTC"),
+        ("2026-11-10T14:03:22.123456789Z", "2026-11-10 14:03 UTC"),
     ] {
         assert_eq!(with(when).as_deref(), Some(time), "{when}");
     }
@@ -367,6 +369,10 @@ fn time_shows_an_rfc_3339_when_in_utc_and_nothing_else() {
         "2026-11-10T14:03:22.Z",
         "2026-11-10T14:03:22+0200",
         "2026-11-10T14:03:22+24:00",
+        "2026-11-10T14:03:22+02:60",
+        "2100-02-29T00:00:00Z",
+        // DECISIONS 142 (c): at most 9 fraction digits.
+        "2026-11-10T14:03:22.1234567890Z",
         "2026-13-10T14:03:22Z",
         "2026-00-10T14:03:22Z",
         "2026-02-29T14:03:22Z",
@@ -392,6 +398,31 @@ fn time_shows_an_rfc_3339_when_in_utc_and_nothing_else() {
         .time(),
         None
     );
+}
+
+/// DECISIONS 142 (c): `--json` keeps a `when` with at most 9 fraction digits, so a record can't
+/// put an unbounded run of digits in it.
+#[test]
+fn shows_a_when_in_json_only_with_at_most_nine_fraction_digits() {
+    let when = |when: &str| {
+        serde_json::to_value(
+            LockInfo {
+                when: Some(when.into()),
+                ..example()
+            }
+            .shown(),
+        )
+        .unwrap()["when"]
+            .clone()
+    };
+    let nine = "2026-11-10T14:03:22.123456789Z";
+    assert_eq!(when(nine), serde_json::json!(nine));
+    for long in [
+        "2026-11-10T14:03:22.1234567890Z".to_string(),
+        format!("2026-11-10T14:03:22.{}Z", "1".repeat(100_000)),
+    ] {
+        assert_eq!(when(&long), serde_json::Value::Null, "{}", long.len());
+    }
 }
 
 #[test]

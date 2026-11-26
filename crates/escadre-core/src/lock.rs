@@ -377,7 +377,8 @@ fn rfc3339(text: &str) -> Option<u64> {
     let mut rest = &b[19.min(b.len())..];
     if let Some(fraction) = rest.strip_prefix(b".") {
         let digits = fraction.iter().take_while(|c| c.is_ascii_digit()).count();
-        if digits == 0 {
+        // DECISIONS 142 (c): nanoseconds at most, so `--json` can't carry a run of digits.
+        if !(1..=9).contains(&digits) {
             return None;
         }
         rest = &fraction[digits..];
