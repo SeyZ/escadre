@@ -56,11 +56,11 @@ fn args(list: &[&str]) -> Vec<String> {
 fn builds_ssh_arguments_with_the_host_after_dashes() {
     assert_eq!(
         ssh_args(&ci2(), "true", None).join(" "),
-        "-o BatchMode=yes -o ConnectTimeout=10 -p 2222 -i /keys/ci -l deploy -- ci-2.internal true"
+        "-o BatchMode=yes -o ConnectTimeout=10 -o ServerAliveInterval=15 -o ServerAliveCountMax=4 -p 2222 -i /keys/ci -l deploy -- ci-2.internal true"
     );
     assert_eq!(
         ssh_args(&ci1(), "true", Some("/tmp/escadre-1-%C")).join(" "),
-        "-o BatchMode=yes -o ConnectTimeout=10 -o ControlMaster=auto -o ControlPath=/tmp/escadre-1-%C -o ControlPersist=60 -- ci-1.internal true"
+        "-o BatchMode=yes -o ConnectTimeout=10 -o ServerAliveInterval=15 -o ServerAliveCountMax=4 -o ControlMaster=auto -o ControlPath=/tmp/escadre-1-%C -o ControlPersist=60 -- ci-1.internal true"
     );
     let one = ssh_args(&ci1(), "cat '/a b'", None);
     assert_eq!(

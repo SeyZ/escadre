@@ -254,7 +254,7 @@ fn multiplexes_connections_unless_turned_off() {
         assert!(call.contains(control_path), "{call}");
     }
     for call in &operations {
-        assert!(call.starts_with("-o BatchMode=yes -o ConnectTimeout=10 -o ControlMaster=auto -o ControlPath=/tmp/escadre-"));
+        assert!(call.starts_with("-o BatchMode=yes -o ConnectTimeout=10 -o ServerAliveInterval=15 -o ServerAliveCountMax=4 -o ControlMaster=auto -o ControlPath=/tmp/escadre-"));
         assert!(call.contains("-o ControlPersist=60 -- ci-"), "{call}");
     }
 
@@ -268,7 +268,7 @@ fn multiplexes_connections_unless_turned_off() {
     assert!(!unplexed.is_empty());
     for call in unplexed {
         assert!(
-            call.starts_with("-o BatchMode=yes -o ConnectTimeout=10 -- ci-"),
+            call.starts_with("-o BatchMode=yes -o ConnectTimeout=10 -o ServerAliveInterval=15 -o ServerAliveCountMax=4 -- ci-"),
             "{call}"
         );
     }

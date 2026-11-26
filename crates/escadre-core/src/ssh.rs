@@ -204,12 +204,23 @@ pub fn shell_quote(s: &str) -> String {
     format!("'{}'", s.replace('\'', r"'\''"))
 }
 
-/// `-o BatchMode=yes -o ConnectTimeout=10`, the multiplexing options when `control_path` is set,
-/// `-p`, `-i`, `-l` for the parts that are set, then `--`, the bare host and `command`.
+/// `-o BatchMode=yes -o ConnectTimeout=10`, keepalives that end the run within about a minute
+/// when a connected host stops answering (`ServerAliveInterval=15`, `ServerAliveCountMax=4`), the
+/// multiplexing options when `control_path` is set, `-p`, `-i`, `-l` for the parts that are set,
+/// then `--`, the bare host and `command`.
 pub fn ssh_args(host: &Host, command: &str, control_path: Option<&str>) -> Vec<String> {
-    let mut args: Vec<String> = ["-o", "BatchMode=yes", "-o", "ConnectTimeout=10"]
-        .map(String::from)
-        .into();
+    let mut args: Vec<String> = [
+        "-o",
+        "BatchMode=yes",
+        "-o",
+        "ConnectTimeout=10",
+        "-o",
+        "ServerAliveInterval=15",
+        "-o",
+        "ServerAliveCountMax=4",
+    ]
+    .map(String::from)
+    .into();
     if let Some(path) = control_path {
         for option in [
             "ControlMaster=auto".to_string(),

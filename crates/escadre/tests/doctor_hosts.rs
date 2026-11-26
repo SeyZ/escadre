@@ -71,7 +71,7 @@ fn rewords_tools_missing_on_a_host_for_ssh_sessions() {
             format!("{before}ControlPath=<path>{after}")
         })
         .collect();
-    let ssh = "-o BatchMode=yes -o ConnectTimeout=10 -o ControlMaster=auto -o ControlPath=<path> -o ControlPersist=60 -- ci-1.internal";
+    let ssh = "-o BatchMode=yes -o ConnectTimeout=10 -o ServerAliveInterval=15 -o ServerAliveCountMax=4 -o ControlMaster=auto -o ControlPath=<path> -o ControlPersist=60 -- ci-1.internal";
     assert_eq!(
         commands,
         [
