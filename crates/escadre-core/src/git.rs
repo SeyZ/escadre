@@ -334,6 +334,14 @@ pub(crate) fn shown_agent(name: &str) -> String {
     shown_unless_secret(name).unwrap_or_else(|| format!("an agent {NOT_SHOWN}"))
 }
 
+/// Whether `text` holds nothing `sanitize_line` strips: no control, format or other invisible
+/// character.
+pub(crate) fn is_printable(text: &str) -> bool {
+    !text
+        .chars()
+        .any(|c| c.is_control() || is_format(c) || is_invisible(c))
+}
+
 fn strip_unprintable(line: &str) -> String {
     line.chars()
         .filter(|c| !c.is_control() && !is_format(*c) && !is_invisible(*c))

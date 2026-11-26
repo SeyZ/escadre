@@ -20,7 +20,7 @@ use crate::hosts::{
 };
 use crate::load::LoadedConfig;
 use crate::paths::resolve_path;
-use crate::resolve::{ProviderResolver, ResolvedAgent, by_location, channel_marks};
+use crate::resolve::{ProviderResolver, ResolvedAgent, by_location, channel_marks, escadre_ids};
 use crate::rights::format_right;
 use crate::secrets::value_char;
 use crate::state::{
@@ -803,7 +803,9 @@ pub fn compute_plan_with(
             let rendered: Vec<Resource> = match key {
                 None => agent.resources.clone(),
                 Some(_) => match agent.provider.render(&spec, &ctx.host()) {
-                    Ok(r) => match channel_marks(agent.provider.name(), &spec, &r) {
+                    Ok(r) => match escadre_ids_on_host(agent, &spec, &r, config)
+                        .or_else(|| channel_marks(agent.provider.name(), &spec, &r))
+                    {
                         Some(d) => {
                             agent_diags.push(failed(Error::from(*d), name, key));
                             blocked = true;
@@ -1705,6 +1707,24 @@ pub(crate) fn change_action(action: AgentAction) -> ChangeAction {
 }
 
 /// `provider/failed` for `agent`, on `host` unless the error names its own.
+/// `provider/bad-id` for a render on a host, at the agent's `provider`.
+fn escadre_ids_on_host(
+    agent: &ResolvedAgent,
+    spec: &AgentSpec,
+    rendered: &[Resource],
+    config: Option<&LoadedConfig>,
+) -> Option<Box<Diagnostic>> {
+    let mut d = escadre_ids(agent.provider.name(), spec, rendered)?;
+    let path: Vec<PathSegment> = vec![
+        "agents".into(),
+        spec.name.as_str().into(),
+        "provider".into(),
+    ];
+    d.location = config.map(|c| c.locate(&path));
+    d.path = path;
+    Some(d)
+}
+
 pub(crate) fn failed(error: Error, agent: &str, host: Option<&str>) -> Diagnostic {
     let mut d = error.into_diagnostic("provider/failed").with_agent(agent);
     if d.host.is_none() {

@@ -103,6 +103,14 @@ pub enum Command {
 
 #[derive(Clone, Debug, PartialEq, Eq, Subcommand)]
 pub enum StateCommand {
+    /// Replace the state with a file, under the lock
+    Push {
+        #[arg(value_name = "FILE")]
+        file: PathBuf,
+        /// Remove the lock an interrupted run left, then continue
+        #[arg(long, value_name = "ID", value_parser = lock_id)]
+        force_unlock: Option<String>,
+    },
     /// Remove a lock an interrupted run left
     Unlock {
         /// the lock's id, as the message about it names it
@@ -133,9 +141,32 @@ impl Command {
             Command::Doctor => "doctor",
             Command::Destroy { .. } => "destroy",
             Command::State {
+                command: StateCommand::Push { .. },
+            } => "state-push",
+            Command::State {
                 command: StateCommand::Unlock { .. },
             } => "state-unlock",
         }
+    }
+
+    /// The command a lock record names (M9 spec §7.2): `state push`, else `name()`.
+    pub fn lock_command(&self) -> &'static str {
+        match self {
+            Command::State {
+                command: StateCommand::Push { .. },
+            } => "state push",
+            _ => self.name(),
+        }
+    }
+
+    /// `state push`: the state is taken over, whatever it holds (M9 spec §7.10).
+    pub fn takes_over(&self) -> bool {
+        matches!(
+            self,
+            Command::State {
+                command: StateCommand::Push { .. }
+            }
+        )
     }
 
     /// Whether the command locks the state before it reads it (M9 spec §7.1).
@@ -162,7 +193,10 @@ impl Command {
         match self {
             Command::Apply { force_unlock, .. }
             | Command::Destroy { force_unlock }
-            | Command::Import { force_unlock, .. } => force_unlock.as_deref(),
+            | Command::Import { force_unlock, .. }
+            | Command::State {
+                command: StateCommand::Push { force_unlock, .. },
+            } => force_unlock.as_deref(),
             _ => None,
         }
     }

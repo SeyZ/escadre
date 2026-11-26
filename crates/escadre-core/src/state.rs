@@ -251,21 +251,32 @@ pub(crate) fn read_state_file(dir: &Path) -> Result<(State, Vec<u8>)> {
 /// `bytes` as `state.json`, with messages naming the state `location` (§4.3): `state/invalid`
 /// with `fix`, or `state/version` for a state a newer Escadre wrote.
 pub(crate) fn parse_state(bytes: &[u8], location: &str, fix: &str) -> Result<State> {
-    // M7 §12: a line and a column only, never text from the file.
-    let invalid = |e: serde_json::Error| {
-        Error::from(
-            Diagnostic::error(
-                "state/invalid",
-                format!(
-                    "can't read {location}: line {}, column {}",
-                    e.line(),
-                    e.column()
-                ),
-            )
-            .with_fix(fix),
+    state_value(bytes, location, fix)?;
+    // Parsed again from the bytes, so a shape error has its position too.
+    serde_json::from_slice(bytes).map_err(|e| unreadable(e, location, fix))
+}
+
+/// `state/invalid` for what `serde_json` found in `location`: a line and a column only, never
+/// text from the file (M7 §12).
+pub(crate) fn unreadable(e: serde_json::Error, location: &str, fix: &str) -> Error {
+    Error::from(
+        Diagnostic::error(
+            "state/invalid",
+            format!(
+                "can't read {location}: line {}, column {}",
+                e.line(),
+                e.column()
+            ),
         )
-    };
-    let value: serde_json::Value = serde_json::from_slice(bytes).map_err(invalid)?;
+        .with_fix(fix),
+    )
+}
+
+/// `bytes` as JSON, refused with `parse_state`'s messages when it isn't JSON or a newer Escadre
+/// wrote it: what `state push` checks field by field before it reads it as state (§7.10).
+pub(crate) fn state_value(bytes: &[u8], location: &str, fix: &str) -> Result<serde_json::Value> {
+    let value: serde_json::Value =
+        serde_json::from_slice(bytes).map_err(|e| unreadable(e, location, fix))?;
     if value
         .get("version")
         .and_then(serde_json::Value::as_u64)
@@ -278,8 +289,7 @@ pub(crate) fn parse_state(bytes: &[u8], location: &str, fix: &str) -> Result<Sta
         .with_fix("upgrade escadre")
         .into());
     }
-    // Parsed again from the bytes, so a shape error has its position too.
-    serde_json::from_slice(bytes).map_err(invalid)
+    Ok(value)
 }
 
 /// Writes `state.json.tmp`, then renames it over `state.json`.

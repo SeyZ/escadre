@@ -993,6 +993,12 @@ impl<'a> Resolver<'a> {
         };
         match provider.render(&spec, &local) {
             Ok(resources) => {
+                if service.is_none()
+                    && let Some(d) = escadre_ids(provider.name(), &spec, &resources)
+                {
+                    self.push(*d, at(&["provider".into()]));
+                    return None;
+                }
                 if let Some(d) = channel_marks(provider.name(), &spec, &resources) {
                     self.push(*d, at(&[]));
                     return None;
@@ -1038,6 +1044,32 @@ impl<'a> Resolver<'a> {
             }
         }
     }
+}
+
+/// `provider/bad-id` when a resource of an agent that isn't in an account has an id that starts
+/// with `api://` or `ssh://`, which only Escadre writes, when it places a resource in an account
+/// or on a host: such an id could stand for another agent's resource in state (DECISIONS 127
+/// (c), 129 R8). A provider bug.
+pub(crate) fn escadre_ids(
+    provider: &str,
+    spec: &AgentSpec,
+    resources: &[Resource],
+) -> Option<Box<Diagnostic>> {
+    let scheme = resources.iter().find_map(|resource| {
+        ["api", "ssh"]
+            .into_iter()
+            .find(|scheme| resource.id.starts_with(&format!("{scheme}://")))
+    })?;
+    let agent = &spec.name;
+    Some(Box::new(
+        Diagnostic::error(
+            "provider/bad-id",
+            format!(
+                "{provider} rendered a resource for {agent} whose id starts with {scheme}://, which only Escadre writes"
+            ),
+        )
+        .with_fix(format!("this is a bug in {provider}: report it to its authors")),
+    ))
 }
 
 /// `provider/bad-channel-resource` when a resource is marked with a channel `spec` doesn't listen

@@ -79,6 +79,18 @@ struct Document {
     /// M9: `state unlock`, the lock it removed.
     #[serde(skip_serializing_if = "Option::is_none")]
     unlocked: Option<ShownLock>,
+    /// M9: `state push`, what it saved.
+    #[serde(rename = "statePush", skip_serializing_if = "Option::is_none")]
+    state_push: Option<StatePush>,
+}
+
+/// What `state push` saved (M9 spec §7.10): the file as written on the command line, how many
+/// agents it holds, and how many the state it replaced held (`null` when there was none).
+#[derive(Serialize)]
+struct StatePush {
+    file: String,
+    agents: usize,
+    previous: Option<usize>,
 }
 
 /// One candidate of `import` (M7 spec §11).
@@ -222,6 +234,7 @@ impl Report {
             variables: None,
             checks: None,
             unlocked: None,
+            state_push: None,
         };
         Report {
             color: false,
@@ -490,6 +503,23 @@ impl Report {
         self.document(|d| d.unlocked = Some(lock.shown()));
     }
 
+    /// `state push` saved `file`, holding `agents` agents, as `location`, which held `previous`
+    /// (M9 spec §7.10).
+    pub fn state_pushed(&self, file: &str, agents: usize, previous: Option<usize>, location: &str) {
+        self.out(&format!(
+            "\n  {} Saved {file} as {location} ({}).\n",
+            self.check_mark(),
+            agent_count(agents)
+        ));
+        self.document(|d| {
+            d.state_push = Some(StatePush {
+                file: file.to_string(),
+                agents,
+                previous,
+            })
+        });
+    }
+
     /// A failure or a warning, on stdout right where its check found it (M7 spec §9.2), or in
     /// the document's `diagnostics`.
     pub fn doctor_found(&self, d: Diagnostic) {
@@ -538,6 +568,14 @@ fn mask_strings(value: &mut serde_json::Value, masker: &Masker) {
             fields.values_mut().for_each(|v| mask_strings(v, masker))
         }
         _ => {}
+    }
+}
+
+/// `1 agent`, `2 agents`.
+pub fn agent_count(n: usize) -> String {
+    match n {
+        1 => "1 agent".into(),
+        _ => format!("{n} agents"),
     }
 }
 

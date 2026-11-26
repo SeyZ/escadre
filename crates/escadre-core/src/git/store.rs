@@ -38,6 +38,8 @@ pub struct GitStore<R: GitRunner> {
     lock_ref: String,
     /// `--init-state`: a locking command may start a missing state.
     init: bool,
+    /// `state push` (§7.10): the state is replaced whatever it holds and wherever it came from.
+    take_over: bool,
     run: R,
     /// What a git `<line>` is masked with before it's judged and cut (`masking`).
     show: Option<ShowLine>,
@@ -51,6 +53,8 @@ pub struct GitStore<R: GitRunner> {
     stored: Option<Vec<u8>>,
     /// This run's first save created `S`.
     started: bool,
+    /// The `Source` and `Config` trailers of the state commit last read or pushed.
+    saved_from: (Option<String>, Option<String>),
     /// Who saved the state last read, as `state/ahead` names them.
     saved_by: String,
 }
@@ -102,6 +106,8 @@ struct StateCommit {
     state: State,
     bytes: Vec<u8>,
     source: Option<String>,
+    /// Its `Config` trailer.
+    config: Option<String>,
     /// Who saved it, as `state/ahead` names them (`saved_by`).
     saved_by: String,
     /// `state/config-moved`, for a state another path wrote.
@@ -127,6 +133,7 @@ impl<R: GitRunner> GitStore<R> {
             state_ref: format!("{prefix}/state"),
             lock_ref: format!("{prefix}/lock"),
             init,
+            take_over: false,
             run,
             show: None,
             repo: None,
@@ -134,8 +141,18 @@ impl<R: GitRunner> GitStore<R> {
             base: None,
             stored: None,
             started: false,
+            saved_from: (None, None),
             saved_by: String::new(),
         }
+    }
+
+    /// The store `state push` replaces the state through (§7.10): under the lock a missing
+    /// state reads as the empty one, a state written for a file this checkout lacks or that
+    /// can't be read is replaced rather than refused, and its source isn't checked. Only §7.5
+    /// steps 1 and 2 check the checkout, so a shallow clone may push.
+    pub fn taking_over(mut self) -> Self {
+        self.take_over = true;
+        self
     }
 
     /// Masks every git `<line>` with `show` (the CLI's masker) before the line is judged and cut,
@@ -459,6 +476,7 @@ impl<R: GitRunner> GitStore<R> {
             state,
             bytes: blob.stdout,
             source: trailer(&trailers, "Source").map(str::to_string),
+            config: trailer(&trailers, "Config").map(str::to_string),
             saved_by,
             moved,
         })
@@ -491,6 +509,10 @@ impl<R: GitRunner> GitStore<R> {
                 "give this file its own state with prefix: refs/escadre/<name> under state",
             ));
         }
+        if locked && self.take_over {
+            // `state push` from the moved file records its new path.
+            return Ok(None);
+        }
         let moved = match shown {
             None => format!("another file, which this checkout doesn't have {NOT_SHOWN}"),
             Some(shown) => format!("{shown}, which this checkout doesn't have"),
@@ -513,6 +535,26 @@ impl<R: GitRunner> GitStore<R> {
                 "if you moved that file, take the state over with escadre state push before you apply",
             ),
         )))
+    }
+
+    /// The state commit `oid`, whose `state.json` is missing or isn't state, as `state push`
+    /// replaces it: the empty state, with the bytes it held.
+    fn unreadable_commit(&self, oid: &str) -> Result<StateCommit> {
+        let blob = self.git(&["cat-file", "blob", &format!("{oid}:state.json")])?;
+        let commit = self.git(&["cat-file", "commit", oid])?;
+        let trailers = trailers(&commit.stdout);
+        Ok(StateCommit {
+            state: State::empty(),
+            bytes: if blob.code == 0 {
+                blob.stdout
+            } else {
+                Vec::new()
+            },
+            source: trailer(&trailers, "Source").map(str::to_string),
+            config: trailer(&trailers, "Config").map(str::to_string),
+            saved_by: String::new(),
+            moved: None,
+        })
     }
 
     fn invalid_fix(&self) -> String {
@@ -830,7 +872,7 @@ impl<R: GitRunner> StateStore for GitStore<R> {
                 return Err(lock_lost_under(&held.id, lock_oid.is_none()));
             }
             match (&state_oid, self.init) {
-                (None, false) => return Err(self.no_state()),
+                (None, false) if !self.take_over => return Err(self.no_state()),
                 (Some(_), true) => return Err(self.state_exists()),
                 _ => {}
             }
@@ -838,7 +880,14 @@ impl<R: GitRunner> StateStore for GitStore<R> {
         let commit = state_oid
             .as_deref()
             .map(|oid| self.state_commit(oid, &repo, locked))
-            .transpose()?;
+            .transpose();
+        let commit = match commit {
+            Err(Error::Diagnostic(d)) if self.take_over && d.code == "state/invalid" => {
+                let oid = state_oid.as_deref().unwrap_or_default();
+                Some(self.unreadable_commit(oid)?)
+            }
+            other => other?,
+        };
         // `Some(None)`: `L` exists but holds no record. This run's own lock is no one else's.
         let lock = match locked {
             true => None,
@@ -858,18 +907,23 @@ impl<R: GitRunner> StateStore for GitStore<R> {
         if commit.is_none() && !locked && !self.init {
             diagnostics.push(self.none());
         }
-        // Never read: that it's there is worth a warning.
+        // Never read: that it's there is worth a warning, but not to `state push`, which is how
+        // it's brought in.
         let local = self.dir.join(".escadre/state.json");
-        if local.symlink_metadata().is_ok() {
+        if !self.take_over && local.symlink_metadata().is_ok() {
             diagnostics.push(self.local_file_ignored());
         }
         let (state, bytes, source) = match commit {
             Some(commit) => {
                 diagnostics.extend(commit.moved);
                 self.saved_by = commit.saved_by;
+                self.saved_from = (commit.source.clone(), commit.config);
                 (commit.state, commit.bytes, commit.source)
             }
-            None => (State::empty(), Vec::new(), None),
+            None => {
+                self.saved_from = (None, None);
+                (State::empty(), Vec::new(), None)
+            }
         };
         // Under the lock, `check_source` refuses instead.
         if !locked {
@@ -904,7 +958,7 @@ impl<R: GitRunner> StateStore for GitStore<R> {
             }
             _ => return Err(self.exited(Op::Lock, "symbolic-ref", &head)),
         }
-        if repo.shallow {
+        if repo.shallow && !self.take_over {
             return Err(state_error(
                 "state/shallow",
                 "this checkout is shallow, so Escadre can't check which commits the state came from",
@@ -953,7 +1007,8 @@ impl<R: GitRunner> StateStore for GitStore<R> {
     /// conclude refuses. A `Source` that isn't an oid counts as none and never reaches git
     /// (DECISIONS 139).
     fn check_source(&mut self, snapshot: &Snapshot) -> Result<()> {
-        if snapshot.bytes.is_empty() {
+        // `state push` is how a state is taken over (§7.10).
+        if snapshot.bytes.is_empty() || self.take_over {
             // No state yet (§7.6): nothing to check.
             return Ok(());
         }
@@ -981,7 +1036,11 @@ impl<R: GitRunner> StateStore for GitStore<R> {
             return Err(Error::Message("state saved without a lock".into()));
         };
         let json = state_json(state)?;
-        if self.stored.as_deref() == Some(json.as_bytes()) {
+        // `state push` takes over a state another checkout or file saved even when it holds the
+        // same bytes, so its `Source` and `Config` become this run's (§7.10).
+        let from = (Some(held.source.clone()), Some(held.config.clone()));
+        let ours = !self.take_over || self.saved_from == from;
+        if self.stored.as_deref() == Some(json.as_bytes()) && ours {
             return Ok(());
         }
         let message = format!(
@@ -1002,6 +1061,7 @@ impl<R: GitRunner> StateStore for GitStore<R> {
             }
         }
         self.started |= self.base.is_none();
+        self.saved_from = from;
         self.base = Some(commit);
         self.stored = Some(json.into_bytes());
         Ok(())

@@ -26,6 +26,7 @@ mod offline;
 mod paths;
 mod plan;
 mod probe;
+mod push;
 mod render;
 mod resolve;
 mod rights;
@@ -86,6 +87,7 @@ pub use plan::{
     diff_rights, inspect_on,
 };
 pub use probe::{LocalProbe, VERSION_TIMEOUT};
+pub use push::read_pushed;
 pub use render::{
     Columns, plan_columns, render_apply_line, render_apply_summary, render_hint, render_plan,
     render_valid,

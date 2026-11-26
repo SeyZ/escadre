@@ -175,6 +175,8 @@ pub struct StoreSetup<'a> {
     pub hidden: Vec<String>,
     /// `--init-state`: a missing shared state may be started.
     pub init: bool,
+    /// `state push`: the shared state is taken over (`GitStore::taking_over`).
+    pub take_over: bool,
     /// What a git `<line>` is masked with before it's cut: the CLI's masker.
     pub mask: Option<ShowLine>,
 }
@@ -196,6 +198,10 @@ pub fn open_store(config: &LoadedConfig, setup: StoreSetup) -> Box<dyn StateStor
                 setup.init,
                 run,
             );
+            let store = match setup.take_over {
+                true => store.taking_over(),
+                false => store,
+            };
             match setup.mask {
                 Some(mask) => Box::new(store.masking(mask)),
                 None => Box::new(store),

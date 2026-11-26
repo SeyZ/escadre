@@ -30,6 +30,7 @@ fn opens_a_git_store_on_the_configs_remote_and_prefix() {
         env: &env,
         hidden: Vec::new(),
         init: false,
+        take_over: false,
         mask: None,
     };
     let mut store = open_store(&config, setup);
@@ -53,6 +54,7 @@ fn opens_a_git_store_on_the_configs_remote_and_prefix() {
         env: &env,
         hidden: vec!["SLACK_BOT_TOKEN".into()],
         init: true,
+        take_over: false,
         mask: None,
     };
     assert_eq!(open_store(&config, setup).location(), ".escadre/state.json");
@@ -82,6 +84,7 @@ fn hands_git_only_the_allowlisted_environment() {
         env: &env,
         hidden: vec!["SLACK_BOT_TOKEN".into()],
         init: false,
+        take_over: false,
         mask: None,
     };
     open_store(&config, setup).read().unwrap();
@@ -125,6 +128,7 @@ fn failing_read(stderr: &str, mask: ShowLine) -> Diagnostic {
         env: &env,
         hidden: Vec::new(),
         init: false,
+        take_over: false,
         mask: Some(mask),
     };
     match open_store(&config, setup).read() {

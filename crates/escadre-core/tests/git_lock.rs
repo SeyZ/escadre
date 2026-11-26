@@ -1617,3 +1617,76 @@ fn an_object_id_git_prints_that_isnt_one_is_never_passed_on() {
         assert_eq!(on_origin(&fixture, L), None);
     }
 }
+
+#[test]
+fn a_store_taking_the_state_over_starts_a_missing_one_without_state_none() {
+    let fixture = GitFixture::new();
+    let mut store = store_in(&fixture.work, fixture.spawn(), false).taking_over();
+    let snapshot = lock_and_read(&mut store);
+    assert_eq!(
+        (snapshot.state, snapshot.bytes, snapshot.diagnostics),
+        (State::empty(), Vec::new(), Vec::new())
+    );
+    store.save(&state(ONE_AGENT)).unwrap();
+    assert_eq!(store.unlock(), Ok(Vec::new()));
+    assert_eq!(
+        fixture.git(&fixture.origin, &["log", "--format=%P", S]),
+        "\n"
+    );
+}
+
+#[test]
+fn a_store_taking_the_state_over_replaces_a_moved_or_unreadable_state() {
+    let fixture = GitFixture::new();
+    push_state(&fixture, ONE_AGENT, "old/escadre.yaml");
+    let mut store = store_in(&fixture.work, fixture.spawn(), false).taking_over();
+    let snapshot = lock_and_read(&mut store);
+    assert_eq!(
+        (snapshot.state, snapshot.diagnostics),
+        (state(ONE_AGENT), Vec::new())
+    );
+    store.save(&State::empty()).unwrap();
+    store.unlock().unwrap();
+    let replaced = on_origin(&fixture, S).unwrap();
+    assert!(message_of(&fixture, &replaced).contains("\nConfig: escadre.yaml\n"));
+    // A state that isn't JSON, or a commit without state.json, reads as an empty state whose
+    // bytes are whatever was there, and is replaced on top of it.
+    for (name, content) in [
+        ("state.json", &b"{ not json"[..]),
+        ("notes.md", &b"x\n"[..]),
+    ] {
+        let bad = push_file(
+            &fixture,
+            S,
+            name,
+            content,
+            &saved("escadre.yaml", &head(&fixture)),
+        );
+        let mut store = store_in(&fixture.work, fixture.spawn(), false).taking_over();
+        let snapshot = lock_and_read(&mut store);
+        let bytes = if name == "state.json" {
+            content.to_vec()
+        } else {
+            Vec::new()
+        };
+        assert_eq!(
+            (snapshot.state, snapshot.bytes, snapshot.diagnostics),
+            (State::empty(), bytes, Vec::new()),
+            "{name}"
+        );
+        store.save(&state(ONE_AGENT)).unwrap();
+        store.unlock().unwrap();
+        assert_eq!(
+            fixture
+                .git(&fixture.origin, &["log", "-1", "--format=%P", S])
+                .trim_end(),
+            bad
+        );
+    }
+    // A newer Escadre's state, or another file's, is still refused.
+    push_state(&fixture, "{\"version\": 2, \"agents\": {}}", "escadre.yaml");
+    let mut store = store_in(&fixture.work, fixture.spawn(), false).taking_over();
+    store.lock(record()).unwrap();
+    assert_eq!(diagnostic(store.read()).code, "state/version");
+    store.unlock().unwrap();
+}

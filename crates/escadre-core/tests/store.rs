@@ -410,6 +410,7 @@ fn opens_the_local_store_for_a_config_without_state() {
             env: &env,
             hidden: Vec::new(),
             init: false,
+            take_over: false,
             mask: None,
         },
     );

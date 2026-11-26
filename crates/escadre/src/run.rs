@@ -259,6 +259,7 @@ pub(crate) fn store_setup<'a>(
             env,
             hidden: Vec::new(),
             init: false,
+            take_over: false,
             mask: None,
         };
     };
@@ -275,6 +276,7 @@ pub(crate) fn store_setup<'a>(
         env,
         hidden,
         init: cli.command.init_state(),
+        take_over: cli.command.takes_over(),
         mask: Some(masking(masker)),
     }
 }
@@ -329,7 +331,7 @@ impl Store {
 
     /// Steps 2 to 4: check the checkout, remove the lock `--force-unlock` names, then lock with
     /// this run's record. `false` once one of them failed, reported.
-    fn lock_for(
+    pub(crate) fn lock_for(
         &mut self,
         cli: &Cli,
         config: &LoadedConfig,
@@ -375,7 +377,10 @@ impl Store {
         env: &BTreeMap<String, String>,
         report: &Report,
     ) -> bool {
-        match self.inner.lock(LockInfo::this_run(cli.command.name(), env)) {
+        match self
+            .inner
+            .lock(LockInfo::this_run(cli.command.lock_command(), env))
+        {
             Ok(warnings) => {
                 self.locked = true;
                 report.diagnostics(&warnings);

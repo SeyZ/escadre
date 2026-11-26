@@ -1794,3 +1794,32 @@ fn a_committed_symlink_into_the_git_directory_in_another_case_is_state_outside_r
     );
     assert_eq!(git.calls(), g1_to_g3());
 }
+
+#[test]
+fn a_store_taking_the_state_over_checks_the_checkout_but_not_its_history_or_the_source() {
+    let fixture = GitFixture::new();
+    let source = save_from_a_branch(&fixture);
+    // A shallow clone on main may push: only steps 1 and 2 run.
+    let shallow = clone(&fixture, "shallow", &["--depth", "1"]);
+    let mut store = store_in(&shallow, fixture.spawn_in(&shallow), false).taking_over();
+    assert_eq!(check(&mut store, &shallow), Ok(()));
+    write(&shallow, &[("escadre.yaml", "agents: {}\n# changed\n")]);
+    assert_eq!(diagnostic(check(&mut store, &shallow)).code, "state/dirty");
+    fixture.git(&shallow, &["checkout", "-q", "--", "escadre.yaml"]);
+    fixture.git(&shallow, &["checkout", "-q", "--detach"]);
+    assert_eq!(
+        diagnostic(check(&mut store, &shallow)).code,
+        "state/detached"
+    );
+    // A state saved from a branch main doesn't have is taken over, not refused.
+    let git = recording_in(&fixture, &fixture.work);
+    let mut store = store_in(&fixture.work, git.clone(), false).taking_over();
+    store.lock(record()).unwrap();
+    let snapshot = store.read().unwrap();
+    assert_eq!(snapshot.source.as_deref(), Some(source.as_str()));
+    let before = git.calls().len();
+    assert_eq!(store.check_source(&snapshot), Ok(()));
+    assert_eq!(git.calls().len(), before, "no git run");
+    store.save(&State::empty()).unwrap();
+    assert_eq!(store.unlock(), Ok(Vec::new()));
+}
