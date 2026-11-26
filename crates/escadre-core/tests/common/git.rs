@@ -39,7 +39,7 @@ fn no_ssh() -> &'static Path {
 }
 
 /// The `git` the fixture itself runs: the first one on `system_path()`.
-fn system_git() -> PathBuf {
+pub fn system_git() -> PathBuf {
     system_path()
         .split(':')
         .map(|dir| Path::new(dir).join("git"))

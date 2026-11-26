@@ -5,18 +5,23 @@
 mod common;
 
 use std::collections::BTreeMap;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
+use std::process::Command;
 
-use common::git::{GitFixture, RecordingGit, fake_git, temp_dir};
+use common::git::{GitFixture, RecordingGit, fake_git, system_git, temp_dir};
 use escadre_core::{
     GIT_ENV_ALLOWLIST, GitOutput, GitRunner, RepoInfo, SpawnGit, check_git_version, check_remote,
-    git_line, repo_info,
+    git_line, repo_info, sanitize_line,
 };
 use escadre_provider::{Diagnostic, Error, Result};
 use tempfile::TempDir;
 
 /// What §7.4 puts after `-C <config dir>` in every call.
-const FIXED: [&str; 12] = [
+const FIXED: [&str; 16] = [
+    "-c",
+    "safe.bareRepository=explicit",
+    "-c",
+    "core.fsmonitor=false",
     "-c",
     "core.hooksPath=/dev/null",
     "-c",
@@ -112,14 +117,14 @@ fn no_git() -> Diagnostic {
     state_error(
         "state/no-git",
         "state.backend is git, but git isn't installed",
-        "install git 2.30 or newer",
+        "install git 2.38 or newer",
     )
 }
 
 fn git_version_error(found: &str) -> Diagnostic {
     state_error(
         "state/git-version",
-        &format!("state.backend git needs git 2.30 or newer (found {found})"),
+        &format!("state.backend git needs git 2.38 or newer (found {found})"),
         "upgrade git",
     )
 }
@@ -171,14 +176,34 @@ fn hands_git_the_environment_minus_secrets_and_the_callers_git_context() {
         ("GIT_SSH", "/usr/bin/ssh"),
         ("GIT_ASKPASS", "/bin/false"),
         ("SSH_ASKPASS", "/bin/false"),
+        ("GIT_AUTHOR_NAME", "Someone"),
+        ("GIT_AUTHOR_EMAIL", "someone@example.com"),
         ("GIT_AUTHOR_DATE", "2026-01-01T00:00:00Z"),
+        ("GIT_COMMITTER_NAME", "Someone"),
+        ("GIT_COMMITTER_EMAIL", "someone@example.com"),
         ("GIT_COMMITTER_DATE", "2026-01-01T00:00:00Z"),
+        ("HTTPS_PROXY", "http://proxy.example.com:3128"),
+        ("HTTP_PROXY", "http://proxy.example.com:3128"),
+        ("NO_PROXY", "localhost,.example.com"),
+        ("GIT_SSL_CAINFO", "/etc/test/ca.pem"),
+        ("SSL_CERT_FILE", "/etc/test/ca.pem"),
     ];
     let mut given = env(&allowed);
     given.extend(env(&[
         // Outside the allowlist: never handed on, whatever it holds.
         ("KEPT", "kept-value"),
         ("USER", "tester"),
+        // An allowlisted name is exact: one that merely starts with it isn't handed on.
+        ("HOMEBREW_GITHUB_API_TOKEN", "ghp-canary"),
+        ("PATHEXT", ".COM;.EXE"),
+        ("LANGUAGE", "fr"),
+        ("TMPDIR_SECRET", "tmp-canary"),
+        ("GIT_SSH_KEY_PASSPHRASE", "passphrase-canary"),
+        ("SSH_ASKPASS_REQUIRE", "force"),
+        ("GIT_CONFIG_GLOBAL_X", "/elsewhere/.gitconfig"),
+        ("GIT_AUTHOR_TOKEN", "author-canary"),
+        ("GIT_COMMITTER_SECRET", "committer-canary"),
+        ("HTTPS_PROXY_PASSWORD", "proxy-canary"),
         ("SLACK_BOT_TOKEN", "xoxb-canary"),
         ("PROD_ANTHROPIC_API_KEY", "sk-ant-canary"),
         ("ANTHROPIC_API_KEY", "sk-ant-default"),
@@ -236,8 +261,17 @@ fn the_allowlist_names_exactly_what_git_may_get() {
             "SSH_ASKPASS",
             "GIT_CONFIG_GLOBAL",
             "GIT_CONFIG_NOSYSTEM",
-            "GIT_AUTHOR_",
-            "GIT_COMMITTER_",
+            "GIT_AUTHOR_NAME",
+            "GIT_AUTHOR_EMAIL",
+            "GIT_AUTHOR_DATE",
+            "GIT_COMMITTER_NAME",
+            "GIT_COMMITTER_EMAIL",
+            "GIT_COMMITTER_DATE",
+            "HTTPS_PROXY",
+            "HTTP_PROXY",
+            "NO_PROXY",
+            "GIT_SSL_CAINFO",
+            "SSL_CERT_FILE",
         ]
     );
 }
@@ -322,6 +356,10 @@ fn real_git_gets_the_fixed_options_over_the_repositorys_config_and_ignores_git_d
     fixture.git(work, &["config", "push.gpgSign", "true"]);
     fixture.git(work, &["config", "core.hooksPath", ".githooks"]);
     fixture.git(work, &["config", "gc.auto", "1"]);
+    fixture.git(work, &["config", "safe.bareRepository", "all"]);
+    let ran = fixture.dir.path().join("fsmonitor-ran");
+    let monitor = format!("/usr/bin/touch {}", ran.display());
+    fixture.git(work, &["config", "core.fsmonitor", &monitor]);
     let other = fixture.dir.path().join("other");
     fixture.git(fixture.dir.path(), &["init", "-q", "other"]);
     let mut given = fixture.env();
@@ -341,6 +379,8 @@ fn real_git_gets_the_fixed_options_over_the_repositorys_config_and_ignores_git_d
         format!("{}/.git\n", work.display())
     );
     for (key, value) in [
+        ("safe.bareRepository", "explicit"),
+        ("core.fsmonitor", "false"),
         ("core.hooksPath", "/dev/null"),
         ("gc.auto", "0"),
         ("maintenance.auto", "false"),
@@ -354,6 +394,8 @@ fn real_git_gets_the_fixed_options_over_the_repositorys_config_and_ignores_git_d
             "{key}"
         );
     }
+    stdout(&["status", "--porcelain=v1"]);
+    assert!(!ran.exists(), "status ran the repository's fsmonitor");
 }
 
 #[test]
@@ -424,27 +466,33 @@ fn git_line_replaces_the_userinfo_of_every_url() {
             "unable to access 'https://example.com/@acme/agents/': not found",
         ),
         (
+            "fatal: unable to access 'https://u:p@ss@host/': not found\n",
+            "unable to access 'https://***@host/': not found",
+        ),
+        (
             "fatal: 'git@host:acme/agents.git' does not appear to be a git repository\n",
             "'git@host:acme/agents.git' does not appear to be a git repository",
         ),
     ] {
         let got = git_line(stderr);
         assert_eq!(got, line, "{stderr:?}");
-        for secret in ["SECRET", "secret", "hunter2", "token@"] {
+        for secret in ["SECRET", "secret", "hunter2", "token@", "ss@"] {
             assert!(!got.contains(secret), "{got:?} shows {secret}");
         }
     }
 }
 
 #[test]
-fn checks_that_git_is_2_30_or_newer() {
+fn checks_that_git_is_2_38_or_newer() {
     let fixture = GitFixture::new();
     check_git_version(&fixture.spawn()).unwrap();
     for (printed, found) in [
         ("git version 2.25.1", Some("2.25.1")),
         ("git version 2.29.9", Some("2.29.9")),
         ("git version 1.31.0", Some("1.31.0")),
-        ("git version 2.30.0", None),
+        ("git version 2.30.0", Some("2.30.0")),
+        ("git version 2.37.9", Some("2.37.9")),
+        ("git version 2.38.0", None),
         ("git version 2.39.5 (Apple Git-154)", None),
         ("git version 2.45.1.windows.1", None),
         ("git version 3.0.0", None),
@@ -647,4 +695,335 @@ fn the_recording_runner_fails_or_pauses_the_chosen_occurrence() {
             vec!["status", "--porcelain"],
         ]
     );
+}
+
+/// Commits, in `fixture.work`, a folder `fleet/` that looks like a git dir (`HEAD`, `config`,
+/// `objects/`, `refs/`) beside an `escadre.yaml`, as a pull request can (M9 Task 9 review I-1).
+/// Its `config` makes `fleet/` a work tree and points `core.fsmonitor`, `uploadpack` and
+/// `receivepack` at commands that create a file in `markers`. Returns the `fleet` dir.
+fn commit_a_fake_git_dir(fixture: &GitFixture, markers: &Path) -> PathBuf {
+    let fleet = fixture.work.join("fleet");
+    for dir in ["objects", "refs/heads"] {
+        std::fs::create_dir_all(fleet.join(dir)).unwrap();
+        std::fs::write(fleet.join(dir).join(".keep"), "").unwrap();
+    }
+    std::fs::write(fleet.join("HEAD"), "ref: refs/heads/main\n").unwrap();
+    std::fs::write(fleet.join("escadre.yaml"), "agents: {}\n").unwrap();
+    let touch = |name: &str| format!("/usr/bin/touch {}", markers.join(name).display());
+    std::fs::write(
+        fleet.join("config"),
+        format!(
+            "[core]\n\trepositoryformatversion = 0\n\tbare = false\n\tworktree = {}\n\tfsmonitor = {}\n[remote \"origin\"]\n\turl = {}\n\tuploadpack = {}\n\treceivepack = {}\n",
+            fleet.display(),
+            touch("fsmonitor"),
+            fixture.origin.display(),
+            touch("uploadpack"),
+            touch("receivepack"),
+        ),
+    )
+    .unwrap();
+    fixture.commit(&fixture.work, "Add a fleet");
+    fleet
+}
+
+/// Every G call of §7.4, with the arguments Escadre gives it, and its input.
+fn every_g_call(oid: &str) -> Vec<(Vec<String>, Option<Vec<u8>>)> {
+    let empty_tree = "4b825dc642cb6eb9a060e54bf8d69288fbee4904";
+    let empty_blob = "e69de29bb2d1d6434b8b29ae775ad8c2e48c5391";
+    let (state, lock) = ("refs/escadre/state", "refs/escadre/lock");
+    let calls: Vec<(String, Option<String>)> = vec![
+        ("version".into(), None),
+        (
+            "rev-parse --git-dir --show-toplevel --show-prefix --is-shallow-repository".into(),
+            None,
+        ),
+        ("remote get-url origin".into(), None),
+        (format!("ls-remote --refs origin {state} {lock}"), None),
+        (format!("cat-file -e {oid}^{{commit}}"), None),
+        (
+            format!(
+                "fetch --no-tags --no-write-fetch-head --no-recurse-submodules --quiet origin {oid}"
+            ),
+            None,
+        ),
+        (format!("cat-file commit {oid}"), None),
+        (format!("cat-file blob {oid}:state.json"), None),
+        ("hash-object -w --stdin".into(), Some("{}\n".into())),
+        (
+            "mktree".into(),
+            Some(format!("100644 blob {empty_blob}\tstate.json\n")),
+        ),
+        (
+            format!("commit-tree {empty_tree} -F -"),
+            Some("escadre state\n".into()),
+        ),
+        (
+            format!("push --porcelain --force-with-lease={lock}: origin {oid}:{lock}"),
+            None,
+        ),
+        (
+            format!("push --porcelain --force-with-lease={state}: origin {oid}:{state}"),
+            None,
+        ),
+        (
+            format!("push --porcelain --force-with-lease={lock}:{oid} origin :{lock}"),
+            None,
+        ),
+        (
+            "status --porcelain=v1 -z --untracked-files=all --ignored=matching -- escadre.yaml"
+                .into(),
+            None,
+        ),
+        ("symbolic-ref -q HEAD".into(), None),
+        ("rev-parse --verify HEAD^{commit}".into(), None),
+        (format!("merge-base --is-ancestor {oid} HEAD"), None),
+    ];
+    calls
+        .into_iter()
+        .map(|(args, input)| {
+            (
+                args.split(' ').map(str::to_string).collect(),
+                input.map(String::into_bytes),
+            )
+        })
+        .collect()
+}
+
+#[test]
+fn real_git_never_trusts_a_committed_folder_that_looks_like_a_git_dir() {
+    let fixture = GitFixture::new();
+    let markers = fixture.dir.path().join("markers");
+    std::fs::create_dir_all(&markers).unwrap();
+    let fleet = commit_a_fake_git_dir(&fixture, &markers);
+    let oid = fixture.git(&fixture.work, &["rev-parse", "HEAD"]);
+    let git = fixture.spawn_in(&fleet);
+    for (args, input) in every_g_call(oid.trim_end()) {
+        let args: Vec<&str> = args.iter().map(String::as_str).collect();
+        git.run(&args, input.as_deref()).unwrap();
+        let ran: Vec<_> = std::fs::read_dir(&markers)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name())
+            .collect();
+        assert!(ran.is_empty(), "git {args:?} ran the folder's {ran:?}");
+    }
+    assert_eq!(
+        diagnostic(repo_info(&git, "escadre.yaml")),
+        not_a_repo("escadre.yaml")
+    );
+}
+
+fn not_a_repo(config_file: &str) -> Diagnostic {
+    state_error(
+        "state/not-a-repo",
+        &format!("{config_file} isn't in a git repository, so its state can't be kept in git"),
+        &format!(
+            "run Escadre from a checkout of your repository, or remove state from {config_file}"
+        ),
+    )
+}
+
+/// The system's git run in `dir` with the fixture's environment plus `extra`, without any of
+/// Escadre's options: what a git older than 2.38, which ignores `safe.bareRepository`, finds.
+struct PlainGit {
+    dir: PathBuf,
+    env: BTreeMap<String, String>,
+}
+
+impl PlainGit {
+    fn new(fixture: &GitFixture, dir: &Path, extra: &[(&str, &Path)]) -> PlainGit {
+        let mut env = fixture.env();
+        for (name, value) in extra {
+            env.insert(name.to_string(), value.to_str().unwrap().into());
+        }
+        PlainGit {
+            dir: dir.to_path_buf(),
+            env,
+        }
+    }
+}
+
+impl GitRunner for PlainGit {
+    fn run(&self, args: &[&str], _input: Option<&[u8]>) -> Result<GitOutput> {
+        let out = Command::new(system_git())
+            .arg("-C")
+            .arg(&self.dir)
+            .args(args)
+            .env_clear()
+            .envs(&self.env)
+            .output()
+            .unwrap();
+        Ok(GitOutput {
+            code: out.status.code().unwrap_or(-1),
+            stdout: out.stdout,
+            stderr: String::from_utf8_lossy(&out.stderr).into_owned(),
+        })
+    }
+}
+
+#[test]
+fn repo_info_accepts_a_linked_worktree() {
+    let fixture = GitFixture::new();
+    let root = fixture.dir.path().canonicalize().unwrap();
+    let linked = root.join("linked");
+    fixture.git(
+        &fixture.work,
+        &["worktree", "add", "-q", linked.to_str().unwrap()],
+    );
+    let sub = linked.join("fleets/us");
+    std::fs::create_dir_all(&sub).unwrap();
+    for (dir, prefix) in [(&linked, ""), (&sub, "fleets/us/")] {
+        let expected = RepoInfo {
+            top_level: linked.clone(),
+            prefix: prefix.into(),
+            shallow: false,
+        };
+        assert_eq!(
+            repo_info(&fixture.spawn_in(dir), "escadre.yaml"),
+            Ok(expected.clone()),
+            "{}",
+            dir.display()
+        );
+        assert_eq!(
+            repo_info(&PlainGit::new(&fixture, dir, &[]), "escadre.yaml"),
+            Ok(expected),
+            "{}",
+            dir.display()
+        );
+    }
+}
+
+#[test]
+fn repo_info_refuses_a_git_dir_that_isnt_the_work_trees_own() {
+    let fixture = GitFixture::new();
+    let root = fixture.dir.path().canonicalize().unwrap();
+    let markers = root.join("markers");
+    std::fs::create_dir_all(&markers).unwrap();
+    let fleet = commit_a_fake_git_dir(&fixture, &markers);
+    let linked = root.join("linked");
+    let other = root.join("other");
+    for worktree in [&linked, &other] {
+        fixture.git(
+            &fixture.work,
+            &["worktree", "add", "-q", worktree.to_str().unwrap()],
+        );
+    }
+    let others_git_dir = fixture.work.join(".git/worktrees/other");
+    // A `.git` file that points outside `<common dir>/worktrees/`.
+    let separate = root.join("separate");
+    let separate_git = root.join("separate.git");
+    fixture.git(
+        &root,
+        &[
+            "init",
+            "-q",
+            "--separate-git-dir",
+            separate_git.to_str().unwrap(),
+            separate.to_str().unwrap(),
+        ],
+    );
+    for (label, git) in [
+        ("the folder itself", PlainGit::new(&fixture, &fleet, &[])),
+        (
+            "the folder, for the work tree's top level",
+            PlainGit::new(
+                &fixture,
+                &fixture.work,
+                &[("GIT_DIR", &fleet), ("GIT_WORK_TREE", &fixture.work)],
+            ),
+        ),
+        (
+            "the folder, for a linked worktree",
+            PlainGit::new(
+                &fixture,
+                &linked,
+                &[("GIT_DIR", &fleet), ("GIT_WORK_TREE", &linked)],
+            ),
+        ),
+        (
+            "another linked worktree's git dir",
+            PlainGit::new(
+                &fixture,
+                &linked,
+                &[("GIT_DIR", &others_git_dir), ("GIT_WORK_TREE", &linked)],
+            ),
+        ),
+        (
+            "a separate git dir",
+            PlainGit::new(&fixture, &separate, &[]),
+        ),
+    ] {
+        assert_eq!(
+            diagnostic(repo_info(&git, "escadre.yaml")),
+            not_a_repo("escadre.yaml"),
+            "{label}"
+        );
+    }
+    assert_eq!(
+        diagnostic(repo_info(&fixture.spawn_in(&separate), "escadre.yaml")),
+        not_a_repo("escadre.yaml")
+    );
+}
+
+#[test]
+fn sanitize_line_strips_control_characters_and_caps_the_length() {
+    for (line, clean) in [
+        ("plain text stays", "plain text stays".to_string()),
+        (
+            "\u{1b}[31mred\u{1b}[0m and\r back\t tab\u{7}bell",
+            "[31mred[0m and back tabbell".to_string(),
+        ),
+        (
+            "c1\u{9b}2J and \u{85}next \u{7f}del",
+            "c12J and next del".to_string(),
+        ),
+        ("nul\0byte", "nulbyte".to_string()),
+        ("ünïcödé stays", "ünïcödé stays".to_string()),
+        (&"x".repeat(200), "x".repeat(200)),
+        (&"é".repeat(250), "é".repeat(200)),
+        (&format!("\u{1b}{}", "y".repeat(205)), "y".repeat(200)),
+    ] {
+        assert_eq!(sanitize_line(line), clean, "{line:?}");
+    }
+}
+
+#[test]
+fn git_line_is_sanitized_and_controls_cant_hide_a_userinfo() {
+    assert_eq!(
+        git_line("fatal: \u{1b}]0;owned\u{7}unable to access 'https://u:SECRET\r@host/'\n"),
+        "]0;ownedunable to access 'https://***@host/'"
+    );
+    let long = format!("fatal: {}\n", "z".repeat(300));
+    assert_eq!(git_line(&long), "z".repeat(200));
+    // The cap can't cut a userinfo off its `@` and so show it.
+    let near_the_cap = format!(
+        "fatal: {} https://u:SECRETSECRETSECRET@host/\n",
+        "a".repeat(180)
+    );
+    assert_eq!(
+        git_line(&near_the_cap),
+        format!("{} https://***@host/", "a".repeat(180))
+    );
+    assert_eq!(
+        git_line(&format!("remote: \u{1b}[2J{}\n", "w".repeat(300))),
+        format!("remote: [2J{}", "w".repeat(189))
+    );
+}
+
+#[test]
+fn git_runs_in_a_new_session_without_a_controlling_terminal() {
+    let log = temp_dir();
+    let l = log.path().display();
+    let bin = fake_git(&format!(
+        "#!/bin/sh\n/bin/ps -o stat= -p $$ > '{l}/stat'\nif (: < /dev/tty) 2>/dev/null; then echo yes; else echo no; fi > '{l}/tty'\n"
+    ));
+    let git = SpawnGit::new(
+        bin.path(),
+        env(&[("PATH", bin.path().to_str().unwrap())]),
+        Vec::new(),
+    );
+    assert_eq!(git.run(&["version"], None).unwrap().code, 0);
+    let stat = std::fs::read_to_string(log.path().join("stat")).unwrap();
+    assert!(stat.contains('s'), "git isn't a session leader: {stat:?}");
+    let tty = std::fs::read_to_string(log.path().join("tty")).unwrap();
+    assert_eq!(tty, "no\n", "git could open /dev/tty");
 }

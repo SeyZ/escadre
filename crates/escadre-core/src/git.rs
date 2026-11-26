@@ -47,8 +47,12 @@ impl<R: GitRunner + ?Sized> GitRunner for Arc<R> {
     }
 }
 
-/// The `-c` options of every call: no local hook, no signing, no maintenance.
-const FIXED_OPTIONS: [&str; 6] = [
+/// The `-c` options of every call: no repository found by discovery unless it's a `.git`
+/// (so a committed folder that looks like a git dir is never read, DECISIONS 135), no
+/// filesystem monitor command, no local hook, no signing, no maintenance.
+const FIXED_OPTIONS: [&str; 8] = [
+    "safe.bareRepository=explicit",
+    "core.fsmonitor=false",
     "core.hooksPath=/dev/null",
     "gc.auto=0",
     "maintenance.auto=false",
@@ -57,10 +61,10 @@ const FIXED_OPTIONS: [&str; 6] = [
     "protocol.version=2",
 ];
 
-/// The only variables of the environment it's handed that git gets (DECISIONS 131 (1)). An entry
-/// ending in `_` is a prefix (`LC_ALL`, `GIT_AUTHOR_DATE`); the others are exact names. So no
-/// secret, no `ANTHROPIC_*` and none of §7.4's `GIT_DIR`, `GIT_CONFIG_PARAMETERS`,
-/// `GIT_CONFIG_KEY_<n>`, … ever reach git, and neither does a variable no hide list can know of.
+/// The only variables of the environment it's handed that git gets (DECISIONS 131 (1), 135 (d),
+/// (g)). Names are exact, except `LC_`, which stands for every `LC_*`. So no secret, no
+/// `ANTHROPIC_*` and none of §7.4's `GIT_DIR`, `GIT_CONFIG_PARAMETERS`, `GIT_CONFIG_KEY_<n>`, …
+/// ever reach git, and neither does a variable no hide list can know of.
 pub const GIT_ENV_ALLOWLIST: &[&str] = &[
     "PATH",
     "HOME",
@@ -74,8 +78,17 @@ pub const GIT_ENV_ALLOWLIST: &[&str] = &[
     "SSH_ASKPASS",
     "GIT_CONFIG_GLOBAL",
     "GIT_CONFIG_NOSYSTEM",
-    "GIT_AUTHOR_",
-    "GIT_COMMITTER_",
+    "GIT_AUTHOR_NAME",
+    "GIT_AUTHOR_EMAIL",
+    "GIT_AUTHOR_DATE",
+    "GIT_COMMITTER_NAME",
+    "GIT_COMMITTER_EMAIL",
+    "GIT_COMMITTER_DATE",
+    "HTTPS_PROXY",
+    "HTTP_PROXY",
+    "NO_PROXY",
+    "GIT_SSL_CAINFO",
+    "SSL_CERT_FILE",
 ];
 
 /// Set on every call over whatever was handed: git fails instead of prompting, and only these
@@ -95,13 +108,7 @@ const IDENTITY: [(&str, &str); 4] = [
 ];
 
 fn allowed(name: &str) -> bool {
-    GIT_ENV_ALLOWLIST.iter().any(|entry| {
-        if entry.ends_with('_') {
-            name.starts_with(entry)
-        } else {
-            name == *entry
-        }
-    })
+    name.starts_with("LC_") || GIT_ENV_ALLOWLIST.contains(&name)
 }
 
 /// The `git` found on the `PATH` of the environment it's given, run in the config dir. It never
@@ -132,8 +139,8 @@ impl SpawnGit {
 }
 
 impl GitRunner for SpawnGit {
-    /// `git -C <dir> -c … <args>`, stdin the input or empty, stdout and stderr captured. A run
-    /// ended by a signal, or one Escadre couldn't wait for, has code -1.
+    /// `git -C <dir> -c … <args>` in a new session, stdin the input or empty, stdout and stderr
+    /// captured. A run ended by a signal, or one Escadre couldn't wait for, has code -1.
     fn run(&self, args: &[&str], input: Option<&[u8]>) -> Result<GitOutput> {
         let Some(program) = &self.program else {
             return Err(no_git());
@@ -151,6 +158,7 @@ impl GitRunner for SpawnGit {
         if args.first() == Some(&"commit-tree") {
             command.envs(IDENTITY);
         }
+        without_terminal(&mut command);
         let stdin = if input.is_some() {
             Stdio::piped()
         } else {
@@ -189,6 +197,31 @@ impl GitRunner for SpawnGit {
     }
 }
 
+/// Starts the command in a new session, so neither git nor the `ssh` it spawns has a
+/// controlling terminal and nothing can prompt on `/dev/tty` (DECISIONS 135 (f)). A remote
+/// that never answers is bounded by the CI job's timeout.
+#[cfg(unix)]
+#[allow(unsafe_code)]
+fn without_terminal(command: &mut Command) {
+    use std::os::unix::process::CommandExt;
+    unsafe extern "C" {
+        fn setsid() -> i32;
+    }
+    // SAFETY: the closure runs in the forked child before exec and only calls `setsid`, which
+    // is async-signal-safe, and reads errno.
+    unsafe {
+        command.pre_exec(|| {
+            if setsid() == -1 {
+                return Err(std::io::Error::last_os_error());
+            }
+            Ok(())
+        });
+    }
+}
+
+#[cfg(not(unix))]
+fn without_terminal(_command: &mut Command) {}
+
 /// A git-backend state error: path `["state"]`, which the CLI locates in `escadre.yaml`.
 fn state_error(code: &str, message: impl Into<String>, fix: impl Into<String>) -> Error {
     Diagnostic::error(code, message)
@@ -201,14 +234,15 @@ fn no_git() -> Error {
     state_error(
         "state/no-git",
         "state.backend is git, but git isn't installed",
-        "install git 2.30 or newer",
+        "install git 2.38 or newer",
     )
 }
 
 /// The `<line>` of a git failure (§7.4): the first non-empty stderr line that doesn't start with
 /// `remote:`, without a leading `fatal: ` or `error: `; when every line starts with `remote:`,
 /// the first one, prefix kept; empty when stderr has no line. Every URL's userinfo becomes
-/// `***`. Secret values are the CLI masker's to hide.
+/// `***`, and the line is sanitized (`sanitize_line`). Secret values are the CLI masker's to
+/// hide.
 pub fn git_line(stderr: &str) -> String {
     let lines: Vec<&str> = stderr
         .lines()
@@ -222,7 +256,23 @@ pub fn git_line(stderr: &str) -> String {
             .unwrap_or(line),
         None => lines.first().copied().unwrap_or_default(),
     };
-    hide_userinfo(line)
+    // Controls go before the userinfo is found, so one can't split a URL in two; the cap comes
+    // after, so it can't cut a userinfo off its `@`.
+    sanitize_line(&hide_userinfo(&strip_controls(line)))
+}
+
+/// The most characters a git line keeps.
+const LINE_MAX: usize = 200;
+
+/// A line of git or remote text made safe to print (DECISIONS 135 (e)): without C0 and C1
+/// control characters (ESC, CR, BEL, DEL, …), so a remote can't send terminal escapes, and at
+/// most 200 characters long, so it can't flood a log.
+pub fn sanitize_line(line: &str) -> String {
+    strip_controls(line).chars().take(LINE_MAX).collect()
+}
+
+fn strip_controls(line: &str) -> String {
+    line.chars().filter(|c| !c.is_control()).collect()
 }
 
 /// `scheme://user:password@host/…` becomes `scheme://***@host/…`. The authority ends at the
@@ -252,7 +302,7 @@ fn hide_userinfo(line: &str) -> String {
     out
 }
 
-/// G1, once per run: `git version` must print `git version X.Y…` with `X.Y` at least 2.30
+/// G1, once per run: `git version` must print `git version X.Y…` with `X.Y` at least 2.38
 /// (`state/git-version`). Only the word after `git version ` counts, so Apple's
 /// `git version 2.50.1 (Apple Git-155)` is 2.50.1. A git that fails or prints anything else is
 /// `state/no-git`.
@@ -270,10 +320,11 @@ pub fn check_git_version(run: &dyn GitRunner) -> Result<()> {
     let Some((version, found)) = version.and_then(|v| Some((v, major_minor(v)?))) else {
         return Err(no_git());
     };
-    if found < (2, 30) {
+    // 2.38 is the first git that knows `safe.bareRepository`.
+    if found < (2, 38) {
         return Err(state_error(
             "state/git-version",
-            format!("state.backend git needs git 2.30 or newer (found {version})"),
+            format!("state.backend git needs git 2.38 or newer (found {version})"),
             "upgrade git",
         ));
     }
@@ -303,8 +354,8 @@ pub struct RepoInfo {
 }
 
 /// G2, once: `rev-parse --git-dir --show-toplevel --show-prefix --is-shallow-repository`. A
-/// failure, or an answer that isn't those four lines, is `state/not-a-repo`, naming
-/// `config_file` (the config file's name).
+/// failure, an answer that isn't those four lines, or a git dir that isn't the work tree's own
+/// `.git` (`own_git_dir`) is `state/not-a-repo`, naming `config_file` (the config file's name).
 pub fn repo_info(run: &dyn GitRunner, config_file: &str) -> Result<RepoInfo> {
     let out = run.run(
         &[
@@ -319,8 +370,9 @@ pub fn repo_info(run: &dyn GitRunner, config_file: &str) -> Result<RepoInfo> {
     if out.code != 0 {
         return Err(not_a_repo(config_file));
     }
-    let mut lines = out.stdout.split(|b| *b == b'\n').skip(1);
-    let (Some(top_level), Some(prefix), Some(shallow)) = (lines.next(), lines.next(), lines.next())
+    let mut lines = out.stdout.split(|b| *b == b'\n');
+    let (Some(git_dir), Some(top_level), Some(prefix), Some(shallow)) =
+        (lines.next(), lines.next(), lines.next(), lines.next())
     else {
         return Err(not_a_repo(config_file));
     };
@@ -332,11 +384,42 @@ pub fn repo_info(run: &dyn GitRunner, config_file: &str) -> Result<RepoInfo> {
     if top_level.is_empty() {
         return Err(not_a_repo(config_file));
     }
+    let top_level = PathBuf::from(OsStr::from_bytes(top_level));
+    let prefix = String::from_utf8_lossy(prefix).into_owned();
+    // A relative git dir is relative to the config dir, the top level plus the prefix.
+    let git_dir = top_level.join(&prefix).join(OsStr::from_bytes(git_dir));
+    if !own_git_dir(&top_level, &git_dir) {
+        return Err(not_a_repo(config_file));
+    }
     Ok(RepoInfo {
-        top_level: PathBuf::from(OsStr::from_bytes(top_level)),
-        prefix: String::from_utf8_lossy(prefix).into_owned(),
+        top_level,
+        prefix,
         shallow,
     })
+}
+
+/// Whether `git_dir` is the work tree's own: `<top level>/.git` when that's a directory, or the
+/// directory in `<common dir>/worktrees/` a `.git` file names (a linked worktree). Anything else,
+/// such as a committed folder an older git took for a repository, is refused (DECISIONS 135 (c)).
+fn own_git_dir(top_level: &Path, git_dir: &Path) -> bool {
+    let Ok(git_dir) = git_dir.canonicalize() else {
+        return false;
+    };
+    let dot_git = top_level.join(".git");
+    if dot_git.is_dir() {
+        return dot_git.canonicalize().is_ok_and(|own| own == git_dir);
+    }
+    let Ok(file) = std::fs::read_to_string(&dot_git) else {
+        return false;
+    };
+    let Some(target) = file.trim_end().strip_prefix("gitdir: ") else {
+        return false;
+    };
+    top_level
+        .join(target)
+        .canonicalize()
+        .is_ok_and(|named| named == git_dir)
+        && git_dir.parent().and_then(Path::file_name) == Some(OsStr::new("worktrees"))
 }
 
 fn not_a_repo(config_file: &str) -> Error {
