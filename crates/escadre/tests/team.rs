@@ -313,7 +313,9 @@ fn accepts_strict_on_validate_only() {
         .stdout(contains(
             "      --strict         Require an owner on every agent\n",
         ));
-    for command in ["plan", "apply", "destroy", "drift", "status"] {
+    for command in [
+        "plan", "apply", "destroy", "drift", "status", "doctor", "import", "init",
+    ] {
         p.escadre()
             .args([command, "--strict"])
             .assert()
