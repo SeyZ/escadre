@@ -5,11 +5,13 @@ use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
 use escadre_provider::{Diagnostic, Error, Result};
+use indexmap::IndexSet;
 
 use crate::load::LoadedConfig;
 use crate::lock::{
     LockInfo, ProcessCheck, StateLock, force_unlock, force_unlocked, no_lock, system_processes,
 };
+use crate::paths::normalize;
 use crate::state::{State, read_state_file, state_json, write_state_json};
 
 /// The state as a store read it.
@@ -166,4 +168,66 @@ pub struct StoreSetup<'a> {
 /// the config, which needs nothing from `setup`.
 pub fn open_store(config: &LoadedConfig, _setup: StoreSetup) -> Box<dyn StateStore> {
     Box::new(LocalStore::new(&config.dir))
+}
+
+/// The files `config` reads, for `check_checkout` (§7.5 step 1): the config file, then each
+/// agent's role file and every file of its skill directories, in config order, each once.
+/// Paths are relative to the config's directory as written, `.` and `..` resolved
+/// (`../shared/roles/x.md`). A path written from `/` or `~/` stays as written and isn't listed
+/// further: it names a file of whichever machine runs Escadre, which no commit holds.
+pub fn config_files(config: &LoadedConfig) -> Vec<PathBuf> {
+    let mut files = IndexSet::from([PathBuf::from(config.file_name())]);
+    for agent in config.raw.agents.values() {
+        files.insert(written_path(&agent.role));
+        for skill in &agent.skills {
+            let dir = written_path(skill);
+            if on_a_machine(skill) {
+                files.insert(dir);
+                continue;
+            }
+            let mut found = Vec::new();
+            skill_files(&config.dir.join(&dir), "", &mut found);
+            // In `read_skill`'s order.
+            found.sort();
+            files.extend(found.iter().map(|file| dir.join(file)));
+        }
+    }
+    files.into_iter().collect()
+}
+
+/// A path from `escadre.yaml`: relative ones with `.` and `..` resolved, others as written.
+fn written_path(written: &str) -> PathBuf {
+    match on_a_machine(written) {
+        true => PathBuf::from(written),
+        false => normalize(Path::new(written)),
+    }
+}
+
+/// Whether a written path starts at `/` or `~/` (as `resolve_path` reads it), so it names a
+/// file of the machine that runs Escadre rather than one next to the config.
+fn on_a_machine(written: &str) -> bool {
+    written.starts_with('/') || written.starts_with("~/")
+}
+
+/// Every file under `dir` that `read_skill` reads: regular files, as posix paths after
+/// `prefix`, without dot names or symlinks.
+fn skill_files(dir: &Path, prefix: &str, files: &mut Vec<String>) {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let name = entry.file_name().to_string_lossy().into_owned();
+        if name.starts_with('.') {
+            continue;
+        }
+        let relative = match prefix.is_empty() {
+            true => name,
+            false => format!("{prefix}/{name}"),
+        };
+        match entry.file_type() {
+            Ok(kind) if kind.is_dir() => skill_files(&entry.path(), &relative, files),
+            Ok(kind) if kind.is_file() => files.push(relative),
+            _ => {}
+        }
+    }
 }

@@ -342,6 +342,8 @@ fn reads_the_state_and_the_lock_with_g1_to_g8_in_order() {
         g8(&s, "state.json"),
         g5(&l),
         g8(&l, "lock.json"),
+        // §7.5 step 4 as reading commands run it: `SOURCE` isn't here, so nothing more.
+        g5(SOURCE),
     ]);
     assert_eq!(git.calls(), expected);
 }
@@ -476,12 +478,13 @@ fn fetches_only_what_a_fresh_clone_lacks_and_writes_nothing_to_it() {
             g5(&l),
             g6(&l),
             g8(&l, "lock.json"),
+            g5(SOURCE),
         ]
     );
     // Both commits are here now, so the next read fetches nothing.
     store.read().unwrap();
     assert_eq!(
-        git.calls()[11..],
+        git.calls()[12..],
         [
             g4("origin"),
             g5(&s),
@@ -489,6 +492,7 @@ fn fetches_only_what_a_fresh_clone_lacks_and_writes_nothing_to_it() {
             g8(&s, "state.json"),
             g5(&l),
             g8(&l, "lock.json"),
+            g5(SOURCE),
         ]
     );
     assert_eq!(fixture.git(&fresh, &["for-each-ref"]), refs);
@@ -545,7 +549,7 @@ fn passes_a_remote_given_as_a_path_to_git_as_written() {
         (state(ONE_AGENT), vec![])
     );
     let mut expected = g1_to_g4(remote);
-    expected.extend([g5(&s), g7(&s), g8(&s, "state.json")]);
+    expected.extend([g5(&s), g7(&s), g8(&s, "state.json"), g5(SOURCE)]);
     assert_eq!(git.calls(), expected);
 }
 

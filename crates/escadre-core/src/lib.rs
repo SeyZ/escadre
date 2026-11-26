@@ -107,7 +107,7 @@ pub use state::{
     read_state, read_state_text, write_state,
 };
 pub use status::{AgentStatus, StatusLine, agent_statuses, render_status, status_exit_code};
-pub use store::{LocalStore, Snapshot, StateStore, StoreSetup, Unlocked, open_store};
+pub use store::{LocalStore, Snapshot, StateStore, StoreSetup, Unlocked, config_files, open_store};
 pub use targets::{BadHost, Host, ResolvedTarget, parse_host};
 pub use team::{
     Audience, OwnerKind, Person, StateConfig, check_owner, owner_kind, owner_missing, same_owner,

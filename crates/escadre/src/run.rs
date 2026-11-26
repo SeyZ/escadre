@@ -8,7 +8,7 @@ use clap::Parser;
 use escadre_core::{
     Accounts, DriftKind, Hosts, LoadedConfig, LockInfo, PlanInputs, PlanMode, ProviderResolver,
     Render, Resolution, Secrets, State, StateStore, StoreSetup, ThreadSleeper, ValueMode, Values,
-    accounts_in_use, agent_statuses, apply_through, compute_plan_with, config_keys,
+    accounts_in_use, agent_statuses, apply_through, compute_plan_with, config_files, config_keys,
     config_not_found, core_order, detect_drift_with, find_config, has_errors, known_hosts,
     load_config, open_store, owner_missing, plan_columns, plan_texts, read_state,
     resolve_config_with, resolve_values, state_keys, status_exit_code,
@@ -259,10 +259,7 @@ impl Store {
         env: &BTreeMap<String, String>,
         report: &Report,
     ) -> bool {
-        if let Err(error) = self
-            .inner
-            .check_checkout(std::slice::from_ref(&config.path))
-        {
+        if let Err(error) = self.inner.check_checkout(&config_files(config)) {
             report.fail(error.into_diagnostic("state/git-failed"));
             return false;
         }

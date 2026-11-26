@@ -1,14 +1,20 @@
 use std::path::{Component, Path, PathBuf};
 
-/// `path` with `.` and `..` removed, without touching the disk.
+/// `path` with `.` and `..` removed, without touching the disk. A relative path keeps the `..`
+/// that lead out of it (`../shared/x`).
 pub fn normalize(path: &Path) -> PathBuf {
     let mut out = PathBuf::new();
     for component in path.components() {
         match component {
             Component::CurDir => {}
-            Component::ParentDir => {
-                out.pop();
-            }
+            Component::ParentDir => match out.components().next_back() {
+                Some(Component::Normal(_)) => {
+                    out.pop();
+                }
+                None | Some(Component::ParentDir) => out.push(".."),
+                // `..` of the root is the root.
+                Some(_) => {}
+            },
             other => out.push(other),
         }
     }
@@ -47,5 +53,19 @@ mod tests {
             resolve_path("/abs/./w", dir, "/home/me"),
             PathBuf::from("/abs/w")
         );
+    }
+
+    #[test]
+    fn keeps_the_parents_a_relative_path_leads_out_through() {
+        for (path, normal) in [
+            ("../shared/x", "../shared/x"),
+            ("./../../a/./b", "../../a/b"),
+            ("fleets/us/../shared/x.md", "fleets/shared/x.md"),
+            ("a/../../b", "../b"),
+            ("/../a", "/a"),
+            ("/a/../../b", "/b"),
+        ] {
+            assert_eq!(normalize(Path::new(path)), PathBuf::from(normal), "{path}");
+        }
     }
 }

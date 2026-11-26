@@ -2,6 +2,7 @@
 //! `state.json`, `<prefix>/lock` to one holding the lock record. Reading fetches the objects it
 //! lacks into the repository's object store; locking, saving and unlocking are pushes whose
 //! leases make each one atomic on the remote. Nothing here writes a ref, `FETCH_HEAD` or a file.
+//! Before any of it, a locking command checks the checkout and the state's source commit (§7.5).
 
 use std::path::{Component, Path, PathBuf};
 
@@ -12,7 +13,8 @@ use super::{
     GitOutput, GitRunner, RepoInfo, check_git_version, check_remote, git_line, is_oid, repo_info,
     sanitize_line, shown_line, state_error,
 };
-use crate::lock::{LockInfo, force_unlocked, lock_lost, no_lock, unlock_mismatch};
+use crate::lock::{LockInfo, force_unlocked, lock_lost, no_lock, shown_who, unlock_mismatch};
+use crate::paths::normalize;
 use crate::state::{State, parse_state, state_json};
 use crate::store::{Snapshot, StateStore, Unlocked};
 
@@ -44,6 +46,8 @@ pub struct GitStore<R: GitRunner> {
     base: Option<String>,
     /// The bytes last read or saved: a save of the same bytes pushes nothing.
     stored: Option<Vec<u8>>,
+    /// Who saved the state last read, as `state/ahead` names them.
+    saved_by: String,
 }
 
 /// A lock this store holds.
@@ -93,6 +97,8 @@ struct StateCommit {
     state: State,
     bytes: Vec<u8>,
     source: Option<String>,
+    /// Who saved it, as `state/ahead` names them (`saved_by`).
+    saved_by: String,
     /// `state/config-moved`, for a state another path wrote.
     moved: Option<Diagnostic>,
 }
@@ -121,6 +127,7 @@ impl<R: GitRunner> GitStore<R> {
             held: None,
             base: None,
             stored: None,
+            saved_by: String::new(),
         }
     }
 
@@ -207,13 +214,15 @@ impl<R: GitRunner> GitStore<R> {
         Ok((state, lock))
     }
 
-    /// G5, then G6 when the commit `oid` isn't in the repository yet.
-    fn fetch(&self, oid: &str, op: Op) -> Result<()> {
-        let here = self.git(&["cat-file", "-e", &format!("{oid}^{{commit}}")])?;
-        if here.code == 0 {
-            return Ok(());
-        }
-        let out = self.git(&[
+    /// G5: whether the commit `oid` is in the repository.
+    fn here(&self, oid: &str) -> Result<bool> {
+        let out = self.git(&["cat-file", "-e", &format!("{oid}^{{commit}}")])?;
+        Ok(out.code == 0)
+    }
+
+    /// G6: fetches `oid` from the remote, objects only.
+    fn fetch_oid(&self, oid: &str) -> Result<GitOutput> {
+        self.git(&[
             "fetch",
             "--no-tags",
             "--no-write-fetch-head",
@@ -221,11 +230,108 @@ impl<R: GitRunner> GitStore<R> {
             "--quiet",
             &self.remote,
             oid,
-        ])?;
+        ])
+    }
+
+    /// G5, then G6 when the commit `oid` isn't in the repository yet.
+    fn fetch(&self, oid: &str, op: Op) -> Result<()> {
+        if self.here(oid)? {
+            return Ok(());
+        }
+        let out = self.fetch_oid(oid)?;
         if out.code != 0 {
             return Err(self.exited(op, "fetch", &out));
         }
         Ok(())
+    }
+
+    /// G18: `merge-base --is-ancestor <source> HEAD`, 0 when `source` is in `HEAD`'s history.
+    fn in_history(&self, source: &str) -> Result<GitOutput> {
+        self.git(&["merge-base", "--is-ancestor", source, "HEAD"])
+    }
+
+    /// `state/ahead` (an error) for a state last saved from `source`, an oid, by whoever the
+    /// state commit last read names.
+    fn ahead(&self, source: &str) -> Diagnostic {
+        let short = &source[..7];
+        Diagnostic::error(
+            "state/ahead",
+            format!(
+                "{} was last saved from commit {short} ({}), which isn't in this checkout's history",
+                self.location(),
+                self.saved_by
+            ),
+        )
+        .with_fix(format!(
+            "pull or merge {short} first, then rerun; if it will never land, take the state over with escadre state push"
+        ))
+        .with_path(state_path())
+    }
+
+    /// §7.5 step 4 as reading commands run it: only when `source` is an oid (DECISIONS 139)
+    /// naming a commit already here in a full clone, so nothing is fetched to find out, and only
+    /// to warn.
+    fn ahead_here(&self, source: Option<&str>, repo: &RepoInfo) -> Result<Option<Diagnostic>> {
+        let Some(source) = source.filter(|source| is_oid(source)) else {
+            return Ok(None);
+        };
+        if repo.shallow || !self.here(source)? {
+            return Ok(None);
+        }
+        // Any other exit can't tell, and a reading command goes on.
+        let ahead = self.in_history(source)?.code == 1;
+        Ok(ahead.then(|| as_warning(self.ahead(source))))
+    }
+
+    /// §7.5 step 1: every file is inside the repository (`state/outside-repo`), and G15 lists
+    /// none of them (`state/dirty`). `files` are relative to the config dir.
+    fn check_committed(&self, files: &[PathBuf], repo: &RepoInfo) -> Result<()> {
+        let mut specs = Vec::new();
+        // Each file's path from the top level, as G15 prints it.
+        let mut tops = Vec::new();
+        for file in files {
+            let Some(top) = from_top(&repo.prefix, file) else {
+                return Err(outside_repo(file));
+            };
+            let Some(spec) = file.to_str() else {
+                // A name git can't be handed can't be checked, so it's refused.
+                return Err(dirty(&shown_file(file), 0));
+            };
+            specs.push(format!(":(literal){spec}"));
+            tops.push(top);
+        }
+        let mut args = vec![
+            "status",
+            "--porcelain=v1",
+            "-z",
+            "--untracked-files=all",
+            "--ignored=matching",
+            "--",
+        ];
+        args.extend(specs.iter().map(String::as_str));
+        let out = self.git(&args)?;
+        if out.code != 0 {
+            return Err(self.exited(Op::Lock, "status", &out));
+        }
+        let entries = status_paths(&out.stdout);
+        // Named as escadre.yaml writes them, in config order; an entry no file explains (where a
+        // rename came from) still counts, as git printed it.
+        let mut names: Vec<String> = files
+            .iter()
+            .zip(&tops)
+            .filter(|(_, top)| entries.iter().any(|entry| covers(entry, top)))
+            .map(|(file, _)| shown_file(file))
+            .collect();
+        names.extend(
+            entries
+                .iter()
+                .filter(|entry| !tops.iter().any(|top| covers(entry, top)))
+                .map(|entry| shown_name(entry)),
+        );
+        match names.first() {
+            Some(first) => Err(dirty(first, names.len() - 1)),
+            None => Ok(()),
+        }
     }
 
     /// G5 to G8 for the state commit `oid`: its trailers, checked against this file's path,
@@ -238,6 +344,7 @@ impl<R: GitRunner> GitStore<R> {
             return Err(self.no_state_json());
         }
         let trailers = trailers(&commit.stdout);
+        let saved_by = saved_by(trailer(&trailers, "Who"), &subject(&commit.stdout));
         let moved = match trailer(&trailers, "Config") {
             Some(written) => self.check_config(written, repo, locked)?,
             None => None,
@@ -252,6 +359,7 @@ impl<R: GitRunner> GitStore<R> {
             state,
             bytes: blob.stdout,
             source: trailer(&trailers, "Source").map(str::to_string),
+            saved_by,
             moved,
         })
     }
@@ -574,9 +682,29 @@ impl<R: GitRunner> GitStore<R> {
         )
     }
 
-    /// For the stubs of the checks Task 12 adds.
-    fn not_yet(&self, what: &str) -> Error {
-        Error::Message(format!("can't {what} {} yet", self.location()))
+    fn no_source(&self) -> Error {
+        state_error(
+            "state/no-source",
+            format!(
+                "{} doesn't say which commit it was saved from",
+                self.location()
+            ),
+            "take it over with escadre state push from a checkout of main",
+        )
+    }
+
+    /// `state/unknown-source` for `source`, an oid.
+    fn unknown_source(&self, source: &str) -> Error {
+        state_error(
+            "state/unknown-source",
+            format!(
+                "{} was last saved from commit {}, which {} doesn't have",
+                self.location(),
+                &source[..7],
+                self.remote
+            ),
+            "push that commit, or take the state over with escadre state push",
+        )
     }
 }
 
@@ -586,8 +714,9 @@ impl<R: GitRunner> StateStore for GitStore<R> {
     }
 
     /// G1 to G3 once, then G4 and the commits it names: the state with its bytes and `Source`,
-    /// and the lock someone holds. Warnings, in this order: `state/in-use` (or an unreadable
-    /// lock), `state/none`, `state/local-file-ignored`, `state/config-moved`.
+    /// and the lock someone holds, then G5 and G18 for a source commit that's here. Warnings, in
+    /// this order: `state/in-use` (or an unreadable lock), `state/none`,
+    /// `state/local-file-ignored`, `state/config-moved`, `state/ahead`.
     ///
     /// Under this run's lock, `L` must still be its commit (`state/lock-lost`), a missing state
     /// is `state/none` unless `init`, `init` with a state is `state/exists`, and a state written
@@ -635,10 +764,15 @@ impl<R: GitRunner> StateStore for GitStore<R> {
         let (state, bytes, source) = match commit {
             Some(commit) => {
                 diagnostics.extend(commit.moved);
+                self.saved_by = commit.saved_by;
                 (commit.state, commit.bytes, commit.source)
             }
             None => (State::empty(), Vec::new(), None),
         };
+        // Under the lock, `check_source` refuses instead.
+        if !locked {
+            diagnostics.extend(self.ahead_here(source.as_deref(), &repo)?);
+        }
         self.base = state_oid;
         self.stored = Some(bytes.clone());
         Ok(Snapshot {
@@ -650,8 +784,32 @@ impl<R: GitRunner> StateStore for GitStore<R> {
         })
     }
 
-    fn check_checkout(&mut self, _files: &[PathBuf]) -> Result<()> {
-        Err(self.not_yet("check the checkout for"))
+    /// §7.5 steps 1 to 3, in order: every file of `files` (relative to the config dir) is
+    /// inside the repository and committed (G15), `HEAD` is on a branch (G16), and the clone
+    /// isn't shallow (G2).
+    fn check_checkout(&mut self, files: &[PathBuf]) -> Result<()> {
+        let repo = self.repo()?;
+        self.check_committed(files, &repo)?;
+        let head = self.git(&["symbolic-ref", "-q", "HEAD"])?;
+        match head.code {
+            0 => {}
+            1 => {
+                return Err(state_error(
+                    "state/detached",
+                    "HEAD is detached, so this checkout isn't on a branch",
+                    "switch to the branch you apply from, e.g. git switch main",
+                ));
+            }
+            _ => return Err(self.exited(Op::Lock, "symbolic-ref", &head)),
+        }
+        if repo.shallow {
+            return Err(state_error(
+                "state/shallow",
+                "this checkout is shallow, so Escadre can't check which commits the state came from",
+                "fetch the full history with git fetch --unshallow (actions/checkout: fetch-depth: 0)",
+            ));
+        }
+        Ok(())
     }
 
     /// G17 for `Source`, G9 to G11 for a parentless commit holding `lock.json` (`lock`'s record),
@@ -688,8 +846,28 @@ impl<R: GitRunner> StateStore for GitStore<R> {
         Ok(Vec::new())
     }
 
-    fn check_source(&mut self, _snapshot: &Snapshot) -> Result<()> {
-        Err(self.not_yet("check the source of"))
+    /// §7.5 step 4, under the lock after the read: the state's `Source` is a commit in `HEAD`'s
+    /// history, fetched by oid (G5, G6) when it isn't here, then G18. A check that can't
+    /// conclude refuses. A `Source` that isn't an oid counts as none and never reaches git
+    /// (DECISIONS 139).
+    fn check_source(&mut self, snapshot: &Snapshot) -> Result<()> {
+        if snapshot.bytes.is_empty() {
+            // No state yet (§7.6): nothing to check.
+            return Ok(());
+        }
+        let Some(source) = snapshot.source.as_deref().filter(|source| is_oid(source)) else {
+            return Err(self.no_source());
+        };
+        self.repo()?;
+        if !self.here(source)? && self.fetch_oid(source)?.code != 0 {
+            return Err(self.unknown_source(source));
+        }
+        let out = self.in_history(source)?;
+        match out.code {
+            0 => Ok(()),
+            1 => Err(self.ahead(source).into()),
+            _ => Err(self.exited(Op::Read, "merge-base", &out)),
+        }
     }
 
     /// G9 to G11 for a commit holding `state.json` on the last state commit read or pushed,
@@ -859,6 +1037,105 @@ fn trailer<'a>(trailers: &'a [(String, String)], key: &str) -> Option<&'a str> {
         .iter()
         .find(|(k, value)| k == key && !value.is_empty())
         .map(|(_, value)| value.as_str())
+}
+
+/// The first line of the message of the commit `cat-file commit` printed.
+fn subject(commit: &[u8]) -> String {
+    let text = String::from_utf8_lossy(commit);
+    let Some((_, message)) = text.split_once("\n\n") else {
+        return String::new();
+    };
+    message.lines().next().unwrap_or_default().to_string()
+}
+
+/// Who saved a state commit, from its `Who` trailer and its first line (`subject`), as
+/// `state/ahead` names them: `alice@laptop, escadre apply`. The remote wrote both, so `who` is
+/// shown as a lock's holder is (`an unknown user` when missing or secret-looking), and the line
+/// is sanitized, then left out when it's empty or looks like a secret.
+fn saved_by(who: Option<&str>, subject: &str) -> String {
+    let who = shown_who(who);
+    let subject = sanitize_line(subject);
+    let subject = subject.trim();
+    match subject.is_empty() || looks_secret(subject) {
+        true => who,
+        false => format!("{who}, {subject}"),
+    }
+}
+
+/// `file`, relative to the config dir whose path from the top level is `prefix`, as a path
+/// from the top level. `None` when it's outside the repository: it leads out of the top level,
+/// or it's written from `/` or `~/`.
+fn from_top(prefix: &str, file: &Path) -> Option<String> {
+    if file.is_absolute() || file.starts_with("~") {
+        return None;
+    }
+    let top = normalize(&Path::new(prefix).join(file));
+    match top.components().next() {
+        Some(Component::Normal(_)) => Some(top.to_string_lossy().into_owned()),
+        _ => None,
+    }
+}
+
+/// The paths of G15's `-z` entries, `XY <path>`; a rename or copy also names where it came from.
+fn status_paths(stdout: &[u8]) -> Vec<String> {
+    let mut fields = stdout.split(|b| *b == 0).filter(|field| !field.is_empty());
+    let mut paths = Vec::new();
+    while let Some(entry) = fields.next() {
+        let path = entry.get(3..).unwrap_or_default();
+        paths.push(String::from_utf8_lossy(path).into_owned());
+        if matches!(entry.first(), Some(b'R' | b'C')) {
+            paths.extend(
+                fields
+                    .next()
+                    .map(|from| String::from_utf8_lossy(from).into_owned()),
+            );
+        }
+    }
+    paths
+}
+
+/// Whether G15's entry is the file `top`, or an ignored directory (`skills/new/`) holding it.
+fn covers(entry: &str, top: &str) -> bool {
+    entry == top || (entry.ends_with('/') && top.starts_with(entry))
+}
+
+/// A config file's path as messages name it (`shown_name`).
+fn shown_file(file: &Path) -> String {
+    shown_name(&file.to_string_lossy())
+}
+
+/// A file name from `escadre.yaml` or the checkout, as messages show it: sanitized, and hidden
+/// when it then looks like a secret (DECISIONS 129 R7).
+fn shown_name(name: &str) -> String {
+    let shown = sanitize_line(name);
+    match looks_secret(&shown) {
+        true => format!("a file {NOT_SHOWN}"),
+        false => shown,
+    }
+}
+
+/// `state/dirty` naming `first` (as shown), and how many `more` files aren't committed.
+fn dirty(first: &str, more: usize) -> Error {
+    let files = match more {
+        0 => format!("{first} isn't"),
+        more => format!("{first} and {more} more aren't"),
+    };
+    state_error(
+        "state/dirty",
+        format!("{files} committed, so the state couldn't name the commit it came from"),
+        "commit and push it, then rerun",
+    )
+}
+
+fn outside_repo(file: &Path) -> Error {
+    state_error(
+        "state/outside-repo",
+        format!(
+            "{} is outside the repository, so no commit holds it",
+            shown_file(file)
+        ),
+        "move it into the repository",
+    )
 }
 
 /// Whether `path`, from the top level as a `Config` trailer gives it, is a file of this checkout.

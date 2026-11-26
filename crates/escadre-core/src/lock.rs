@@ -296,10 +296,7 @@ impl LockInfo {
     /// none, a blank one, or one that looks like a secret (§4.2, DECISIONS 134, 140 (a)): a record
     /// read back may come from another run or a hand, and a hidden character can split a token.
     pub fn holder(&self) -> String {
-        match self.who.as_deref().map(sanitize_line) {
-            Some(who) if !who.trim().is_empty() && !looks_secret(&who) => who,
-            _ => UNKNOWN_USER.into(),
-        }
+        shown_who(self.who.as_deref())
     }
 
     /// The run that holds the lock: `escadre apply`, or `another command` when the record's
@@ -457,6 +454,16 @@ fn civil(days: u64) -> (u64, u64, u64) {
         march_month - 9
     };
     (era * 400 + year_of_era + u64::from(month <= 2), month, day)
+}
+
+/// A `who` read back from a lock record or a state commit's `Who` trailer, as messages show it:
+/// without control or format characters, or `an unknown user` when there's none, it's blank, or
+/// it then looks like a secret (DECISIONS 134, 140 (a)).
+pub(crate) fn shown_who(who: Option<&str>) -> String {
+    match who.map(sanitize_line) {
+        Some(who) if !who.trim().is_empty() && !looks_secret(&who) => who,
+        _ => UNKNOWN_USER.into(),
+    }
 }
 
 /// Who takes a lock (§7.2): `ESCADRE_WHO`, else `<user>@<host>` with the user from `USER`, then
