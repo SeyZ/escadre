@@ -8,8 +8,9 @@ use std::sync::{Arc, Mutex, PoisonError};
 
 use escadre_core::{
     AgentAction, AgentChange, AgentStatus, ChangeReport, Columns, DriftItem, DriftKind, Found,
-    LockInfo, Plan, StatusLine, Summary, format_diagnostic, has_errors, render_apply_line,
-    render_apply_summary, render_drift, render_hint, render_plan, render_status, render_valid,
+    LockInfo, Plan, ShownLock, StatusLine, Summary, format_diagnostic, has_errors,
+    render_apply_line, render_apply_summary, render_drift, render_hint, render_plan, render_status,
+    render_valid,
 };
 use escadre_core::{Preview, RightsChange, render_applied, render_import_hint, render_preview};
 use escadre_provider::plugin::StderrSink;
@@ -67,7 +68,7 @@ struct Document {
     checks: Option<Vec<JsonCheck>>,
     /// M9: `state unlock`, the lock it removed.
     #[serde(skip_serializing_if = "Option::is_none")]
-    unlocked: Option<LockInfo>,
+    unlocked: Option<ShownLock>,
 }
 
 /// One candidate of `import` (M7 spec §11).
@@ -443,7 +444,7 @@ impl Report {
     }
 
     /// `state unlock` removed `lock` (M9 spec §7.10): its line, and the record as `unlocked`,
-    /// whose `who` reads `an unknown user` when it looks like a secret (DECISIONS 134).
+    /// with only the values it can safely show (DECISIONS 134, 141).
     pub fn unlocked(&self, lock: &LockInfo) {
         let id = lock.id.as_deref().unwrap_or_default();
         self.out(&format!(
@@ -451,11 +452,7 @@ impl Report {
             self.check_mark(),
             lock.taken()
         ));
-        let mut shown = lock.clone();
-        if shown.who.is_some() {
-            shown.who = Some(lock.holder());
-        }
-        self.document(|d| d.unlocked = Some(shown));
+        self.document(|d| d.unlocked = Some(lock.shown()));
     }
 
     /// A failure or a warning, on stdout right where its check found it (M7 spec §9.2), or in

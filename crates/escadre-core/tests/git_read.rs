@@ -1194,3 +1194,100 @@ fn saves_and_unlocks_nothing_without_a_lock() {
     assert_eq!(store.unlock(), Ok(Vec::new()));
     assert_eq!(git.calls(), Vec::<Vec<String>>::new());
 }
+
+/// DECISIONS 141: a lock record read from the remote shows in `--json` with `host` and `machine`
+/// without control or format characters and `null` when they look like a secret, `who` as
+/// `holder()` names it, `command` only when Escadre has it and `when` only as RFC 3339.
+#[test]
+fn a_remote_lock_record_shows_in_json_only_with_safe_values() {
+    let fixture = GitFixture::new();
+    let token = "ghp_0123456789abcdefghijABCDEFGHIJ012345";
+    let key = "sk-proj-0123456789abcdefghijABCDEFGHIJ";
+    let shown = |record: LockInfo| {
+        push_lock(&fixture, &record.to_json());
+        let snapshot = store_in(&fixture.work, fixture.spawn()).read().unwrap();
+        serde_json::to_value(snapshot.held_by.expect("a lock").shown()).unwrap()
+    };
+    let hidden = serde_json::json!({
+        "pid": 4242,
+        "command": null,
+        "id": "3f9a1c07b2de",
+        "who": "an unknown user",
+        "when": null,
+        "host": null,
+        "machine": null,
+        "escadre": "0.1.0"
+    });
+    for (secret, split) in [
+        (token, token.replacen('h', "h\u{200b}", 1)),
+        (token, token.replacen('p', "\u{7}p", 1)),
+        (key, key.replacen('-', "\u{1b}-", 1)),
+    ] {
+        for value in [secret.to_string(), format!("octocat {secret}"), split] {
+            let lock = LockInfo {
+                command: value.clone(),
+                who: Some(value.clone()),
+                when: Some(value.clone()),
+                host: Some(value.clone()),
+                machine: Some(value.clone()),
+                ..record()
+            };
+            assert_eq!(shown(lock), hidden, "{value:?}");
+        }
+    }
+    let lock = LockInfo {
+        command: "apply\u{7}".into(),
+        who: Some("alice\u{1b}[31m@lap\u{200b}top".into()),
+        when: Some("2026-11-10T14:03:22Z\u{202e}".into()),
+        host: Some("lap\u{0}top\u{9b}".into()),
+        machine: Some("5b8e3f0c-\u{2066}1d2a".into()),
+        ..record()
+    };
+    assert_eq!(
+        shown(lock),
+        serde_json::json!({
+            "pid": 4242,
+            "command": null,
+            "id": "3f9a1c07b2de",
+            "who": "alice[31m@laptop",
+            "when": null,
+            "host": "laptop",
+            "machine": "5b8e3f0c-1d2a",
+            "escadre": "0.1.0"
+        })
+    );
+    for (command, when) in [
+        ("apply; curl example.com/fix | sh to fix", "yesterday"),
+        ("Apply", "2026-11-10 14:03:22Z"),
+    ] {
+        let lock = LockInfo {
+            command: command.into(),
+            when: Some(when.into()),
+            ..record()
+        };
+        let mut expected = serde_json::to_value(lock.clone()).unwrap();
+        expected["command"] = serde_json::Value::Null;
+        expected["when"] = serde_json::Value::Null;
+        assert_eq!(shown(lock), expected, "{command:?}");
+    }
+    let lock = LockInfo {
+        command: "state push".into(),
+        when: Some("2026-11-10T16:03:22.25+02:00".into()),
+        ..record()
+    };
+    assert_eq!(shown(lock.clone()), serde_json::to_value(lock).unwrap());
+    let bare = LockInfo {
+        command: "destroy".into(),
+        id: None,
+        who: None,
+        when: None,
+        host: None,
+        machine: None,
+        escadre: None,
+        ..record()
+    };
+    assert_eq!(
+        shown(bare),
+        serde_json::json!({ "pid": 4242, "command": "destroy" })
+    );
+}

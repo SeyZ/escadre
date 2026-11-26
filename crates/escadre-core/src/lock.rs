@@ -174,6 +174,33 @@ pub struct LockInfo {
     pub escadre: Option<String>,
 }
 
+/// A lock record as `--json` shows it (DECISIONS 141): a record read back may come from another
+/// run or a hand, so `host` and `machine` lose control and format characters and are `null` when
+/// they look like a secret, `who` is `holder()`, `command` is `null` unless Escadre has it and
+/// `when` is `null` unless it's RFC 3339. A field the record doesn't have is left out.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct ShownLock {
+    pid: u32,
+    command: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    who: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    when: Option<Option<String>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    host: Option<Option<String>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    machine: Option<Option<String>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    escadre: Option<String>,
+}
+
+/// `text` without control or format characters, or `None` when it then looks like a secret.
+fn safe(text: &str) -> Option<String> {
+    Some(sanitize_line(text)).filter(|text| !looks_secret(text))
+}
+
 /// One of M9's optional fields: a string, or absent when it holds anything else, so a record from
 /// another version still names its holder.
 fn text<'de, D: Deserializer<'de>>(d: D) -> std::result::Result<Option<String>, D::Error> {
@@ -264,9 +291,31 @@ impl LockInfo {
     /// `command` isn't one Escadre has (DECISIONS 140 (d)), so a record can't put words in a
     /// message.
     pub fn run(&self) -> String {
-        match COMMANDS.contains(&self.command.as_str()) {
+        match self.known_command() {
             true => format!("escadre {}", self.command),
             false => "another command".into(),
+        }
+    }
+
+    /// Whether the record's `command` is one Escadre has (DECISIONS 140 (d)).
+    fn known_command(&self) -> bool {
+        COMMANDS.contains(&self.command.as_str())
+    }
+
+    /// The record as `--json` shows it (DECISIONS 141).
+    pub fn shown(&self) -> ShownLock {
+        ShownLock {
+            pid: self.pid,
+            command: self.known_command().then(|| self.command.clone()),
+            id: self.id.clone(),
+            who: self.who.as_ref().map(|_| self.holder()),
+            when: self
+                .when
+                .as_ref()
+                .map(|when| rfc3339(when).map(|_| when.clone())),
+            host: self.host.as_deref().map(safe),
+            machine: self.machine.as_deref().map(safe),
+            escadre: self.escadre.clone(),
         }
     }
 
