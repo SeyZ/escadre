@@ -5,6 +5,8 @@ use std::collections::BTreeSet;
 use std::fs;
 use std::path::{Path, PathBuf};
 
+use saphyr_parser::{Event, Parser, StrInput};
+
 /// Every file an open source user reads, relative to the repository root.
 const PUBLIC_FILES: &[&str] = &[
     "LICENSE",
@@ -13,6 +15,10 @@ const PUBLIC_FILES: &[&str] = &[
     "CONTRIBUTING.md",
     "SECURITY.md",
     ".github/pull_request_template.md",
+    ".github/ISSUE_TEMPLATE/config.yml",
+    ".github/ISSUE_TEMPLATE/bug_report.yml",
+    ".github/ISSUE_TEMPLATE/new_provider.yml",
+    ".github/ISSUE_TEMPLATE/feature_request.yml",
 ];
 
 fn repo_root() -> PathBuf {
@@ -409,4 +415,268 @@ fn contributing_names_the_commands_it_promises() {
             "CONTRIBUTING.md runs pnpm {name}, which package.json doesn't define"
         );
     }
+}
+
+/// A parsed YAML node: scalars stay text, mappings keep file order.
+#[derive(Debug, PartialEq)]
+enum Yaml {
+    Scalar(String),
+    Seq(Vec<Yaml>),
+    Map(Vec<(String, Yaml)>),
+}
+
+impl Yaml {
+    fn get(&self, key: &str) -> Option<&Yaml> {
+        match self {
+            Yaml::Map(entries) => entries.iter().find(|(k, _)| k == key).map(|(_, v)| v),
+            _ => None,
+        }
+    }
+
+    fn text(&self) -> Option<&str> {
+        match self {
+            Yaml::Scalar(text) => Some(text),
+            _ => None,
+        }
+    }
+}
+
+/// Parses one YAML document with `saphyr-parser`. Errs on a syntax error, a duplicate key, a
+/// non-scalar key, an alias, an empty file, or more than one document.
+fn parse_yaml(source: &str) -> Result<Yaml, String> {
+    let mut events = YamlEvents(Parser::new_from_str(source));
+    let mut root = None;
+    loop {
+        match events.next()? {
+            Event::StreamEnd => break,
+            Event::DocumentStart(_) if root.is_some() => {
+                return Err("more than one document".to_string());
+            }
+            Event::DocumentStart(_) => {
+                let event = events.next()?;
+                root = Some(events.node(event)?);
+            }
+            _ => {}
+        }
+    }
+    root.ok_or_else(|| "empty document".to_string())
+}
+
+struct YamlEvents<'a>(Parser<'a, StrInput<'a>>);
+
+impl<'a> YamlEvents<'a> {
+    fn next(&mut self) -> Result<Event<'a>, String> {
+        match self.0.next_event() {
+            Some(Ok((event, _))) => Ok(event),
+            Some(Err(error)) => Err(error.to_string()),
+            None => Err("unexpected end of input".to_string()),
+        }
+    }
+
+    fn node(&mut self, event: Event<'a>) -> Result<Yaml, String> {
+        match event {
+            Event::Scalar(text, ..) => Ok(Yaml::Scalar(text.into_owned())),
+            Event::SequenceStart(..) => {
+                let mut items = Vec::new();
+                loop {
+                    match self.next()? {
+                        Event::SequenceEnd => return Ok(Yaml::Seq(items)),
+                        event => items.push(self.node(event)?),
+                    }
+                }
+            }
+            Event::MappingStart(..) => {
+                let mut entries: Vec<(String, Yaml)> = Vec::new();
+                loop {
+                    let key = match self.next()? {
+                        Event::MappingEnd => return Ok(Yaml::Map(entries)),
+                        Event::Scalar(key, ..) => key.into_owned(),
+                        other => return Err(format!("a key should be plain text, not {other:?}")),
+                    };
+                    if entries.iter().any(|(k, _)| *k == key) {
+                        return Err(format!("duplicate key {key:?}"));
+                    }
+                    let event = self.next()?;
+                    entries.push((key, self.node(event)?));
+                }
+            }
+            other => Err(format!("unexpected {other:?}")),
+        }
+    }
+}
+
+#[test]
+fn parse_yaml_builds_a_tree_and_rejects_what_github_would() {
+    let tree = parse_yaml("name: Bug\nbody:\n  - type: input\n    id: v\n").unwrap();
+    assert_eq!(tree.get("name").and_then(Yaml::text), Some("Bug"));
+    assert_eq!(
+        tree.get("body"),
+        Some(&Yaml::Seq(vec![Yaml::Map(vec![
+            ("type".to_string(), Yaml::Scalar("input".to_string())),
+            ("id".to_string(), Yaml::Scalar("v".to_string())),
+        ])]))
+    );
+    for bad in [
+        "a: [1\n",
+        "a: 1\na: 2\n",
+        "",
+        "a: 1\n---\nb: 2\n",
+        "a: &x 1\nb: *x\n",
+    ] {
+        assert!(parse_yaml(bad).is_err(), "{bad:?} parsed");
+    }
+}
+
+/// The body item types GitHub issue forms accept.
+const FORM_ITEM_TYPES: &[&str] = &["markdown", "input", "textarea", "dropdown", "checkboxes"];
+
+/// Why GitHub would ignore or reject the issue form `form`, if it would.
+fn issue_form_problems(form: &Yaml) -> Vec<String> {
+    let mut problems = Vec::new();
+    for key in ["name", "description"] {
+        if form.get(key).and_then(Yaml::text).is_none_or(str::is_empty) {
+            problems.push(format!("no {key}"));
+        }
+    }
+    let items = match form.get("body") {
+        Some(Yaml::Seq(items)) if !items.is_empty() => items,
+        _ => {
+            problems.push("body should be a non-empty list".to_string());
+            return problems;
+        }
+    };
+    let mut ids = BTreeSet::new();
+    for (index, item) in items.iter().enumerate() {
+        let kind = item.get("type").and_then(Yaml::text).unwrap_or_default();
+        if !FORM_ITEM_TYPES.contains(&kind) {
+            problems.push(format!("body[{index}] has type {kind:?}"));
+        }
+        if let Some(id) = item.get("id").and_then(Yaml::text)
+            && !ids.insert(id)
+        {
+            problems.push(format!("body[{index}] repeats id {id:?}"));
+        }
+        let attributes = item.get("attributes");
+        let field = if kind == "markdown" { "value" } else { "label" };
+        if attributes
+            .and_then(|a| a.get(field))
+            .and_then(Yaml::text)
+            .is_none_or(str::is_empty)
+        {
+            problems.push(format!("body[{index}] has no attributes.{field}"));
+        }
+        let options = attributes.and_then(|a| a.get("options"));
+        let has_options = matches!(options, Some(Yaml::Seq(list)) if !list.is_empty());
+        if matches!(kind, "dropdown" | "checkboxes") && !has_options {
+            problems.push(format!("body[{index}] has no options"));
+        }
+    }
+    problems
+}
+
+#[test]
+fn issue_form_problems_names_what_github_needs() {
+    let good = "name: A\ndescription: B\nbody:\n  - type: markdown\n    attributes:\n      value: Hi\n  - type: dropdown\n    id: os\n    attributes:\n      label: OS\n      options: [macOS]\n";
+    assert_eq!(
+        issue_form_problems(&parse_yaml(good).unwrap()),
+        Vec::<String>::new()
+    );
+    let cases = [
+        (
+            "description: B\nbody: [{type: markdown, attributes: {value: x}}]\n",
+            "no name",
+        ),
+        (
+            "name: A\nbody: [{type: markdown, attributes: {value: x}}]\n",
+            "no description",
+        ),
+        (
+            "name: A\ndescription: B\nbody: []\n",
+            "body should be a non-empty list",
+        ),
+        (
+            "name: A\ndescription: B\n",
+            "body should be a non-empty list",
+        ),
+        (
+            "name: A\ndescription: B\nbody: [{attributes: {label: x}}]\n",
+            "body[0] has type \"\"",
+        ),
+        (
+            "name: A\ndescription: B\nbody: [{type: text, attributes: {label: x}}]\n",
+            "body[0] has type \"text\"",
+        ),
+        (
+            "name: A\ndescription: B\nbody: [{type: input}]\n",
+            "body[0] has no attributes.label",
+        ),
+        (
+            "name: A\ndescription: B\nbody: [{type: markdown, attributes: {label: x}}]\n",
+            "body[0] has no attributes.value",
+        ),
+        (
+            "name: A\ndescription: B\nbody: [{type: dropdown, attributes: {label: x}}]\n",
+            "body[0] has no options",
+        ),
+        (
+            "name: A\ndescription: B\nbody: [{type: input, id: a, attributes: {label: x}}, {type: input, id: a, attributes: {label: y}}]\n",
+            "body[1] repeats id \"a\"",
+        ),
+    ];
+    for (form, problem) in cases {
+        assert_eq!(
+            issue_form_problems(&parse_yaml(form).unwrap()),
+            [problem],
+            "{form:?}"
+        );
+    }
+}
+
+#[test]
+fn issue_forms_parse_and_have_what_github_needs() {
+    let dir = repo_root().join(".github/ISSUE_TEMPLATE");
+    let mut names: Vec<String> = fs::read_dir(&dir)
+        .unwrap_or_else(|e| panic!("read {}: {e}", dir.display()))
+        .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+        .collect();
+    names.sort();
+    assert!(
+        !names.iter().any(|name| name.ends_with(".yaml")),
+        "use .yml in .github/ISSUE_TEMPLATE: {names:?}"
+    );
+    assert!(
+        names.iter().any(|name| name == "config.yml"),
+        "no config.yml"
+    );
+    for name in &names {
+        let path = format!(".github/ISSUE_TEMPLATE/{name}");
+        assert!(
+            PUBLIC_FILES.contains(&path.as_str()),
+            "{path} isn't in PUBLIC_FILES"
+        );
+        let yaml = parse_yaml(&read(&path)).unwrap_or_else(|e| panic!("{path}: {e}"));
+        if name != "config.yml" {
+            assert_eq!(issue_form_problems(&yaml), Vec::<String>::new(), "{path}");
+        }
+    }
+
+    let config = parse_yaml(&read(".github/ISSUE_TEMPLATE/config.yml")).unwrap();
+    assert_eq!(
+        config.get("blank_issues_enabled"),
+        Some(&Yaml::Scalar("false".to_string()))
+    );
+    let Some(Yaml::Seq(links)) = config.get("contact_links") else {
+        panic!("config.yml has no contact_links list");
+    };
+    assert_eq!(links.len(), 1, "config.yml should have one contact link");
+    for key in ["name", "url", "about"] {
+        assert!(
+            links[0].get(key).and_then(Yaml::text).is_some(),
+            "contact link lacks {key}"
+        );
+    }
+    assert_eq!(
+        links[0].get("url").and_then(Yaml::text),
+        Some("https://github.com/escadre/escadre/blob/main/docs/providers.md")
+    );
 }

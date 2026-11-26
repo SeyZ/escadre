@@ -1,0 +1,63 @@
+name: New Provider
+description: Ask for Escadre to support another agent tool.
+labels: [provider]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        A provider renders one agent definition into a tool's native config. Read the [provider guide](https://github.com/escadre/escadre/blob/main/docs/providers.md) first: you can also ship a provider yourself as a plugin.
+  - type: input
+    id: tool
+    attributes:
+      label: Tool Name
+      placeholder: My Agent Tool
+    validations:
+      required: true
+  - type: input
+    id: docs
+    attributes:
+      label: Official Docs
+      description: A link to the tool's official documentation for its configuration.
+      placeholder: https://
+    validations:
+      required: true
+  - type: textarea
+    id: config
+    attributes:
+      label: Native Configuration
+      description: How you configure the tool today. Name the files and their paths, their format, or the API it reads its settings from.
+    validations:
+      required: true
+  - type: checkboxes
+    id: capabilities
+    attributes:
+      label: What the Tool Can Enforce
+      description: Check each part of an agent definition the tool can express in its own config.
+      options:
+        - label: Rights levels (`allow`, `ask`, `deny`)
+        - label: Skills
+        - label: MCP tools
+        - label: Model
+        - label: Budget (a spend limit)
+        - label: Slack channels
+        - label: Telegram channels
+        - label: Channel `users` and `dm_only`
+        - label: Finding existing agents (for `escadre import`)
+  - type: textarea
+    id: details
+    attributes:
+      label: Details
+      description: Anything the checkboxes miss, such as rights the tool can only partly express.
+    validations:
+      required: false
+  - type: dropdown
+    id: plugin
+    attributes:
+      label: Will You Publish It Yourself?
+      description: Whether you plan to publish `escadre-provider-<name>` as a plugin.
+      options:
+        - "Yes, as a plugin"
+        - Maybe, with some help
+        - "No"
+    validations:
+      required: true
