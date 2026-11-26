@@ -1038,6 +1038,23 @@ fn names_who_saved_the_state_only_through_its_safe_values() {
             format!("restore {split}"),
             "alice@laptop",
         ),
+        // A first line left empty once hidden characters are gone isn't shown either.
+        (
+            "alice@laptop".into(),
+            "\u{200b}\u{7}".into(),
+            "alice@laptop",
+        ),
+        // Both are judged before the 200-character cut, so a token across it isn't shown in part.
+        (
+            format!("{} {token}", "a".repeat(196)),
+            "escadre apply".into(),
+            "an unknown user, escadre apply",
+        ),
+        (
+            "alice@laptop".into(),
+            format!("{} {token}", "a".repeat(196)),
+            "alice@laptop",
+        ),
     ] {
         let message = format!("{subject}\n\nWho: {who}\nSource: {source}\n");
         let oid = fixture.file_commit(
@@ -1075,6 +1092,20 @@ fn never_names_a_config_file_that_looks_like_a_secret() {
     // Not committed.
     let fixture = GitFixture::new();
     let role = format!("roles/{token}.md");
+    let yaml = format!("agents:\n  helper:\n    provider: claude-code\n    role: ./{role}\n");
+    write(&fixture.work, &[("escadre.yaml", yaml.as_str())]);
+    fixture.commit(&fixture.work, "Add the helper");
+    write(&fixture.work, &[(role.as_str(), "Help.\n")]);
+    let mut store = store_in(&fixture.work, fixture.spawn(), false);
+    assert_eq!(
+        diagnostic(check(&mut store, &fixture.work)),
+        dirty(&format!(
+            "{hidden} isn't committed, so the state couldn't name the commit it came from"
+        ))
+    );
+    // Judged before the 200-character cut, so a token across it isn't shown in part.
+    let fixture = GitFixture::new();
+    let role = format!("roles/{} {token}.md", "a".repeat(190));
     let yaml = format!("agents:\n  helper:\n    provider: claude-code\n    role: ./{role}\n");
     write(&fixture.work, &[("escadre.yaml", yaml.as_str())]);
     fixture.commit(&fixture.work, "Add the helper");
@@ -1156,4 +1187,175 @@ fn an_entry_no_config_file_explains_still_counts_and_is_shown_safely() {
             "{entry:?}"
         );
     }
+}
+
+/// `link` in `dir`, a symlink to `target` (written as is), creating its directory.
+fn symlink(dir: &Path, link: &str, target: &Path) {
+    let link = dir.join(link);
+    std::fs::create_dir_all(link.parent().unwrap()).unwrap();
+    std::os::unix::fs::symlink(target, link).unwrap();
+}
+
+const LINKED: &str = "agents:\n  reviewer:\n    provider: claude-code\n    role: ./roles/reviewer.md\n    skills: [./skills/s]\n";
+
+#[test]
+fn a_committed_symlink_to_a_file_outside_the_repository_is_state_outside_repo() {
+    for (link, named) in [
+        ("roles/reviewer.md", "roles/reviewer.md"),
+        ("skills/s", "skills/s/SKILL.md"),
+    ] {
+        let fixture = GitFixture::new();
+        let outside = fixture.dir.path().canonicalize().unwrap().join("outside");
+        write(
+            &outside,
+            &[("role.md", "Review.\n"), ("skill/SKILL.md", "# S\n")],
+        );
+        write(
+            &fixture.work,
+            &[
+                ("escadre.yaml", LINKED),
+                ("roles/reviewer.md", "Review.\n"),
+                ("skills/s/SKILL.md", "# S\n"),
+            ],
+        );
+        let target = match link {
+            "skills/s" => {
+                std::fs::remove_dir_all(fixture.work.join(link)).unwrap();
+                outside.join("skill")
+            }
+            _ => {
+                std::fs::remove_file(fixture.work.join(link)).unwrap();
+                outside.join("role.md")
+            }
+        };
+        symlink(&fixture.work, link, &target);
+        fixture.commit(&fixture.work, "Link the reviewer");
+        // Changed where no commit sees it.
+        write(
+            &outside,
+            &[("role.md", "Approve.\n"), ("skill/SKILL.md", "# T\n")],
+        );
+        let refs = origin_refs(&fixture);
+        let git = recording_in(&fixture, &fixture.work);
+        let mut store = store_in(&fixture.work, git.clone(), false);
+        assert_eq!(
+            diagnostic(check(&mut store, &fixture.work)),
+            outside_repo(named),
+            "{link}"
+        );
+        // Refused before git is asked about it.
+        assert_eq!(git.calls(), g1_to_g3(), "{link}");
+        assert_eq!(origin_refs(&fixture), refs, "{link}");
+    }
+}
+
+#[test]
+fn a_committed_symlink_to_a_changed_file_inside_the_repository_is_state_dirty() {
+    let fixture = GitFixture::new();
+    write(
+        &fixture.work,
+        &[
+            ("escadre.yaml", LINKED),
+            ("shared/reviewer.md", "Review.\n"),
+            ("shared/skill/SKILL.md", "# S\n"),
+            ("shared/other/SKILL.md", "# O\n"),
+        ],
+    );
+    symlink(
+        &fixture.work,
+        "roles/reviewer.md",
+        Path::new("../shared/reviewer.md"),
+    );
+    symlink(&fixture.work, "skills/s", Path::new("../shared/skill"));
+    fixture.commit(&fixture.work, "Link the reviewer");
+    let git = recording_in(&fixture, &fixture.work);
+    let mut store = store_in(&fixture.work, git.clone(), false);
+    assert_eq!(check(&mut store, &fixture.work), Ok(()));
+    // The links as written and what they lead to, from the top level.
+    let mut g15 = g15(&["escadre.yaml", "roles/reviewer.md"]);
+    g15.push(":(top,literal)shared/reviewer.md".into());
+    g15.extend([
+        ":(literal)skills/s/SKILL.md".into(),
+        ":(top,literal)skills/s".into(),
+        ":(top,literal)shared/skill/SKILL.md".into(),
+    ]);
+    assert_eq!(git.calls()[3], g15);
+    let not_committed = |file: &str| {
+        dirty(&format!(
+            "{file} isn't committed, so the state couldn't name the commit it came from"
+        ))
+    };
+    // The file a committed link leads to, changed.
+    write(&fixture.work, &[("shared/reviewer.md", "Approve.\n")]);
+    assert_eq!(
+        diagnostic(check(&mut store, &fixture.work)),
+        not_committed("roles/reviewer.md")
+    );
+    fixture.git(&fixture.work, &["checkout", "--", "shared"]);
+    write(&fixture.work, &[("shared/skill/SKILL.md", "# T\n")]);
+    assert_eq!(
+        diagnostic(check(&mut store, &fixture.work)),
+        not_committed("skills/s/SKILL.md")
+    );
+    fixture.git(&fixture.work, &["checkout", "--", "shared"]);
+    assert_eq!(check(&mut store, &fixture.work), Ok(()));
+    // A link to a folder, pointed elsewhere and not committed.
+    std::fs::remove_file(fixture.work.join("skills/s")).unwrap();
+    symlink(&fixture.work, "skills/s", Path::new("../shared/other"));
+    assert_eq!(
+        diagnostic(check(&mut store, &fixture.work)),
+        not_committed("skills/s/SKILL.md")
+    );
+}
+
+#[test]
+fn a_rename_git_sees_in_the_working_tree_names_both_files() {
+    let fixture = GitFixture::new();
+    write(
+        &fixture.work,
+        &[
+            (
+                "escadre.yaml",
+                "agents:\n  zeta:\n    provider: claude-code\n    role: ./roles/old.md\n  alpha:\n    provider: claude-code\n    role: ./roles/reviewer.md\n",
+            ),
+            ("roles/old.md", "Review.\n"),
+        ],
+    );
+    fixture.commit(&fixture.work, "Add zeta");
+    // git lists it once, as ` R roles/reviewer.md\0roles/old.md\0`.
+    std::fs::rename(
+        fixture.work.join("roles/old.md"),
+        fixture.work.join("roles/reviewer.md"),
+    )
+    .unwrap();
+    fixture.git(&fixture.work, &["add", "-N", "roles/reviewer.md"]);
+    let status = fixture.git(
+        &fixture.work,
+        &["status", "--porcelain=v1", "-z", "--", "roles"],
+    );
+    assert_eq!(status, " R roles/reviewer.md\0roles/old.md\0");
+    let mut store = store_in(&fixture.work, fixture.spawn(), false);
+    assert_eq!(
+        diagnostic(check(&mut store, &fixture.work)),
+        dirty(
+            "roles/old.md and 1 more aren't committed, so the state couldn't name the commit it came from"
+        )
+    );
+}
+
+#[test]
+fn a_committed_symlink_into_the_git_directory_is_state_outside_repo() {
+    let fixture = GitFixture::new();
+    write(&fixture.work, &[("escadre.yaml", REVIEWER)]);
+    symlink(
+        &fixture.work,
+        "roles/reviewer.md",
+        Path::new("../.git/description"),
+    );
+    fixture.commit(&fixture.work, "Link the reviewer");
+    let mut store = store_in(&fixture.work, fixture.spawn(), false);
+    assert_eq!(
+        diagnostic(check(&mut store, &fixture.work)),
+        outside_repo("roles/reviewer.md")
+    );
 }

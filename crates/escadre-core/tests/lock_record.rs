@@ -166,6 +166,11 @@ fn who_is_an_unknown_user_when_it_looks_like_a_secret() {
         "an unknown user"
     );
     assert_eq!(laptop(&[("USER", &token)]), "an unknown user");
+    // Judged before the 200-character cut, so a token across it never reaches a record.
+    assert_eq!(
+        laptop(&[("ESCADRE_WHO", &format!("{} {token}", "a".repeat(196)))]),
+        "an unknown user"
+    );
     let info = LockInfo::this_run("apply", &env(&[("ESCADRE_WHO", &token)]));
     assert_eq!(info.who.as_deref(), Some("an unknown user"));
     assert!(!info.to_json().contains(&token));
@@ -447,6 +452,11 @@ fn shows_a_holder_without_hidden_characters_and_judges_it_after_removing_them() 
     }
     assert_eq!(holder("alice\u{1b}]0;x\u{200b}@laptop"), "alice]0;x@laptop");
     assert_eq!(holder(&"a".repeat(300)), "a".repeat(200));
+    // Judged before the 200-character cut, so a token across it isn't shown in part.
+    assert_eq!(
+        holder(&format!("{} {token}", "a".repeat(196))),
+        "an unknown user"
+    );
     let split = LockInfo {
         who: Some(token.replacen('h', "h\u{200b}", 1)),
         ..example()

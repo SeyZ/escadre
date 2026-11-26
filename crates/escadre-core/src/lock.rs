@@ -14,7 +14,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use escadre_provider::kit::import::looks_secret;
 use escadre_provider::{Diagnostic, Error, Result};
 
-use crate::git::sanitize_line;
+use crate::git::shown_unless_secret;
 use serde::{Deserialize, Deserializer, Serialize};
 use sha2::{Digest, Sha256};
 
@@ -211,11 +211,6 @@ fn is_version(text: &str) -> bool {
         && !looks_secret(text)
 }
 
-/// `text` without control or format characters, or `None` when it then looks like a secret.
-fn safe(text: &str) -> Option<String> {
-    Some(sanitize_line(text)).filter(|text| !looks_secret(text))
-}
-
 /// One of M9's optional fields: a string, or absent when it holds anything else, so a record from
 /// another version still names its holder.
 fn text<'de, D: Deserializer<'de>>(d: D) -> std::result::Result<Option<String>, D::Error> {
@@ -325,8 +320,8 @@ impl LockInfo {
                 .when
                 .as_ref()
                 .map(|when| rfc3339(when).map(|_| when.clone())),
-            host: self.host.as_deref().map(safe),
-            machine: self.machine.as_deref().map(safe),
+            host: self.host.as_deref().map(shown_unless_secret),
+            machine: self.machine.as_deref().map(shown_unless_secret),
             escadre: self
                 .escadre
                 .as_ref()
@@ -460,8 +455,8 @@ fn civil(days: u64) -> (u64, u64, u64) {
 /// without control or format characters, or `an unknown user` when there's none, it's blank, or
 /// it then looks like a secret (DECISIONS 134, 140 (a)).
 pub(crate) fn shown_who(who: Option<&str>) -> String {
-    match who.map(sanitize_line) {
-        Some(who) if !who.trim().is_empty() && !looks_secret(&who) => who,
+    match who.and_then(shown_unless_secret) {
+        Some(who) if !who.trim().is_empty() => who,
         _ => UNKNOWN_USER.into(),
     }
 }
@@ -478,20 +473,23 @@ pub fn who(env: &BTreeMap<String, String>, host: &str) -> String {
             .unwrap_or_else(|| "unknown".into());
         clean(&format!("{user}@{host}"))
     });
+    // Judged whole, before the cut, so a token across it isn't kept in part (DECISIONS 145 (d)).
     match looks_secret(&who) {
         true => UNKNOWN_USER.into(),
-        false => who,
+        false => {
+            let cut: String = who.chars().take(200).collect();
+            cut.trim_end().to_string()
+        }
     }
 }
 
-/// `text` with control characters as spaces, trimmed, at most 200 characters.
+/// `text` with control characters as spaces, trimmed.
 fn clean(text: &str) -> String {
     let spaced: String = text
         .chars()
         .map(|c| if c.is_control() { ' ' } else { c })
         .collect();
-    let cut: String = spaced.trim().chars().take(200).collect();
-    cut.trim_end().to_string()
+    spaced.trim().to_string()
 }
 
 /// What `tool` prints to stdout when it exits 0, run with `args`, no environment and stdin

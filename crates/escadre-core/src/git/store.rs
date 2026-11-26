@@ -6,12 +6,12 @@
 
 use std::path::{Component, Path, PathBuf};
 
-use escadre_provider::kit::import::{NOT_SHOWN, looks_secret};
+use escadre_provider::kit::import::NOT_SHOWN;
 use escadre_provider::{Diagnostic, Error, PathSegment, Result, Severity};
 
 use super::{
     GitOutput, GitRunner, RepoInfo, check_git_version, check_remote, git_line, is_oid, repo_info,
-    sanitize_line, shown_line, state_error,
+    shown_line, shown_unless_secret, state_error,
 };
 use crate::lock::{LockInfo, force_unlocked, lock_lost, no_lock, shown_who, unlock_mismatch};
 use crate::paths::normalize;
@@ -284,10 +284,12 @@ impl<R: GitRunner> GitStore<R> {
     }
 
     /// §7.5 step 1: every file is inside the repository (`state/outside-repo`), and G15 lists
-    /// none of them (`state/dirty`). `files` are relative to the config dir.
+    /// none of them (`state/dirty`). `files` are relative to the config dir. git never follows a
+    /// symlink, so a file is also judged by its real path, and by each symlinked folder on its
+    /// way (DECISIONS 145 (a)): a committed link can't hide a changed or outside file.
     fn check_committed(&self, files: &[PathBuf], repo: &RepoInfo) -> Result<()> {
         let mut specs = Vec::new();
-        // Each file's path from the top level, as G15 prints it.
+        // For each file, the paths from the top level G15 is asked about and may print.
         let mut tops = Vec::new();
         for file in files {
             let Some(top) = from_top(&repo.prefix, file) else {
@@ -298,7 +300,17 @@ impl<R: GitRunner> GitStore<R> {
                 return Err(dirty(&shown_file(file), 0));
             };
             specs.push(format!(":(literal){spec}"));
-            tops.push(top);
+            // The links on its way and its real path, as paths from the top level.
+            let mut paths = linked_folders(&repo.top_level, &top);
+            match real_top(&repo.top_level, &top) {
+                Real::Outside => return Err(outside_repo(file)),
+                Real::Inside(None) => return Err(dirty(&shown_file(file), 0)),
+                Real::Inside(Some(real)) if real != top => paths.push(real),
+                _ => {}
+            }
+            specs.extend(paths.iter().map(|path| format!(":(top,literal){path}")));
+            paths.insert(0, top);
+            tops.push(paths);
         }
         let mut args = vec![
             "status",
@@ -316,16 +328,17 @@ impl<R: GitRunner> GitStore<R> {
         let entries = status_paths(&out.stdout);
         // Named as escadre.yaml writes them, in config order; an entry no file explains (where a
         // rename came from) still counts, as git printed it.
+        let explains = |entry: &str, paths: &[String]| paths.iter().any(|p| covers(entry, p));
         let mut names: Vec<String> = files
             .iter()
             .zip(&tops)
-            .filter(|(_, top)| entries.iter().any(|entry| covers(entry, top)))
+            .filter(|(_, paths)| entries.iter().any(|entry| explains(entry, paths)))
             .map(|(file, _)| shown_file(file))
             .collect();
         names.extend(
             entries
                 .iter()
-                .filter(|entry| !tops.iter().any(|top| covers(entry, top)))
+                .filter(|entry| !tops.iter().any(|paths| explains(entry, paths)))
                 .map(|entry| shown_name(entry)),
         );
         match names.first() {
@@ -379,12 +392,11 @@ impl<R: GitRunner> GitStore<R> {
         let (remote, state_ref) = (&self.remote, &self.state_ref);
         // The remote wrote it: shown without control or format characters, and judged once
         // they're gone, so a hidden one can't split a token (DECISIONS 140 (a), (c)).
-        let shown = sanitize_line(written);
-        let secret = looks_secret(&shown);
+        let shown = shown_unless_secret(written);
         if in_checkout(&repo.top_level, written) {
-            let file = match secret {
-                true => format!("another file of this checkout {NOT_SHOWN}"),
-                false => shown,
+            let file = match shown {
+                None => format!("another file of this checkout {NOT_SHOWN}"),
+                Some(shown) => shown,
             };
             return Err(state_error(
                 "state/other-config",
@@ -392,9 +404,9 @@ impl<R: GitRunner> GitStore<R> {
                 "give this file its own state with prefix: refs/escadre/<name> under state",
             ));
         }
-        let moved = match secret {
-            true => format!("another file, which this checkout doesn't have {NOT_SHOWN}"),
-            false => format!("{shown}, which this checkout doesn't have"),
+        let moved = match shown {
+            None => format!("another file, which this checkout doesn't have {NOT_SHOWN}"),
+            Some(shown) => format!("{shown}, which this checkout doesn't have"),
         };
         let message = format!("{state_ref} on {remote} was written for {moved}");
         if locked {
@@ -1054,11 +1066,9 @@ fn subject(commit: &[u8]) -> String {
 /// is sanitized, then left out when it's empty or looks like a secret.
 fn saved_by(who: Option<&str>, subject: &str) -> String {
     let who = shown_who(who);
-    let subject = sanitize_line(subject);
-    let subject = subject.trim();
-    match subject.is_empty() || looks_secret(subject) {
-        true => who,
-        false => format!("{who}, {subject}"),
+    match shown_unless_secret(subject) {
+        Some(subject) if !subject.trim().is_empty() => format!("{who}, {}", subject.trim()),
+        _ => who,
     }
 }
 
@@ -1076,14 +1086,63 @@ fn from_top(prefix: &str, file: &Path) -> Option<String> {
     }
 }
 
-/// The paths of G15's `-z` entries, `XY <path>`; a rename or copy also names where it came from.
+/// Where a config file's real path leads (`real_top`).
+enum Real {
+    /// It can't be resolved, as when it's missing: git judges it by its path alone.
+    Unknown,
+    /// Outside the top level, or into its `.git`: no commit holds it.
+    Outside,
+    /// Its path from the top level, `None` when that isn't UTF-8 (git can't be handed it).
+    Inside(Option<String>),
+}
+
+/// Where the file at `top`, a path from the top level, really is: every symlink on its way
+/// followed, the top level's own included.
+fn real_top(top_level: &Path, top: &str) -> Real {
+    let Ok(real) = top_level.join(top).canonicalize() else {
+        return Real::Unknown;
+    };
+    let top_level = top_level
+        .canonicalize()
+        .unwrap_or_else(|_| top_level.to_path_buf());
+    match real.strip_prefix(&top_level) {
+        Ok(path)
+            if path
+                .components()
+                .next()
+                .is_some_and(|c| c.as_os_str() != ".git") =>
+        {
+            Real::Inside(path.to_str().map(str::to_string))
+        }
+        _ => Real::Outside,
+    }
+}
+
+/// The folders on the way to `top` (a path from the top level) that are symlinks: git lists a
+/// changed link by its own path and never past it.
+fn linked_folders(top_level: &Path, top: &str) -> Vec<String> {
+    let mut folders = Vec::new();
+    let mut folder = PathBuf::new();
+    let parts: Vec<_> = Path::new(top).components().collect();
+    for part in parts.iter().take(parts.len().saturating_sub(1)) {
+        folder.push(part);
+        if std::fs::symlink_metadata(top_level.join(&folder)).is_ok_and(|m| m.is_symlink()) {
+            folders.push(folder.to_string_lossy().into_owned());
+        }
+    }
+    folders
+}
+
+/// The paths of G15's `-z` entries, `XY <path>`; a rename or copy, staged or not, also names
+/// where it came from.
 fn status_paths(stdout: &[u8]) -> Vec<String> {
     let mut fields = stdout.split(|b| *b == 0).filter(|field| !field.is_empty());
     let mut paths = Vec::new();
     while let Some(entry) = fields.next() {
         let path = entry.get(3..).unwrap_or_default();
         paths.push(String::from_utf8_lossy(path).into_owned());
-        if matches!(entry.first(), Some(b'R' | b'C')) {
+        // In either column: a rename git sees in the working tree is ` R`.
+        if entry.iter().take(2).any(|b| matches!(b, b'R' | b'C')) {
             paths.extend(
                 fields
                     .next()
@@ -1107,11 +1166,7 @@ fn shown_file(file: &Path) -> String {
 /// A file name from `escadre.yaml` or the checkout, as messages show it: sanitized, and hidden
 /// when it then looks like a secret (DECISIONS 129 R7).
 fn shown_name(name: &str) -> String {
-    let shown = sanitize_line(name);
-    match looks_secret(&shown) {
-        true => format!("a file {NOT_SHOWN}"),
-        false => shown,
-    }
+    shown_unless_secret(name).unwrap_or_else(|| format!("a file {NOT_SHOWN}"))
 }
 
 /// `state/dirty` naming `first` (as shown), and how many `more` files aren't committed.

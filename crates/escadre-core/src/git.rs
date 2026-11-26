@@ -11,6 +11,7 @@ use std::path::{Component, Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::Arc;
 
+use escadre_provider::kit::import::looks_secret;
 use escadre_provider::{Diagnostic, Error, Result};
 
 use crate::probe::find_executable;
@@ -100,10 +101,13 @@ pub const GIT_ENV_ALLOWLIST: &[&str] = &[
 
 /// Set on every call over whatever was handed: git fails instead of prompting, and only these
 /// transports run, so `ext::` never starts a command (DECISIONS 130 (f)).
-const ALWAYS_SET: [(&str, &str); 3] = [
+/// And in a partial clone, git never fetches a missing object by itself, so a reading command
+/// fetches nothing it didn't ask for (DECISIONS 145 (e); git before 2.45 ignores it).
+const ALWAYS_SET: [(&str, &str); 4] = [
     ("GIT_TERMINAL_PROMPT", "0"),
     ("GIT_ALLOW_PROTOCOL", "file:git:http:https:ssh"),
     ("GIT_PROTOCOL_FROM_USER", "0"),
+    ("GIT_NO_LAZY_FETCH", "1"),
 ];
 
 /// Who `commit-tree` names as author and committer.
@@ -291,6 +295,14 @@ const LINE_MAX: usize = 200;
 /// token past `looks_secret`, and at most 200 characters long, so it can't flood a log.
 pub fn sanitize_line(line: &str) -> String {
     strip_unprintable(line).chars().take(LINE_MAX).collect()
+}
+
+/// `line` as `sanitize_line` shows it, or `None` when it looks like a secret once its hidden
+/// characters are gone. It's judged whole, before the cut, so a token across character 200 isn't
+/// shown in part (DECISIONS 136 (d), 145 (d)).
+pub(crate) fn shown_unless_secret(line: &str) -> Option<String> {
+    let line = strip_unprintable(line);
+    (!looks_secret(&line)).then(|| line.chars().take(LINE_MAX).collect())
 }
 
 fn strip_unprintable(line: &str) -> String {

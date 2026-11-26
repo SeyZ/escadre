@@ -37,10 +37,11 @@ const FIXED: [&str; 16] = [
 ];
 
 /// What every call adds to the environment, whatever it's handed.
-const ADDED: [(&str, &str); 3] = [
+const ADDED: [(&str, &str); 4] = [
     ("GIT_TERMINAL_PROMPT", "0"),
     ("GIT_ALLOW_PROTOCOL", "file:git:http:https:ssh"),
     ("GIT_PROTOCOL_FROM_USER", "0"),
+    ("GIT_NO_LAZY_FETCH", "1"),
 ];
 
 /// Variables the shell running a fake `git` exports by itself.
@@ -238,6 +239,7 @@ fn hands_git_the_environment_minus_secrets_and_the_callers_git_context() {
         ("GIT_TERMINAL_PROMPT", "1"),
         ("GIT_ALLOW_PROTOCOL", "ext:file"),
         ("GIT_PROTOCOL_FROM_USER", "1"),
+        ("GIT_NO_LAZY_FETCH", "0"),
     ]));
     let scrub = vec![
         "SLACK_BOT_TOKEN".into(),

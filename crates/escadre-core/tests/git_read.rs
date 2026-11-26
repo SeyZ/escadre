@@ -1190,6 +1190,8 @@ fn never_shows_a_secret_looking_config_trailer() {
     ]
     .into_iter()
     .chain(INVISIBLE.map(|c| format!("old/{}.yaml", token.replacen('h', &format!("h{c}"), 1))))
+    // Judged before the 200-character cut, so a token across it isn't shown in part.
+    .chain([format!("old/{} {token}.yaml", "a".repeat(192))])
     {
         push_state(&fixture, ONE_AGENT, &saved(&written));
         let snapshot = store_in(&fixture.work, fixture.spawn()).read().unwrap();
