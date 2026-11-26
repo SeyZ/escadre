@@ -226,6 +226,13 @@ fn g15(paths: &[&str]) -> Vec<String> {
     args
 }
 
+/// The index check after G15: every real path read, from the top level (DECISIONS 146 (b)).
+fn ls_files(paths: &[&str]) -> Vec<String> {
+    let mut args = call(&["ls-files", "-z", "--error-unmatch", "--"]);
+    args.extend(paths.iter().map(|path| format!(":(top,literal){path}")));
+    args
+}
+
 fn g16() -> Vec<String> {
     call(&["symbolic-ref", "-q", "HEAD"])
 }
@@ -411,6 +418,11 @@ fn checks_that_every_config_file_is_committed_on_a_branch_with_its_full_history(
             "roles/reviewer.md",
             "skills/triage/SKILL.md",
         ]),
+        ls_files(&[
+            "escadre.yaml",
+            "roles/reviewer.md",
+            "skills/triage/SKILL.md",
+        ]),
         g16(),
     ]);
     assert_eq!(git.calls(), expected);
@@ -568,6 +580,10 @@ fn checks_files_above_the_config_directory_that_are_in_the_repository() {
         git.calls()[3],
         g15(&["escadre.yaml", "../shared/roles/x.md"])
     );
+    assert_eq!(
+        git.calls()[4],
+        ls_files(&["fleets/us/escadre.yaml", "fleets/shared/roles/x.md"])
+    );
     // git names it from the top level; the message names it as escadre.yaml does.
     write(
         &fixture.work,
@@ -597,7 +613,7 @@ fn a_detached_head_is_state_detached() {
         )
     );
     let mut expected = g1_to_g3();
-    expected.extend([g15(&["escadre.yaml"]), g16()]);
+    expected.extend([g15(&["escadre.yaml"]), ls_files(&["escadre.yaml"]), g16()]);
     assert_eq!(git.calls(), expected);
     assert_eq!(origin_refs(&fixture), refs);
 }
@@ -907,6 +923,10 @@ fn a_check_git_cant_answer_fails_closed() {
             "can't lock the state on origin: unable to read the index",
         ),
         (
+            &["ls-files"][..],
+            "can't lock the state on origin: unable to read the index",
+        ),
+        (
             &["symbolic-ref"][..],
             "can't lock the state on origin: unable to read the index",
         ),
@@ -924,6 +944,23 @@ fn a_check_git_cant_answer_fails_closed() {
             "{args:?}"
         );
     }
+    // An unmatched path it then lists anyway can't be told apart either.
+    let git = recording_in(&fixture, &fixture.work);
+    let out = GitOutput {
+        code: 1,
+        stdout: b"escadre.yaml\0".to_vec(),
+        stderr: "fatal: unable to read the index\n".into(),
+    };
+    git.answer(&["ls-files"], 1, out);
+    let mut store = store_in(&fixture.work, git.clone(), false);
+    assert_eq!(
+        diagnostic(check(&mut store, &fixture.work)),
+        state_error(
+            "state/git-failed",
+            "can't lock the state on origin: unable to read the index",
+            "check that git ls-remote origin works in this directory"
+        )
+    );
     let source = save_from_a_branch(&fixture);
     let git = recording_in(&fixture, &fixture.work);
     git.fail(&["merge-base"], 1, 128, "fatal: unable to read the index\n");
@@ -1358,4 +1395,189 @@ fn a_committed_symlink_into_the_git_directory_is_state_outside_repo() {
         diagnostic(check(&mut store, &fixture.work)),
         outside_repo("roles/reviewer.md")
     );
+}
+
+fn chained(path: &str) -> Diagnostic {
+    state_error(
+        "state/outside-repo",
+        &format!("{path} is a link to another link, so Escadre can't check what it reads"),
+        "point it straight at the file",
+    )
+}
+
+#[test]
+fn a_link_to_another_link_is_refused_for_a_file_or_a_folder() {
+    // A file chain and a folder chain, committed, then the middle link pointed elsewhere.
+    for (link, target, mid, named) in [
+        (
+            "roles/reviewer.md",
+            "../shared/mid.md",
+            "shared/mid.md",
+            "roles/reviewer.md",
+        ),
+        (
+            "skills/s",
+            "../shared/mid",
+            "shared/mid",
+            "skills/s/SKILL.md",
+        ),
+    ] {
+        let fixture = GitFixture::new();
+        write(
+            &fixture.work,
+            &[
+                ("escadre.yaml", LINKED),
+                ("roles/reviewer.md", "Review.\n"),
+                ("skills/s/SKILL.md", "# S\n"),
+                ("shared/a.md", "A\n"),
+                ("shared/b.md", "B\n"),
+                ("shared/skill/SKILL.md", "# S\n"),
+                ("shared/other/SKILL.md", "# O\n"),
+            ],
+        );
+        let (first, second) = match link {
+            "skills/s" => {
+                std::fs::remove_dir_all(fixture.work.join(link)).unwrap();
+                ("skill", "other")
+            }
+            _ => {
+                std::fs::remove_file(fixture.work.join(link)).unwrap();
+                ("a.md", "b.md")
+            }
+        };
+        symlink(&fixture.work, link, Path::new(target));
+        symlink(&fixture.work, mid, Path::new(first));
+        fixture.commit(&fixture.work, "Link the reviewer");
+        let git = recording_in(&fixture, &fixture.work);
+        let mut store = store_in(&fixture.work, git.clone(), false);
+        assert_eq!(
+            diagnostic(check(&mut store, &fixture.work)),
+            chained(named),
+            "{link}"
+        );
+        // Refused before git is asked about it.
+        assert_eq!(git.calls(), g1_to_g3(), "{link}");
+        std::fs::remove_file(fixture.work.join(mid)).unwrap();
+        symlink(&fixture.work, mid, Path::new(second));
+        assert_eq!(
+            diagnostic(check(&mut store, &fixture.work)),
+            chained(named),
+            "{link}"
+        );
+    }
+}
+
+#[test]
+fn a_link_to_a_link_through_an_absolute_path_is_refused_too() {
+    let fixture = GitFixture::new();
+    write(
+        &fixture.work,
+        &[("escadre.yaml", REVIEWER), ("shared/a.md", "A\n")],
+    );
+    let work = fixture.work.canonicalize().unwrap();
+    symlink(
+        &fixture.work,
+        "roles/reviewer.md",
+        &work.join("shared/mid.md"),
+    );
+    symlink(&fixture.work, "shared/mid.md", Path::new("a.md"));
+    fixture.commit(&fixture.work, "Link the reviewer");
+    let mut store = store_in(&fixture.work, fixture.spawn(), false);
+    assert_eq!(
+        diagnostic(check(&mut store, &fixture.work)),
+        chained("roles/reviewer.md")
+    );
+}
+
+#[test]
+fn a_file_in_a_nested_repository_is_state_dirty_named_or_linked() {
+    for (role, link) in [
+        ("./vendor/x.md", None),
+        ("./roles/reviewer.md", Some("../vendor/.git/description")),
+        ("./roles/reviewer.md", Some("../vendor/x.md")),
+    ] {
+        let fixture = GitFixture::new();
+        let yaml = format!("agents:\n  reviewer:\n    provider: claude-code\n    role: {role}\n");
+        write(&fixture.work, &[("escadre.yaml", yaml.as_str())]);
+        if let Some(target) = link {
+            symlink(&fixture.work, "roles/reviewer.md", Path::new(target));
+        }
+        fixture.commit(&fixture.work, "Add the reviewer");
+        // A repository of its own, which the checkout's index doesn't hold.
+        let vendor = fixture.work.join("vendor");
+        std::fs::create_dir_all(&vendor).unwrap();
+        fixture.git(&vendor, &["init", "-q"]);
+        write(&vendor, &[("x.md", "Review.\n")]);
+        let named = role.trim_start_matches("./");
+        let git = recording_in(&fixture, &fixture.work);
+        let mut store = store_in(&fixture.work, git.clone(), false);
+        assert_eq!(
+            diagnostic(check(&mut store, &fixture.work)),
+            dirty(&format!(
+                "{named} isn't committed, so the state couldn't name the commit it came from"
+            )),
+            "{role} {link:?}"
+        );
+    }
+}
+
+#[test]
+fn asks_git_whether_every_real_path_is_in_the_index_in_one_call() {
+    let fixture = GitFixture::new();
+    write(
+        &fixture.work,
+        &[
+            ("escadre.yaml", LINKED),
+            ("shared/reviewer.md", "Review.\n"),
+            ("shared/skill/SKILL.md", "# S\n"),
+        ],
+    );
+    symlink(
+        &fixture.work,
+        "roles/reviewer.md",
+        Path::new("../shared/reviewer.md"),
+    );
+    symlink(&fixture.work, "skills/s", Path::new("../shared/skill"));
+    fixture.commit(&fixture.work, "Link the reviewer");
+    let git = recording_in(&fixture, &fixture.work);
+    let mut store = store_in(&fixture.work, git.clone(), false);
+    assert_eq!(check(&mut store, &fixture.work), Ok(()));
+    assert_eq!(
+        git.calls()[4],
+        ls_files(&[
+            "escadre.yaml",
+            "roles/reviewer.md",
+            "shared/reviewer.md",
+            "skills/s",
+            "shared/skill/SKILL.md",
+        ])
+    );
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn a_link_to_a_file_whose_real_path_isnt_utf8_is_state_dirty() {
+    use std::ffi::OsStr;
+    use std::os::unix::ffi::OsStrExt;
+    let fixture = GitFixture::new();
+    write(&fixture.work, &[("escadre.yaml", REVIEWER)]);
+    std::fs::create_dir_all(fixture.work.join("shared")).unwrap();
+    std::fs::write(
+        fixture.work.join(OsStr::from_bytes(b"shared/r\xff.md")),
+        "Review.\n",
+    )
+    .unwrap();
+    let target = OsStr::from_bytes(b"../shared/r\xff.md");
+    symlink(&fixture.work, "roles/reviewer.md", Path::new(target));
+    fixture.commit(&fixture.work, "Link the reviewer");
+    let git = recording_in(&fixture, &fixture.work);
+    let mut store = store_in(&fixture.work, git.clone(), false);
+    assert_eq!(
+        diagnostic(check(&mut store, &fixture.work)),
+        dirty(
+            "roles/reviewer.md isn't committed, so the state couldn't name the commit it came from"
+        )
+    );
+    // Refused before git is asked about it.
+    assert_eq!(git.calls(), g1_to_g3());
 }

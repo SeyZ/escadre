@@ -283,14 +283,18 @@ impl<R: GitRunner> GitStore<R> {
         Ok(ahead.then(|| as_warning(self.ahead(source))))
     }
 
-    /// §7.5 step 1: every file is inside the repository (`state/outside-repo`), and G15 lists
-    /// none of them (`state/dirty`). `files` are relative to the config dir. git never follows a
-    /// symlink, so a file is also judged by its real path, and by each symlinked folder on its
-    /// way (DECISIONS 145 (a)): a committed link can't hide a changed or outside file.
+    /// §7.5 step 1: every file is inside the repository (`state/outside-repo`), G15 lists none
+    /// of them, and G19 finds each in the checkout's own index (`state/dirty`). `files` are relative to
+    /// the config dir. git never follows a symlink, so a file is also judged by its real path
+    /// and by each link on its way (DECISIONS 145 (a)), a link to another link is refused, and
+    /// a path the index doesn't hold, as one in a nested repository, isn't committed
+    /// (DECISIONS 146).
     fn check_committed(&self, files: &[PathBuf], repo: &RepoInfo) -> Result<()> {
         let mut specs = Vec::new();
-        // For each file, the paths from the top level G15 is asked about and may print.
+        // For each file, the paths from the top level G15 is asked about and may print, and the
+        // paths it reads, which G19 must find.
         let mut tops = Vec::new();
+        let mut reads = Vec::new();
         for file in files {
             let Some(top) = from_top(&repo.prefix, file) else {
                 return Err(outside_repo(file));
@@ -300,17 +304,22 @@ impl<R: GitRunner> GitStore<R> {
                 return Err(dirty(&shown_file(file), 0));
             };
             specs.push(format!(":(literal){spec}"));
-            // The links on its way and its real path, as paths from the top level.
-            let mut paths = linked_folders(&repo.top_level, &top);
-            match real_top(&repo.top_level, &top) {
-                Real::Outside => return Err(outside_repo(file)),
-                Real::Inside(None) => return Err(dirty(&shown_file(file), 0)),
-                Real::Inside(Some(real)) if real != top => paths.push(real),
-                _ => {}
-            }
+            let (mut read, real) = match resolve(&repo.top_level, &top) {
+                Resolved::Outside => return Err(outside_repo(file)),
+                Resolved::Chain => return Err(chained(file)),
+                Resolved::NotUtf8 => return Err(dirty(&shown_file(file), 0)),
+                Resolved::Inside { links, real } => (links, real),
+            };
+            // A file that can't be resolved, as when it's missing, is judged by its path.
+            read.push(real.unwrap_or_else(|| top.clone()));
+            // A missing file behind a link to it is that link.
+            read.dedup();
+            let mut paths: Vec<String> =
+                read.iter().filter(|path| **path != top).cloned().collect();
             specs.extend(paths.iter().map(|path| format!(":(top,literal){path}")));
             paths.insert(0, top);
             tops.push(paths);
+            reads.push(read);
         }
         let mut args = vec![
             "status",
@@ -326,13 +335,35 @@ impl<R: GitRunner> GitStore<R> {
             return Err(self.exited(Op::Lock, "status", &out));
         }
         let entries = status_paths(&out.stdout);
+        let tracked: Vec<String> = reads
+            .iter()
+            .flatten()
+            .map(|path| format!(":(top,literal){path}"))
+            .collect();
+        let mut args = vec!["ls-files", "-z", "--error-unmatch", "--"];
+        args.extend(tracked.iter().map(String::as_str));
+        let out = self.git(&args)?;
+        // 1: a path the index doesn't hold, which stdout then leaves out.
+        if !matches!(out.code, 0 | 1) {
+            return Err(self.exited(Op::Lock, "ls-files", &out));
+        }
+        let listed: Vec<_> = out
+            .stdout
+            .split(|b| *b == 0)
+            .map(String::from_utf8_lossy)
+            .collect();
+        let untracked = |read: &[String]| {
+            out.code == 1 && read.iter().any(|path| !listed.iter().any(|l| l == path))
+        };
         // Named as escadre.yaml writes them, in config order; an entry no file explains (where a
         // rename came from) still counts, as git printed it.
         let explains = |entry: &str, paths: &[String]| paths.iter().any(|p| covers(entry, p));
         let mut names: Vec<String> = files
             .iter()
-            .zip(&tops)
-            .filter(|(_, paths)| entries.iter().any(|entry| explains(entry, paths)))
+            .zip(tops.iter().zip(&reads))
+            .filter(|(_, (paths, read))| {
+                entries.iter().any(|entry| explains(entry, paths)) || untracked(read)
+            })
             .map(|(file, _)| shown_file(file))
             .collect();
         names.extend(
@@ -343,6 +374,7 @@ impl<R: GitRunner> GitStore<R> {
         );
         match names.first() {
             Some(first) => Err(dirty(first, names.len() - 1)),
+            None if out.code == 1 => Err(self.exited(Op::Lock, "ls-files", &out)),
             None => Ok(()),
         }
     }
@@ -1086,51 +1118,98 @@ fn from_top(prefix: &str, file: &Path) -> Option<String> {
     }
 }
 
-/// Where a config file's real path leads (`real_top`).
-enum Real {
-    /// It can't be resolved, as when it's missing: git judges it by its path alone.
-    Unknown,
+/// Where a config file leads once each link on its way is followed (`resolve`).
+enum Resolved {
     /// Outside the top level, or into its `.git`: no commit holds it.
     Outside,
-    /// Its path from the top level, `None` when that isn't UTF-8 (git can't be handed it).
-    Inside(Option<String>),
+    /// Through a link whose target is itself a link.
+    Chain,
+    /// A link or the real path isn't UTF-8, so git can't be handed it.
+    NotUtf8,
+    /// The links on its way and its real path, from the top level; `real` is `None` when it
+    /// can't be resolved, as when it's missing.
+    Inside {
+        links: Vec<String>,
+        real: Option<String>,
+    },
 }
 
-/// Where the file at `top`, a path from the top level, really is: every symlink on its way
-/// followed, the top level's own included.
-fn real_top(top_level: &Path, top: &str) -> Real {
-    let Ok(real) = top_level.join(top).canonicalize() else {
-        return Real::Unknown;
-    };
-    let top_level = top_level
+/// The file at `top`, a path from the top level, resolved one name at a time: each symlink in
+/// the top level is noted (git lists a changed link by its own path and never past it), and one
+/// met while following a link's target is a chain. Links outside the top level, as `/tmp`, are
+/// just followed.
+fn resolve(top_level: &Path, top: &str) -> Resolved {
+    let root = top_level
         .canonicalize()
         .unwrap_or_else(|_| top_level.to_path_buf());
-    match real.strip_prefix(&top_level) {
+    let mut real = root.clone();
+    // The names still to walk, last first, and whether a link's target brought each in.
+    let parts = |path: &Path, from_link| {
+        let parts: Vec<_> = path
+            .components()
+            .map(|part| (PathBuf::from(part.as_os_str()), from_link))
+            .collect();
+        parts.into_iter().rev()
+    };
+    let mut rest: Vec<(PathBuf, bool)> = parts(Path::new(top), false).collect();
+    let mut links = Vec::new();
+    let mut hops = 0;
+    let unresolved = |links| Resolved::Inside { links, real: None };
+    while let Some((part, from_link)) = rest.pop() {
+        match part.components().next() {
+            Some(Component::RootDir) => real = PathBuf::from("/"),
+            Some(Component::ParentDir) => {
+                real.pop();
+            }
+            Some(Component::Normal(name)) => {
+                let next = real.join(name);
+                let Ok(meta) = std::fs::symlink_metadata(&next) else {
+                    return unresolved(links);
+                };
+                if !meta.is_symlink() {
+                    real = next;
+                    continue;
+                }
+                if let Ok(link) = next.strip_prefix(&root) {
+                    if from_link {
+                        return Resolved::Chain;
+                    }
+                    let Some(link) = link.to_str() else {
+                        return Resolved::NotUtf8;
+                    };
+                    links.push(link.to_string());
+                }
+                hops += 1;
+                let target = match std::fs::read_link(&next) {
+                    Ok(target) if hops <= 40 => target,
+                    _ => return unresolved(links),
+                };
+                rest.extend(parts(&target, true));
+            }
+            _ => {}
+        }
+    }
+    // Named as the filesystem does, as `.git` for `.GIT` on a case-insensitive one.
+    let Ok(real) = real.canonicalize() else {
+        return unresolved(links);
+    };
+    match real.strip_prefix(&root) {
         Ok(path)
             if path
                 .components()
                 .next()
                 .is_some_and(|c| c.as_os_str() != ".git") =>
         {
-            Real::Inside(path.to_str().map(str::to_string))
+            match path.to_str() {
+                Some(path) => Resolved::Inside {
+                    links,
+                    real: Some(path.to_string()),
+                },
+                None => Resolved::NotUtf8,
+            }
         }
-        _ => Real::Outside,
+        _ => Resolved::Outside,
     }
-}
-
-/// The folders on the way to `top` (a path from the top level) that are symlinks: git lists a
-/// changed link by its own path and never past it.
-fn linked_folders(top_level: &Path, top: &str) -> Vec<String> {
-    let mut folders = Vec::new();
-    let mut folder = PathBuf::new();
-    let parts: Vec<_> = Path::new(top).components().collect();
-    for part in parts.iter().take(parts.len().saturating_sub(1)) {
-        folder.push(part);
-        if std::fs::symlink_metadata(top_level.join(&folder)).is_ok_and(|m| m.is_symlink()) {
-            folders.push(folder.to_string_lossy().into_owned());
-        }
-    }
-    folders
 }
 
 /// The paths of G15's `-z` entries, `XY <path>`; a rename or copy, staged or not, also names
@@ -1179,6 +1258,18 @@ fn dirty(first: &str, more: usize) -> Error {
         "state/dirty",
         format!("{files} committed, so the state couldn't name the commit it came from"),
         "commit and push it, then rerun",
+    )
+}
+
+/// `state/outside-repo`'s sibling for a link to another link (DECISIONS 146 (a)).
+fn chained(file: &Path) -> Error {
+    state_error(
+        "state/outside-repo",
+        format!(
+            "{} is a link to another link, so Escadre can't check what it reads",
+            shown_file(file)
+        ),
+        "point it straight at the file",
     )
 }
 
