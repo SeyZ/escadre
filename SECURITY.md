@@ -25,7 +25,7 @@ Escadre is below 1.0, so only the latest release gets security fixes. Upgrade be
 
 ## Scope
 
-Escadre is a CLI and a state file. It writes your agents' configuration (the files a tool reads, over SSH when the agent runs on another machine, or API objects in a provider account) and records what it manages in a state file. It never runs your agents and hosts nothing. Secrets come from your environment or `.env`: the state holds hashes, never a secret value, and no value reaches your repository or Escadre's output.
+Escadre is a CLI and a state file. It writes your agents' configuration (the files a tool reads, over SSH when the agent runs on another machine, or API objects in a provider account) and records what it manages in a state file. It never runs your agents and hosts nothing. Secrets come from your environment or `.env`: the state never holds a secret value or anything derived from one, and no value reaches your repository or Escadre's output.
 
 In scope, for example:
 

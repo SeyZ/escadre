@@ -64,7 +64,7 @@ Run `cargo fmt --all` before you commit.
 - `providers/pi`: the `pi` provider.
 - `npm/`: the `escadre` npm launcher and one binary package per platform.
 - `examples/`: complete configurations. `pnpm test` validates and plans each one.
-- `docs/`: guides, starting with [Writing a Provider](docs/providers.md).
+- `docs/`: the guide to [Writing a Provider](docs/providers.md).
 - `scripts/`: the package and example tests, and a generator for the provider kit's JSON fixtures.
 
 ## Adding a Provider
