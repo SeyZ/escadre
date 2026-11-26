@@ -295,6 +295,14 @@ fn checks_hosts_accounts_resource_ids_and_labels() {
             not("agents.reviewer.resources[0].port", "a port"),
         ),
         (
+            Box::new(|v| first_resource(v)["port"] = json!(65536)),
+            not("agents.reviewer.resources[0].port", "a port"),
+        ),
+        (
+            Box::new(|v| first_resource(v)["port"] = json!("22")),
+            not("agents.reviewer.resources[0].port", "a port"),
+        ),
+        (
             Box::new(|v| {
                 v["agents"]["researcher"]["resources"]["api://ANTHROPIC_API_KEY/agents/researcher"]
                     ["account"] = json!("anthropic key")
@@ -333,6 +341,125 @@ fn checks_hosts_accounts_resource_ids_and_labels() {
         let message = expected.message.clone();
         assert_eq!(refused(change, &[]), expected, "{message}");
     }
+}
+
+/// `state/invalid` for the record at `path`, whose id doesn't agree with its `host` and `account`.
+fn mismatched(path: &str) -> Diagnostic {
+    invalid(&format!(
+        "state.json: {path} has an id that doesn't match its host or account"
+    ))
+}
+
+/// Moves `agent`'s first resource under the id `id`, last.
+fn rekey(value: &mut Value, agent: &str, id: &str) {
+    let resources = value["agents"][agent]["resources"].as_object_mut().unwrap();
+    let first = resources.keys().next().unwrap().clone();
+    let resource = resources.shift_remove(&first).unwrap();
+    resources.insert(id.into(), resource);
+}
+
+#[test]
+fn refuses_a_resource_whose_id_doesnt_match_its_host_or_account() {
+    let api = "api://ANTHROPIC_API_KEY/agents/researcher";
+    let cases: Vec<Case> = vec![
+        // ssh://K/ only on the record of host K, without an account.
+        (
+            Box::new(|v| first_resource(v)["host"] = json!("agents-2.internal")),
+            mismatched("agents.reviewer.resources[0]"),
+        ),
+        (
+            Box::new(|v| {
+                first_resource(v)
+                    .as_object_mut()
+                    .unwrap()
+                    .shift_remove("host");
+            }),
+            mismatched("agents.reviewer.resources[0]"),
+        ),
+        (
+            Box::new(|v| first_resource(v)["account"] = json!("ANTHROPIC_API_KEY")),
+            mismatched("agents.reviewer.resources[0]"),
+        ),
+        // api://V/ only on the record of account V, without a host.
+        (
+            Box::new(move |v| {
+                v["agents"]["researcher"]["resources"][api]["account"] = json!("OTHER_API_KEY")
+            }),
+            mismatched("agents.researcher.resources[0]"),
+        ),
+        (
+            Box::new(move |v| {
+                v["agents"]["researcher"]["resources"][api]["host"] = json!("agents-1.internal")
+            }),
+            mismatched("agents.researcher.resources[0]"),
+        ),
+        (
+            Box::new(move |v| {
+                v["agents"]["researcher"]["resources"][api]
+                    .as_object_mut()
+                    .unwrap()
+                    .shift_remove("account");
+            }),
+            mismatched("agents.researcher.resources[0]"),
+        ),
+        // file: only on a record of this machine.
+        (
+            Box::new(|v| rekey(v, "reviewer", "file:/home/deploy/agents/reviewer/CLAUDE.md")),
+            mismatched("agents.reviewer.resources[1]"),
+        ),
+        (
+            Box::new(|v| rekey(v, "researcher", "file:/agents/researcher")),
+            mismatched("agents.researcher.resources[0]"),
+        ),
+        // A host that is a prefix of the id's host isn't its host.
+        (
+            Box::new(|v| first_resource(v)["host"] = json!("agents-1.intern")),
+            mismatched("agents.reviewer.resources[0]"),
+        ),
+        // A retiring record is checked as well.
+        (
+            Box::new(|v| {
+                reviewer(v)["retiring"]["resources"]["ssh://agents-1.internal/file:/x"] = json!({
+                    "label": "x", "hash": format!("sha256-{}", "ab".repeat(32))
+                })
+            }),
+            mismatched("agents.reviewer.retiring.resources[0]"),
+        ),
+    ];
+    for (change, expected) in cases {
+        let message = expected.message.clone();
+        assert_eq!(refused(change, &[]), expected, "{message}");
+    }
+    // A record of this machine has neither.
+    let mut value = full();
+    rekey(
+        &mut value,
+        "reviewer",
+        "file:/home/deploy/agents/reviewer/CLAUDE.md",
+    );
+    let local = reviewer(&mut value)["resources"]["file:/home/deploy/agents/reviewer/CLAUDE.md"]
+        .as_object_mut()
+        .unwrap();
+    for field in ["host", "user", "port"] {
+        local.shift_remove(field);
+    }
+    assert!(read_pushed(value.to_string().as_bytes(), "state.json", &[]).is_ok());
+}
+
+#[test]
+fn names_a_key_of_at_most_64_characters_and_a_longer_one_by_position() {
+    let shown = "a".repeat(64);
+    assert_eq!(
+        refused(|v| v["agents"][&shown] = json!({ "note": 1 }), &[]),
+        invalid(&format!(
+            "state.json has an unknown field \"note\" at agents.{shown}"
+        ))
+    );
+    let long = "a".repeat(65);
+    assert_eq!(
+        refused(|v| v["agents"][&long] = json!({ "note": 1 }), &[]),
+        invalid("state.json has an unknown field \"note\" at agents[2]")
+    );
 }
 
 #[test]

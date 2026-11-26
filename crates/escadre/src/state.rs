@@ -153,7 +153,13 @@ fn push(
     }
     let snapshot = match store.snapshot(report, &[]) {
         Ok(snapshot) => snapshot,
-        Err(error) => {
+        Err(mut error) => {
+            // Apply's fix says to apply again; here it's the push to run again.
+            if error.code == "state/lock-lost" {
+                error.fix = Some(
+                    "run escadre plan to check the state, then run escadre state push again".into(),
+                );
+            }
             report.fail(*error);
             return store.release(1, report);
         }

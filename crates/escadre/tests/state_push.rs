@@ -591,7 +591,7 @@ fn stops_with_state_lock_lost_when_its_lock_goes_before_the_read() {
         assert_eq!(
             stderr,
             format!(
-                "  ✕ this run's lock ({id}) was {how} while it ran  escadre.yaml:1:1\n    → run escadre plan to check the state, then apply again\n"
+                "  ✕ this run's lock ({id}) was {how} while it ran  escadre.yaml:1:1\n    → run escadre plan to check the state, then run escadre state push again\n"
             ),
             "{how}: said once"
         );
@@ -632,8 +632,13 @@ fn validates_the_config_before_it_reads_the_file() {
 #[test]
 fn needs_yes_with_json_even_on_a_terminal() {
     let s = site();
+    edit(&s, |v| v["agents"]["reviewer"]["owner"] = json!("@bob"));
     let saved = s.on_origin(STATE);
     let mut child = on_a_terminal(&s, &["state", "push", "state.json", "--json"]);
+    // An answer is waiting and stdin then closes: a prompt would take it and save, never hang.
+    let mut stdin = child.stdin.take().unwrap();
+    stdin.write_all(b"y\n").unwrap();
+    drop(stdin);
     let mut out = String::new();
     child
         .stdout
@@ -641,7 +646,7 @@ fn needs_yes_with_json_even_on_a_terminal() {
         .unwrap()
         .read_to_string(&mut out)
         .unwrap();
-    assert_eq!(child.wait().unwrap().code(), Some(1));
+    assert_eq!(child.wait().unwrap().code(), Some(1), "{out}");
     assert!(!out.contains("(y/N)"), "{out}");
     assert!(
         out.contains("\"code\": \"state/needs-confirmation\""),
@@ -649,4 +654,129 @@ fn needs_yes_with_json_even_on_a_terminal() {
     );
     assert_eq!(s.on_origin(STATE), saved);
     assert_eq!(s.on_origin(LOCK), None);
+}
+
+#[test]
+fn refuses_its_file_before_it_locks() {
+    let s = site();
+    let held = s.hold(&left());
+    let saved = s.on_origin(STATE);
+    let push = |s: &Shared, file: &str| {
+        run(s
+            .escadre()
+            .args(["state", "push", file, "--yes"])
+            .env("DOCS_TOKEN", "docs-canary-0001"))
+    };
+    assert_eq!(
+        push(&s, "missing.json"),
+        (
+            Some(1),
+            String::new(),
+            "  ✕ can't read missing.json: No such file or directory (os error 2)\n    → fix missing.json, then rerun escadre state push\n".to_string()
+        )
+    );
+    assert_eq!(s.on_origin(LOCK).as_deref(), Some(held.as_str()));
+    edit(&s, |v| {
+        let first = v["agents"]["reviewer"]["resources"]
+            .as_object_mut()
+            .unwrap()
+            .values_mut()
+            .next()
+            .unwrap();
+        first["label"] = json!("CLAUDE.md docs-canary-0001");
+    });
+    assert_eq!(
+        push(&s, "state.json"),
+        (
+            Some(1),
+            String::new(),
+            "  ✕ state.json has something that looks like a secret at agents.reviewer.resources[0].label\n    → remove it; state never holds secrets\n".to_string()
+        )
+    );
+    assert_eq!(s.on_origin(LOCK).as_deref(), Some(held.as_str()));
+    std::fs::write(
+        s.dir().join("state.json"),
+        "{ \"version\": 2, \"agents\": {} }\n",
+    )
+    .unwrap();
+    assert_eq!(
+        push(&s, "state.json"),
+        (
+            Some(1),
+            String::new(),
+            "  ✕ state.json was written by a newer version of Escadre\n    → upgrade escadre\n"
+                .to_string()
+        )
+    );
+    assert_eq!(s.on_origin(LOCK).as_deref(), Some(held.as_str()));
+    assert_eq!(s.on_origin(STATE), saved);
+}
+
+#[test]
+fn counts_a_shared_state_that_cant_be_read_as_0_agents_in_json() {
+    let s = site();
+    let push = |s: &Shared| {
+        let (code, stdout, _) =
+            run(s
+                .escadre()
+                .args(["state", "push", "state.json", "--yes", "--json"]));
+        assert_eq!(code, Some(0), "{stdout}");
+        let document: Value = serde_json::from_str(&stdout).unwrap();
+        document["statePush"].clone()
+    };
+    s.put_state("{ not json");
+    assert_eq!(
+        push(&s),
+        json!({ "file": "state.json", "agents": 1, "previous": 0 })
+    );
+    // A state commit without state.json holds no state at all.
+    let head = s.head();
+    s.put(
+        STATE,
+        "notes.txt",
+        b"nothing\n",
+        &format!(
+            "escadre apply\n\nWho: alice@laptop\nLock: {ID}\nConfig: escadre.yaml\nSource: {head}\n"
+        ),
+    );
+    assert_eq!(
+        push(&s),
+        json!({ "file": "state.json", "agents": 1, "previous": null })
+    );
+}
+
+#[test]
+fn says_when_it_cant_write_the_local_state() {
+    let p = project(REVIEWER);
+    p.escadre().args(["apply", "--yes"]).assert().code(0);
+    let before = p.read(".escadre/state.json");
+    let mut value: Value = serde_json::from_str(&before).unwrap();
+    value["agents"]["reviewer"]["rights"]["allow"] = json!([]);
+    std::fs::write(p.path("state.json"), value.to_string()).unwrap();
+    // The atomic write's temporary file can't be created.
+    std::fs::create_dir(p.path(".escadre/state.json.tmp")).unwrap();
+    let out = p
+        .escadre()
+        .args(["state", "push", "state.json", "--yes", "--json"])
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(1));
+    let document: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(
+        document["diagnostics"][0],
+        json!({
+            "severity": "error",
+            "code": "state/write-failed",
+            "message": "can't write .escadre/state.json: Is a directory (os error 21)",
+        })
+    );
+    assert!(document.get("statePush").is_none());
+    assert_eq!(p.read(".escadre/state.json"), before);
+    assert!(!p.path(".escadre/state.lock").exists());
+    p.escadre()
+        .args(["state", "push", "state.json", "--yes"])
+        .assert()
+        .code(1)
+        .stdout("")
+        .stderr("  ✕ can't write .escadre/state.json: Is a directory (os error 21)\n");
 }

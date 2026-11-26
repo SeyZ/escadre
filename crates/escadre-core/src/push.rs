@@ -77,10 +77,11 @@ struct Node<'v> {
 }
 
 /// §7.10 steps 1 to 3 on `bytes`, the file `file` names, in order: it's JSON, no newer Escadre
-/// wrote it, it has no unknown field, every field has its grammar, and no string looks like a
-/// secret or holds one of `values` (the configured variables' values, from the environment and
-/// `.env`). Then it is read as state, which the caller saves re-serialized. A `state/invalid`
-/// tells you to fix the file and push again.
+/// wrote it, it has no unknown field, every field has its grammar, every resource id agrees with
+/// its record's `host` and `account`, and no string looks like a secret or holds one of `values`
+/// (the configured variables' values, from the environment and `.env`). Then it is read as state,
+/// which the caller saves re-serialized. A `state/invalid` tells you to fix the file and push
+/// again.
 pub fn read_pushed(bytes: &[u8], file: &str, values: &[(String, String)]) -> Result<State> {
     let fix = format!("fix {file}, then rerun escadre state push");
     let value = state_value(bytes, file, &fix)?;
@@ -94,6 +95,11 @@ pub fn read_pushed(bytes: &[u8], file: &str, values: &[(String, String)]) -> Res
     }
     if let Some((path, what)) = check.bad_field(&nodes) {
         return Err(invalid(format!("{file}: {path} isn't {what}")));
+    }
+    if let Some(path) = mismatched(&nodes) {
+        return Err(invalid(format!(
+            "{file}: {path} has an id that doesn't match its host or account"
+        )));
     }
     if let Some(path) = check.secret(&nodes) {
         return Err(Diagnostic::error(
@@ -336,6 +342,33 @@ impl Check<'_> {
             true => format!(".{key}"),
             false => format!("[{i}]"),
         }
+    }
+}
+
+/// Where the first resource is whose id doesn't name where its record says it is.
+fn mismatched(nodes: &[Node]) -> Option<String> {
+    nodes
+        .iter()
+        .find(|node| {
+            node.shape == Shape::Resource && node.key.is_some_and(|id| !agrees(id, node.fields))
+        })
+        .map(|node| node.path.clone())
+}
+
+/// Whether the resource id `id` agrees with its record, as only an apply writes them: `ssh://K/`
+/// on host `K`, `api://V/` in account `V`, `file:` on this machine (DECISIONS 156 (c)).
+fn agrees(id: &str, fields: &Map<String, Value>) -> bool {
+    let named = |field: &str| fields.get(field).and_then(Value::as_str);
+    let under = |scheme: &str, name: &str| {
+        id.strip_prefix(scheme)
+            .and_then(|rest| rest.strip_prefix(name))
+            .is_some_and(|rest| rest.starts_with('/'))
+    };
+    match (named("host"), named("account")) {
+        (Some(host), None) => under("ssh://", host),
+        (None, Some(account)) => under("api://", account),
+        (None, None) => id.starts_with("file:"),
+        (Some(_), Some(_)) => false,
     }
 }
 
