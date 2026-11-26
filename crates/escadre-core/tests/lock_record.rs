@@ -11,9 +11,9 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use common::write_fixture;
 use escadre_core::{
-    LockInfo, LockStatus, StateLock, force_unlock, force_unlocked, host_name, lock_lost,
-    lock_status, machine_id, machine_id_from, no_lock, system_processes, takeover_status,
-    unlock_mismatch, who,
+    LockInfo, LockStatus, StateLock, force_unlock, force_unlock_with, force_unlocked, host_name,
+    lock_lost, lock_status, machine_id, machine_id_from, no_lock, system_processes,
+    takeover_status, unlock_mismatch, who,
 };
 use escadre_provider::{Diagnostic, Error};
 
@@ -684,6 +684,59 @@ fn force_unlock_removes_the_lock_with_the_right_id() {
             "removed lock 3f9a1c07b2de, taken by alice@laptop for escadre apply at 2026-11-10 14:03 UTC"
         )
     );
+}
+
+/// The names in `.escadre`, sorted.
+fn entries(dir: &Path) -> Vec<String> {
+    let mut names: Vec<String> = std::fs::read_dir(dir.join(".escadre"))
+        .unwrap()
+        .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+        .collect();
+    names.sort();
+    names
+}
+
+/// The named run releases and another takes the lock between the read and the removal: the
+/// newer lock stays, byte for byte, and is named as `--force-unlock` would name it.
+#[test]
+fn force_unlock_never_removes_a_newer_lock_taken_meanwhile() {
+    let dir = write_fixture(&[(".escadre/state.lock", EXAMPLE)]);
+    let newer = LockInfo {
+        id: Some("9b20c4d17e55".into()),
+        ..example()
+    };
+    let replace = || std::fs::write(lock_file(dir.path()), newer.to_json()).unwrap();
+    assert_eq!(
+        error_of(force_unlock_with(dir.path(), "3f9a1c07b2de", &replace)),
+        unlock_mismatch(&newer, "3f9a1c07b2de", "unused")
+    );
+    assert_eq!(read(dir.path()), newer.to_json());
+    assert_eq!(entries(dir.path()), ["state.lock"]);
+
+    let unreadable_one = || std::fs::write(lock_file(dir.path()), "").unwrap();
+    std::fs::write(lock_file(dir.path()), EXAMPLE).unwrap();
+    assert_eq!(
+        error_of(force_unlock_with(
+            dir.path(),
+            "3f9a1c07b2de",
+            &unreadable_one
+        )),
+        unreadable()
+    );
+    assert_eq!(read(dir.path()), "");
+    assert_eq!(entries(dir.path()), ["state.lock"]);
+}
+
+/// The named run releases between the read and the removal: nothing is left to remove.
+#[test]
+fn force_unlock_finds_no_lock_once_the_named_one_went_meanwhile() {
+    let dir = write_fixture(&[(".escadre/state.lock", EXAMPLE)]);
+    let release = || std::fs::remove_file(lock_file(dir.path())).unwrap();
+    assert_eq!(
+        force_unlock_with(dir.path(), "3f9a1c07b2de", &release),
+        Ok(None)
+    );
+    assert_eq!(entries(dir.path()), Vec::<String>::new());
 }
 
 #[test]

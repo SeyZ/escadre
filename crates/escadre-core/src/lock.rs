@@ -584,23 +584,51 @@ fn unlock_failed(e: &std::io::Error) -> Error {
 /// §7.3's `force_unlock`: removes the lock of the state in `dir` when its record's id is `id`,
 /// and returns that record (`force_unlocked` names it); `None` when there's no lock (`no_lock`).
 /// Err: `state/unlock-mismatch` for another or no id, `state/locked` for a lock that can't be
-/// read, `state/unlock-failed` when it can't be removed. Never creates `.escadre`.
+/// read, `state/unlock-failed` when it can't be removed. Never creates `.escadre`, and never
+/// removes a lock that isn't `id`, even one another run takes while this looks.
 pub fn force_unlock(dir: &Path, id: &str) -> Result<Option<LockInfo>> {
+    force_unlock_with(dir, id, &|| {})
+}
+
+/// `force_unlock`, calling `paused` once the lock was read and found to be `id`, before it's
+/// removed: a test hook.
+pub fn force_unlock_with(dir: &Path, id: &str, paused: &dyn Fn()) -> Result<Option<LockInfo>> {
     let path = lock_path(dir);
-    let lock = match std::fs::read(&path) {
-        Ok(bytes) => LockInfo::parse(&bytes).ok_or_else(unreadable)?,
+    let fix = "if no escadre is running, delete .escadre/state.lock";
+    let named = |bytes: &[u8]| -> Result<LockInfo> {
+        let lock = LockInfo::parse(bytes).ok_or_else(unreadable)?;
+        if lock.id.as_deref() != Some(id) {
+            return Err(unlock_mismatch(&lock, id, fix).into());
+        }
+        Ok(lock)
+    };
+    match std::fs::read(&path) {
+        Ok(bytes) => named(&bytes).map(drop)?,
         Err(e) if e.kind() == ErrorKind::NotFound => return Ok(None),
         Err(_) => return Err(unreadable().into()),
-    };
-    if lock.id.as_deref() != Some(id) {
-        let fix = "if no escadre is running, delete .escadre/state.lock";
-        return Err(unlock_mismatch(&lock, id, fix).into());
     }
-    match std::fs::remove_file(&path) {
-        Ok(()) => Ok(Some(lock)),
-        Err(e) if e.kind() == ErrorKind::NotFound => Ok(None),
-        Err(e) => Err(unlock_failed(&e)),
+    paused();
+    // The lock read may have been released and another taken since: move whichever is there
+    // aside, where no run creates or removes it, and remove it only if it's still `id`.
+    let aside = path.with_file_name(format!("state.lock.unlock-{}", std::process::id()));
+    match std::fs::rename(&path, &aside) {
+        Ok(()) => {}
+        Err(e) if e.kind() == ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(unlock_failed(&e)),
     }
+    let found = std::fs::read(&aside)
+        .map_err(|_| unreadable().into())
+        .and_then(|bytes| named(&bytes));
+    match &found {
+        Ok(_) => std::fs::remove_file(&aside).map_err(|e| unlock_failed(&e))?,
+        // Not `id`: put it back, without replacing a lock taken since.
+        Err(_) => {
+            if std::fs::hard_link(&aside, &path).is_ok() {
+                let _ = std::fs::remove_file(&aside);
+            }
+        }
+    }
+    found.map(Some)
 }
 
 /// The lock, held until dropped, on every path where Rust drops it (an early return, an error, a

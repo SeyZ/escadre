@@ -296,6 +296,25 @@ fn releases_the_lock_after_an_error_under_it() {
     assert_eq!(p.read(".escadre/state.json"), "not json\n");
 }
 
+/// §7.1 steps 4 and 5: the lock comes before the state is read, so another run's live lock
+/// stops the command before it can find the state invalid.
+#[test]
+fn locks_before_it_reads_the_state() {
+    let p = project(REVIEWER);
+    hold(&p, &left().to_json());
+    std::fs::write(p.path(".escadre/state.json"), "not json\n").unwrap();
+    for command in ["apply", "destroy"] {
+        p.escadre()
+            .args([command, "--yes"])
+            .assert()
+            .code(1)
+            .stdout("")
+            .stderr(locked(4242));
+    }
+    assert_eq!(p.read(".escadre/state.lock"), left().to_json());
+    assert_eq!(p.read(".escadre/state.json"), "not json\n");
+}
+
 #[test]
 fn takes_no_lock_for_a_config_with_errors() {
     let p = project(&REVIEWER.replace("    workspace: ./ws\n", ""));

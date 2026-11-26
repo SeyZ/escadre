@@ -926,4 +926,69 @@ mod tests {
             );
         }
     }
+
+    /// A store that only counts its unlocks.
+    struct Unlocks(Arc<Mutex<u32>>);
+
+    impl StateStore for Unlocks {
+        fn location(&self) -> String {
+            ".escadre/state.json".into()
+        }
+        fn read(&mut self) -> Result<escadre_core::Snapshot> {
+            unreachable!("never read")
+        }
+        fn check_checkout(&mut self, _files: &[PathBuf]) -> Result<()> {
+            Ok(())
+        }
+        fn lock(&mut self, _lock: LockInfo) -> Result<Vec<Diagnostic>> {
+            Ok(Vec::new())
+        }
+        fn check_source(&mut self, _snapshot: &escadre_core::Snapshot) -> Result<()> {
+            Ok(())
+        }
+        fn save(&mut self, _state: &State) -> Result<()> {
+            Ok(())
+        }
+        fn unlock(&mut self) -> Result<Vec<Diagnostic>> {
+            *self.0.lock().unwrap() += 1;
+            Ok(Vec::new())
+        }
+        fn force_unlock(&mut self, _id: &str) -> Result<escadre_core::Unlocked> {
+            unreachable!("never forced")
+        }
+    }
+
+    /// A `Store` over `Unlocks`, locked or not, and its count.
+    fn counted(locked: bool) -> (Store, Arc<Mutex<u32>>) {
+        let count = Arc::new(Mutex::new(0));
+        let mut store = Store::new(Box::new(Unlocks(count.clone())));
+        store.locked = locked;
+        (store, count)
+    }
+
+    /// M9 spec §7.1 step 10: a run that ends without `release` (an early return, a panic that
+    /// unwinds) still unlocks, once, when its `Store` goes; one that never locked doesn't.
+    #[test]
+    fn unlocks_once_when_the_store_goes_without_release() {
+        let (store, count) = counted(true);
+        drop(store);
+        assert_eq!(*count.lock().unwrap(), 1, "dropped while locked");
+
+        let (store, count) = counted(true);
+        let report = Report::json("apply", Masker::default());
+        assert_eq!(store.release(0, &report), 0);
+        assert_eq!(*count.lock().unwrap(), 1, "released, then dropped");
+
+        let (store, count) = counted(false);
+        drop(store);
+        assert_eq!(*count.lock().unwrap(), 0, "never locked");
+
+        let (store, count) = counted(true);
+        let unwound = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
+            let _store = store;
+            panic!("a bug under the lock");
+        }));
+        assert!(unwound.is_err());
+        assert_eq!(*count.lock().unwrap(), 1, "unwound while locked");
+    }
 }
