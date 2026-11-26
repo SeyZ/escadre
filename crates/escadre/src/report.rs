@@ -10,11 +10,11 @@ use escadre_core::{
     AgentAction, AgentChange, AgentStatus, ChangeReport, Columns, DriftItem, DriftKind, Found,
     LockInfo, Plan, ShownLock, StatusLine, Summary, format_diagnostic, has_errors,
     render_apply_line, render_apply_summary, render_drift, render_hint, render_plan, render_status,
-    render_valid,
+    render_valid, shared_wording,
 };
 use escadre_core::{Preview, RightsChange, render_applied, render_import_hint, render_preview};
 use escadre_provider::plugin::StderrSink;
-use escadre_provider::{Diagnostic, ImportedSecret, Unsupported};
+use escadre_provider::{Diagnostic, ImportedSecret, Location, PathSegment, Unsupported};
 use serde::Serialize;
 
 use crate::mask::Masker;
@@ -26,6 +26,16 @@ pub struct Report {
     /// Plugin stderr lines turned into `provider/stderr` warnings under `--json`. Only the
     /// plugins' reader threads and `finish` touch it, never across a call to a plugin.
     pending: Arc<Mutex<Vec<Diagnostic>>>,
+    /// M9: the state is shared, on this remote (`shared_state`).
+    shared: RefCell<Option<Shared>>,
+}
+
+/// Where the shared state lives, as diagnostics name it.
+struct Shared {
+    /// `state.remote` as written.
+    remote: String,
+    /// Where `state` sits in the config, for a diagnostic about the state that has no place yet.
+    at: Location,
 }
 
 /// The `--json` document. Each optional part is there exactly when the text output would print it.
@@ -188,6 +198,7 @@ impl Report {
             json: None,
             masker,
             pending: Arc::default(),
+            shared: RefCell::new(None),
         }
     }
 
@@ -217,6 +228,7 @@ impl Report {
             json: Some(RefCell::new(document)),
             masker,
             pending: Arc::default(),
+            shared: RefCell::new(None),
         }
     }
 
@@ -262,14 +274,37 @@ impl Report {
         stdout(&self.masker.apply(text));
     }
 
+    /// The state lives on `remote` (M9 spec §4.3): from now on, every diagnostic that names
+    /// `.escadre/state.json` names it as the git backend does (`shared_wording`), and one about
+    /// the state (path `state`) without a place points at `at`, where `state` is in the config.
+    pub fn shared_state(&self, remote: &str, at: Location) {
+        *self.shared.borrow_mut() = Some(Shared {
+            remote: remote.to_string(),
+            at,
+        });
+    }
+
+    /// `d` as the backend names the state.
+    fn worded(&self, d: &Diagnostic) -> Diagnostic {
+        let Some(shared) = &*self.shared.borrow() else {
+            return d.clone();
+        };
+        let mut d = shared_wording(d.clone(), &shared.remote);
+        if d.location.is_none() && d.path == [PathSegment::from("state")] {
+            d.location = Some(shared.at.clone());
+        }
+        d
+    }
+
     /// Each diagnostic on stderr, or into the document.
     pub fn diagnostics(&self, diagnostics: &[Diagnostic]) {
+        let diagnostics: Vec<Diagnostic> = diagnostics.iter().map(|d| self.worded(d)).collect();
         if self.json.is_some() {
-            self.document(|d| d.diagnostics.extend_from_slice(diagnostics));
+            self.document(|d| d.diagnostics.extend(diagnostics));
             return;
         }
         let mut stderr = std::io::stderr().lock();
-        for d in diagnostics {
+        for d in &diagnostics {
             let line = self.masker.apply(&format_diagnostic(d, self.color));
             let _ = writeln!(stderr, "{line}");
         }

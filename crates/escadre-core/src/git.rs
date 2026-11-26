@@ -11,7 +11,7 @@ use std::path::{Component, Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::Arc;
 
-use escadre_provider::kit::import::looks_secret;
+use escadre_provider::kit::import::{NOT_SHOWN, looks_secret};
 use escadre_provider::{Diagnostic, Error, Result};
 
 use crate::probe::find_executable;
@@ -264,8 +264,13 @@ fn no_git() -> Error {
 /// `remote:`, without a leading `fatal: ` or `error: `; when every line starts with `remote:`,
 /// the first one, prefix kept; empty when stderr has no line. Every URL's userinfo becomes
 /// `***`, and the line is sanitized (`sanitize_line`). Secret values are the CLI masker's to
-/// hide.
+/// hide: `GitStore::masking` hands it the line before it's cut.
 pub fn git_line(stderr: &str) -> String {
+    masked_git_line(stderr, &unmasked)
+}
+
+/// `git_line`, its text masked with `mask` before it's judged and cut (`shown_line`).
+pub(crate) fn masked_git_line(stderr: &str, mask: &dyn Fn(&str) -> String) -> String {
     let lines: Vec<&str> = stderr
         .lines()
         .map(str::trim)
@@ -278,14 +283,27 @@ pub fn git_line(stderr: &str) -> String {
             .unwrap_or(line),
         None => lines.first().copied().unwrap_or_default(),
     };
-    shown_line(line)
+    shown_line(line, mask)
 }
 
-/// One line of git or remote text as messages show it: sanitized (`sanitize_line`), every URL's
-/// userinfo `***`. Controls go before the userinfo is found, so one can't split a URL in two; the
-/// cap comes after, so it can't cut a userinfo off its `@`.
-fn shown_line(line: &str) -> String {
-    sanitize_line(&hide_userinfo(&strip_unprintable(line)))
+/// What a line is masked with when nothing masks it.
+pub(crate) fn unmasked(line: &str) -> String {
+    line.to_string()
+}
+
+/// One line of git or remote text as messages show it (DECISIONS 135 (e), 136 (d), 140 (a),
+/// 145 (d)): without its hidden characters (`sanitize_line`'s), then masked with `mask` (the
+/// values Escadre knows, `${NAME}`), every URL's userinfo `***`, and judged whole: a line that
+/// still looks like it holds a secret isn't shown. It's judged without its URLs' userinfo, which
+/// is hidden already (a URL with one always looks like a credential). Only then is it cut, so
+/// neither a value nor a userinfo nor a token across character 200 is shown in part, and a hidden
+/// character can't split a value past the masker or a token past `looks_secret`.
+pub(crate) fn shown_line(line: &str, mask: &dyn Fn(&str) -> String) -> String {
+    let line = mask(&strip_unprintable(line));
+    if looks_secret(&replace_userinfo(&line, "")) {
+        return format!("what git printed {NOT_SHOWN}");
+    }
+    hide_userinfo(&line).chars().take(LINE_MAX).collect()
 }
 
 /// The most characters a git line keeps.
@@ -369,6 +387,11 @@ fn is_format(c: char) -> bool {
 /// `scheme://user:password@host/…` becomes `scheme://***@host/…`. The authority ends at the
 /// first `/`, `?` or `#` (RFC 3986), whitespace or a quote.
 fn hide_userinfo(line: &str) -> String {
+    replace_userinfo(line, "***@")
+}
+
+/// `line` with every URL's userinfo and its `@` replaced by `with`.
+fn replace_userinfo(line: &str, with: &str) -> String {
     let mut out = String::with_capacity(line.len());
     let mut rest = line;
     while let Some(at) = rest.find("://") {
@@ -382,8 +405,8 @@ fn hide_userinfo(line: &str) -> String {
         let (authority, tail) = after.split_at(end);
         match authority.rfind('@') {
             Some(i) if i > 0 => {
-                out.push_str("***");
-                out.push_str(&authority[i..]);
+                out.push_str(with);
+                out.push_str(&authority[i + 1..]);
             }
             _ => out.push_str(authority),
         }

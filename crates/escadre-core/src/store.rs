@@ -7,12 +7,15 @@ use std::path::{Path, PathBuf};
 use escadre_provider::{Diagnostic, Error, Result};
 use indexmap::IndexSet;
 
+use crate::git::{GitStore, SpawnGit};
 use crate::load::LoadedConfig;
 use crate::lock::{
     LockInfo, ProcessCheck, StateLock, force_unlock, force_unlocked, no_lock, system_processes,
 };
 use crate::paths::normalize;
+use crate::ssh::ShowLine;
 use crate::state::{State, read_state_file, state_json, write_state_json};
+use crate::team::StateConfig;
 
 /// The state as a store read it.
 #[derive(Clone, Debug, PartialEq)]
@@ -162,12 +165,60 @@ pub struct StoreSetup<'a> {
     pub hidden: Vec<String>,
     /// `--init-state`: a missing shared state may be started.
     pub init: bool,
+    /// What a git `<line>` is masked with before it's cut: the CLI's masker.
+    pub mask: Option<ShowLine>,
 }
 
 /// The store `config`'s state lives in: with the local backend, `.escadre/state.json` next to
-/// the config, which needs nothing from `setup`.
-pub fn open_store(config: &LoadedConfig, _setup: StoreSetup) -> Box<dyn StateStore> {
-    Box::new(LocalStore::new(&config.dir))
+/// the config, which needs nothing from `setup`; with the git backend, `GitStore` on the
+/// config's remote and prefix, running git with `setup`'s environment (allowlisted, minus
+/// `hidden`) in the config's directory.
+pub fn open_store(config: &LoadedConfig, setup: StoreSetup) -> Box<dyn StateStore> {
+    match config.state_config() {
+        StateConfig::Local => Box::new(LocalStore::new(&config.dir)),
+        StateConfig::Git { remote, prefix } => {
+            let run = SpawnGit::new(&config.dir, setup.env.clone(), setup.hidden);
+            let store = GitStore::new(
+                &config.dir,
+                &config.file_name(),
+                &remote,
+                &prefix,
+                setup.init,
+                run,
+            );
+            match setup.mask {
+                Some(mask) => Box::new(store.masking(mask)),
+                None => Box::new(store),
+            }
+        }
+    }
+}
+
+/// §4.3: an M1 to M7 message that names `.escadre/state.json`, as the git backend names the
+/// state, `remote` as written. Only `state/channel-held-twice`, `provider/unavailable` and
+/// `ssh/unreachable` say it; every other diagnostic comes back as it went in.
+pub fn shared_wording(mut d: Diagnostic, remote: &str) -> Diagnostic {
+    if !matches!(
+        d.code.as_str(),
+        "state/channel-held-twice" | "provider/unavailable" | "ssh/unreachable"
+    ) {
+        return d;
+    }
+    d.message = reword(&d.message, remote);
+    d.fix = d.fix.map(|fix| reword(&fix, remote));
+    d
+}
+
+/// `shared_wording`'s two phrases in `text`.
+fn reword(text: &str, remote: &str) -> String {
+    text.replace(
+        ".escadre/state.json says",
+        &format!("the state on {remote} says"),
+    )
+    .replace(
+        " from .escadre/state.json",
+        " from the state with escadre state push",
+    )
 }
 
 /// The files `config` reads, for `check_checkout` (§7.5 step 1): the config file, then each

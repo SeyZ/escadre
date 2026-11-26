@@ -7,11 +7,12 @@ use std::sync::{Arc, Mutex};
 use clap::Parser;
 use escadre_core::{
     Accounts, DriftKind, Hosts, LoadedConfig, LockInfo, PlanInputs, PlanMode, ProviderResolver,
-    Render, Resolution, Secrets, State, StateStore, StoreSetup, ThreadSleeper, ValueMode, Values,
-    accounts_in_use, agent_statuses, apply_through, compute_plan_with, config_files, config_keys,
-    config_not_found, core_order, detect_drift_with, find_config, has_errors, known_hosts,
-    load_config, open_store, owner_missing, plan_columns, plan_texts, read_state,
-    resolve_config_with, resolve_values, state_keys, status_exit_code,
+    Render, Resolution, Secrets, ShowLine, State, StateConfig, StateStore, StoreSetup,
+    ThreadSleeper, ValueMode, Values, accounts_in_use, agent_statuses, apply_through,
+    compute_plan_with, config_files, config_keys, config_not_found, core_order, detect_drift_with,
+    find_config, has_errors, known_hosts, load_config, open_store, owner_missing, plan_columns,
+    plan_texts, read_state, resolve_config_with, resolve_values, state_keys, status_exit_code,
+    values_of_names,
 };
 use escadre_provider::{Diagnostic, Error, HostInfo, ProviderContext};
 
@@ -22,7 +23,7 @@ use crate::mask::{Masker, install_panic_hook};
 use crate::paths::{absolutize, display_path};
 use crate::prompt::confirm;
 use crate::report::Report;
-use crate::setup::{Session, current_dir, home_dir, local_context};
+use crate::setup::{Session, current_dir, git_hidden, home_dir, local_context};
 
 /// The accounts `command` reaches: `GET`s only for every command but `apply` and `destroy`, so a
 /// command that reads can't change an account whatever a provider asks (DECISIONS 91 (f)).
@@ -82,7 +83,7 @@ pub fn main(args: impl IntoIterator<Item = OsString>) -> u8 {
             };
             crate::import::run(&cli, &args, env, &report, &masker)
         }
-        Command::State { command } => crate::state::run(&cli, command, &env, &report),
+        Command::State { command } => crate::state::run(&cli, command, &env, &report, &masker),
         _ => run(&cli, env, &report, &masker),
     };
     report.finish(code)
@@ -102,15 +103,19 @@ fn run(cli: &Cli, env: BTreeMap<String, String>, report: &Report, masker: &Maske
         env,
     };
     // Read quietly, without the lock, for what the session must know before the config resolves:
-    // the state the command works on is read through the store below.
-    let state = read_state(&config.dir);
+    // the state the command works on is read through the store below. A shared state is read
+    // only there, once the config is valid, and the local file it ignores never is (M9 spec §7.1).
+    let state = match config.state_config() {
+        StateConfig::Local => read_state(&config.dir).ok(),
+        StateConfig::Git { .. } => None,
+    };
     // `plan --offline` reads no value, `.env` included, and renders nothing (M9 spec §6.2).
     let offline = cli.command == (Command::Plan { offline: true });
     let (session, render) = if offline {
-        let session = Session::offline(&config, state.as_ref().ok(), &host.env, report, masker);
+        let session = Session::offline(&config, state.as_ref(), &host.env, report, masker);
         (session, Render::No)
     } else {
-        let session = Session::new(&config, state.as_ref().ok(), &host.env, report, masker);
+        let session = Session::new(&config, state.as_ref(), &host.env, report, masker);
         (session, Render::Yes)
     };
     let providers = &session.providers;
@@ -144,10 +149,33 @@ fn run(cli: &Cli, env: BTreeMap<String, String>, report: &Report, masker: &Maske
         report.valid(&config.file_name(), names.collect());
         return 0;
     }
-    let setup = StoreSetup {
-        env: &host.env,
-        hidden: Vec::new(),
-        init: false,
+    let setup = match config.state_config() {
+        StateConfig::Local => StoreSetup {
+            env: &host.env,
+            hidden: Vec::new(),
+            init: false,
+            mask: None,
+        },
+        // The masker knows every value git must never see before git runs, so a line it prints
+        // is masked before it's cut (M9 spec §7.4). `plan --offline`'s secrets are the
+        // environment's only: `.env` stays closed (DECISIONS 129 R1).
+        StateConfig::Git { remote, .. } => {
+            report.shared_state(&remote, config.locate(&["state".into()]));
+            let hidden = git_hidden(
+                &config,
+                Some(&resolution),
+                &State::empty(),
+                providers,
+                &session.defaults,
+            );
+            masker.add_found(&values_of_names(&hidden, &session.secrets));
+            StoreSetup {
+                env: &host.env,
+                hidden,
+                init: cli.command.init_state(),
+                mask: Some(masking(masker)),
+            }
+        }
     };
     let mut store = Store::new(open_store(&config, setup));
     // M9 spec §7.1 steps 2 to 4, once the config is valid: `apply` and `destroy` lock before they
@@ -206,6 +234,12 @@ fn run(cli: &Cli, env: BTreeMap<String, String>, report: &Report, masker: &Maske
     };
     ssh.close(&hosts);
     store.release(code, report)
+}
+
+/// How the git backend shows a line git printed: through `masker`, before the line is cut.
+pub(crate) fn masking(masker: &Masker) -> ShowLine {
+    let masker = masker.clone();
+    Arc::new(move |line: &str| masker.apply(line))
 }
 
 /// The config `--config` names, else the nearest `escadre.yaml`, loaded, with its diagnostics

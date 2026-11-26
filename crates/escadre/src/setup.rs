@@ -10,8 +10,8 @@ use std::time::Duration;
 
 use escadre_core::{
     Host, HostPool, LoadedConfig, ProviderResolver, Registry, Resolution, Secrets, SpawnSsh,
-    SshRunner, State, VERSION_TIMEOUT, key_variables, known_values, ssh_exit_args, values_of_names,
-    written_names,
+    SshRunner, State, VERSION_TIMEOUT, key_variables, known_values, referenced_names,
+    ssh_exit_args, values_of_names, written_names,
 };
 use escadre_provider::{Diagnostic, FileSystem, ProviderContext};
 
@@ -201,6 +201,35 @@ pub(crate) fn default_keys(registry: &Registry) -> Vec<String> {
         }
     }
     names
+}
+
+/// What no `git` Escadre runs for the shared state may see (M9 spec §7.4), each once and in this
+/// order: every variable `config` references, what it materializes (with a `resolution`), the
+/// key variables of its accounts, then `defaults`. Git's environment is allowlisted anyway
+/// (DECISIONS 131 (1)); this is what the masker learns before git runs, and the scrub kept on
+/// top of the allowlist.
+pub(crate) fn git_hidden(
+    config: &LoadedConfig,
+    resolution: Option<&Resolution>,
+    state: &State,
+    providers: &dyn ProviderResolver,
+    defaults: &[String],
+) -> Vec<String> {
+    let written = resolution
+        .map(|resolution| written_names(config, resolution, state))
+        .unwrap_or_default();
+    let mut hidden: Vec<String> = Vec::new();
+    let names = referenced_names(config)
+        .into_iter()
+        .chain(written)
+        .chain(key_variables(config, state, providers))
+        .chain(defaults.iter().cloned());
+    for name in names {
+        if !hidden.contains(&name) {
+            hidden.push(name);
+        }
+    }
+    hidden
 }
 
 /// Every value Escadre could know before a plugin starts: the config's, state's and `.env`'s,

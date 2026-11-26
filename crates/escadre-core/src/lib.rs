@@ -96,7 +96,7 @@ pub use rights::{format_right, parse_right};
 pub use schema::config_json_schema;
 pub use secrets::{
     KeyUse, Secrets, ValueMode, Values, config_keys, key_variables, known_values, parse_dotenv,
-    plan_texts, resolve_values, state_keys, values_of_names, written_names,
+    plan_texts, referenced_names, resolve_values, state_keys, values_of_names, written_names,
 };
 pub use ssh::{
     ShowLine, SpawnSsh, SshFs, SshOutput, SshProbe, SshRunner, shell_quote, ssh_args, ssh_context,
@@ -107,7 +107,10 @@ pub use state::{
     read_state, read_state_text, write_state,
 };
 pub use status::{AgentStatus, StatusLine, agent_statuses, render_status, status_exit_code};
-pub use store::{LocalStore, Snapshot, StateStore, StoreSetup, Unlocked, config_files, open_store};
+pub use store::{
+    LocalStore, Snapshot, StateStore, StoreSetup, Unlocked, config_files, open_store,
+    shared_wording,
+};
 pub use targets::{BadHost, Host, ResolvedTarget, parse_host};
 pub use team::{
     Audience, OwnerKind, Person, StateConfig, check_owner, owner_kind, owner_missing, same_owner,

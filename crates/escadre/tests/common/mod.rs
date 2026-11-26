@@ -1,5 +1,6 @@
 #![allow(dead_code)]
 
+pub mod git;
 pub mod sweep;
 
 use std::collections::{BTreeMap, BTreeSet};

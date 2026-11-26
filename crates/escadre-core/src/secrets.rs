@@ -75,6 +75,22 @@ pub fn plan_texts(
     texts
 }
 
+/// Every variable `config` references, sorted, each once: its channels' secrets, the `${NAME}`s of
+/// its tools and its targets' `api_key`s. What `known_values` starts from, and what no `git`
+/// Escadre runs for the shared state may see (M9 spec §7.4).
+pub fn referenced_names(config: &LoadedConfig) -> Vec<String> {
+    let tools = config.raw.tools.values().flat_map(tool_texts);
+    let mut names: Vec<String> = channel_texts(config)
+        .chain(tools)
+        .flat_map(variables_in)
+        .chain(config.raw.targets.values().filter_map(api_key_name))
+        .map(str::to_string)
+        .collect();
+    names.sort_unstable();
+    names.dedup();
+    names
+}
+
 /// What plugins' output is masked with, from the moment the first one starts, so whatever one
 /// prints is masked even before values are resolved, and in commands that resolve none
 /// (`validate`) or only keys (`destroy`): each value of every variable `config` references (its
@@ -88,13 +104,7 @@ pub fn known_values(
     state: Option<&State>,
     secrets: &Secrets,
 ) -> Vec<(String, String)> {
-    let tools = config.raw.tools.values().flat_map(tool_texts);
-    let mut names: Vec<String> = channel_texts(config)
-        .chain(tools)
-        .flat_map(variables_in)
-        .chain(config.raw.targets.values().filter_map(api_key_name))
-        .map(str::to_string)
-        .collect();
+    let mut names = referenced_names(config);
     if let Some(state) = state {
         names.extend(recorded_names(state));
         names.extend(recorded_accounts(state));

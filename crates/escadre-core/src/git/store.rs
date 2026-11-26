@@ -10,11 +10,12 @@ use escadre_provider::kit::import::NOT_SHOWN;
 use escadre_provider::{Diagnostic, Error, PathSegment, Result, Severity};
 
 use super::{
-    GitOutput, GitRunner, RepoInfo, check_git_version, check_remote, git_line, is_oid, repo_info,
-    shown_line, shown_unless_secret, state_error,
+    GitOutput, GitRunner, RepoInfo, check_git_version, check_remote, is_oid, masked_git_line,
+    repo_info, shown_line, shown_unless_secret, state_error, unmasked,
 };
 use crate::lock::{LockInfo, force_unlocked, lock_lost, no_lock, shown_who, unlock_mismatch};
 use crate::paths::normalize;
+use crate::ssh::ShowLine;
 use crate::state::{State, parse_state, state_json};
 use crate::store::{Snapshot, StateStore, Unlocked};
 
@@ -38,6 +39,8 @@ pub struct GitStore<R: GitRunner> {
     /// `--init-state`: a locking command may start a missing state.
     init: bool,
     run: R,
+    /// What a git `<line>` is masked with before it's judged and cut (`masking`).
+    show: Option<ShowLine>,
     /// G2's answer, once G1 to G3 have passed.
     repo: Option<RepoInfo>,
     /// The lock this store took, until it unlocks.
@@ -123,11 +126,41 @@ impl<R: GitRunner> GitStore<R> {
             lock_ref: format!("{prefix}/lock"),
             init,
             run,
+            show: None,
             repo: None,
             held: None,
             base: None,
             stored: None,
             saved_by: String::new(),
+        }
+    }
+
+    /// Masks every git `<line>` with `show` (the CLI's masker) before the line is judged and cut,
+    /// so a value across its 200th character is still masked (DECISIONS 136 (d)).
+    pub fn masking(mut self, show: ShowLine) -> Self {
+        self.show = Some(show);
+        self
+    }
+
+    /// What a git `<line>` is masked with: `show`, or nothing.
+    fn mask(&self) -> &dyn Fn(&str) -> String {
+        match &self.show {
+            Some(show) => &**show,
+            None => &unmasked,
+        }
+    }
+
+    /// A line of git's or the remote's as messages show it (`shown_line`).
+    fn shown(&self, line: &str) -> String {
+        shown_line(line, self.mask())
+    }
+
+    /// Git's `<line>` from what `git <command>` printed, or how it exited when it printed none.
+    fn line(&self, command: &str, out: &GitOutput) -> String {
+        let line = masked_git_line(&out.stderr, self.mask());
+        match line.is_empty() {
+            true => format!("git {command} exited with code {}", out.code),
+            false => line,
         }
     }
 
@@ -174,7 +207,7 @@ impl<R: GitRunner> GitStore<R> {
 
     /// `failed` with what `git <command>` printed.
     fn exited(&self, op: Op, command: &str, out: &GitOutput) -> Error {
-        self.failed(op, &line(command, out))
+        self.failed(op, &self.line(command, out))
     }
 
     /// G4: the commits `S` and `L` point to on the remote, from the lines naming exactly them.
@@ -660,8 +693,8 @@ impl<R: GitRunner> GitStore<R> {
         let lease = format!("--force-with-lease={lease}");
         let out = self.git(&["push", "--porcelain", &lease, &self.remote, refspec])?;
         Ok(match porcelain(&out.stdout, target) {
-            Some((flag, summary)) => Pushed::Line(flag, summary),
-            None => Pushed::Failed(line("push", &out)),
+            Some((flag, summary)) => Pushed::Line(flag, self.shown(&summary)),
+            None => Pushed::Failed(self.line("push", &out)),
         })
     }
 
@@ -1017,24 +1050,15 @@ fn lock_lost_under(id: &str, removed: bool) -> Error {
     )
 }
 
-/// Git's `<line>` from what `git <command>` printed, or how it exited when it printed none.
-fn line(command: &str, out: &GitOutput) -> String {
-    let line = git_line(&out.stderr);
-    match line.is_empty() {
-        true => format!("git {command} exited with code {}", out.code),
-        false => line,
-    }
-}
-
 /// The flag and summary of the porcelain line `<flag>\t<from>:<to>\t<summary>` whose `<to>` is
-/// `target`. The summary can carry the remote's words, so it comes as `shown_line` shows it.
+/// `target`. The summary can carry the remote's words: it's for `GitStore::shown` to show.
 fn porcelain(stdout: &[u8], target: &str) -> Option<(char, String)> {
     String::from_utf8_lossy(stdout).lines().find_map(|line| {
         let mut fields = line.splitn(3, '\t');
         let flag = fields.next()?.chars().next()?;
         let (_, to) = fields.next()?.split_once(':')?;
         let summary = fields.next()?;
-        (to == target).then(|| (flag, shown_line(summary)))
+        (to == target).then(|| (flag, summary.to_string()))
     })
 }
 

@@ -51,6 +51,9 @@ pub enum Command {
         /// Remove the lock an interrupted run left, then continue
         #[arg(long, value_name = "ID", value_parser = lock_id, help_heading = "State")]
         force_unlock: Option<String>,
+        /// Start the shared state from nothing (first apply only)
+        #[arg(long, help_heading = "State")]
+        init_state: bool,
     },
     /// Show changes made outside Escadre
     Drift,
@@ -129,6 +132,17 @@ impl Command {
     /// Whether the command locks the state before it reads it (M9 spec §7.1).
     pub fn locks(&self) -> bool {
         matches!(self, Command::Apply { .. } | Command::Destroy { .. })
+    }
+
+    /// `--init-state`: a missing shared state may be started (M9 spec §7.6).
+    pub fn init_state(&self) -> bool {
+        matches!(
+            self,
+            Command::Apply {
+                init_state: true,
+                ..
+            }
+        )
     }
 
     /// The lock `--force-unlock` names.
