@@ -48,8 +48,8 @@ test("says where each handover comes from", () => {
       { sign: "~", channel: "alerts", handover: { agent: "oncall", provider: "hermes", released: true } },
     ],
   })]));
-  assert.ok(body.includes("<code>+ listens help (handover from support on openclaw at ops-1.internal)</code>"), body);
-  assert.ok(body.includes("<code>~ listens alerts (handover from oncall on hermes, removed earlier)</code>"), body);
+  assert.ok(body.includes("<code>+ listens help &#40;handover from support on openclaw at ops-1.internal&#41;</code>"), body);
+  assert.ok(body.includes("<code>&#126; listens alerts &#40;handover from oncall on hermes, removed earlier&#41;</code>"), body);
 });
 
 test("notes a secret that differs and what wasn't checked", () => {
@@ -60,14 +60,14 @@ test("notes a secret that differs and what wasn't checked", () => {
       { action: "update", label: "config.yaml", outside: "unchecked", unset: ["A"] },
     ],
   })]));
-  assert.ok(body.includes("<code>~ ops-1.internal:CLAUDE.md (secret value differs)</code>"), body);
-  assert.ok(body.includes("<code>~ .env (not checked: A, B aren't set)</code>"), body);
-  assert.ok(body.includes("<code>~ config.yaml (not checked: A isn't set)</code>"), body);
+  assert.ok(body.includes("<code>&#126; ops-1.internal&#58;CLAUDE.md &#40;secret value differs&#41;</code>"), body);
+  assert.ok(body.includes("<code>&#126; .env &#40;not checked&#58; A, B aren't set&#41;</code>"), body);
+  assert.ok(body.includes("<code>&#126; config.yaml &#40;not checked&#58; A isn't set&#41;</code>"), body);
 });
 
 test("asks for inputs the last apply didn't record", () => {
   const body = render(plan([update({ inputsRecorded: false })]));
-  assert.ok(body.includes("<code>? inputs (not recorded by the last apply)</code>"), body);
+  assert.ok(body.includes("<code>? inputs &#40;not recorded by the last apply&#41;</code>"), body);
 });
 
 test("fences diagnostics with more backticks than they hold", () => {
@@ -87,8 +87,47 @@ test("escapes what could break the table or end the comment", () => {
   const rows = body.split("\n").filter((line) => line.startsWith("|"));
   assert.equal(rows.length, 3, "header, rule and one row");
   assert.ok(rows[2].includes("a&#124;b"), rows[2]);
-  assert.ok(rows[2].includes("<code>~ &lt;!-- x --&gt; &amp; `y` z</code>"), rows[2]);
+  assert.ok(rows[2].includes("<code>&#126; &lt;&#33;-- x --&gt; &amp; &#96;y&#96; z</code>"), rows[2]);
   assert.ok(!body.slice(MARKER.length).includes("<!--"), body);
+});
+
+test("keeps Markdown in names and labels from turning into links or bold text", () => {
+  const body = render(plan([update({
+    agent: "**b**",
+    resources: [{ action: "update", label: "[x](https://e) _i_ ~s~ #1 ![p] \\" }],
+  })]));
+  const row = body.split("\n").find((line) => line.startsWith("| ~ |"));
+  assert.ok(row.includes("| &#42;&#42;b&#42;&#42; |"), row);
+  assert.ok(row.includes("<code>&#126; &#91;x&#93;&#40;https&#58;//e&#41; &#95;i&#95; &#126;s&#126; &#35;1 &#33;&#91;p&#93; &#92;</code>"), row);
+  for (const c of "*_[]()~\\#:!`") {
+    assert.ok(!row.slice("| ~ |".length).replace(/&#\d+;/g, "").includes(c), `${c} in ${row}`);
+  }
+});
+
+const TOO_LONG = "The plan is too long for a comment. See the job log.";
+const LIMIT = 65536;
+
+test("cuts a plan too long for a comment at a whole row and says so", () => {
+  const many = Array.from({ length: 3000 }, (_, i) => update({ agent: `agent-${i}`, resources: [{ action: "update", label: "x".repeat(40) }] }));
+  const body = render(plan(many));
+  assert.ok(body.length > LIMIT, "the test plan must be too long");
+  const cut = comment.fit(body);
+  assert.ok(cut.length <= 65000, cut.length);
+  assert.ok(cut.startsWith(`${MARKER}\n### escadre plan\n`), cut.slice(0, 80));
+  assert.ok(cut.endsWith(`\n\n${TOO_LONG}\n`), cut.slice(-200));
+  const rows = cut.split("\n").filter((line) => line.startsWith("| ~ |"));
+  assert.ok(rows.length > 0 && rows.every((row) => row.endsWith(" |")), "whole rows only");
+  assert.ok(body.startsWith(cut.slice(0, cut.length - TOO_LONG.length - 2)), "a prefix of the plan");
+  assert.equal(comment.fit(render(plan([update({})]))), render(plan([update({})])), "a short plan stays whole");
+});
+
+test("closes the diagnostics fence when the cut falls inside it", () => {
+  const diagnostics = Array.from({ length: 2000 }, (_, i) => ({ severity: "warning", code: "x/y", message: `warning ${i} ${"w".repeat(60)}` }));
+  const cut = comment.fit(render(plan([], { ok: false, diagnostics })));
+  assert.ok(cut.length <= 65000, cut.length);
+  const fences = cut.split("\n").filter((line) => /^`{3,}$/.test(line));
+  assert.equal(fences.length, 2, "opened and closed");
+  assert.ok(cut.endsWith(`\n\`\`\`\n\n${TOO_LONG}\n`), cut.slice(-200));
 });
 
 test("says when there is no plan", () => {
@@ -132,6 +171,13 @@ test("creates its comment, then updates only its own, and writes the summary onc
     await comment({ github, context, core });
     assert.deepEqual(calls, [["list", 7], ["update", 3, body]]);
     assert.equal(summaries, 2);
+    // A plan too long for a comment is posted cut.
+    const many = Array.from({ length: 3000 }, (_, i) => update({ agent: `agent-${i}`, resources: [{ action: "update", label: "x".repeat(40) }] }));
+    writeFileSync("plan.json", JSON.stringify(plan(many)));
+    calls.length = 0;
+    await comment({ github, context, core });
+    assert.equal(calls[1][0], "update");
+    assert.ok(calls[1][2].length <= 65000 && calls[1][2].endsWith(`${TOO_LONG}\n`), calls[1][2].slice(-100));
   } finally {
     process.chdir(cwd);
     rmSync(dir, { recursive: true, force: true });

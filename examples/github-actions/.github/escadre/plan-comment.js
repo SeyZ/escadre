@@ -7,18 +7,19 @@ const MARKER = "<!-- escadre plan -->";
 const BOT = "github-actions[bot]";
 const SIGNS = { create: "+", update: "~", destroy: "-", delete: "-" };
 const NOTES = { changed: "changed outside Escadre", deleted: "deleted outside Escadre", secret: "secret value differs" };
+// GitHub refuses a comment over 65,536 characters. This leaves room for the note.
+const LIMIT = 65000;
+const TOO_LONG = "The plan is too long for a comment. See the job log.";
+const NAMED = { "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;" };
 
 function flat(text) {
   return String(text).replace(/[\r\n]+/g, " ");
 }
 
+// HTML, the table's pipes, and what Markdown reads inside <code> tags (links, emphasis, issue
+// references) all become entities, so a name or label shows as plain text.
 function esc(text) {
-  return flat(text)
-    .replaceAll("&", "&amp;")
-    .replaceAll("<", "&lt;")
-    .replaceAll(">", "&gt;")
-    .replaceAll('"', "&quot;")
-    .replaceAll("|", "&#124;");
+  return flat(text).replace(/[&<>"|`*_[\]()~\\#:!]/g, (c) => NAMED[c] ?? `&#${c.charCodeAt(0)};`);
 }
 
 function code(text) {
@@ -115,6 +116,25 @@ function render(doc) {
   return out.join("\n") + "\n";
 }
 
+// The body, cut at a whole line to fit in a comment, with a note saying so.
+function fit(body) {
+  if (body.length <= LIMIT) return body;
+  const end = `\n\n${TOO_LONG}\n`;
+  const kept = [];
+  let length = 0;
+  let fence = null;
+  for (const line of body.split("\n")) {
+    // Room for this line, a fence to close and the note.
+    const closing = /^`{3,}$/.test(line) ? 0 : (fence ?? line).length + 1;
+    if (length + line.length + 1 + closing + end.length > LIMIT) break;
+    kept.push(line);
+    length += line.length + 1;
+    if (/^`{3,}$/.test(line)) fence = fence === null ? line : null;
+  }
+  if (fence !== null) kept.push(fence);
+  return kept.join("\n") + end;
+}
+
 module.exports = async function comment({ github, context, core }) {
   let doc = null;
   try {
@@ -122,8 +142,9 @@ module.exports = async function comment({ github, context, core }) {
   } catch {
     doc = null;
   }
-  const body = render(doc);
-  await core.summary.addRaw(body).write();
+  const full = render(doc);
+  await core.summary.addRaw(full).write();
+  const body = fit(full);
   const { owner, repo } = context.repo;
   const issue_number = context.issue.number;
   const comments = await github.paginate(github.rest.issues.listComments, { owner, repo, issue_number, per_page: 100 });
@@ -135,3 +156,4 @@ module.exports = async function comment({ github, context, core }) {
   }
 };
 module.exports.render = render;
+module.exports.fit = fit;

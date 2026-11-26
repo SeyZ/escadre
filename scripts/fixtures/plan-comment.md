@@ -8,7 +8,7 @@
 
 | | Agent | Provider | Owner | Changes |
 |---|---|---|---|---|
-| ~ | reviewer | claude-code on ops | <code>@alice</code> | update<br><code>~ audience shared (was private)</code><br><code>~ role</code> |
+| ~ | reviewer | claude-code on ops | <code>@alice</code> | update<br><code>&#126; audience shared &#40;was private&#41;</code><br><code>&#126; role</code> |
 | ~ | researcher | claude-managed-agents | <code>@acme/research</code> | update<br><code>+ allow files.read</code> |
 | + | triager | claude-code on ops | <code>bob@acme.com</code> | create<br><code>+ deny shell</code> |
 
