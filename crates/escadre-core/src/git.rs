@@ -15,6 +15,10 @@ use escadre_provider::{Diagnostic, Error, Result};
 
 use crate::probe::find_executable;
 
+mod store;
+
+pub use store::GitStore;
+
 /// What one git call gave.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct GitOutput {
@@ -231,6 +235,13 @@ fn state_error(code: &str, message: impl Into<String>, fix: impl Into<String>) -
         .with_fix(fix)
         .with_path(vec!["state".into()])
         .into()
+}
+
+/// 40 or 64 lowercase hex digits, as git prints an object id. Every oid read from git's output
+/// is checked with it before it becomes an argument (DECISIONS 137 (f)), so a remote can't hand
+/// git an option.
+fn is_oid(text: &str) -> bool {
+    matches!(text.len(), 40 | 64) && text.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
 }
 
 fn no_git() -> Error {

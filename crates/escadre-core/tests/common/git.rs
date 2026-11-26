@@ -124,6 +124,66 @@ impl GitFixture {
         String::from_utf8(out.stdout).unwrap()
     }
 
+    /// `git` with `input` on its stdin.
+    pub fn git_input(&self, dir: &Path, args: &[&str], input: &[u8]) -> String {
+        use std::io::Write;
+        use std::process::Stdio;
+        let mut child = Command::new(system_git())
+            .args(args)
+            .current_dir(dir)
+            .env_clear()
+            .envs(self.env())
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .expect("git must run");
+        child.stdin.take().unwrap().write_all(input).unwrap();
+        let out = child.wait_with_output().unwrap();
+        assert!(
+            out.status.success(),
+            "git {args:?} failed in {}: {}",
+            dir.display(),
+            String::from_utf8_lossy(&out.stderr)
+        );
+        String::from_utf8(out.stdout).unwrap()
+    }
+
+    /// A commit in `dir`'s repository whose tree holds one file, `name` (mode `100644`) with
+    /// `content`, with `parent` if given and `message`, made with plumbing as Escadre makes its
+    /// state and lock commits. Returns its oid; no ref points to it.
+    pub fn file_commit(
+        &self,
+        dir: &Path,
+        name: &str,
+        content: &[u8],
+        parent: Option<&str>,
+        message: &str,
+    ) -> String {
+        let blob = self.git_input(dir, &["hash-object", "-w", "--stdin"], content);
+        let entry = format!("100644 blob {}\t{name}\n", blob.trim_end());
+        let tree = self.git_input(dir, &["mktree"], entry.as_bytes());
+        let mut args = vec![
+            "-c",
+            "user.name=Escadre Test",
+            "-c",
+            "user.email=test@example.com",
+            "commit-tree",
+            tree.trim_end(),
+        ];
+        if let Some(parent) = parent {
+            args.extend(["-p", parent]);
+        }
+        args.extend(["-F", "-"]);
+        let commit = self.git_input(dir, &args, message.as_bytes());
+        commit.trim_end().to_string()
+    }
+
+    /// Points `refname` on `dir`'s `origin` to `oid`, which `dir` holds, whatever it pointed to.
+    pub fn push_ref(&self, dir: &Path, oid: &str, refname: &str) {
+        self.git(dir, &["push", "-q", "origin", &format!("+{oid}:{refname}")]);
+    }
+
     /// Commits everything in `dir` as `Escadre Test <test@example.com>` and returns the new
     /// commit's oid.
     pub fn commit(&self, dir: &Path, message: &str) -> String {

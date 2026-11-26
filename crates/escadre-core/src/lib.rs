@@ -52,8 +52,8 @@ pub use edit::{Field, NewEntry, Section, add_entries, scalar};
 pub use fs::JailedFs;
 pub use fs::LocalFs;
 pub use git::{
-    GIT_ENV_ALLOWLIST, GitOutput, GitRunner, RepoInfo, SpawnGit, check_git_version, check_remote,
-    git_line, repo_info, sanitize_line,
+    GIT_ENV_ALLOWLIST, GitOutput, GitRunner, GitStore, RepoInfo, SpawnGit, check_git_version,
+    check_remote, git_line, repo_info, sanitize_line,
 };
 pub use grammar::{is_name, variables_in};
 pub use handover::Handover;

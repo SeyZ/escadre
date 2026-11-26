@@ -229,7 +229,12 @@ pub fn read_state_text(dir: &Path) -> Result<(State, Option<String>)> {
             )));
         }
     };
-    parse_state(&text).map(|state| (state, Some(text)))
+    let state = parse_state(
+        text.as_bytes(),
+        ".escadre/state.json",
+        "restore it from git or a backup",
+    )?;
+    Ok((state, Some(text)))
 }
 
 /// `read_state`, with the file's bytes (none when it's missing).
@@ -238,22 +243,24 @@ pub(crate) fn read_state_file(dir: &Path) -> Result<(State, Vec<u8>)> {
     Ok((state, text.map(String::into_bytes).unwrap_or_default()))
 }
 
-fn parse_state(text: &str) -> Result<State> {
+/// `bytes` as `state.json`, with messages naming the state `location` (§4.3): `state/invalid`
+/// with `fix`, or `state/version` for a state a newer Escadre wrote.
+pub(crate) fn parse_state(bytes: &[u8], location: &str, fix: &str) -> Result<State> {
     // M7 §12: a line and a column only, never text from the file.
     let invalid = |e: serde_json::Error| {
         Error::from(
             Diagnostic::error(
                 "state/invalid",
                 format!(
-                    "can't read .escadre/state.json: line {}, column {}",
+                    "can't read {location}: line {}, column {}",
                     e.line(),
                     e.column()
                 ),
             )
-            .with_fix("restore it from git or a backup"),
+            .with_fix(fix),
         )
     };
-    let value: serde_json::Value = serde_json::from_str(text).map_err(invalid)?;
+    let value: serde_json::Value = serde_json::from_slice(bytes).map_err(invalid)?;
     if value
         .get("version")
         .and_then(serde_json::Value::as_u64)
@@ -261,13 +268,13 @@ fn parse_state(text: &str) -> Result<State> {
     {
         return Err(Diagnostic::error(
             "state/version",
-            ".escadre/state.json was written by a newer version of Escadre",
+            format!("{location} was written by a newer version of Escadre"),
         )
         .with_fix("upgrade escadre")
         .into());
     }
-    // Parsed again from the text, so a shape error has its position too.
-    serde_json::from_str(text).map_err(invalid)
+    // Parsed again from the bytes, so a shape error has its position too.
+    serde_json::from_slice(bytes).map_err(invalid)
 }
 
 /// Writes `state.json.tmp`, then renames it over `state.json`.
