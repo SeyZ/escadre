@@ -232,6 +232,12 @@ pub fn read_state_text(dir: &Path) -> Result<(State, Option<String>)> {
     parse_state(&text).map(|state| (state, Some(text)))
 }
 
+/// `read_state`, with the file's bytes (none when it's missing).
+pub(crate) fn read_state_file(dir: &Path) -> Result<(State, Vec<u8>)> {
+    let (state, text) = read_state_text(dir)?;
+    Ok((state, text.map(String::into_bytes).unwrap_or_default()))
+}
+
 fn parse_state(text: &str) -> Result<State> {
     // M7 §12: a line and a column only, never text from the file.
     let invalid = |e: serde_json::Error| {
@@ -266,12 +272,20 @@ fn parse_state(text: &str) -> Result<State> {
 
 /// Writes `state.json.tmp`, then renames it over `state.json`.
 pub fn write_state(dir: &Path, state: &State) -> Result<()> {
+    write_state_json(dir, &state_json(state)?)
+}
+
+/// What `state.json` holds for `state`: pretty JSON and a newline.
+pub(crate) fn state_json(state: &State) -> Result<String> {
+    Ok(serde_json::to_string_pretty(state).map_err(|e| Error::Message(e.to_string()))? + "\n")
+}
+
+/// `write_state` for the text `state_json` made.
+pub(crate) fn write_state_json(dir: &Path, json: &str) -> Result<()> {
     let path = state_path(dir);
     let failed =
         |e: std::io::Error| Error::Message(format!("can't write .escadre/state.json: {e}"));
     std::fs::create_dir_all(dir.join(".escadre")).map_err(failed)?;
-    let json =
-        serde_json::to_string_pretty(state).map_err(|e| Error::Message(e.to_string()))? + "\n";
     let temp = path.with_extension("json.tmp");
     std::fs::write(&temp, json).map_err(failed)?;
     std::fs::rename(&temp, &path).map_err(failed)

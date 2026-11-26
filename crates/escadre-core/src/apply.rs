@@ -15,6 +15,7 @@ use crate::resolve::ProviderResolver;
 use crate::state::{
     AgentState, Released, ResourceState, RetiringState, State, hash_content, write_state,
 };
+use crate::store::StateStore;
 
 /// What `apply` prints after a change's `✓` line (M6 spec §3.7): the provider's note, then the
 /// warnings the change left, each naming its agent unless it names one.
@@ -43,6 +44,20 @@ pub fn apply_plan(
     )
 }
 
+/// `apply_through` for M1 to M8's callers: each save is written straight to
+/// `<state_dir>/.escadre/state.json`, without a lock.
+pub fn apply_plan_with(
+    plan: &Plan,
+    state: &State,
+    state_dir: &Path,
+    providers: &dyn ProviderResolver,
+    hosts: &dyn Hosts,
+    on_change: &mut dyn FnMut(&AgentChange, &ChangeReport),
+) -> Result<State> {
+    let mut save = |state: &State| write_state(state_dir, state);
+    run_phases(plan, state, &mut save, providers, hosts, on_change)
+}
+
 /// Runs `plan` in four phases (M4 spec §6.4), so a bot is never bound to two holders on disk:
 ///
 /// 1. each create and update, in plan order: record the agent (a switch moves the old record
@@ -66,18 +81,32 @@ pub fn apply_plan(
 /// Without channel resources, phases 2 and 3 are empty and the run is M1's. `on_change` runs
 /// after each completed change: in phase 1 for changes without channel work, after phase 3 for
 /// the others, in phase 4 for destroys. Each resource is reached on its own host, and state is
-/// saved after each step, so on failure the state on disk reflects every completed one. A
-/// failure on a host keeps its diagnostic (`ssh/...`, with the host); any other is
+/// saved through `store` after each step, so on failure the stored state reflects every
+/// completed one. `store` must hold the lock (M9 spec §7.1): this never locks. A failure on a
+/// host keeps its diagnostic (`ssh/...`, with the host); any other is
 /// `apply/failed`. Both carry the agent. No remove ever undoes a write of the same apply,
 /// whatever the records say. A plan that would write a resource without the values it holds is
 /// refused before anything is saved or written; stale records are refreshed before phase 1, so
 /// phase 2 knows which bot each one holds. With each completed change, `on_change` gets its
 /// `ChangeReport`: the provider's `apply_note`, asked in the context of the change's first
 /// resource (this machine's for a change without one), and the warnings its steps left.
-pub fn apply_plan_with(
+pub fn apply_through(
     plan: &Plan,
     state: &State,
-    state_dir: &Path,
+    store: &mut dyn StateStore,
+    providers: &dyn ProviderResolver,
+    hosts: &dyn Hosts,
+    on_change: &mut dyn FnMut(&AgentChange, &ChangeReport),
+) -> Result<State> {
+    let mut save = |state: &State| store.save(state);
+    run_phases(plan, state, &mut save, providers, hosts, on_change)
+}
+
+/// The four phases, calling `save` wherever they save.
+fn run_phases(
+    plan: &Plan,
+    state: &State,
+    save: &mut dyn FnMut(&State) -> Result<()>,
     providers: &dyn ProviderResolver,
     hosts: &dyn Hosts,
     on_change: &mut dyn FnMut(&AgentChange, &ChangeReport),
@@ -103,12 +132,12 @@ pub fn apply_plan_with(
     // A plan without changes saves these with its inputs, after the last phase (M9 spec §7.1).
     let unsaved = refreshed && plan.changes.is_empty();
     if refreshed && !unsaved {
-        write_state(state_dir, &state)?;
+        save(&state)?;
     }
     let mut run = Run {
         started: state.clone(),
         state,
-        state_dir,
+        save,
         providers,
         hosts,
         wrote: HashSet::new(),
@@ -282,7 +311,8 @@ struct Run<'a> {
     /// State as the apply found it: where each record's bots were held, before phase 1 records
     /// a move.
     started: State,
-    state_dir: &'a Path,
+    /// Where each save goes: the store, or `state.json` straight.
+    save: &'a mut dyn FnMut(&State) -> Result<()>,
     providers: &'a dyn ProviderResolver,
     hosts: &'a dyn Hosts,
     /// The places of every write so far.
@@ -336,8 +366,8 @@ impl Run<'_> {
             .ok_or_else(|| Error::from(unavailable(&change.agent, &change.provider)))
     }
 
-    fn save(&self) -> Result<()> {
-        write_state(self.state_dir, &self.state)
+    fn save(&mut self) -> Result<()> {
+        (self.save)(&self.state)
     }
 
     /// The report of `change`, now complete: its provider's note, then every warning its steps

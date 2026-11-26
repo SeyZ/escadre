@@ -48,6 +48,9 @@ pub enum Command {
         /// hand bots to their new agents (stop the old gateways first)
         #[arg(long)]
         handover: bool,
+        /// Remove the lock an interrupted run left, then continue
+        #[arg(long, value_name = "ID", value_parser = lock_id, help_heading = "State")]
+        force_unlock: Option<String>,
     },
     /// Show changes made outside Escadre
     Drift,
@@ -74,7 +77,36 @@ pub enum Command {
     /// Check your setup and point at fixes
     Doctor,
     /// Remove agents
-    Destroy,
+    Destroy {
+        /// Remove the lock an interrupted run left, then continue
+        #[arg(long, value_name = "ID", value_parser = lock_id, help_heading = "State")]
+        force_unlock: Option<String>,
+    },
+    /// Work on the state and its lock directly
+    State {
+        #[command(subcommand)]
+        command: StateCommand,
+    },
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Subcommand)]
+pub enum StateCommand {
+    /// Remove a lock an interrupted run left
+    Unlock {
+        /// the lock's id, as the message about it names it
+        #[arg(value_name = "ID", value_parser = lock_id)]
+        id: String,
+    },
+}
+
+/// A lock id (M9 spec §7.2): 12 lowercase hex digits.
+fn lock_id(value: &str) -> Result<String, String> {
+    let hex = |b: u8| matches!(b, b'0'..=b'9' | b'a'..=b'f');
+    if value.len() == 12 && value.bytes().all(hex) {
+        Ok(value.to_string())
+    } else {
+        Err("a lock id is 12 lowercase hex digits, e.g. 3f9a1c07b2de".into())
+    }
 }
 
 impl Command {
@@ -88,7 +120,25 @@ impl Command {
             Command::Import { .. } => "import",
             Command::Status => "status",
             Command::Doctor => "doctor",
-            Command::Destroy => "destroy",
+            Command::Destroy { .. } => "destroy",
+            Command::State {
+                command: StateCommand::Unlock { .. },
+            } => "state-unlock",
+        }
+    }
+
+    /// Whether the command locks the state before it reads it (M9 spec §7.1).
+    pub fn locks(&self) -> bool {
+        matches!(self, Command::Apply { .. } | Command::Destroy { .. })
+    }
+
+    /// The lock `--force-unlock` names.
+    pub fn force_unlock(&self) -> Option<&str> {
+        match self {
+            Command::Apply { force_unlock, .. } | Command::Destroy { force_unlock } => {
+                force_unlock.as_deref()
+            }
+            _ => None,
         }
     }
 }

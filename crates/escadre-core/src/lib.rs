@@ -32,6 +32,7 @@ mod secrets;
 mod ssh;
 mod state;
 mod status;
+mod store;
 mod targets;
 mod team;
 mod yaml;
@@ -40,7 +41,7 @@ pub use api::{
     AccountTransport, AccountUse, Accounts, ApiAuth, ApiClient, ApiService, Connector, Registry,
     Sleeper, ThreadSleeper, account_id, accounts_in_use, base_url, id_in_account, request_url,
 };
-pub use apply::{ChangeReport, apply_plan, apply_plan_with};
+pub use apply::{ChangeReport, apply_plan, apply_plan_with, apply_through};
 pub use commit::{Commit, commit_import};
 pub use detect::{detect_account, detect_on};
 pub use diagnostics::{format_diagnostic, has_errors};
@@ -101,6 +102,7 @@ pub use state::{
     read_state, read_state_text, write_state,
 };
 pub use status::{AgentStatus, StatusLine, agent_statuses, render_status, status_exit_code};
+pub use store::{LocalStore, Snapshot, StateStore, StoreSetup, Unlocked, open_store};
 pub use targets::{BadHost, Host, ResolvedTarget, parse_host};
 pub use team::{
     Audience, OwnerKind, Person, StateConfig, check_owner, owner_kind, owner_missing, same_owner,

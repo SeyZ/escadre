@@ -273,7 +273,7 @@ impl LockInfo {
 
     /// `taken by alice@laptop for escadre apply at 2026-11-10 14:03 UTC`, without ` at …` when
     /// the record has no `when`.
-    fn taken(&self) -> String {
+    pub fn taken(&self) -> String {
         let at = self.time().map(|t| format!(" at {t}")).unwrap_or_default();
         format!(
             "taken by {} for escadre {}{at}",

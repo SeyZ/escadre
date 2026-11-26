@@ -1,0 +1,169 @@
+//! Where the state lives (M9 spec §5, §7): a store reads it, locks it, saves it while locked and
+//! unlocks it. `LocalStore` keeps M1's `.escadre/state.json` and M7's lock as they were.
+
+use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
+
+use escadre_provider::{Diagnostic, Error, Result};
+
+use crate::load::LoadedConfig;
+use crate::lock::{
+    LockInfo, ProcessCheck, StateLock, force_unlock, force_unlocked, no_lock, system_processes,
+};
+use crate::state::{State, read_state_file, state_json, write_state_json};
+
+/// The state as a store read it.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Snapshot {
+    pub state: State,
+    /// The bytes as stored, none when there's no state yet: M7's `import/changed` compares them,
+    /// and a save of the same bytes writes nothing.
+    pub bytes: Vec<u8>,
+    /// git: the commit the state was saved from (§7.5).
+    pub source: Option<String>,
+    /// git: a lock someone else held when it was read.
+    pub held_by: Option<LockInfo>,
+    /// What the read found to warn about.
+    pub diagnostics: Vec<Diagnostic>,
+}
+
+/// What `force_unlock` did: `state/force-unlocked` with the record it removed, or
+/// `state/no-lock` without one.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Unlocked {
+    pub diagnostic: Diagnostic,
+    pub lock: Option<LockInfo>,
+}
+
+/// One backend's state and lock. The CLI checks, locks and unlocks (§7.1); `apply_through` only
+/// saves.
+pub trait StateStore {
+    /// How messages name the state: `.escadre/state.json`, or `the state on origin` (§4.3).
+    fn location(&self) -> String;
+    /// The state now. Never locks.
+    fn read(&mut self) -> Result<Snapshot>;
+    /// git: §7.5 steps 1 to 3 for the config's `files`, before locking. Local: nothing to check.
+    fn check_checkout(&mut self, files: &[PathBuf]) -> Result<()>;
+    /// Takes the lock, with `lock` as its record. Ok: its warnings (`state/stale-lock`); Err:
+    /// `state/locked` and the like.
+    fn lock(&mut self, lock: LockInfo) -> Result<Vec<Diagnostic>>;
+    /// git: §7.5 step 4 for the state read under the lock. Local: nothing to check.
+    fn check_source(&mut self, snapshot: &Snapshot) -> Result<()>;
+    /// Saves `state`, only while locked; nothing is written when its bytes are the ones last
+    /// read or saved.
+    fn save(&mut self, state: &State) -> Result<()>;
+    /// Removes this run's lock, if it holds one. Ok: its warnings (`state/lock-lost`); Err:
+    /// `state/unlock-failed`.
+    fn unlock(&mut self) -> Result<Vec<Diagnostic>>;
+    /// Removes the lock whose id is `id`, which an interrupted run left. Err:
+    /// `state/unlock-mismatch` and the like.
+    fn force_unlock(&mut self, id: &str) -> Result<Unlocked>;
+}
+
+/// M1's `<config dir>/.escadre/state.json`, under M7's `.escadre/state.lock` (§7.3).
+pub struct LocalStore {
+    dir: PathBuf,
+    processes: Box<dyn ProcessCheck>,
+    lock: Option<StateLock>,
+    /// The bytes last read or saved.
+    stored: Option<Vec<u8>>,
+}
+
+impl LocalStore {
+    /// The state of the config in `config_dir`, judging locks with this system's process check.
+    pub fn new(config_dir: &Path) -> LocalStore {
+        LocalStore::with_processes(config_dir, system_processes())
+    }
+
+    /// `new`, judging whether a lock's process still runs with `processes`.
+    pub fn with_processes(config_dir: &Path, processes: Box<dyn ProcessCheck>) -> LocalStore {
+        LocalStore {
+            dir: config_dir.to_path_buf(),
+            processes,
+            lock: None,
+            stored: None,
+        }
+    }
+}
+
+impl StateStore for LocalStore {
+    fn location(&self) -> String {
+        ".escadre/state.json".into()
+    }
+
+    fn read(&mut self) -> Result<Snapshot> {
+        let (state, bytes) = read_state_file(&self.dir)?;
+        self.stored = Some(bytes.clone());
+        Ok(Snapshot {
+            state,
+            bytes,
+            source: None,
+            held_by: None,
+            diagnostics: Vec::new(),
+        })
+    }
+
+    fn check_checkout(&mut self, _files: &[PathBuf]) -> Result<()> {
+        Ok(())
+    }
+
+    fn lock(&mut self, lock: LockInfo) -> Result<Vec<Diagnostic>> {
+        let (held, warning) = StateLock::take(&self.dir, &lock, &*self.processes)?;
+        self.lock = Some(held);
+        Ok(warning.into_iter().collect())
+    }
+
+    fn check_source(&mut self, _snapshot: &Snapshot) -> Result<()> {
+        Ok(())
+    }
+
+    fn save(&mut self, state: &State) -> Result<()> {
+        if self.lock.is_none() {
+            // A bug in the caller (§5).
+            return Err(Error::Message("state saved without a lock".into()));
+        }
+        let json = state_json(state)?;
+        if self.stored.as_deref() == Some(json.as_bytes()) {
+            return Ok(());
+        }
+        write_state_json(&self.dir, &json)?;
+        self.stored = Some(json.into_bytes());
+        Ok(())
+    }
+
+    fn unlock(&mut self) -> Result<Vec<Diagnostic>> {
+        match self.lock.take() {
+            Some(lock) => lock.unlock(),
+            None => Ok(Vec::new()),
+        }
+    }
+
+    fn force_unlock(&mut self, id: &str) -> Result<Unlocked> {
+        Ok(match force_unlock(&self.dir, id)? {
+            Some(lock) => Unlocked {
+                diagnostic: force_unlocked(&lock),
+                lock: Some(lock),
+            },
+            None => Unlocked {
+                diagnostic: no_lock(),
+                lock: None,
+            },
+        })
+    }
+}
+
+/// What a command knows when it opens its store.
+pub struct StoreSetup<'a> {
+    /// The command's environment.
+    pub env: &'a BTreeMap<String, String>,
+    /// Variables no process the store starts may see: materialized ones and API keys.
+    pub hidden: Vec<String>,
+    /// `--init-state`: a missing shared state may be started.
+    pub init: bool,
+}
+
+/// The store `config`'s state lives in: with the local backend, `.escadre/state.json` next to
+/// the config, which needs nothing from `setup`.
+pub fn open_store(config: &LoadedConfig, _setup: StoreSetup) -> Box<dyn StateStore> {
+    Box::new(LocalStore::new(&config.dir))
+}

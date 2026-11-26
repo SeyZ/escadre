@@ -6,12 +6,12 @@ use std::sync::{Arc, Mutex};
 
 use clap::Parser;
 use escadre_core::{
-    Accounts, DriftKind, Hosts, LoadedConfig, PlanInputs, PlanMode, ProviderResolver, Render,
-    Resolution, Secrets, State, StateLock, ThreadSleeper, ValueMode, Values, accounts_in_use,
-    agent_statuses, apply_plan_with, compute_plan_with, config_keys, config_not_found, core_order,
-    detect_drift_with, find_config, has_errors, known_hosts, load_config, owner_missing,
-    plan_columns, plan_texts, read_state, resolve_config_with, resolve_values, state_keys,
-    status_exit_code, system_processes,
+    Accounts, DriftKind, Hosts, LoadedConfig, LockInfo, PlanInputs, PlanMode, ProviderResolver,
+    Render, Resolution, Secrets, State, StateStore, StoreSetup, ThreadSleeper, ValueMode, Values,
+    accounts_in_use, agent_statuses, apply_through, compute_plan_with, config_keys,
+    config_not_found, core_order, detect_drift_with, find_config, has_errors, known_hosts,
+    load_config, open_store, owner_missing, plan_columns, plan_texts, read_state,
+    resolve_config_with, resolve_values, state_keys, status_exit_code,
 };
 use escadre_provider::{Diagnostic, Error, HostInfo, ProviderContext};
 
@@ -28,7 +28,7 @@ use crate::setup::{Session, current_dir, home_dir, local_context};
 /// command that reads can't change an account whatever a provider asks (DECISIONS 91 (f)).
 fn accounts_for(command: &Command, accounts: Accounts) -> Accounts {
     match command {
-        Command::Apply { .. } | Command::Destroy => accounts,
+        Command::Apply { .. } | Command::Destroy { .. } => accounts,
         _ => accounts.get_only(),
     }
 }
@@ -82,42 +82,15 @@ pub fn main(args: impl IntoIterator<Item = OsString>) -> u8 {
             };
             crate::import::run(&cli, &args, env, &report, &masker)
         }
+        Command::State { command } => crate::state::run(&cli, command, &env, &report),
         _ => run(&cli, env, &report, &masker),
     };
     report.finish(code)
 }
 
 fn run(cli: &Cli, env: BTreeMap<String, String>, report: &Report, masker: &Masker) -> u8 {
-    let cwd = match current_dir() {
-        Ok(cwd) => cwd,
-        Err(error) => return report.fail(*error),
-    };
-    let path: PathBuf = match &cli.config {
-        Some(path) => absolutize(&cwd, path),
-        None => match find_config(&cwd) {
-            Some(path) => path,
-            None => return report.fail(config_not_found()),
-        },
-    };
-    let path = std::fs::canonicalize(&path).unwrap_or(path);
-    let loaded = load_config(&path, &display_path(&cwd, &path));
-    report.diagnostics(&loaded.diagnostics);
-    let Some(config) = loaded.config else {
+    let Some(config) = load(cli, report) else {
         return 1;
-    };
-    // `apply` and `destroy` hold the state lock from before they read state until they end, on
-    // success or error (M7 spec §10). It drops last, once everything below is done.
-    let _lock = match cli.command {
-        Command::Apply { .. } | Command::Destroy => {
-            match StateLock::acquire(&config.dir, cli.command.name(), &*system_processes()) {
-                Ok((lock, warning)) => {
-                    report.diagnostics(warning.as_slice());
-                    Some(lock)
-                }
-                Err(error) => return report.fail(error.into_diagnostic("state/lock-failed")),
-            }
-        }
-        _ => None,
     };
     let home = match home_dir() {
         Ok(home) => home,
@@ -128,6 +101,8 @@ fn run(cli: &Cli, env: BTreeMap<String, String>, report: &Report, masker: &Maske
         home: home.to_string_lossy().into_owned(),
         env,
     };
+    // Read quietly, without the lock, for what the session must know before the config resolves:
+    // the state the command works on is read through the store below.
     let state = read_state(&config.dir);
     // `plan --offline` reads no value, `.env` included, and renders nothing (M9 spec §6.2).
     let offline = cli.command == (Command::Plan { offline: true });
@@ -144,7 +119,7 @@ fn run(cli: &Cli, env: BTreeMap<String, String>, report: &Report, masker: &Maske
     if let Command::Validate { .. }
     | Command::Plan { .. }
     | Command::Apply { .. }
-    | Command::Destroy = cli.command
+    | Command::Destroy { .. } = cli.command
     {
         let strict = matches!(cli.command, Command::Validate { strict: true });
         resolution
@@ -169,16 +144,30 @@ fn run(cli: &Cli, env: BTreeMap<String, String>, report: &Report, masker: &Maske
         report.valid(&config.file_name(), names.collect());
         return 0;
     }
-    let state = match &state {
+    let setup = StoreSetup {
+        env: &host.env,
+        hidden: Vec::new(),
+        init: false,
+    };
+    let mut store = Store::new(open_store(&config, setup));
+    // M9 spec §7.1 steps 2 to 4, once the config is valid: `apply` and `destroy` lock before they
+    // read the state, and hold the lock until they end, whatever the outcome.
+    if cli.command.locks() && !store.lock_for(cli, &config, &host.env, report) {
+        return 1;
+    }
+    let state = match store.state(report) {
         Ok(state) => state,
         Err(error) => {
             if later {
                 report.diagnostics(&checks);
             }
-            return report.fail(error.clone().into_diagnostic("state/invalid"));
+            report.fail(*error);
+            return store.release(1, report);
         }
     };
-    // Before `ssh`, accounts or this machine's context exist.
+    let state = &state;
+    // Read as `plan` reads, through the store and unlocked; then nothing that could read `.env` or
+    // reach a host or an account: no `ssh`, accounts or this machine's context.
     if offline {
         return plan_offline(&config, &resolution, state, providers, report);
     }
@@ -212,11 +201,132 @@ fn run(cli: &Cli, env: BTreeMap<String, String>, report: &Report, masker: &Maske
     let code = match cli.command {
         Command::Drift => run.drift(),
         Command::Status => run.status(&resolution),
-        Command::Destroy => run.change(None),
-        _ => run.change(Some(&resolution)),
+        Command::Destroy { .. } => run.change(None, &mut *store.inner),
+        _ => run.change(Some(&resolution), &mut *store.inner),
     };
     ssh.close(&hosts);
-    code
+    store.release(code, report)
+}
+
+/// The config `--config` names, else the nearest `escadre.yaml`, loaded, with its diagnostics
+/// reported. `None` once it can't be found or has errors, reported.
+pub(crate) fn load(cli: &Cli, report: &Report) -> Option<LoadedConfig> {
+    let cwd = match current_dir() {
+        Ok(cwd) => cwd,
+        Err(error) => {
+            report.fail(*error);
+            return None;
+        }
+    };
+    let path: PathBuf = match &cli.config {
+        Some(path) => absolutize(&cwd, path),
+        None => match find_config(&cwd) {
+            Some(path) => path,
+            None => {
+                report.fail(config_not_found());
+                return None;
+            }
+        },
+    };
+    let path = std::fs::canonicalize(&path).unwrap_or(path);
+    let loaded = load_config(&path, &display_path(&cwd, &path));
+    report.diagnostics(&loaded.diagnostics);
+    loaded.config
+}
+
+/// The command's state store, which unlocks when it goes if the command locked it (M9 spec §7.1
+/// step 10): `release` reports how the unlock went, and dropping the store without it unlocks
+/// silently, so no early return or panic leaves this run's lock behind.
+struct Store {
+    inner: Box<dyn StateStore>,
+    locked: bool,
+}
+
+impl Store {
+    fn new(inner: Box<dyn StateStore>) -> Store {
+        Store {
+            inner,
+            locked: false,
+        }
+    }
+
+    /// Steps 2 to 4: check the checkout, remove the lock `--force-unlock` names, then lock with
+    /// this run's record. `false` once one of them failed, reported.
+    fn lock_for(
+        &mut self,
+        cli: &Cli,
+        config: &LoadedConfig,
+        env: &BTreeMap<String, String>,
+        report: &Report,
+    ) -> bool {
+        if let Err(error) = self
+            .inner
+            .check_checkout(std::slice::from_ref(&config.path))
+        {
+            report.fail(error.into_diagnostic("state/git-failed"));
+            return false;
+        }
+        if let Some(id) = cli.command.force_unlock() {
+            match self.inner.force_unlock(id) {
+                Ok(done) => report.diagnostics(&[done.diagnostic]),
+                Err(error) => {
+                    report.fail(error.into_diagnostic("state/unlock-failed"));
+                    return false;
+                }
+            }
+        }
+        match self.inner.lock(LockInfo::this_run(cli.command.name(), env)) {
+            Ok(warnings) => {
+                self.locked = true;
+                report.diagnostics(&warnings);
+                true
+            }
+            // M7's code for a lock that can't be created; a held one is `state/locked` already.
+            Err(error) => {
+                report.fail(error.into_diagnostic("state/lock-failed"));
+                false
+            }
+        }
+    }
+
+    /// Step 5: the state now, with what the read warns about reported. Read under the lock, it's
+    /// also checked for where it came from (§7.5 step 4). Err: the error to report.
+    fn state(&mut self, report: &Report) -> Result<State, Box<Diagnostic>> {
+        let snapshot = self
+            .inner
+            .read()
+            .map_err(|e| Box::new(e.into_diagnostic("state/invalid")))?;
+        report.diagnostics(&snapshot.diagnostics);
+        if self.locked {
+            self.inner
+                .check_source(&snapshot)
+                .map_err(|e| Box::new(e.into_diagnostic("state/git-failed")))?;
+        }
+        Ok(snapshot.state)
+    }
+
+    /// Unlocks if this run locked, and returns `code`, or 1 when the unlock fails
+    /// (`state/unlock-failed`, after everything else the command printed).
+    fn release(mut self, code: u8, report: &Report) -> u8 {
+        if !std::mem::take(&mut self.locked) {
+            return code;
+        }
+        match self.inner.unlock() {
+            Ok(warnings) => {
+                report.diagnostics(&warnings);
+                code
+            }
+            Err(error) => report.fail(error.into_diagnostic("state/unlock-failed")),
+        }
+    }
+}
+
+impl Drop for Store {
+    fn drop(&mut self) {
+        if self.locked {
+            let _ = self.inner.unlock();
+        }
+    }
 }
 
 /// `plan --offline` (M9 spec §6.2): the config against the recorded state only, through hosts that
@@ -360,10 +470,11 @@ impl Run<'_> {
     }
 
     /// `plan`, `apply` and, without a resolution, `destroy` (M1 spec §8, §9, §11, M4 spec §6).
-    fn change(&self, resolution: Option<&Resolution>) -> u8 {
+    /// The changes are saved through `store`, which holds the lock (M9 spec §7.1).
+    fn change(&self, resolution: Option<&Resolution>, store: &mut dyn StateStore) -> u8 {
         let (cli, config, state, report) = (self.cli, self.config, self.state, self.report);
         let apply = matches!(cli.command, Command::Apply { .. });
-        let handover = matches!(cli.command, Command::Apply { handover: true });
+        let handover = matches!(cli.command, Command::Apply { handover: true, .. });
         // `destroy` reads no values, only the keys of the accounts it may remove from (M6 spec
         // §3.2, DECISIONS 60).
         let mut values = Values::default();
@@ -430,7 +541,7 @@ impl Run<'_> {
         // already match are still recorded.
         let silent = out.plan.changes.is_empty();
         let (verb, question) = match cli.command {
-            Command::Destroy => ("destroy", "  Destroy these agents? (y/N) "),
+            Command::Destroy { .. } => ("destroy", "  Destroy these agents? (y/N) "),
             _ => ("apply", "  Apply these changes? (y/N) "),
         };
         if !cli.yes && !silent {
@@ -462,10 +573,10 @@ impl Run<'_> {
             report.applying();
         }
         let columns = plan_columns(&out.plan);
-        let result = apply_plan_with(
+        let result = apply_through(
             &out.plan,
             state,
-            &config.dir,
+            store,
             self.providers,
             self.hosts,
             &mut |c, after| {
@@ -498,8 +609,8 @@ mod tests {
     use std::sync::Mutex;
 
     use escadre_core::{
-        AgentState, ApiAuth, ApiClient, ApiService, Connector, HostPool, ResourceState, SshOutput,
-        SshRunner, hash_content, resolve_config,
+        AgentState, ApiAuth, ApiClient, ApiService, Connector, HostPool, LocalStore, ResourceState,
+        SshOutput, SshRunner, hash_content, resolve_config,
     };
     use escadre_provider::http::{HttpResponse, Method};
     use escadre_provider::testing::MemoryFs;
@@ -661,10 +772,22 @@ mod tests {
             secrets: &secrets,
             masker: &masker,
         };
+        // `destroy` saves through a store that holds the lock, with a record of fake names.
+        let mut store = LocalStore::new(dir.path());
+        let record = LockInfo::new(
+            "destroy",
+            "tester@test-host".into(),
+            "test-host".into(),
+            None,
+            std::time::SystemTime::now(),
+            std::process::id(),
+        );
+        store.lock(record).unwrap();
         let code = match cli.command {
             Command::Drift => run.drift(),
-            _ => run.change(None),
+            _ => run.change(None, &mut store),
         };
+        store.unlock().unwrap();
         assert_eq!(code, 0, "{args:?}");
         cloud.calls.lock().unwrap().clone()
     }

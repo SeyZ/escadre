@@ -8,7 +8,7 @@ use std::sync::{Arc, Mutex, PoisonError};
 
 use escadre_core::{
     AgentAction, AgentChange, AgentStatus, ChangeReport, Columns, DriftItem, DriftKind, Found,
-    Plan, StatusLine, Summary, format_diagnostic, has_errors, render_apply_line,
+    LockInfo, Plan, StatusLine, Summary, format_diagnostic, has_errors, render_apply_line,
     render_apply_summary, render_drift, render_hint, render_plan, render_status, render_valid,
 };
 use escadre_core::{Preview, RightsChange, render_applied, render_import_hint, render_preview};
@@ -65,6 +65,9 @@ struct Document {
     /// M7: `doctor`, every check.
     #[serde(skip_serializing_if = "Option::is_none")]
     checks: Option<Vec<JsonCheck>>,
+    /// M9: `state unlock`, the lock it removed.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    unlocked: Option<LockInfo>,
 }
 
 /// One candidate of `import` (M7 spec §11).
@@ -206,6 +209,7 @@ impl Report {
             candidates: None,
             variables: None,
             checks: None,
+            unlocked: None,
         };
         Report {
             color: false,
@@ -424,14 +428,34 @@ impl Report {
         self.out("\n");
     }
 
-    /// A passing check: `  ✓ <text>` (`✓` green).
-    pub fn doctor_pass(&self, text: &str) {
-        let check = if self.color {
+    /// `✓`, green with color.
+    fn check_mark(&self) -> &'static str {
+        if self.color {
             "\x1b[32m✓\x1b[39m"
         } else {
             "✓"
-        };
-        self.out(&format!("  {check} {text}\n"));
+        }
+    }
+
+    /// A passing check: `  ✓ <text>` (`✓` green).
+    pub fn doctor_pass(&self, text: &str) {
+        self.out(&format!("  {} {text}\n", self.check_mark()));
+    }
+
+    /// `state unlock` removed `lock` (M9 spec §7.10): its line, and the record as `unlocked`,
+    /// whose `who` reads `an unknown user` when it looks like a secret (DECISIONS 134).
+    pub fn unlocked(&self, lock: &LockInfo) {
+        let id = lock.id.as_deref().unwrap_or_default();
+        self.out(&format!(
+            "\n  {} Removed lock {id}, {}.\n",
+            self.check_mark(),
+            lock.taken()
+        ));
+        let mut shown = lock.clone();
+        if shown.who.is_some() {
+            shown.who = Some(lock.holder().to_string());
+        }
+        self.document(|d| d.unlocked = Some(shown));
     }
 
     /// A failure or a warning, on stdout right where its check found it (M7 spec §9.2), or in

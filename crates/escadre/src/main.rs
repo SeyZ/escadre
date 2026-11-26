@@ -14,6 +14,7 @@ mod providers;
 mod report;
 mod run;
 mod setup;
+mod state;
 
 use std::process::ExitCode;
 
