@@ -1,6 +1,7 @@
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
+use escadre_provider::kit::import::{NOT_SHOWN, looks_secret};
 use escadre_provider::{Diagnostic, Location, PathSegment};
 use indexmap::IndexMap;
 use serde::Deserialize;
@@ -13,13 +14,33 @@ use crate::yaml::{self, Key, Node, Pos, Value, YamlError};
 #[derive(Clone, Debug, Default, PartialEq, Deserialize)]
 pub struct RawConfig {
     pub version: Option<i64>,
+    /// M9: where state lives; `None` is the local backend.
+    pub state: Option<RawState>,
     #[serde(default)]
     pub targets: IndexMap<String, RawTarget>,
     #[serde(default)]
     pub tools: IndexMap<String, RawTool>,
     #[serde(default)]
     pub channels: IndexMap<String, RawChannel>,
+    /// M9: each person owner's channel IDs, keys as written.
+    #[serde(default)]
+    pub people: IndexMap<String, RawPerson>,
     pub agents: IndexMap<String, RawAgent>,
+}
+
+/// `state` as written. The shape check has already matched its keys to its `backend`.
+#[derive(Clone, Debug, Default, PartialEq, Deserialize)]
+pub struct RawState {
+    pub backend: String,
+    pub remote: Option<String>,
+    pub prefix: Option<String>,
+}
+
+/// A person under `people`, as written.
+#[derive(Clone, Debug, Default, PartialEq, Deserialize)]
+pub struct RawPerson {
+    pub slack: Option<String>,
+    pub telegram: Option<RawId>,
 }
 
 /// A channel as written. The shape check has already matched its keys to its `type`.
@@ -76,6 +97,10 @@ pub struct RawTool {
 #[derive(Clone, Debug, Default, PartialEq, Deserialize)]
 pub struct RawAgent {
     pub provider: String,
+    /// M9: an email, a `@handle` or a `@org/team`.
+    pub owner: Option<String>,
+    /// M9: `private` or `shared`; unset means `shared`.
+    pub audience: Option<String>,
     /// A target name or `local`; unset means `local`.
     pub on: Option<String>,
     pub role: String,
@@ -127,6 +152,11 @@ impl LoadedConfig {
     /// or the nearest ancestor that exists.
     pub fn locate(&self, path: &[PathSegment]) -> Location {
         locate(&self.root, &self.display_path, path)
+    }
+
+    /// Whether the file writes `key` at its root, even with an empty value (`people: {}`).
+    pub(crate) fn has_root_key(&self, key: &str) -> bool {
+        matches!(&self.root.value, Value::Map(entries) if entries.iter().any(|(k, _)| k.text == key))
     }
 
     /// The config file's name, e.g. `escadre.yaml`.
@@ -278,6 +308,29 @@ pub fn load_config_source(source: &str, path: &Path, display_path: &str) -> Load
     }
 }
 
+/// Whether the config at `path` keeps its state in git (`state.backend: git`), read from its
+/// YAML alone, so a file that doesn't load still says where its state lives: `doctor` then never
+/// reads `.escadre/state.json` for it (M9 spec §7.9). A file that isn't YAML counts as one that
+/// does (review-task-17 m2).
+pub fn names_git_backend(path: &Path) -> bool {
+    let Ok(source) = std::fs::read_to_string(path) else {
+        return false;
+    };
+    // A file that isn't YAML may say git, so it's taken as saying it (fails closed).
+    let Ok(root) = yaml::parse(source.strip_prefix('\u{feff}').unwrap_or(&source)) else {
+        return true;
+    };
+    fn entry<'a>(node: &'a Node, key: &str) -> Option<&'a Node> {
+        match &node.value {
+            Value::Map(entries) => entries.iter().find(|(k, _)| k.text == key).map(|(_, v)| v),
+            _ => None,
+        }
+    }
+    entry(&root, "state")
+        .and_then(|state| entry(state, "backend"))
+        .is_some_and(|backend| backend.value == Value::Str("git".into()))
+}
+
 /// `load_config_source` as `import` reads `escadre.yaml` (DECISIONS 91 (a)): a file without an
 /// `agents` key (only `targets:`, only `version: 1`) loads as if it ended with `agents: {}`, since
 /// import adds the section itself. The text import edits stays as it is. Where that can't be
@@ -312,8 +365,13 @@ pub fn load_import_config(source: &str, path: &Path, display_path: &str) -> Load
     loaded
 }
 
-/// `quote it: provider: "@escadre/codex"` when the error points at a plain value starting with `@`,
-/// which YAML reserves. Inside a flow list or map, just the quoted value.
+/// M9 spec §3.1's fix for an `owner` written with a bare `@`.
+const QUOTE_OWNER: &str = "put values that start with @ in quotes, e.g. owner: \"@alice\"";
+
+/// The fix when the error points at a plain scalar starting with `@`, which YAML reserves: M9 spec
+/// §3.1's for an `owner` value, `quote it: "@alice":` for a key (hidden when it looks like a
+/// secret), and M3's `quote it: provider: "@escadre/codex"` for any other value (inside a flow
+/// list or map, just the quoted value).
 fn quote_fix(source: &str, pos: Pos) -> Option<String> {
     let line = source.lines().nth(pos.line.checked_sub(1)?)?;
     let start = line.char_indices().nth(pos.col.checked_sub(1)?)?.0;
@@ -321,12 +379,31 @@ fn quote_fix(source: &str, pos: Pos) -> Option<String> {
     if !rest.starts_with('@') {
         return None;
     }
-    let value = &rest[..rest.find([',', ']', '}']).unwrap_or(rest.len())];
-    let value = value.find(" #").map_or(value, |i| &value[..i]).trim_end();
-    let quoted = format!("\"{}\"", value.replace('\\', "\\\\").replace('"', "\\\""));
-    let key = line[..start]
+    // What comes before the value's `:`: `provider`, `- owner`, `reviewer: { owner`.
+    let before = line[..start]
         .trim_end()
         .strip_suffix(':')
+        .map(str::trim_end);
+    let parent = before.and_then(|key| key.rsplit([' ', '\t', '{', '[', ',']).next());
+    if parent.map(|key| key.trim_matches(['"', '\''])) == Some("owner") {
+        return Some(QUOTE_OWNER.into());
+    }
+    let value = &rest[..rest.find([',', ']', '}']).unwrap_or(rest.len())];
+    let value = value.find(" #").map_or(value, |i| &value[..i]).trim_end();
+    let quote = |value: &str| format!("\"{}\"", value.replace('\\', "\\\\").replace('"', "\\\""));
+    if let Some(key) = value
+        .strip_suffix(':')
+        .or_else(|| value.split_once(": ").map(|(key, _)| key))
+    {
+        // DECISIONS 130 (d): a key that looks like a secret is never shown.
+        return Some(if looks_secret(key) {
+            format!("quote the key {NOT_SHOWN}")
+        } else {
+            format!("quote it: {}:", quote(key))
+        });
+    }
+    let quoted = quote(value);
+    let key = before
         .map(|key| key.trim().trim_start_matches("- ").trim())
         .filter(|key| !key.is_empty() && !key.contains([' ', '{', '[', ',']));
     Some(match key {
@@ -541,6 +618,12 @@ fn closest<'a>(unknown: &str, known: impl Iterator<Item = &'a str>) -> Option<&'
         .filter(|(distance, _)| *distance <= 2)
         .min_by_key(|(distance, _)| *distance)
         .map(|(_, candidate)| candidate)
+}
+
+/// `source` read as the config is (YAML 1.2, so `on` is a string, never `true`), as JSON; `None`
+/// when it doesn't parse. The example's tests read its GitHub workflow with it (M9 spec §11).
+pub fn parse_yaml(source: &str) -> Option<Json> {
+    yaml::parse(source).ok().map(|root| to_json(&root))
 }
 
 fn to_json(node: &Node) -> Json {

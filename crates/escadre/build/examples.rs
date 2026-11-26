@@ -9,11 +9,13 @@ use std::path::{Path, PathBuf};
 pub type Example = (String, Vec<(String, PathBuf)>);
 
 /// Every example under `root` (its directories, sorted), with its files as (posix path relative
-/// to the example, path), sorted.
+/// to the example, path), sorted. An example holding `.github` is left out: it's a repository
+/// root to copy, since GitHub reads workflows only there, and its workflow runs a script, which a
+/// starter never holds (M7 spec §6.6, M9 spec §10).
 pub fn examples(root: &Path) -> Result<Vec<Example>, String> {
     let mut found = Vec::new();
     for (name, path, kind) in entries(root)? {
-        if kind.is_dir() {
+        if kind.is_dir() && path.join(".github").symlink_metadata().is_err() {
             let mut files = Vec::new();
             walk(&path, "", &mut files)?;
             files.retain(|(relative, _)| relative != "README.md");

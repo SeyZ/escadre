@@ -659,6 +659,8 @@ fn reviewer(provider: &Arc<dyn Provider>, levels: &[(&str, &str)]) -> ResolvedAg
         spec,
         provider: provider.clone(),
         target: None,
+        owner: None,
+        audience: Default::default(),
     }
 }
 

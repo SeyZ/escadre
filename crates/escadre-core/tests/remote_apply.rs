@@ -186,7 +186,7 @@ fn keeps_a_host_failure_as_is_and_names_the_agent() {
             replaces: vec![],
             ..Default::default()
         }],
-        stale_hashes: vec![],
+        ..Plan::default()
     };
     let result = apply_plan(
         &plan,
@@ -405,7 +405,7 @@ fn never_removes_a_file_the_same_apply_wrote_whatever_the_records_say() {
             replaces: vec![],
             ..Default::default()
         }],
-        stale_hashes: vec![],
+        ..Plan::default()
     };
     let applied = apply_plan(
         &plan,

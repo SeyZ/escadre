@@ -4,8 +4,8 @@ use std::sync::Arc;
 
 use escadre_provider::kit::import::{NOT_SHOWN, looks_secret};
 use escadre_provider::{
-    AgentSpec, Budget, ChannelSpec, Diagnostic, HostInfo, PathSegment, Provider, Resource, Result,
-    Rights, Secret, SkillFile, SkillSpec, Sources, ToolSpec,
+    AgentSpec, Budget, ChannelSpec, ChannelSupport, Diagnostic, HostInfo, PathSegment, Provider,
+    Resource, Result, Rights, Secret, SkillFile, SkillSpec, Sources, ToolSpec,
 };
 use indexmap::IndexMap;
 
@@ -18,6 +18,7 @@ use crate::load::{LoadedConfig, RawAgent, RawTarget, RawTool, dotted};
 use crate::paths::resolve_path;
 use crate::rights::parse_right;
 use crate::targets::{BadHost, Host, ResolvedTarget, parse_host};
+use crate::team::{self, Audience};
 
 /// Finds providers by name: built-ins first, then community providers.
 pub trait ProviderResolver {
@@ -25,6 +26,13 @@ pub trait ProviderResolver {
     fn builtins(&self) -> Vec<String>;
     /// `Ok(None)` when no provider has this name.
     fn resolve(&self, name: &str) -> Result<Option<Arc<dyn Provider>>>;
+    /// A provider a state record names, when `recorded`, else `resolve`'s (DECISIONS 154 (a)):
+    /// with shared state, only a built-in or a plugin `escadre.yaml` declares, so a state file
+    /// can't start a program the config never names. `resolve` unless overridden.
+    fn resolve_recorded(&self, name: &str, recorded: bool) -> Result<Option<Arc<dyn Provider>>> {
+        let _ = recorded;
+        self.resolve(name)
+    }
     /// The API service the CLI registered for `provider` (M6 spec §3.1); `None` for every
     /// provider that runs on a machine, plugins included.
     fn api_service(&self, _provider: &str) -> Option<ApiService> {
@@ -40,13 +48,18 @@ pub struct ResolvedAgent {
     pub provider: Arc<dyn Provider>,
     /// `provider.render(&spec, host)` for a local agent, with this machine's `host`, or for an
     /// agent in a provider account, with `HostInfo::default()`: the placeholder render. Empty for
-    /// an agent on a target with hosts, which is rendered per host at plan time.
+    /// an agent on a target with hosts, which is rendered per host at plan time, and for every
+    /// agent resolved with `Render::No`.
     pub resources: Vec<Resource>,
     /// The target the agent runs on; `None` for this machine, or for an agent on an API provider,
     /// its provider's default account.
     pub target: Option<ResolvedTarget>,
     /// What `provider.materializes` returned: the variables whose values it writes, in order.
     pub materialized: Vec<String>,
+    /// M9: `owner` as written; `None` when the agent has none.
+    pub owner: Option<String>,
+    /// M9: `audience`, `shared` unless the agent says `private`.
+    pub audience: Audience,
 }
 
 impl ResolvedAgent {
@@ -104,6 +117,16 @@ pub fn by_location(mut diagnostics: Vec<Diagnostic>) -> Vec<Diagnostic> {
     diagnostics
 }
 
+/// Whether resolving renders the agents that don't run on a target with hosts.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Render {
+    /// Each local agent's and API agent's placeholder render, as `plan` and `apply` use it.
+    Yes,
+    /// None (M9 spec §6.2): `plan --offline` never calls a provider's `render`, so it also skips
+    /// the checks that need one (`resource/duplicate`, `provider/bad-channel-resource`).
+    No,
+}
+
 /// Checks the config and builds each agent's spec. `host` is this machine: `~/` expands against
 /// its home, and local agents render for it, seeing only the variables their provider declares.
 /// Agents in a provider account render for a host with neither home nor environment.
@@ -112,25 +135,45 @@ pub fn resolve_config(
     providers: &dyn ProviderResolver,
     host: &HostInfo,
 ) -> Resolution {
+    resolve_config_with(config, providers, host, Render::Yes)
+}
+
+/// `resolve_config`, rendering only with `Render::Yes`. With `Render::No` every agent comes back
+/// without resources, and no provider's `render` is called.
+pub fn resolve_config_with(
+    config: &LoadedConfig,
+    providers: &dyn ProviderResolver,
+    host: &HostInfo,
+    render: Render,
+) -> Resolution {
     let home = host.home.as_str();
+    let channel_builtins: Vec<(String, ChannelSupport)> = providers
+        .builtins()
+        .into_iter()
+        .filter_map(|name| {
+            let channels = providers
+                .resolve(&name)
+                .ok()
+                .flatten()?
+                .capabilities()
+                .channels?;
+            Some((name, channels))
+        })
+        .collect();
     let mut r = Resolver {
         config,
         diagnostics: Vec::new(),
         channel_diagnostics: Vec::new(),
         channels: IndexMap::new(),
-        with_channels: providers
-            .builtins()
-            .into_iter()
-            .filter(|name| {
-                providers
-                    .resolve(name)
-                    .ok()
-                    .flatten()
-                    .is_some_and(|p| p.capabilities().channels.is_some())
-            })
+        with_channels: channel_builtins
+            .iter()
+            .map(|(name, _)| name.clone())
             .collect(),
+        channel_builtins,
         key_owners: Vec::new(),
+        render,
     };
+    r.push_all(team::state_diagnostics(config.raw.state.as_ref()));
     let mut targets = Vec::new();
     for (name, target) in &config.raw.targets {
         if let Some(target) = r.target(name, target, home, &targets, providers) {
@@ -145,6 +188,10 @@ pub fn resolve_config(
     }
     r.check_channels();
     let bad_listens = r.check_listens();
+    for (d, located_at) in team::people_diagnostics(&config.raw) {
+        let location = r.config.locate(&located_at);
+        r.diagnostics.push(d.with_location(location));
+    }
     let mut agents = Vec::new();
     for (name, raw) in &config.raw.agents {
         if let Some(agent) = r.agent(name, raw, &valid_tools, &targets, providers, host)
@@ -171,8 +218,11 @@ struct Resolver<'a> {
     channels: IndexMap<String, ChannelSpec>,
     /// Built-in providers that declare channels, in built-in order.
     with_channels: Vec<String>,
+    /// The same, with what each supports (M9 spec §3.2's fix).
+    channel_builtins: Vec<(String, ChannelSupport)>,
     /// Each API key variable in use and the provider whose agents use it first (config order).
     key_owners: Vec<(String, String)>,
+    render: Render,
 }
 
 impl<'a> Resolver<'a> {
@@ -190,7 +240,15 @@ impl<'a> Resolver<'a> {
         self.diagnostics.push(d);
     }
 
-    /// Records a channel diagnostic at its own path, located. Its agent stays as given.
+    /// Records each of `found` at its own path.
+    fn push_all(&mut self, found: Vec<Diagnostic>) {
+        for mut d in found {
+            let at = std::mem::take(&mut d.path);
+            self.push(d, at);
+        }
+    }
+
+    /// Records a channel diagnostic located at its own path. Its agent stays as given.
     fn push_channel(&mut self, d: Diagnostic) {
         let location = self.config.locate(&d.path);
         self.channel_diagnostics.push(d.with_location(location));
@@ -640,6 +698,14 @@ impl<'a> Resolver<'a> {
             self.push(Diagnostic::error("name/agent", message), at(&[]));
             return None;
         }
+        // Checked whatever the provider, so a bad owner is reported with everything else.
+        let ownership = match team::ownership(name, raw) {
+            Ok(ownership) => Some(ownership),
+            Err(found) => {
+                self.push_all(found);
+                None
+            }
+        };
         let name_of_provider = official_name(&raw.provider, providers);
         // Other `@` names are never looked up: only official providers have one.
         let found = if name_of_provider.starts_with('@') {
@@ -808,13 +874,28 @@ impl<'a> Resolver<'a> {
             })
             .collect();
         let refs: Vec<(usize, &ChannelSpec)> = listens.iter().map(|(i, c)| (*i, c)).collect();
-        let found = capability_diagnostics(
+        // A private agent's rules replace M4's for `users` and `dm_only` (M9 spec §3.2).
+        let capabilities = provider.capabilities();
+        let private = raw.audience.as_deref() == Some("private");
+        let mut found = capability_diagnostics(
             provider.name(),
-            &provider.capabilities(),
+            &capabilities,
             name,
             &refs,
             &self.with_channels,
+            private,
         );
+        if private {
+            found.extend(team::private_diagnostics(
+                self.config,
+                name,
+                raw.owner.as_deref(),
+                provider.name(),
+                capabilities.channels.as_ref(),
+                &refs,
+                &self.channel_builtins,
+            ));
+        }
         let channel_errors = found.iter().any(Diagnostic::is_error);
         for d in found {
             self.push_channel(d);
@@ -890,13 +971,16 @@ impl<'a> Resolver<'a> {
             .iter()
             .map(|n| (n.clone(), Secret::placeholder(n)))
             .collect();
-        if on_hosts {
+        let (owner, audience) = ownership?;
+        if on_hosts || self.render == Render::No {
             return Some(ResolvedAgent {
                 spec,
                 provider,
                 resources: Vec::new(),
                 target,
                 materialized,
+                owner,
+                audience,
             });
         }
         // Like every context, the host a local agent renders for holds only the declared variables.
@@ -916,6 +1000,12 @@ impl<'a> Resolver<'a> {
         };
         match provider.render(&spec, &local) {
             Ok(resources) => {
+                if service.is_none()
+                    && let Some(d) = escadre_ids(provider.name(), &spec, &resources)
+                {
+                    self.push(*d, at(&["provider".into()]));
+                    return None;
+                }
                 if let Some(d) = channel_marks(provider.name(), &spec, &resources) {
                     self.push(*d, at(&[]));
                     return None;
@@ -926,6 +1016,8 @@ impl<'a> Resolver<'a> {
                     resources,
                     target,
                     materialized,
+                    owner,
+                    audience,
                 })
             }
             Err(error) => {
@@ -959,6 +1051,32 @@ impl<'a> Resolver<'a> {
             }
         }
     }
+}
+
+/// `provider/bad-id` when a resource of an agent that isn't in an account has an id that starts
+/// with `api://` or `ssh://`, which only Escadre writes, when it places a resource in an account
+/// or on a host: such an id could stand for another agent's resource in state (DECISIONS 127
+/// (c), 129 R8). A provider bug.
+pub(crate) fn escadre_ids(
+    provider: &str,
+    spec: &AgentSpec,
+    resources: &[Resource],
+) -> Option<Box<Diagnostic>> {
+    let scheme = resources.iter().find_map(|resource| {
+        ["api", "ssh"]
+            .into_iter()
+            .find(|scheme| resource.id.starts_with(&format!("{scheme}://")))
+    })?;
+    let agent = &spec.name;
+    Some(Box::new(
+        Diagnostic::error(
+            "provider/bad-id",
+            format!(
+                "{provider} rendered a resource for {agent} whose id starts with {scheme}://, which only Escadre writes"
+            ),
+        )
+        .with_fix(format!("this is a bug in {provider}: report it to its authors")),
+    ))
 }
 
 /// `provider/bad-channel-resource` when a resource is marked with a channel `spec` doesn't listen

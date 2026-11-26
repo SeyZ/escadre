@@ -132,7 +132,7 @@ impl Deadline {
 
 /// The first regular file named `name` with an execute bit in an absolute entry of `path`, as
 /// joined: empty and relative entries (`.` among them) are skipped, and symlinks aren't resolved.
-fn find_executable(path: &OsStr, name: &str) -> Option<PathBuf> {
+pub(crate) fn find_executable(path: &OsStr, name: &str) -> Option<PathBuf> {
     std::env::split_paths(path)
         .filter(|dir| dir.is_absolute())
         .map(|dir| dir.join(name))

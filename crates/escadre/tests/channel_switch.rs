@@ -936,6 +936,7 @@ fn apply_switch(config: &str, state: &State, fs: &Recorder, dir: &Path) -> (Stat
             refuse_handovers,
             for_apply: true,
             config: Some(&config),
+            ..PlanInputs::default()
         };
         compute_plan_with(&resolution.agents, state, &providers, &ctx, &inputs)
     };

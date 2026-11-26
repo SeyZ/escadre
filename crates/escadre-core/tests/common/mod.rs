@@ -1,5 +1,8 @@
 #![allow(dead_code, unused_imports)]
 
+pub mod bots;
+pub mod git;
+
 use tempfile::TempDir;
 
 /// A temp dir holding `files` (path relative to the dir, content), parents created.
@@ -448,6 +451,8 @@ pub fn resolved(spec: AgentSpec, provider: &Arc<dyn Provider>) -> ResolvedAgent 
         provider: provider.clone(),
         resources,
         target: None,
+        owner: None,
+        audience: Default::default(),
     }
 }
 
@@ -646,6 +651,8 @@ pub fn on_target(
         provider: provider.clone(),
         resources: Vec::new(),
         target: Some(target),
+        owner: None,
+        audience: Default::default(),
     }
 }
 

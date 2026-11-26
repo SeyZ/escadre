@@ -1,9 +1,12 @@
 use std::path::{Path, PathBuf};
 
+use escadre_provider::kit::import::looks_secret;
 use escadre_provider::{Diagnostic, Error, Result};
 use indexmap::IndexMap;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
+
+use crate::team::Audience;
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct State {
@@ -12,6 +15,10 @@ pub struct State {
     /// Bots an apply took off their holder and nobody holds since (M4 spec §6.2), names only.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub released: Vec<Released>,
+    /// M9: agents `import --yes` brought in with the git backend, waiting for the commit that
+    /// adds them to `escadre.yaml` (spec §7.7). Nothing destroys a record here.
+    #[serde(default, skip_serializing_if = "IndexMap::is_empty")]
+    pub imported: IndexMap<String, AgentState>,
 }
 
 /// A tombstone: who held a bot until an apply released it.
@@ -36,16 +43,40 @@ pub struct AgentState {
     /// The target the agent was applied to; unset for this machine.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub target: Option<String>,
+    /// M9: its owner as `escadre.yaml` wrote it when it was applied.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "shown_owner"
+    )]
+    pub owner: Option<String>,
+    /// M9: written only when private.
+    #[serde(default, skip_serializing_if = "Audience::is_shared")]
+    pub audience: Audience,
     pub rights: RightsState,
     /// The channels it listens to, in config order.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub listens: Vec<String>,
+    /// M9: the digest of each config input (`INPUT_KEYS`) when it was applied, only when the file
+    /// uses team features (§7.8).
+    #[serde(default, skip_serializing_if = "IndexMap::is_empty")]
+    pub inputs: IndexMap<String, String>,
     /// Located resource ids (see `located_id`) → label and hash, in the order they were recorded.
     pub resources: IndexMap<String, ResourceState>,
     /// The previous provider's record during a provider switch, kept until its
     /// `destroy (after create)` has removed its last resource.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub retiring: Option<RetiringState>,
+}
+
+/// `escadre.yaml` refuses an owner that looks like a secret (DECISIONS 130 (b)), so one in a
+/// state file was written by hand: it reads as missing, is never shown, and the next save leaves
+/// it out (DECISIONS 133).
+fn shown_owner<'de, D: serde::Deserializer<'de>>(
+    d: D,
+) -> std::result::Result<Option<String>, D::Error> {
+    let owner = Option::<String>::deserialize(d)?;
+    Ok(owner.filter(|owner| !looks_secret(owner)))
 }
 
 /// What a provider switch still has to remove.
@@ -158,6 +189,7 @@ impl State {
             version: 1,
             agents: IndexMap::new(),
             released: Vec::new(),
+            imported: IndexMap::new(),
         }
     }
 }
@@ -202,25 +234,49 @@ pub fn read_state_text(dir: &Path) -> Result<(State, Option<String>)> {
             )));
         }
     };
-    parse_state(&text).map(|state| (state, Some(text)))
+    let state = parse_state(
+        text.as_bytes(),
+        ".escadre/state.json",
+        "restore it from git or a backup",
+    )?;
+    Ok((state, Some(text)))
 }
 
-fn parse_state(text: &str) -> Result<State> {
-    // M7 §12: a line and a column only, never text from the file.
-    let invalid = |e: serde_json::Error| {
-        Error::from(
-            Diagnostic::error(
-                "state/invalid",
-                format!(
-                    "can't read .escadre/state.json: line {}, column {}",
-                    e.line(),
-                    e.column()
-                ),
-            )
-            .with_fix("restore it from git or a backup"),
+/// `read_state`, with the file's bytes (none when it's missing).
+pub(crate) fn read_state_file(dir: &Path) -> Result<(State, Vec<u8>)> {
+    let (state, text) = read_state_text(dir)?;
+    Ok((state, text.map(String::into_bytes).unwrap_or_default()))
+}
+
+/// `bytes` as `state.json`, with messages naming the state `location` (§4.3): `state/invalid`
+/// with `fix`, or `state/version` for a state a newer Escadre wrote.
+pub(crate) fn parse_state(bytes: &[u8], location: &str, fix: &str) -> Result<State> {
+    state_value(bytes, location, fix)?;
+    // Parsed again from the bytes, so a shape error has its position too.
+    serde_json::from_slice(bytes).map_err(|e| unreadable(e, location, fix))
+}
+
+/// `state/invalid` for what `serde_json` found in `location`: a line and a column only, never
+/// text from the file (M7 §12).
+pub(crate) fn unreadable(e: serde_json::Error, location: &str, fix: &str) -> Error {
+    Error::from(
+        Diagnostic::error(
+            "state/invalid",
+            format!(
+                "can't read {location}: line {}, column {}",
+                e.line(),
+                e.column()
+            ),
         )
-    };
-    let value: serde_json::Value = serde_json::from_str(text).map_err(invalid)?;
+        .with_fix(fix),
+    )
+}
+
+/// `bytes` as JSON, refused with `parse_state`'s messages when it isn't JSON or a newer Escadre
+/// wrote it: what `state push` checks field by field before it reads it as state (§7.10).
+pub(crate) fn state_value(bytes: &[u8], location: &str, fix: &str) -> Result<serde_json::Value> {
+    let value: serde_json::Value =
+        serde_json::from_slice(bytes).map_err(|e| unreadable(e, location, fix))?;
     if value
         .get("version")
         .and_then(serde_json::Value::as_u64)
@@ -228,23 +284,30 @@ fn parse_state(text: &str) -> Result<State> {
     {
         return Err(Diagnostic::error(
             "state/version",
-            ".escadre/state.json was written by a newer version of Escadre",
+            format!("{location} was written by a newer version of Escadre"),
         )
         .with_fix("upgrade escadre")
         .into());
     }
-    // Parsed again from the text, so a shape error has its position too.
-    serde_json::from_str(text).map_err(invalid)
+    Ok(value)
 }
 
 /// Writes `state.json.tmp`, then renames it over `state.json`.
 pub fn write_state(dir: &Path, state: &State) -> Result<()> {
+    write_state_json(dir, &state_json(state)?)
+}
+
+/// What `state.json` holds for `state`: pretty JSON and a newline.
+pub(crate) fn state_json(state: &State) -> Result<String> {
+    Ok(serde_json::to_string_pretty(state).map_err(|e| Error::Message(e.to_string()))? + "\n")
+}
+
+/// `write_state` for the text `state_json` made.
+pub(crate) fn write_state_json(dir: &Path, json: &str) -> Result<()> {
     let path = state_path(dir);
     let failed =
         |e: std::io::Error| Error::Message(format!("can't write .escadre/state.json: {e}"));
     std::fs::create_dir_all(dir.join(".escadre")).map_err(failed)?;
-    let json =
-        serde_json::to_string_pretty(state).map_err(|e| Error::Message(e.to_string()))? + "\n";
     let temp = path.with_extension("json.tmp");
     std::fs::write(&temp, json).map_err(failed)?;
     std::fs::rename(&temp, &path).map_err(failed)

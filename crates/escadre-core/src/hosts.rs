@@ -9,6 +9,7 @@ use escadre_provider::{Diagnostic, Error, Probe, Provider, ProviderContext, Resu
 
 use crate::api::Accounts;
 use crate::probe::{LocalProbe, VERSION_TIMEOUT};
+use crate::shown::{self, Kind};
 use crate::ssh::{SshFs, SshProbe, SshRunner, ssh_context};
 use crate::state::State;
 use crate::targets::{Host, ResolvedTarget, parse_host};
@@ -94,7 +95,7 @@ impl Hosts for ProviderContext<'_> {
                 system_root: self.system_root.clone(),
                 state: None,
             }),
-            Some(key) => Err(Error::Message(format!("{key} isn't a known host"))),
+            Some(key) => Err(unknown_host(key)),
         }
     }
 }
@@ -181,9 +182,17 @@ impl<'a> HostPool<'a> {
     }
 
     fn known_remote(&self, key: &str) -> Result<&SshFs> {
-        self.remote(key)
-            .ok_or_else(|| Error::Message(format!("{key} isn't a known host")))
+        self.remote(key).ok_or_else(|| unknown_host(key))
     }
+}
+
+/// `<key> isn't a known host`. A key no host has comes from a state record the config lost, so
+/// it's shown as `shown` shows it (DECISIONS 154).
+fn unknown_host(key: &str) -> Error {
+    Error::Message(format!(
+        "{} isn't a known host",
+        shown::name(Kind::Host, key)
+    ))
 }
 
 impl Hosts for HostPool<'_> {

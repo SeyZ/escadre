@@ -17,6 +17,7 @@ use escadre_provider::{
 
 use crate::grammar::is_variable_name;
 use crate::probe::{Deadline, Returned, answered, check_tool_name, drain};
+use crate::shown::{self, Kind};
 use crate::targets::Host;
 
 /// What one `ssh` invocation gave.
@@ -282,13 +283,22 @@ impl SshFs {
         self.contacted.load(Ordering::Relaxed)
     }
 
+    /// The host's key as errors name it: a host only the state names (`unlisted`) is shown as
+    /// `shown` shows a value read from the state (DECISIONS 160 (b)).
+    fn shown_key(&self) -> String {
+        match self.host.unlisted {
+            true => shown::name(Kind::Host, &self.host.key),
+            false => self.host.key.clone(),
+        }
+    }
+
     /// A command to try, or for a host no target lists any more, the way to forget it.
     fn unreachable_fix(&self) -> String {
         let host = &self.host;
         if host.unlisted {
             return format!(
                 "if {} is gone for good, remove its resources from .escadre/state.json",
-                host.key
+                self.shown_key()
             );
         }
         let mut dest = String::new();
@@ -346,7 +356,7 @@ impl SshFs {
     /// M7: `exec` within `SSH_VERSION_TIMEOUT`. No answer by then is `ssh/failed`, never
     /// remembered: the host may answer the next command.
     fn exec_bounded(&self, command: &str, expected: &[i32]) -> Result<SshOutput> {
-        let key = &self.host.key;
+        let key = self.shown_key();
         self.exec_timed(
             command,
             |code| expected.contains(&code),
@@ -360,7 +370,7 @@ impl SshFs {
                     SSH_VERSION_TIMEOUT.as_secs()
                 ),
             )
-            .with_host(key)
+            .with_host(&key)
             .into()
         })
     }
@@ -377,18 +387,20 @@ impl SshFs {
                 || format!("ssh exited with code {}", out.code),
                 |line| self.run.show(line),
             );
-        let key = &self.host.key;
+        let key = self.shown_key();
+        // ssh repeats the host it was given, which may be one only the state names.
+        let line = line.replace(&self.host.key, &key);
         if out.code == 255 {
             let error = Error::from(
                 Diagnostic::error("ssh/unreachable", format!("can't reach {key}: {line}"))
                     .with_fix(self.unreachable_fix())
-                    .with_host(key),
+                    .with_host(&key),
             );
             *unreachable = Some(error.clone());
             return error;
         }
         Diagnostic::error("ssh/failed", format!("command failed on {key}: {line}"))
-            .with_host(key)
+            .with_host(&key)
             .into()
     }
 
@@ -593,14 +605,12 @@ pub fn ssh_context<'a>(
     let mut parts = out.stdout.split('\0');
     let home = parts.next().unwrap_or_default().to_string();
     if home.is_empty() || !home.starts_with('/') {
+        let key = fs.shown_key();
         return Err(Diagnostic::error(
             "ssh/failed",
-            format!(
-                "command failed on {}: $HOME isn't an absolute path",
-                fs.host.key
-            ),
+            format!("command failed on {key}: $HOME isn't an absolute path"),
         )
-        .with_host(&fs.host.key)
+        .with_host(&key)
         .into());
     }
     let mut env = BTreeMap::new();

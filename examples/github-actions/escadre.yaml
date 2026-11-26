@@ -1,0 +1,43 @@
+state:
+  backend: git
+
+targets:
+  ops:
+    hosts: [agents-1.internal]
+    user: deploy
+
+channels:
+  support:
+    type: slack
+    token: ${SLACK_BOT_TOKEN}
+    app_token: ${SLACK_APP_TOKEN}
+
+agents:
+  support:
+    provider: openclaw
+    owner: "@acme/support"
+    on: ops
+    workspace: ~/agents/support
+    model: anthropic/claude-opus-4-6
+    role: ./roles/support.md
+    listens: [support]
+
+  reviewer:
+    provider: claude-code
+    owner: "@alice"
+    audience: private
+    on: ops
+    workspace: ~/agents/reviewer
+    role: ./roles/reviewer.md
+    rights:
+      allow: [files.read]
+      deny: [shell]
+
+  researcher:
+    provider: claude-managed-agents
+    owner: "@acme/research"
+    model: claude-opus-5-5
+    role: ./roles/researcher.md
+    rights:
+      allow: [web.search, web.fetch]
+      deny: [shell, files.write]

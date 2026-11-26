@@ -52,6 +52,8 @@ fn reviewer(provider: &Arc<dyn Provider>) -> ResolvedAgent {
         spec,
         provider: provider.clone(),
         target: None,
+        owner: None,
+        audience: Default::default(),
     }
 }
 

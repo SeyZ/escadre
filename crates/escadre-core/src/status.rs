@@ -5,14 +5,18 @@ use serde::Serialize;
 
 use crate::ansi::{dim, green, red, yellow};
 use crate::drift::{DriftItem, DriftKind, DriftOutput};
+use crate::grammar::is_name;
 use crate::plan::{AgentAction, PlanOutput};
 use crate::resolve::ResolvedAgent;
+use crate::shown;
 use crate::state::State;
 
 /// §8.1's states, in precedence order: the first that applies wins.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize)]
 #[serde(rename_all = "lowercase")]
 pub enum AgentStatus {
+    /// M9 §7.7: in `State.imported`, not in this checkout's `escadre.yaml`.
+    Imported,
     Orphaned,
     Unknown,
     Missing,
@@ -30,17 +34,19 @@ impl AgentStatus {
             AgentStatus::Missing => "missing",
             AgentStatus::Orphaned => "orphaned",
             AgentStatus::Unknown => "unknown",
+            AgentStatus::Imported => "imported",
         }
     }
 
     /// The summary's order (§8.2).
-    pub const SUMMARY: [AgentStatus; 6] = [
+    pub const SUMMARY: [AgentStatus; 7] = [
         AgentStatus::Ok,
         AgentStatus::Pending,
         AgentStatus::Drifted,
         AgentStatus::Missing,
         AgentStatus::Orphaned,
         AgentStatus::Unknown,
+        AgentStatus::Imported,
     ];
 }
 
@@ -56,8 +62,10 @@ pub struct StatusLine {
 }
 
 /// Every configured agent (config order), then every agent only in state (state order), with
-/// the state the plan and drift of this command give it. An agent is `unknown` when an error in
-/// `diagnostics` names it, when `plan` kept it out or `drift` couldn't read it (a failure is
+/// the state the plan and drift of this command give it, then every `imported` agent neither
+/// configured nor applied (`imported` order, M9 spec §7.7). A line for an agent only in state
+/// shows its name, provider and target as safe to print (`state_line`). An agent is `unknown`
+/// when an error in `diagnostics` names it, when `plan` kept it out or `drift` couldn't read it (a failure is
 /// reported once per host and account, so only the first agent there is named), or when one of
 /// its resources wasn't checked because it holds one of `unusable`: values that may be set but
 /// can't be used (DECISIONS 77). A value that simply isn't set doesn't change the word (§8.1).
@@ -106,12 +114,41 @@ pub fn agent_statuses(
             line(&agent.spec.name, &agent.spec.provider, target, true)
         })
         .collect();
+    let configured = |name: &String| agents.iter().any(|a| &a.spec.name == name);
     for (name, record) in &state.agents {
-        if !agents.iter().any(|a| &a.spec.name == name) {
-            lines.push(line(name, &record.provider, record.target.clone(), false));
+        if !configured(name) {
+            let target = shown_target(record.target.as_deref());
+            lines.push(state_line(line(name, &record.provider, target, false)));
+        }
+    }
+    for (name, record) in &state.imported {
+        if !configured(name) && !state.agents.contains_key(name) {
+            lines.push(state_line(StatusLine {
+                agent: name.clone(),
+                provider: record.provider.clone(),
+                target: shown_target(record.target.as_deref()),
+                state: AgentStatus::Imported,
+                resources: Vec::new(),
+            }));
         }
     }
     lines
+}
+
+/// A line for an agent only in state, which a hand or another run may have written (DECISIONS
+/// 153 (f)): its name sanitized and hidden when it looks like a secret, its provider only when
+/// it's a provider name.
+fn state_line(line: StatusLine) -> StatusLine {
+    StatusLine {
+        agent: shown::agent(&line.agent),
+        provider: shown::provider(&line.provider).to_string(),
+        ..line
+    }
+}
+
+/// A target read from the state, shown only when it's a name (M2's grammar), else left out.
+fn shown_target(target: Option<&str>) -> Option<String> {
+    target.and_then(|t| shown::grammar_json(t, is_name))
 }
 
 /// §8.1's word for one agent: the first state that applies, in precedence order. `recorded` is
@@ -145,9 +182,10 @@ fn precedence(
 
 /// §8.2: names and providers padded as in a plan, the state, `  on <target>`; states padded
 /// only when some line has a target, and no line ends with spaces.
-pub fn render_status(lines: &[StatusLine], color: bool) -> String {
+/// With no line, `location` names the state it read (M9 spec §4.3).
+pub fn render_status(lines: &[StatusLine], color: bool, location: &str) -> String {
     if lines.is_empty() {
-        return "\n  No agents in escadre.yaml or .escadre/state.json.\n".to_string();
+        return format!("\n  No agents in escadre.yaml or {location}.\n");
     }
     let width = |f: fn(&StatusLine) -> usize| lines.iter().map(f).max().unwrap_or(0);
     let aw = width(|l| l.agent.chars().count());
@@ -160,7 +198,7 @@ pub fn render_status(lines: &[StatusLine], color: bool) -> String {
             AgentStatus::Ok => green(color, word),
             AgentStatus::Pending | AgentStatus::Orphaned => yellow(color, word),
             AgentStatus::Drifted | AgentStatus::Missing => red(color, word),
-            AgentStatus::Unknown => dim(color, word),
+            AgentStatus::Unknown | AgentStatus::Imported => dim(color, word),
         };
         let provider = format!("{:<pw$}", l.provider);
         let mut text = format!("  {:<aw$}  {}  {painted}", l.agent, dim(color, &provider));
@@ -204,6 +242,8 @@ pub fn status_exit_code(lines: &[StatusLine], diagnostics: &[Diagnostic]) -> u8 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    const LOCAL: &str = ".escadre/state.json";
 
     fn item(kind: DriftKind) -> DriftItem {
         DriftItem {
@@ -299,15 +339,15 @@ mod tests {
             line("support", AgentStatus::Pending, None),
         ];
         assert_eq!(
-            render_status(&lines, false),
+            render_status(&lines, false, LOCAL),
             "\n  reviewer  claude-code  ok        on ci\n  old       claude-code  orphaned\n  triager   claude-code  unknown   on lab\n  support   claude-code  pending\n\n  4 agents: 1 ok, 1 pending, 1 orphaned, 1 unknown\n"
         );
         assert_eq!(
-            render_status(&lines[1..2], true),
+            render_status(&lines[1..2], true, LOCAL),
             "\n  old  \x1b[2mclaude-code\x1b[22m  \x1b[33morphaned\x1b[39m\n\n  1 agent: 1 orphaned\n"
         );
         assert_eq!(
-            render_status(&[line("x", AgentStatus::Unknown, None)], true),
+            render_status(&[line("x", AgentStatus::Unknown, None)], true, LOCAL),
             "\n  x  \x1b[2mclaude-code\x1b[22m  \x1b[2munknown\x1b[22m\n\n  1 agent: 1 unknown\n"
         );
     }

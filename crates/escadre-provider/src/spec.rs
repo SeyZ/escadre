@@ -169,8 +169,8 @@ pub struct AgentSpec {
     pub sources: Sources,
 }
 
-/// M8: where an agent's files come from, as `escadre.yaml` writes them. For messages only:
-/// never rendered, never hashed.
+/// M8: where an agent's files come from, as `escadre.yaml` writes them. Never rendered; shown in
+/// messages, and M9's recorded inputs hash `workspace` for `plan --offline`.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Sources {

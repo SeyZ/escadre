@@ -659,6 +659,8 @@ fn refuses_to_delete_foreign_ids_during_update() {
             provider: claude_code.clone(),
             resources: claude_code.render(&reviewer, &common::test_host()).unwrap(),
             target: None,
+            owner: None,
+            audience: Default::default(),
         }],
         &state,
         &resolver([claude_code]),

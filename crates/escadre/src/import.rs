@@ -1,16 +1,17 @@
 //! `escadre import` (M7 spec §7): the agents your tools already have, previewed, then with
 //! `--yes` brought under management. Without `--yes` nothing is written anywhere: no
-//! `escadre.yaml`, role or skill file, state or lock.
+//! `escadre.yaml`, role or skill file, state or lock. With the git backend (M9 spec §7.7) the
+//! state is read through the store, and `--yes` checks the checkout and locks like `apply`.
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use escadre_core::{
-    AccountUse, Accounts, Action, ImportInputs, ImportRequest, KeyUse, ProviderResolver,
-    Resolution, ThreadSleeper, ValueMode, Values, accounts_in_use, commit_import, find_config,
-    known_hosts, load_config, load_config_source, load_import_config, preview_import,
-    read_state_text, resolve_config, system_processes,
+    AccountUse, Accounts, Action, ImportInputs, ImportRequest, KeyUse, Preview, ProviderResolver,
+    Resolution, StateConfig, ThreadSleeper, ValueMode, Values, accounts_in_use, check_owner,
+    commit_import, find_config, imported_view, known_hosts, load_config, load_config_source,
+    load_import_config, open_store, preview_import, read_state_text, resolve_config,
 };
 use escadre_provider::{Diagnostic, HostInfo, Provider};
 
@@ -20,6 +21,7 @@ use crate::mask::Masker;
 use crate::paths::{absolutize, display_path};
 use crate::providers::builtins;
 use crate::report::Report;
+use crate::run::{Store, store_setup};
 use crate::setup::{Session, current_dir, home_dir, local_context, probing};
 
 /// The flags of `escadre import`.
@@ -29,6 +31,8 @@ pub struct Args<'a> {
     pub on: Option<&'a str>,
     pub paths: &'a [String],
     pub rename: Option<&'a str>,
+    /// M9 `--owner`.
+    pub owner: Option<&'a str>,
 }
 
 pub fn run(
@@ -38,6 +42,20 @@ pub fn run(
     report: &Report,
     masker: &Masker,
 ) -> u8 {
+    // M9 spec §3.3: a bad `--owner` stops before anything is read.
+    if let Some(error) = args
+        .owner
+        .and_then(|owner| check_owner(owner, Some("--owner")))
+    {
+        return report.fail(error);
+    }
+    // DECISIONS 152 (e): only `--yes` locks, so only it can remove a lock.
+    if cli.command.force_unlock().is_some() && !cli.yes {
+        return report.fail(Diagnostic::error(
+            "import/force-unlock-needs-yes",
+            "--force-unlock needs --yes, since import without --yes writes nothing",
+        ));
+    }
     // M8 spec §3.5: `--path` goes to a provider whose `list` takes paths. A built-in says so
     // without starting anything; a plugin is asked once the session can start it masked.
     let builtins = builtins();
@@ -85,13 +103,24 @@ pub fn run(
         home: home.to_string_lossy().into_owned(),
         env: env.clone(),
     };
-    let (state, state_text) = match read_state_text(&config.dir) {
-        Ok(read) => read,
-        Err(error) => return report.fail(error.into_diagnostic("state/invalid")),
+    // The local state is read quietly, for what the session must know before the config
+    // resolves; a shared one only through the store, once the session is up (M9 spec §7.1).
+    let quiet = match config.state_config() {
+        StateConfig::Local => match read_state_text(&config.dir) {
+            Ok(read) => Some(read),
+            Err(error) => return report.fail(error.into_diagnostic("state/invalid")),
+        },
+        StateConfig::Git { .. } => None,
     };
     // As `run` sets them up: plugins print masked with every value Escadre could know, and
     // `ssh` starts without, and masks with, every value Escadre could have written on a host.
-    let session = Session::new(&config, Some(&state), &env, report, masker);
+    let session = Session::new(
+        &config,
+        quiet.as_ref().map(|(s, _)| s),
+        &env,
+        report,
+        masker,
+    );
     let (secrets, providers) = (&session.secrets, &session.providers);
     if let Some(name) = args.provider
         && builtin.is_none()
@@ -105,11 +134,45 @@ pub fn run(
         return report.fail(path_needs_provider(&builtins));
     }
     let resolution = resolve_config(&config, providers, &host);
-    let ssh = session.ssh(&config, &resolution, &state, masker, &env);
+    let mut store = Store::new(open_store(
+        &config,
+        store_setup(cli, &config, &resolution, &session, &env, report, masker),
+    ));
+    // What the preview's read said, which the read under the lock doesn't say again.
+    let mut said = Vec::new();
+    let (state, state_text) = match &quiet {
+        Some(read) => read.clone(),
+        None => {
+            // M9 spec §7.1 steps 2 and 3 before the preview reads anything: `--force-unlock` runs
+            // first, so the preview doesn't warn about the lock it removed.
+            if cli.yes
+                && !(store.check_checkout(&config, report) && store.force_unlock(cli, report))
+            {
+                return store.release(1, report);
+            }
+            match store.snapshot(report, &[]) {
+                Ok(snapshot) => {
+                    said = snapshot.diagnostics;
+                    let text = (!snapshot.bytes.is_empty())
+                        .then(|| String::from_utf8_lossy(&snapshot.bytes).into_owned());
+                    (snapshot.state, text)
+                }
+                Err(error) => return store.release(report.fail(*error), report),
+            }
+        }
+    };
+    // Hosts and accounts as `plan` sees them: an imported record of a configured agent is its.
+    let configured: Vec<&str> = resolution
+        .agents
+        .iter()
+        .map(|a| a.spec.name.as_str())
+        .collect();
+    let (view, _) = imported_view(&state, &configured);
+    let ssh = session.ssh(&config, &resolution, &view, masker, &env);
     // Listing an account sends `GET`s only (DECISIONS 73, R11), and needs its key, read as
     // `apply` reads keys, before anything is sent.
     let listed = listed_accounts(args, &resolution, providers);
-    let mut uses = accounts_in_use(&resolution.agents, &state, providers);
+    let mut uses = accounts_in_use(&resolution.agents, &view, providers);
     for account in &listed {
         if !uses
             .iter()
@@ -138,7 +201,7 @@ pub fn run(
     }
     let local = local_context(host.home.clone(), env.clone());
     let hosts = probing(
-        ssh.pool(local, known_hosts(&resolution.targets, &state))
+        ssh.pool(local, known_hosts(&resolution.targets, &view))
             .with_accounts(accounts),
         &env,
     );
@@ -173,6 +236,9 @@ pub fn run(
         env: &env,
         host: &host,
         found: &found,
+        owner: args.owner,
+        shared: matches!(config.state_config(), StateConfig::Git { .. }),
+        location: store.inner.location(),
     };
     let preview = preview_import(&inputs, &request);
     let held: Vec<(String, String)> = preview
@@ -193,29 +259,55 @@ pub fn run(
         .any(|c| matches!(c.action, Action::Import | Action::Adopt));
     let mut code = u8::from(failed);
     if cli.yes && !failed && ready {
-        let faults = faults(&env);
-        let fault = |point: &str| faults.iter().any(|f| f == point);
-        let commit = commit_import(&preview, &inputs, &*system_processes(), &fault);
-        report.diagnostics(&commit.warnings);
-        match commit.written {
-            Ok(written) => {
-                report.import_applied(&preview, written);
-                // Said again after `Done.` (§7.8); `--json` has them once.
-                if !report.is_json() {
-                    let again: Vec<Diagnostic> = preview
-                        .diagnostics
-                        .iter()
-                        .filter(|d| d.code == "import/literal-value")
-                        .cloned()
-                        .collect();
-                    report.diagnostics(&again);
-                }
-            }
-            Err(error) => code = report.fail(*error),
-        }
+        code = commit(cli, &preview, &inputs, &mut store, &said, &env, report);
     }
     ssh.close(&hosts);
-    code
+    store.release(code, report)
+}
+
+/// `--yes` (M7 spec §7.7, M9 spec §7.1): locks (checking the checkout first with the local
+/// backend, where nothing checked it yet), reads the state under the lock, then writes what the
+/// preview shows. The exit code; the caller unlocks.
+fn commit(
+    cli: &Cli,
+    preview: &Preview,
+    inputs: &ImportInputs,
+    store: &mut Store,
+    said: &[Diagnostic],
+    env: &BTreeMap<String, String>,
+    report: &Report,
+) -> u8 {
+    // With the git backend, steps 2 and 3 ran before the preview.
+    let ready = inputs.shared
+        || (store.check_checkout(inputs.config, report) && store.force_unlock(cli, report));
+    if !(ready && store.lock(cli, env, report)) {
+        return 1;
+    }
+    let locked = match store.snapshot(report, said) {
+        Ok(locked) => locked,
+        Err(error) => return report.fail(*error),
+    };
+    let faults = faults(env);
+    let fault = |point: &str| faults.iter().any(|f| f == point);
+    let commit = commit_import(preview, inputs, &locked, &mut *store.inner, &fault);
+    report.diagnostics(&commit.warnings);
+    match commit.written {
+        Ok(written) => {
+            report.import_applied(preview, written);
+            // Said again after `Done.` (§7.8); `--json` has them once.
+            if !report.is_json() {
+                let again: Vec<Diagnostic> = preview
+                    .diagnostics
+                    .iter()
+                    .filter(|d| d.code == "import/literal-value")
+                    .cloned()
+                    .collect();
+                report.diagnostics(&again);
+            }
+            0
+        }
+        Err(error) => report.fail(*error),
+    }
 }
 
 /// Whether `provider`'s `list` takes `--path` workspaces (M8 spec §3.1).

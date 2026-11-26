@@ -6,14 +6,16 @@ use std::cell::RefCell;
 use std::io::Write;
 use std::sync::{Arc, Mutex, PoisonError};
 
+use escadre_core::shown::{self, Kind};
 use escadre_core::{
     AgentAction, AgentChange, AgentStatus, ChangeReport, Columns, DriftItem, DriftKind, Found,
-    Plan, StatusLine, Summary, format_diagnostic, has_errors, render_apply_line,
-    render_apply_summary, render_drift, render_hint, render_plan, render_status, render_valid,
+    LockInfo, OwnersLine, Plan, ShownLock, StatusLine, Summary, format_diagnostic, has_errors,
+    render_apply_line, render_apply_summary, render_drift, render_hint, render_owners, render_plan,
+    render_status, render_valid, shared_wording,
 };
 use escadre_core::{Preview, RightsChange, render_applied, render_import_hint, render_preview};
 use escadre_provider::plugin::StderrSink;
-use escadre_provider::{Diagnostic, ImportedSecret, Unsupported};
+use escadre_provider::{Diagnostic, ImportedSecret, Location, PathSegment, Unsupported};
 use serde::Serialize;
 
 use crate::mask::Masker;
@@ -25,6 +27,16 @@ pub struct Report {
     /// Plugin stderr lines turned into `provider/stderr` warnings under `--json`. Only the
     /// plugins' reader threads and `finish` touch it, never across a call to a plugin.
     pending: Arc<Mutex<Vec<Diagnostic>>>,
+    /// M9: the state is shared, on this remote (`shared_state`).
+    shared: RefCell<Option<Shared>>,
+}
+
+/// Where the shared state lives, as diagnostics name it.
+struct Shared {
+    /// `state.remote` as written.
+    remote: String,
+    /// Where `state` sits in the config, for a diagnostic about the state that has no place yet.
+    at: Location,
 }
 
 /// The `--json` document. Each optional part is there exactly when the text output would print it.
@@ -32,6 +44,9 @@ pub struct Report {
 struct Document {
     version: u32,
     command: &'static str,
+    /// M9: `plan --offline` documents only.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    offline: bool,
     ok: bool,
     diagnostics: Vec<Diagnostic>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -62,6 +77,25 @@ struct Document {
     /// M7: `doctor`, every check.
     #[serde(skip_serializing_if = "Option::is_none")]
     checks: Option<Vec<JsonCheck>>,
+    /// M9: `state unlock`, the lock it removed.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    unlocked: Option<ShownLock>,
+    /// M9: `state push`, what it saved.
+    #[serde(rename = "statePush", skip_serializing_if = "Option::is_none")]
+    state_push: Option<StatePush>,
+    /// M9: `owners`, its lines.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    owners: Option<Vec<OwnersLine>>,
+}
+
+/// What `state push` saved (M9 spec §7.10): the file as written on the command line, how many
+/// agents it holds, and how many the state it replaced held (`null` when there was none).
+#[derive(Serialize)]
+struct StatePush {
+    /// `null` when the text hides it (§4.2).
+    file: Option<String>,
+    agents: usize,
+    previous: Option<usize>,
 }
 
 /// One candidate of `import` (M7 spec §11).
@@ -103,7 +137,7 @@ struct JsonFormatting {
 pub struct JsonCheck {
     /// `config`, `state`, `variables`, `ssh`, `provider` or `agents`.
     pub check: &'static str,
-    /// `ok`, `warning` or `failed`.
+    /// `ok`, `warning`, `failed` or `skipped`.
     pub status: &'static str,
     pub message: String,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -120,8 +154,9 @@ pub struct JsonCheck {
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
 struct JsonStatus {
-    agent: String,
-    provider: String,
+    /// `null` for a name read from the state that isn't shown (DECISIONS 158).
+    agent: Option<String>,
+    provider: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     target: Option<String>,
     state: AgentStatus,
@@ -130,15 +165,15 @@ struct JsonStatus {
     resources: Vec<JsonDrift>,
 }
 
-/// One of those resources.
+/// One of those resources, read from the state: each value is `null` when it isn't shown.
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
 struct JsonDrift {
-    label: String,
+    label: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    host: Option<String>,
+    host: Option<Option<String>>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    account: Option<String>,
+    account: Option<Option<String>>,
     kind: DriftKind,
 }
 
@@ -156,8 +191,8 @@ struct JsonDetection {
 /// A change `apply` or `destroy` completed.
 #[derive(Serialize)]
 struct Applied {
-    agent: String,
-    provider: String,
+    agent: Option<String>,
+    provider: Option<String>,
     action: AgentAction,
     /// The hint line's text after `→ `.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -181,6 +216,7 @@ impl Report {
             json: None,
             masker,
             pending: Arc::default(),
+            shared: RefCell::new(None),
         }
     }
 
@@ -189,6 +225,7 @@ impl Report {
         let document = Document {
             version: 1,
             command,
+            offline: false,
             ok: true,
             diagnostics: Vec::new(),
             agents: None,
@@ -202,12 +239,16 @@ impl Report {
             candidates: None,
             variables: None,
             checks: None,
+            unlocked: None,
+            state_push: None,
+            owners: None,
         };
         Report {
             color: false,
             json: Some(RefCell::new(document)),
             masker,
             pending: Arc::default(),
+            shared: RefCell::new(None),
         }
     }
 
@@ -234,6 +275,11 @@ impl Report {
         self.json.is_some()
     }
 
+    /// The command is `plan --offline`: its document says so (M9 spec §6.3).
+    pub fn mark_offline(&self) {
+        self.document(|d| d.offline = true);
+    }
+
     fn document(&self, update: impl FnOnce(&mut Document)) {
         if let Some(document) = &self.json {
             update(&mut document.borrow_mut());
@@ -248,14 +294,37 @@ impl Report {
         stdout(&self.masker.apply(text));
     }
 
+    /// The state lives on `remote` (M9 spec §4.3): from now on, every diagnostic that names
+    /// `.escadre/state.json` names it as the git backend does (`shared_wording`), and one about
+    /// the state (path `state`) without a place points at `at`, where `state` is in the config.
+    pub fn shared_state(&self, remote: &str, at: Location) {
+        *self.shared.borrow_mut() = Some(Shared {
+            remote: remote.to_string(),
+            at,
+        });
+    }
+
+    /// `d` as the backend names the state.
+    pub fn worded(&self, d: &Diagnostic) -> Diagnostic {
+        let Some(shared) = &*self.shared.borrow() else {
+            return d.clone();
+        };
+        let mut d = shared_wording(d.clone(), &shared.remote);
+        if d.location.is_none() && d.path == [PathSegment::from("state")] {
+            d.location = Some(shared.at.clone());
+        }
+        d
+    }
+
     /// Each diagnostic on stderr, or into the document.
     pub fn diagnostics(&self, diagnostics: &[Diagnostic]) {
+        let diagnostics: Vec<Diagnostic> = diagnostics.iter().map(|d| self.worded(d)).collect();
         if self.json.is_some() {
-            self.document(|d| d.diagnostics.extend_from_slice(diagnostics));
+            self.document(|d| d.diagnostics.extend(diagnostics));
             return;
         }
         let mut stderr = std::io::stderr().lock();
-        for d in diagnostics {
+        for d in &diagnostics {
             let line = self.masker.apply(&format_diagnostic(d, self.color));
             let _ = writeln!(stderr, "{line}");
         }
@@ -299,9 +368,17 @@ impl Report {
         }
         self.diagnostics(&after.warnings);
         self.document(|d| {
+            // A destroy's agent and provider come from its state record.
+            let recorded = change.action == AgentAction::Destroy;
             d.applied.get_or_insert_with(Vec::new).push(Applied {
-                agent: change.agent.clone(),
-                provider: change.provider.clone(),
+                agent: match recorded {
+                    true => shown::name_json(&change.agent),
+                    false => Some(change.agent.clone()),
+                },
+                provider: match recorded {
+                    true => shown::provider_json(&change.provider),
+                    false => Some(change.provider.clone()),
+                },
                 action: change.action,
                 hint: change.hint.clone(),
                 note: after.note.clone(),
@@ -333,25 +410,26 @@ impl Report {
         });
     }
 
-    /// `status`'s lines.
-    pub fn status(&self, lines: &[StatusLine]) {
-        self.out(&render_status(lines, self.color));
+    /// `status`'s lines, with `location` naming the state when there's none (M9 spec §4.3).
+    pub fn status(&self, lines: &[StatusLine], location: &str) {
+        self.out(&render_status(lines, self.color, location));
         self.document(|d| {
             d.status = Some(
                 lines
                     .iter()
                     .map(|l| JsonStatus {
-                        agent: l.agent.clone(),
-                        provider: l.provider.clone(),
+                        // An agent only in state has its name and provider shown already.
+                        agent: shown::named_json(Kind::Agent, &l.agent),
+                        provider: shown::provider_json(&l.provider),
                         target: l.target.clone(),
                         state: l.state,
                         resources: l
                             .resources
                             .iter()
                             .map(|r| JsonDrift {
-                                label: r.label.clone(),
-                                host: r.host.clone(),
-                                account: r.account.clone(),
+                                label: shown::name_json(&r.label),
+                                host: r.host.as_deref().map(shown::name_json),
+                                account: r.account.as_deref().map(shown::name_json),
                                 kind: r.kind,
                             })
                             .collect(),
@@ -415,14 +493,60 @@ impl Report {
         self.out("\n");
     }
 
-    /// A passing check: `  ✓ <text>` (`✓` green).
-    pub fn doctor_pass(&self, text: &str) {
-        let check = if self.color {
+    /// `✓`, green with color.
+    fn check_mark(&self) -> &'static str {
+        if self.color {
             "\x1b[32m✓\x1b[39m"
         } else {
             "✓"
-        };
-        self.out(&format!("  {check} {text}\n"));
+        }
+    }
+
+    /// A check that didn't run: `  - <check>: <text>` (`-` dim).
+    pub fn doctor_skip(&self, check: &str, text: &str) {
+        let mark = if self.color { "\x1b[2m-\x1b[22m" } else { "-" };
+        self.out(&format!("  {mark} {check}: {text}\n"));
+    }
+
+    /// A passing check: `  ✓ <text>` (`✓` green).
+    pub fn doctor_pass(&self, text: &str) {
+        self.out(&format!("  {} {text}\n", self.check_mark()));
+    }
+
+    /// `state unlock` removed `lock` (M9 spec §7.10): its line, and the record as `unlocked`,
+    /// with only the values it can safely show (DECISIONS 134, 141).
+    pub fn unlocked(&self, lock: &LockInfo) {
+        let id = lock.lock_id().unwrap_or_default();
+        self.out(&format!(
+            "\n  {} Removed lock {id}, {}.\n",
+            self.check_mark(),
+            lock.taken()
+        ));
+        self.document(|d| d.unlocked = Some(lock.shown()));
+    }
+
+    /// `state push` saved `file` (as shown; `file_json` in `--json`), holding `agents` agents, as
+    /// `location`, which held `previous` (M9 spec §7.10).
+    pub fn state_pushed(
+        &self,
+        file: &str,
+        file_json: Option<String>,
+        agents: usize,
+        previous: Option<usize>,
+        location: &str,
+    ) {
+        self.out(&format!(
+            "\n  {} Saved {file} as {location} ({}).\n",
+            self.check_mark(),
+            agent_count(agents)
+        ));
+        self.document(|d| {
+            d.state_push = Some(StatePush {
+                file: file_json,
+                agents,
+                previous,
+            })
+        });
     }
 
     /// A failure or a warning, on stdout right where its check found it (M7 spec §9.2), or in
@@ -439,6 +563,13 @@ impl Report {
     pub fn doctor_end(&self, line: &str, checks: Vec<JsonCheck>) {
         self.out(&format!("\n  {line}\n"));
         self.document(|d| d.checks = Some(checks));
+    }
+
+    /// `owners`'s header and lines (M9 spec §8). Every value comes from the config or `--add`,
+    /// never from the state, so each is printed as it is.
+    pub fn owners(&self, lines: &[OwnersLine]) {
+        self.out(&render_owners(lines));
+        self.document(|d| d.owners = Some(lines.to_vec()));
     }
 
     pub fn drift(&self, items: &[DriftItem]) {
@@ -473,6 +604,14 @@ fn mask_strings(value: &mut serde_json::Value, masker: &Masker) {
             fields.values_mut().for_each(|v| mask_strings(v, masker))
         }
         _ => {}
+    }
+}
+
+/// `1 agent`, `2 agents`.
+pub fn agent_count(n: usize) -> String {
+    match n {
+        1 => "1 agent".into(),
+        _ => format!("{n} agents"),
     }
 }
 

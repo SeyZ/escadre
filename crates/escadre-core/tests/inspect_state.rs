@@ -225,6 +225,8 @@ fn inspects_each_placement_with_what_state_knows_there_for_doctor_and_import() {
         resources: Vec::new(),
         target: None,
         materialized: Vec::new(),
+        owner: None,
+        audience: Default::default(),
     };
     let accounts = Accounts::new(
         vec![AccountUse {

@@ -1,0 +1,14 @@
+
+  + support     openclaw               create  on ops  owned by @acme/support
+      + listens  support
+  + reviewer    claude-code            create  on ops  owned by @alice  (private)
+      + allow  files.read
+      + deny   shell
+  + researcher  claude-managed-agents  create  owned by @acme/research
+      + allow  web.search
+      + allow  web.fetch
+      + deny   shell
+      + deny   files.write
+
+  3 to create
+  Offline: compared escadre.yaml with the recorded state only. No host, account or file was read.

@@ -25,7 +25,8 @@ fn treats_a_missing_state_file_as_empty() {
         State {
             released: Vec::new(),
             version: 1,
-            agents: IndexMap::new()
+            agents: IndexMap::new(),
+            imported: IndexMap::new(),
         }
     );
 }
@@ -65,6 +66,7 @@ fn round_trips_state_atomically() {
         released: Vec::new(),
         version: 1,
         agents,
+        imported: IndexMap::new(),
     };
     write_state(dir.path(), &state).unwrap();
     assert_eq!(read_state(dir.path()), Ok(state));
@@ -162,6 +164,7 @@ fn records_targets_and_hosts_and_reads_m1_state_unchanged() {
         released: Vec::new(),
         version: 1,
         agents,
+        imported: IndexMap::new(),
     };
     write_state(dir.path(), &state).unwrap();
     assert_eq!(
@@ -237,6 +240,7 @@ fn records_how_a_host_was_reached() {
         released: Vec::new(),
         version: 1,
         agents,
+        imported: IndexMap::new(),
     };
     write_state(dir.path(), &state).unwrap();
     let written = std::fs::read_to_string(dir.path().join(".escadre/state.json")).unwrap();
@@ -341,6 +345,7 @@ fn records_channels_and_released_bots_by_name_in_order() {
             )]
             .into(),
         }),
+        ..AgentState::default()
     };
     let state = State {
         version: 1,
@@ -365,6 +370,7 @@ fn records_channels_and_released_bots_by_name_in_order() {
                 files: vec!["mem:/hermes/.env".into(), "mem:/hermes/config".into()],
             },
         ],
+        imported: IndexMap::new(),
     };
     write_state(dir.path(), &state).unwrap();
     assert_eq!(

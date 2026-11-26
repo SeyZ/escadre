@@ -10,10 +10,12 @@ use indexmap::IndexMap;
 
 use crate::api::agent_account;
 use crate::channels::secret_key;
+use crate::grammar::is_variable_name;
 use crate::grammar::{VariableForm, variable_form, variables_in};
 use crate::load::{LoadedConfig, RawTarget, RawTool};
 use crate::plan::Plan;
 use crate::resolve::{ProviderResolver, Resolution, ResolvedAgent, official_name};
+use crate::shown::{self, Kind};
 use crate::state::State;
 
 /// What a plan prints or writes besides values (M4 spec §2.1): the config's path, every name in
@@ -75,6 +77,22 @@ pub fn plan_texts(
     texts
 }
 
+/// Every variable `config` references, sorted, each once: its channels' secrets, the `${NAME}`s of
+/// its tools and its targets' `api_key`s. What `known_values` starts from, and what no `git`
+/// Escadre runs for the shared state may see (M9 spec §7.4).
+pub fn referenced_names(config: &LoadedConfig) -> Vec<String> {
+    let tools = config.raw.tools.values().flat_map(tool_texts);
+    let mut names: Vec<String> = channel_texts(config)
+        .chain(tools)
+        .flat_map(variables_in)
+        .chain(config.raw.targets.values().filter_map(api_key_name))
+        .map(str::to_string)
+        .collect();
+    names.sort_unstable();
+    names.dedup();
+    names
+}
+
 /// What plugins' output is masked with, from the moment the first one starts, so whatever one
 /// prints is masked even before values are resolved, and in commands that resolve none
 /// (`validate`) or only keys (`destroy`): each value of every variable `config` references (its
@@ -88,13 +106,7 @@ pub fn known_values(
     state: Option<&State>,
     secrets: &Secrets,
 ) -> Vec<(String, String)> {
-    let tools = config.raw.tools.values().flat_map(tool_texts);
-    let mut names: Vec<String> = channel_texts(config)
-        .chain(tools)
-        .flat_map(variables_in)
-        .chain(config.raw.targets.values().filter_map(api_key_name))
-        .map(str::to_string)
-        .collect();
+    let mut names = referenced_names(config);
     if let Some(state) = state {
         names.extend(recorded_names(state));
         names.extend(recorded_accounts(state));
@@ -208,7 +220,8 @@ pub fn state_keys(
                 .filter(|r| r.provider == provider)
                 .flat_map(|r| r.resources.values())
                 .any(|r| r.account.as_ref() == Some(&var))
-                .then(|| name.clone())
+                .then(|| shown::name_json(name))
+                .flatten()
         });
         uses.push(KeyUse {
             path: named.or_else(default).unwrap_or_default(),
@@ -327,6 +340,13 @@ impl Secrets {
             _ => ".env".to_string(),
         };
         Secrets::at(env, config.dir.join(".env"), display)
+    }
+
+    /// `env` alone: `.env` is never opened (M9 `plan --offline`, DECISIONS 129 R1).
+    pub fn env_only(env: BTreeMap<String, String>) -> Secrets {
+        let secrets = Secrets::at(env, PathBuf::new(), String::new());
+        let _ = secrets.file.set(Ok(None));
+        secrets
     }
 
     /// Reads `dotenv` (named `display` in locations) after `env`.
@@ -681,7 +701,7 @@ impl Values {
                 if errors.is_empty() {
                     self.values.insert(name.clone(), value);
                 } else {
-                    broken.extend(errors.into_iter().map(|d| d.with_agent(agent)));
+                    broken.extend(errors.into_iter().map(|d| shown::for_agent(d, agent)));
                     self.unset.push(name.clone());
                     self.unusable.push(name.clone());
                 }
@@ -719,11 +739,14 @@ impl Values {
             let d = match mode {
                 ValueMode::Plan => Diagnostic::warning(
                     "secret/unresolved",
-                    format!("{name} isn't set, so plan skips the checks that need its value"),
+                    format!(
+                        "{} isn't set, so plan skips the checks that need its value",
+                        named(name)
+                    ),
                 )
                 .with_fix("set it for a full plan; apply needs it"),
                 ValueMode::Apply => {
-                    Diagnostic::error("secret/missing", format!("{name} isn't set"))
+                    Diagnostic::error("secret/missing", format!("{} isn't set", named(name)))
                         .with_fix("export it, or add it to .env next to escadre.yaml")
                 }
             };
@@ -784,7 +807,8 @@ impl Values {
                 let d = Diagnostic::error(
                     "secret/collides",
                     format!(
-                        "the value of {name} also appears in escadre.yaml or in what Escadre writes"
+                        "the value of {} also appears in escadre.yaml or in what Escadre writes",
+                        named(name)
                     ),
                 )
                 .with_fix("use the token your service issued");
@@ -850,6 +874,12 @@ pub fn resolve_values(
     out
 }
 
+/// A variable name as messages show it: one only the state names may be anything, so it's shown
+/// only when it's a variable name (DECISIONS 154).
+fn named(name: &str) -> String {
+    shown::grammar(Kind::Variable, name, is_variable_name)
+}
+
 /// The rules `value` breaks (M4 spec §2.1), each its own unlocated error: `secret/too-short`,
 /// then `secret/charset`. Neither says anything of the value but that.
 fn rule_errors(name: &str, value: &str) -> Vec<Diagnostic> {
@@ -858,7 +888,7 @@ fn rule_errors(name: &str, value: &str) -> Vec<Diagnostic> {
         found.push(
             Diagnostic::error(
                 "secret/too-short",
-                format!("{name} is shorter than 8 characters"),
+                format!("{} is shorter than 8 characters", named(name)),
             )
             .with_fix("use the token your service issued"),
         );
@@ -867,7 +897,10 @@ fn rule_errors(name: &str, value: &str) -> Vec<Diagnostic> {
         found.push(
             Diagnostic::error(
                 "secret/charset",
-                format!("{name} has characters other than letters, digits and _ . : , @ / + = -"),
+                format!(
+                    "{} has characters other than letters, digits and _ . : , @ / + = -",
+                    named(name)
+                ),
             )
             .with_fix("use the token your service issued"),
         );

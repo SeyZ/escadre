@@ -271,13 +271,15 @@ pub(crate) fn shared_variables(channels: &[&ChannelSpec]) -> Vec<Diagnostic> {
 
 /// What `provider` (named `p`) can't do with the channels `agent` listens to, from its declared
 /// capabilities: `<p>/no-channels`, `<p>/channel-*` errors and `<p>/experimental` warnings.
-/// `with_channels` lists the built-in providers that declare channels, for the fix.
+/// `with_channels` lists the built-in providers that declare channels, for the fix. For a
+/// `private` agent, `users` and `dm_only` are left to M9 spec §3.2's checks.
 pub(crate) fn capability_diagnostics(
     p: &str,
     capabilities: &Capabilities,
     agent: &str,
     listens: &[(usize, &ChannelSpec)],
     with_channels: &[String],
+    private: bool,
 ) -> Vec<Diagnostic> {
     let listen_path = |i: Option<usize>| {
         let mut path: Vec<PathSegment> = vec!["agents".into(), agent.into(), "listens".into()];
@@ -353,6 +355,9 @@ pub(crate) fn capability_diagnostics(
             ("dm_only", channel.dm_only(), &types.dm_only),
         ];
         for (key, set, level) in keys {
+            if private && key != place_key {
+                continue;
+            }
             let path = at(c, &[key.into()]);
             let move_fix =
                 format!("remove {key} from channels.{c}, or move {agent} to a provider that can");

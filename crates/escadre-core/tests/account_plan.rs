@@ -322,6 +322,8 @@ fn named(
             api_key: Some("PROD_CLOUD_API_KEY".into()),
         }),
         materialized: vec![],
+        owner: None,
+        audience: Default::default(),
     }
 }
 

@@ -1,7 +1,8 @@
 //! Every shipped example validates and plans exactly as recorded (M7 spec §6.6, §13), holds only
 //! what an example may (`escadre.yaml`, role files, skills and a `README.md`; dotfiles such as its
 //! `.gitignore` aside; never a script or a symlink), and is embedded exactly: `init --example`
-//! writes every one of those files but the `README.md`, and nothing else.
+//! writes every one of those files but the `README.md`, and nothing else. `github-actions` is the
+//! one example `init` never offers (M9 spec §10).
 
 mod common;
 
@@ -75,7 +76,30 @@ fn validates_and_plans_every_example_as_recorded() {
             }
         }
         copied.sort();
+        // A repository root to copy, never a starter: `init` doesn't know it, and its plan needs
+        // a repository and a remote, so `examples.rs` plans it offline (M9 spec §10, §11).
+        let starter = name != "github-actions";
         let p = empty_project();
+        if !starter {
+            let out = p
+                .escadre()
+                .args(["init", "--json", "--example", &name])
+                .output()
+                .unwrap();
+            assert_eq!(out.status.code(), Some(1), "{name}");
+            assert_eq!(
+                std::fs::read_dir(p.dir.path()).unwrap().count(),
+                0,
+                "{name}"
+            );
+            let p = Project::in_dir(copy_to_temp(&dir));
+            p.escadre()
+                .args(["validate", "--config"])
+                .arg(p.path("escadre.yaml"))
+                .assert()
+                .code(0);
+            continue;
+        }
         let out = p
             .escadre()
             .args(["init", "--json", "--example", &name])

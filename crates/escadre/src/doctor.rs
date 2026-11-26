@@ -9,20 +9,23 @@ use std::sync::Arc;
 
 use escadre_core::{
     Accounts, Connector, Hosts, LoadedConfig, LockStatus, Placement, Plan, ProviderResolver,
-    Resolution, State, ThreadSleeper, ValueMode, accounts_in_use, agent_placements, config_keys,
-    config_not_found, detect_account, detect_on, find_config, has_errors, inspect_on, known_hosts,
-    load_config, lock_status, locked, plan_texts, read_state, resolve_config, resolve_values,
-    system_processes, takeover_status, variables_in,
+    Resolution, State, StateConfig, StoreSetup, ThreadSleeper, ValueMode, accounts_in_use,
+    agent_placements, config_keys, config_not_found, detect_account, detect_on, doctor_locked,
+    find_config, has_errors, imported_diagnostics, imported_view, inspect_on, known_hosts,
+    load_config, lock_status, locked, names_git_backend, open_store, plan_texts, read_state,
+    resolve_config, resolve_values, system_processes, takeover_status, values_of_names,
+    variables_in,
 };
 use escadre_provider::kit::rights::{Level, level};
-use escadre_provider::{Diagnostic, HostInfo, PathSegment, Result, Right, ToolSpec};
+use escadre_provider::{Diagnostic, HostInfo, PathSegment, Result, Right, Severity, ToolSpec};
 
 use crate::api::UreqConnector;
 use crate::cli::Cli;
 use crate::mask::Masker;
 use crate::paths::{absolutize, display_path};
 use crate::report::{JsonCheck, Report};
-use crate::setup::{Session, current_dir, home_dir, local_context, probing};
+use crate::run::masking;
+use crate::setup::{Session, current_dir, git_hidden, home_dir, local_context, probing};
 
 /// The report as it goes: counts and the `--json` checks.
 struct Checks<'a> {
@@ -52,6 +55,20 @@ impl Checks<'_> {
         });
     }
 
+    /// A check that didn't run, and why: never counted.
+    fn skip(&mut self, check: &'static str, text: String) {
+        self.report.doctor_skip(check, &text);
+        self.json.push(JsonCheck {
+            check,
+            status: "skipped",
+            message: text,
+            fix: None,
+            agent: None,
+            host: None,
+            provider: None,
+        });
+    }
+
     fn found(&mut self, check: &'static str, d: Diagnostic, provider: Option<&str>) {
         self.found_on(check, d, provider, None);
     }
@@ -65,6 +82,8 @@ impl Checks<'_> {
         provider: Option<&str>,
         host: Option<&str>,
     ) {
+        // As the backend names the state (M9 spec §4.3).
+        let d = self.report.worded(&d);
         let status = if d.is_error() {
             self.failed += 1;
             "failed"
@@ -151,9 +170,26 @@ pub fn run(cli: &Cli, env: BTreeMap<String, String>, report: &Report, masker: &M
         (None, Some(path)) => path.parent().map_or(cwd.clone(), Path::to_path_buf),
         (None, None) => cwd.clone(),
     };
-    let state = read_state(&dir);
+    // With the git backend, `.escadre/state.json` is never read, even when the config doesn't
+    // load (M9 spec §7.9, DECISIONS 150 (b)).
+    let git = match &config {
+        Some(config) => matches!(config.state_config(), StateConfig::Git { .. }),
+        None => path.as_deref().is_some_and(names_git_backend),
+    };
+    let state = (!git).then(|| read_state(&dir));
+    // Check 2 with git and a config with errors: its `state` section may be what's wrong, so
+    // git never runs (DECISIONS 157 (a), (b)).
+    let skipped = |checks: &mut Checks, name: &str| {
+        checks.skip("state", format!("skipped, since {name} has errors"));
+    };
     let Some(config) = config else {
-        check_state(&mut checks, &dir, &state);
+        match &state {
+            Some(state) => check_state(&mut checks, &dir, state),
+            None => skipped(
+                &mut checks,
+                &display_path(&cwd, path.as_deref().unwrap_or(&dir)),
+            ),
+        }
         return checks.finish();
     };
     let host = HostInfo {
@@ -161,7 +197,8 @@ pub fn run(cli: &Cli, env: BTreeMap<String, String>, report: &Report, masker: &M
         env: env.clone(),
     };
     // As `run` sets them up: plugins print masked with every value Escadre could know.
-    let session = Session::new(&config, state.as_ref().ok(), &env, report, masker);
+    let local = state.as_ref().and_then(|state| state.as_ref().ok());
+    let session = Session::new(&config, local, &env, report, masker);
     let (secrets, providers) = (&session.secrets, &session.providers);
     let r = resolve_config(&config, providers, &host);
     let all = r.all_diagnostics();
@@ -174,14 +211,35 @@ pub fn run(cli: &Cli, env: BTreeMap<String, String>, report: &Report, masker: &M
     for d in all {
         checks.found("config", d, None);
     }
-    // 2. The state and its lock.
-    check_state(&mut checks, &dir, &state);
+    // 2. The state and its lock. A config with errors never runs git: its `state` section may be
+    // what's wrong.
+    let shared = match &state {
+        Some(state) => {
+            check_state(&mut checks, &dir, state);
+            None
+        }
+        None if valid => Some(check_shared_state(
+            &mut checks,
+            &config,
+            &r,
+            &session,
+            &env,
+            masker,
+        )),
+        None => {
+            skipped(&mut checks, &config.display_path);
+            None
+        }
+    };
     if !valid {
         return checks.finish();
     }
     // Checks 3 to 6 go on without a state that can't be read: they check the config.
     let empty = State::empty();
-    let state = state.as_ref().unwrap_or(&empty);
+    let state = match (&state, &shared) {
+        (Some(Ok(state)), _) | (_, Some(state)) => state,
+        _ => &empty,
+    };
     // 3. The variables `apply` will need, read as `apply` reads them.
     let mut values = resolve_values(&r, &config, secrets, ValueMode::Apply);
     let keys = config_keys(&r, providers);
@@ -473,6 +531,87 @@ fn check_state(checks: &mut Checks, dir: &Path, state: &Result<State>) {
     if let Some(d) = lock {
         checks.found("state", d, None);
     }
+}
+
+/// Check 2 with the git backend (M9 spec §7.9): one read, never a checkout check, a lock or a
+/// save. A held lock is `state/locked` with doctor's fix, and an unreadable one the read's warning
+/// as an error, either in place of the `✓` line; then the read's other warnings and what
+/// `State.imported` holds. Returns the state checks 3 to 6 use, as `plan` sees it (the empty
+/// one when it can't be read).
+fn check_shared_state(
+    checks: &mut Checks,
+    config: &LoadedConfig,
+    r: &Resolution,
+    session: &Session,
+    env: &BTreeMap<String, String>,
+    masker: &Masker,
+) -> State {
+    let StateConfig::Git { remote, prefix } = config.state_config() else {
+        unreachable!("check_shared_state runs with the git backend only");
+    };
+    checks
+        .report
+        .shared_state(&remote, config.locate(&["state".into()]));
+    // As `run` opens it: the masker knows every value git must never see before git runs.
+    let (providers, secrets) = (&session.providers, &session.secrets);
+    let hidden = git_hidden(
+        config,
+        Some(r),
+        &State::empty(),
+        providers,
+        &session.defaults,
+    );
+    masker.add_found(&values_of_names(&hidden, secrets));
+    let setup = StoreSetup {
+        env,
+        hidden,
+        init: false,
+        take_over: false,
+        mask: Some(masking(masker)),
+    };
+    let mut store = open_store(config, setup);
+    let snapshot = match store.read() {
+        Ok(snapshot) => snapshot,
+        Err(error) => {
+            checks.found("state", error.into_diagnostic("state/git-failed"), None);
+            return State::empty();
+        }
+    };
+    // From here on, what only the shared state names is masked too (DECISIONS 149 (b)).
+    let named = git_hidden(
+        config,
+        Some(r),
+        &snapshot.state,
+        providers,
+        &session.defaults,
+    );
+    masker.add_found(&values_of_names(&named, secrets));
+    let lock = |d: &&Diagnostic| matches!(d.code.as_str(), "state/in-use" | "state/locked");
+    if let Some(held) = &snapshot.held_by {
+        let d = doctor_locked(held, &remote, &format!("{prefix}/lock"));
+        checks.found("state", d, None);
+    } else if let Some(unreadable) = snapshot.diagnostics.iter().find(lock) {
+        let d = Diagnostic {
+            severity: Severity::Error,
+            ..unreadable.clone()
+        };
+        checks.found("state", d, None);
+    } else if !snapshot.bytes.is_empty() {
+        let state = &snapshot.state;
+        let agents = plural(state.agents.len() + state.imported.len(), "agent", "agents");
+        let text = format!("{} is readable ({agents}) and not in use", store.location());
+        checks.pass("state", text, None, None);
+    }
+    for d in snapshot.diagnostics.iter().filter(|d| !lock(d)) {
+        checks.found("state", d.clone(), None);
+    }
+    let configured: Vec<&str> = r.agents.iter().map(|a| a.spec.name.as_str()).collect();
+    let file = config.file_name();
+    let found = imported_diagnostics(&snapshot.state, &configured, &store.location(), true, &file);
+    for d in found {
+        checks.found("state", d, None);
+    }
+    imported_view(&snapshot.state, &configured).0
 }
 
 /// What the lock in `dir` and its takeover file tell `doctor`: an error when the next `apply`

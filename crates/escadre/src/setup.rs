@@ -10,8 +10,8 @@ use std::time::Duration;
 
 use escadre_core::{
     Host, HostPool, LoadedConfig, ProviderResolver, Registry, Resolution, Secrets, SpawnSsh,
-    SshRunner, State, VERSION_TIMEOUT, key_variables, known_values, ssh_exit_args, values_of_names,
-    written_names,
+    SshRunner, State, StateConfig, VERSION_TIMEOUT, key_variables, known_values, referenced_names,
+    ssh_exit_args, values_of_names, written_names,
 };
 use escadre_provider::{Diagnostic, FileSystem, ProviderContext};
 
@@ -94,7 +94,41 @@ impl<'a> Session<'a> {
         report: &Report,
         masker: &Masker,
     ) -> Session<'a> {
-        let secrets = Arc::new(Secrets::new(env.clone(), config));
+        Session::with(
+            config,
+            state,
+            Secrets::new(env.clone(), config),
+            report,
+            masker,
+        )
+    }
+
+    /// `plan --offline`'s: values come from this process's environment only, so neither a plugin
+    /// start nor anything else opens `.env` (DECISIONS 129 R1).
+    pub(crate) fn offline(
+        config: &'a LoadedConfig,
+        state: Option<&'a State>,
+        env: &BTreeMap<String, String>,
+        report: &Report,
+        masker: &Masker,
+    ) -> Session<'a> {
+        Session::with(
+            config,
+            state,
+            Secrets::env_only(env.clone()),
+            report,
+            masker,
+        )
+    }
+
+    fn with(
+        config: &'a LoadedConfig,
+        state: Option<&'a State>,
+        secrets: Secrets,
+        report: &Report,
+        masker: &Masker,
+    ) -> Session<'a> {
+        let secrets = Arc::new(secrets);
         let defaults = default_keys(&registry());
         let providers = Providers::new(
             std::env::var_os("PATH"),
@@ -102,6 +136,14 @@ impl<'a> Session<'a> {
             masker.clone(),
             Box::new(known(config, state, secrets.clone(), defaults.clone())),
         );
+        // With shared state, a provider only the state names is a built-in or one the config
+        // declares (DECISIONS 154 (a)).
+        let providers = match config.state_config() {
+            StateConfig::Git { .. } => {
+                providers.declaring(config.raw.agents.values().map(|a| a.provider.clone()))
+            }
+            StateConfig::Local => providers,
+        };
         Session {
             secrets,
             defaults,
@@ -167,6 +209,35 @@ pub(crate) fn default_keys(registry: &Registry) -> Vec<String> {
         }
     }
     names
+}
+
+/// What no `git` Escadre runs for the shared state may see (M9 spec §7.4), each once and in this
+/// order: every variable `config` references, what it materializes (with a `resolution`), the
+/// key variables of its accounts, then `defaults`. Git's environment is allowlisted anyway
+/// (DECISIONS 131 (1)); this is what the masker learns before git runs, and the scrub kept on
+/// top of the allowlist.
+pub(crate) fn git_hidden(
+    config: &LoadedConfig,
+    resolution: Option<&Resolution>,
+    state: &State,
+    providers: &dyn ProviderResolver,
+    defaults: &[String],
+) -> Vec<String> {
+    let written = resolution
+        .map(|resolution| written_names(config, resolution, state))
+        .unwrap_or_default();
+    let mut hidden: Vec<String> = Vec::new();
+    let names = referenced_names(config)
+        .into_iter()
+        .chain(written)
+        .chain(key_variables(config, state, providers))
+        .chain(defaults.iter().cloned());
+    for name in names {
+        if !hidden.contains(&name) {
+            hidden.push(name);
+        }
+    }
+    hidden
 }
 
 /// Every value Escadre could know before a plugin starts: the config's, state's and `.env`'s,
