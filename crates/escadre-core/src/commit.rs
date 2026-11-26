@@ -31,8 +31,8 @@ use crate::store::{Snapshot, StateStore};
 /// `reformat` adds a comment to `escadre.yaml` right after step 3 wrote it; `touch`
 /// changes the first local native file before the final check, `adopted` edits the first role
 /// file of yours the preview read for a candidate, before step 1, and `link` makes the first
-/// folder of the first file to write a link to nothing, before step 1. Outside tests it answers
-/// `false` everywhere.
+/// folder of the first file to write a link to nothing, before step 1 (`late-link`: once the
+/// checks are done, right before step 2). Outside tests it answers `false` everywhere.
 pub type Fault<'a> = &'a dyn Fn(&str) -> bool;
 
 const STATE: &str = ".escadre/state.json";
@@ -327,8 +327,18 @@ fn steps(
     let dir = &config.dir;
     let writes = &preview.writes;
     let mut written = Vec::new();
-    // Step 2: your files, never over one that exists.
+    if fault("late-link")
+        && let Some((relative, _)) = writes.files.first()
+        && let Some(first) = Path::new(relative).components().next()
+    {
+        let _ = std::os::unix::fs::symlink(dir.join("missing"), dir.join(first));
+    }
+    // Step 2: your files, never over one that exists, each checked for links again right before
+    // it's written, since planning may have taken a while.
     for (relative, content) in &writes.files {
+        if let Some((error, _)) = through_link(dir, relative) {
+            return Err(Box::new(error));
+        }
         let path = dir.join(relative);
         let fail = |e: std::io::Error| failed(relative, e);
         let allow = || match fault("dir") {
