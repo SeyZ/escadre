@@ -102,7 +102,7 @@ pub const GIT_ENV_ALLOWLIST: &[&str] = &[
 /// Set on every call over whatever was handed: git fails instead of prompting, and only these
 /// transports run, so `ext::` never starts a command (DECISIONS 130 (f)).
 /// And in a partial clone, git never fetches a missing object by itself, so a reading command
-/// fetches nothing it didn't ask for (DECISIONS 145 (e); git before 2.45 ignores it).
+/// fetches nothing it didn't ask for (DECISIONS 145 (e); git before 2.44 ignores it).
 const ALWAYS_SET: [(&str, &str); 4] = [
     ("GIT_TERMINAL_PROMPT", "0"),
     ("GIT_ALLOW_PROTOCOL", "file:git:http:https:ssh"),
