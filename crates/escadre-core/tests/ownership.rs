@@ -7,9 +7,9 @@ use std::sync::Arc;
 
 use common::{MemoryFs, ctx_for, fake, fakes, resolved, resolver, spec, state_for, write_fixture};
 use escadre_core::{
-    AgentAction, AgentChange, AgentState, Audience, OwnershipChange, OwnershipKey, Plan,
-    ResolvedAgent, ResourceState, RetiringState, RightsChange, RightsState, Sign, State,
-    apply_plan, compute_plan, read_state, render_plan, write_state,
+    AgentAction, AgentChange, AgentState, Audience, Level, ListensChange, OwnershipChange,
+    OwnershipKey, Plan, ResolvedAgent, ResourceState, RetiringState, RightsChange, RightsState,
+    Sign, State, apply_plan, compute_plan, read_state, render_plan, write_state,
 };
 use escadre_provider::Provider;
 use indexmap::IndexMap;
@@ -640,15 +640,17 @@ fn never_shows_a_secret_looking_owner_from_a_state_record() {
     // `escadre.yaml` refuses such an owner (DECISIONS 130 (b)), but a state file can be edited
     // by hand: its owner is read as missing, so neither the plan nor `--json` shows it.
     let secret = "@ghp_FAKEfake0123456789FAKEfake0123456789";
-    let fs = MemoryFs::new();
+    let (dir, fs) = (write_fixture(&[]), MemoryFs::new());
     let fake = fake().arc();
-    let state = applied(
+    let edited = applied(
         &[
             owned("reviewer", &fake, Some(secret), Audience::Private),
             owned("legacy", &fake, Some(secret), Audience::Shared),
         ],
         &fs,
     );
+    write_state(dir.path(), &edited).unwrap();
+    let state = read_state(dir.path()).unwrap();
     let plan = |reviewer: Option<&str>| {
         let out = compute_plan(
             &[owned("reviewer", &fake, reviewer, Audience::Private)],
@@ -670,4 +672,162 @@ fn never_shows_a_secret_looking_owner_from_a_state_record() {
     // Dropped from the config, it leaves no `- owner` line.
     let dropped = render_plan(&plan(None), false, "escadre.yaml");
     assert_eq!(dropped, "\n  - legacy  fake  destroy\n\n  1 to destroy\n");
+}
+
+#[test]
+fn drops_a_secret_looking_owner_read_from_state_on_the_next_save() {
+    // DECISIONS 133: an owner `escadre.yaml` would refuse, written into state by hand, is read
+    // as missing, so a save for another agent writes the record without it.
+    let secret = "@ghp_FAKEfake0123456789FAKEfake0123456789";
+    let (dir, fs) = (write_fixture(&[]), MemoryFs::new());
+    let fake = fake().arc();
+    let providers = resolver([fake.clone()]);
+    let agents = || {
+        [
+            owned("legacy", &fake, None, Audience::Shared),
+            owned("reviewer", &fake, Some("@alice"), Audience::Shared),
+        ]
+    };
+    let mut edited = applied(&agents()[..1], &fs);
+    edited.agents.get_mut("legacy").unwrap().owner = Some(secret.into());
+    write_state(dir.path(), &edited).unwrap();
+    let path = dir.path().join(".escadre/state.json");
+    assert!(std::fs::read_to_string(&path).unwrap().contains(secret));
+
+    let state = read_state(dir.path()).unwrap();
+    assert_eq!(state.agents["legacy"].owner, None);
+    let out = compute_plan(&agents(), &state, &providers, &ctx_for(&fs));
+    assert_eq!(out.diagnostics, vec![]);
+    let changed: Vec<_> = out
+        .plan
+        .changes
+        .iter()
+        .map(|c| (c.agent.as_str(), c.action))
+        .collect();
+    assert_eq!(changed, [("reviewer", AgentAction::Create)]);
+    let next = apply_plan(
+        &out.plan,
+        &state,
+        dir.path(),
+        &providers,
+        &ctx_for(&fs),
+        &mut |_| {},
+    )
+    .unwrap();
+    let again = compute_plan(&agents(), &next, &providers, &ctx_for(&fs));
+    assert_eq!(again.plan.changes, vec![]);
+    assert_eq!(
+        std::fs::read_to_string(&path).unwrap(),
+        r#"{
+  "version": 1,
+  "agents": {
+    "legacy": {
+      "provider": "fake",
+      "rights": {
+        "allow": [],
+        "ask": [],
+        "deny": []
+      },
+      "resources": {
+        "mem:/legacy/role": {
+          "label": "role",
+          "hash": "sha256-46f08c4e7e12d7abd8cb88fbb3f5a8d798844ee79f7092d50ed62984e024a467"
+        }
+      }
+    },
+    "reviewer": {
+      "provider": "fake",
+      "owner": "@alice",
+      "rights": {
+        "allow": [],
+        "ask": [],
+        "deny": []
+      },
+      "resources": {
+        "mem:/reviewer/role": {
+          "label": "role",
+          "hash": "sha256-46f08c4e7e12d7abd8cb88fbb3f5a8d798844ee79f7092d50ed62984e024a467"
+        }
+      }
+    }
+  }
+}
+"#
+    );
+}
+
+#[test]
+fn prints_ownership_lines_before_rights_and_listens() {
+    // M9 spec §6.1's order for an update: owner, audience, rights, listens.
+    let change = AgentChange {
+        agent: "reviewer".into(),
+        provider: "fake".into(),
+        owner: Some("@bob".into()),
+        action: AgentAction::Update,
+        ownership: vec![
+            line('~', OwnershipKey::Owner, "@bob", Some("@alice")),
+            line('~', OwnershipKey::Audience, "shared", Some("private")),
+        ],
+        rights: vec![RightsChange {
+            sign: Sign::Plus,
+            level: Level::Allow,
+            right: "files.write".into(),
+        }],
+        listens: vec![ListensChange {
+            sign: Sign::Plus,
+            channel: "support".into(),
+            handover: None,
+        }],
+        ..Default::default()
+    };
+    let plan = Plan {
+        changes: vec![change],
+        ..Plan::default()
+    };
+    assert_eq!(
+        render_plan(&plan, false, "escadre.yaml"),
+        [
+            "",
+            "  ~ reviewer  fake  update  owned by @bob",
+            "      ~ owner  @bob  (was @alice)",
+            "      ~ audience  shared  (was private)",
+            "      + allow  files.write",
+            "      + listens  support",
+            "",
+            "  1 to update",
+            "",
+        ]
+        .join("\n")
+    );
+    assert_eq!(
+        serde_json::to_string(&plan.changes).unwrap(),
+        concat!(
+            r#"[{"agent":"reviewer","provider":"fake","owner":"@bob","audience":"shared","#,
+            r#""action":"update","afterCreate":false,"ownership":[{"sign":"~","key":"owner","value":"@bob","was":"@alice"},"#,
+            r#"{"sign":"~","key":"audience","value":"shared","was":"private"}],"#,
+            r#""rights":[{"sign":"+","level":"allow","right":"files.write"}],"#,
+            r#""listens":[{"sign":"+","channel":"support"}],"resources":[]}]"#
+        )
+    );
+}
+
+#[test]
+fn shows_private_only_beside_an_owner() {
+    // A private record without an owner it may show (one dropped as secret-looking) is
+    // destroyed without `(private)`, as `--json` leaves `audience` out without `owner`.
+    let fs = MemoryFs::new();
+    let fake = fake().arc();
+    let state = applied(&[owned("quiet", &fake, None, Audience::Private)], &fs);
+    let out = compute_plan(&[], &state, &resolver([fake.clone()]), &ctx_for(&fs));
+    assert_eq!(
+        render_plan(&out.plan, false, "escadre.yaml"),
+        "\n  - quiet  fake  destroy\n\n  1 to destroy\n"
+    );
+    assert_eq!(
+        serde_json::to_string(&out.plan.changes).unwrap(),
+        concat!(
+            r#"[{"agent":"quiet","provider":"fake","action":"destroy","afterCreate":false,"rights":[],"#,
+            r#""resources":[{"id":"mem:/quiet/role","label":"role","action":"delete"}]}]"#
+        )
+    );
 }

@@ -1,5 +1,6 @@
 use std::path::{Path, PathBuf};
 
+use escadre_provider::kit::import::looks_secret;
 use escadre_provider::{Diagnostic, Error, Result};
 use indexmap::IndexMap;
 use serde::{Deserialize, Serialize};
@@ -39,7 +40,11 @@ pub struct AgentState {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub target: Option<String>,
     /// M9: its owner as `escadre.yaml` wrote it when it was applied.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "shown_owner"
+    )]
     pub owner: Option<String>,
     /// M9: written only when private.
     #[serde(default, skip_serializing_if = "Audience::is_shared")]
@@ -54,6 +59,16 @@ pub struct AgentState {
     /// `destroy (after create)` has removed its last resource.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub retiring: Option<RetiringState>,
+}
+
+/// `escadre.yaml` refuses an owner that looks like a secret (DECISIONS 130 (b)), so one in a
+/// state file was written by hand: it reads as missing, is never shown, and the next save leaves
+/// it out (DECISIONS 133).
+fn shown_owner<'de, D: serde::Deserializer<'de>>(
+    d: D,
+) -> std::result::Result<Option<String>, D::Error> {
+    let owner = Option::<String>::deserialize(d)?;
+    Ok(owner.filter(|owner| !looks_secret(owner)))
 }
 
 /// What a provider switch still has to remove.

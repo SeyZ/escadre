@@ -3,7 +3,6 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fmt;
 use std::path::Path;
 
-use escadre_provider::kit::import::looks_secret;
 use escadre_provider::{
     AgentSpec, ChangeAction, Diagnostic, Error, HostInfo, InspectState, PathSegment, Provider,
     ProviderContext, ReadOnlyFs, Resource, Rights, Secret, Upload, mask,
@@ -446,7 +445,7 @@ pub(crate) fn diff_ownership(
         was: was.map(str::to_string),
     };
     let mut changes = Vec::new();
-    match (recorded_owner(previous), owner) {
+    match (previous.owner.as_deref(), owner) {
         (None, Some(new)) => changes.push(line('+', OwnershipKey::Owner, new, None)),
         (Some(old), None) => changes.push(line('-', OwnershipKey::Owner, old, None)),
         (Some(old), Some(new)) if old != new => {
@@ -463,12 +462,6 @@ pub(crate) fn diff_ownership(
         ));
     }
     changes
-}
-
-/// The owner `record` holds. `escadre.yaml` refuses one that looks like a secret (DECISIONS 130
-/// (b)), so one in a state file was written by hand: it reads as missing, and is never shown.
-fn recorded_owner(record: &AgentState) -> Option<&str> {
-    record.owner.as_deref().filter(|owner| !looks_secret(owner))
 }
 
 /// The resources an agent renders on one placement.
@@ -1999,7 +1992,7 @@ fn destroy(
         agent: name.to_string(),
         provider: record.provider.to_string(),
         target: record.target.map(str::to_string),
-        owner: recorded_owner(agent).map(str::to_string),
+        owner: agent.owner.clone(),
         audience: agent.audience,
         action: AgentAction::Destroy,
         after_create,

@@ -47,10 +47,9 @@ pub fn apply_plan(
 ///
 /// 1. each create and update, in plan order: record the agent (a switch moves the old record
 ///    under `retiring`) with its owner and audience (M9) and its non-channel hashes, what it
-///    takes over first, and save, write
-///    its non-channel resources, drop what it took over from `retiring` and save (M8 spec §3.4),
-///    then remove its deleted non-channel ones, dropping each and saving, unless it also releases
-///    channel resources;
+///    takes over first, and save, write its non-channel resources, drop what it took over from
+///    `retiring` and save (M8 spec §3.4), then remove its deleted non-channel ones, dropping each
+///    and saving, unless it also releases channel resources;
 /// 2. every channel resource the plan drops, in plan order, each record's in reverse state order
 ///    (a binding before its account), dropping each and saving, with a `released` tombstone for
 ///    each bot its record no longer holds; then the deleted non-channel resources phase 1 left,

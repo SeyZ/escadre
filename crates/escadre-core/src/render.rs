@@ -50,7 +50,8 @@ fn owned_by(change: &AgentChange, color: bool) -> String {
         .as_ref()
         .map(|owner| format!("  owned by {owner}"))
         .unwrap_or_default();
-    if change.audience == Audience::Private {
+    // Beside an owner only, as `--json` writes `audience` only with `owner`.
+    if change.owner.is_some() && change.audience == Audience::Private {
         suffix.push_str(&format!("  {}", dim(color, "(private)")));
     }
     suffix
