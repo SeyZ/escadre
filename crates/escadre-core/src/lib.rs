@@ -55,7 +55,7 @@ pub use fs::JailedFs;
 pub use fs::LocalFs;
 pub use git::{
     GIT_ENV_ALLOWLIST, GitOutput, GitRunner, GitStore, RepoInfo, SpawnGit, check_git_version,
-    check_remote, git_line, repo_info, sanitize_line,
+    check_remote, doctor_locked, git_line, repo_info, sanitize_line,
 };
 pub use grammar::{is_name, variables_in};
 pub use handover::Handover;
@@ -73,7 +73,7 @@ pub use inputs::{INPUT_KEYS, inputs};
 pub use load::{
     LoadOutcome, LoadedConfig, RawAgent, RawChannel, RawConfig, RawId, RawPerson, RawRights,
     RawState, RawTarget, RawTool, config_not_found, find_config, load_config, load_config_source,
-    load_import_config,
+    load_import_config, names_git_backend,
 };
 pub use lock::{
     LockInfo, LockStatus, ProcFs, ProcessCheck, Ps, ShownLock, StateLock, force_unlock,

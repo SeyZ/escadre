@@ -588,7 +588,8 @@ fn keeps_the_readme_init_import_and_status_examples_true() {
                     "ops"
                 ),
             ],
-            false
+            false,
+            ".escadre/state.json"
         ),
         readme_block(&readme, "## Checking Your Agents", "npx escadre status")
     );

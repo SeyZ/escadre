@@ -308,6 +308,27 @@ pub fn load_config_source(source: &str, path: &Path, display_path: &str) -> Load
     }
 }
 
+/// Whether the config at `path` keeps its state in git (`state.backend: git`), read from its
+/// YAML alone, so a file that doesn't load still says where its state lives: `doctor` then never
+/// reads `.escadre/state.json` for it (M9 spec §7.9).
+pub fn names_git_backend(path: &Path) -> bool {
+    let Ok(source) = std::fs::read_to_string(path) else {
+        return false;
+    };
+    let Ok(root) = yaml::parse(source.strip_prefix('\u{feff}').unwrap_or(&source)) else {
+        return false;
+    };
+    fn entry<'a>(node: &'a Node, key: &str) -> Option<&'a Node> {
+        match &node.value {
+            Value::Map(entries) => entries.iter().find(|(k, _)| k.text == key).map(|(_, v)| v),
+            _ => None,
+        }
+    }
+    entry(&root, "state")
+        .and_then(|state| entry(state, "backend"))
+        .is_some_and(|backend| backend.value == Value::Str("git".into()))
+}
+
 /// `load_config_source` as `import` reads `escadre.yaml` (DECISIONS 91 (a)): a file without an
 /// `agents` key (only `targets:`, only `version: 1`) loads as if it ended with `agents: {}`, since
 /// import adds the section itself. The text import edits stays as it is. Where that can't be

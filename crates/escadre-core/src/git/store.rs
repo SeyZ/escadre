@@ -582,20 +582,8 @@ impl<R: GitRunner> GitStore<R> {
         })
     }
 
-    /// `escadre apply is using the state on origin, for alice@laptop since 2026-11-10 14:03 UTC`.
-    /// The record comes from the remote, so it shows only what [`LockInfo`] makes safe to show,
-    /// with §4.2's fallbacks for what it lacks.
     fn using(&self, lock: &LockInfo) -> String {
-        let since = lock
-            .time()
-            .map(|t| format!(" since {t}"))
-            .unwrap_or_default();
-        format!(
-            "{} is using {}, for {}{since}",
-            lock.run(),
-            self.location(),
-            lock.holder()
-        )
+        using(lock, &self.location())
     }
 
     /// `state/in-use`: someone else holds the lock while this reads.
@@ -623,12 +611,8 @@ impl<R: GitRunner> GitStore<R> {
         }
     }
 
-    /// How to remove a lock no id names.
     fn delete_by_hand(&self) -> String {
-        format!(
-            "if no escadre is running, delete it with git push {} :{}",
-            self.remote, self.lock_ref
-        )
+        delete_by_hand(&self.remote, &self.lock_ref)
     }
 
     /// `state/locked` for a lock that holds no record: an error, which a read turns into a
@@ -1153,6 +1137,44 @@ fn porcelain(stdout: &[u8], target: &str) -> Option<(char, String)> {
         let summary = fields.next()?;
         (to == target).then(|| (flag, summary.to_string()))
     })
+}
+
+/// `escadre apply is using the state on origin, for alice@laptop since 2026-11-10 14:03 UTC`.
+/// The record comes from the remote, so it shows only what [`LockInfo`] makes safe to show,
+/// with §4.2's fallbacks for what it lacks.
+fn using(lock: &LockInfo, location: &str) -> String {
+    let since = lock
+        .time()
+        .map(|t| format!(" since {t}"))
+        .unwrap_or_default();
+    format!(
+        "{} is using {location}, for {}{since}",
+        lock.run(),
+        lock.holder()
+    )
+}
+
+/// How to remove the lock `lock_ref` on `remote` when no id names it.
+fn delete_by_hand(remote: &str, lock_ref: &str) -> String {
+    format!("if no escadre is running, delete it with git push {remote} :{lock_ref}")
+}
+
+/// `doctor`'s `state/locked` for `lock`, held on `remote` at `lock_ref` (M9 spec §4.2, §7.9): the
+/// git wording, with a fix that removes the lock by its id, since `doctor` never takes it.
+pub fn doctor_locked(lock: &LockInfo, remote: &str, lock_ref: &str) -> Diagnostic {
+    let using = using(lock, &format!("the state on {remote}"));
+    let (message, fix) = match lock.lock_id() {
+        Some(id) => (
+            format!("{using} (lock {id})"),
+            format!(
+                "wait for it to finish, or if that run was interrupted, remove it with escadre state unlock {id}"
+            ),
+        ),
+        None => (using, delete_by_hand(remote, lock_ref)),
+    };
+    Diagnostic::error("state/locked", message)
+        .with_fix(fix)
+        .with_path(state_path())
 }
 
 /// Where the CLI locates git-backend state diagnostics.

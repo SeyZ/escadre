@@ -298,7 +298,7 @@ impl Report {
     }
 
     /// `d` as the backend names the state.
-    fn worded(&self, d: &Diagnostic) -> Diagnostic {
+    pub fn worded(&self, d: &Diagnostic) -> Diagnostic {
         let Some(shared) = &*self.shared.borrow() else {
             return d.clone();
         };
@@ -395,9 +395,9 @@ impl Report {
         });
     }
 
-    /// `status`'s lines.
-    pub fn status(&self, lines: &[StatusLine]) {
-        self.out(&render_status(lines, self.color));
+    /// `status`'s lines, with `location` naming the state when there's none (M9 spec §4.3).
+    pub fn status(&self, lines: &[StatusLine], location: &str) {
+        self.out(&render_status(lines, self.color, location));
         self.document(|d| {
             d.status = Some(
                 lines

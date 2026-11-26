@@ -14,11 +14,12 @@ use std::sync::Arc;
 use escadre_provider::kit::import::{NOT_SHOWN, looks_secret};
 use escadre_provider::{Diagnostic, Error, Result};
 
+use crate::grammar::is_name;
 use crate::probe::find_executable;
 
 mod store;
 
-pub use store::GitStore;
+pub use store::{GitStore, doctor_locked};
 
 /// What one git call gave.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -332,6 +333,13 @@ pub(crate) fn shown_unless_secret(line: &str) -> Option<String> {
 /// A name the config gives is shown as it is, since its grammar keeps it plain.
 pub(crate) fn shown_agent(name: &str) -> String {
     shown_unless_secret(name).unwrap_or_else(|| format!("an agent {NOT_SHOWN}"))
+}
+
+/// A provider read from the state, as messages show it: only when it's a provider name
+/// (`@escadre/<name>` or a plugin's name), else `another provider` (DECISIONS 153 (e)).
+pub(crate) fn shown_provider(provider: &str) -> &str {
+    let named = is_name(provider) || provider.strip_prefix("@escadre/").is_some_and(is_name);
+    if named { provider } else { "another provider" }
 }
 
 /// Whether `text` holds nothing `sanitize_line` strips: no control, format or other invisible

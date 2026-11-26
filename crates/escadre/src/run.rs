@@ -234,7 +234,7 @@ fn run(cli: &Cli, env: BTreeMap<String, String>, report: &Report, masker: &Maske
     };
     let code = match cli.command {
         Command::Drift => run.drift(),
-        Command::Status => run.status(&resolution),
+        Command::Status => run.status(&resolution, &store.inner.location()),
         Command::Destroy { .. } => run.change(None, &mut *store.inner),
         _ => run.change(Some(&resolution), &mut *store.inner),
     };
@@ -548,7 +548,7 @@ impl Run<'_> {
     /// `status` (M7 spec §8): what `plan` and `drift` would find, one word per agent. It reads
     /// like `plan` (values in plan mode, the keys of configured accounts, recorded values) and
     /// never writes, locks, prompts or makes the value render.
-    fn status(&self, r: &Resolution) -> u8 {
+    fn status(&self, r: &Resolution, location: &str) -> u8 {
         let (config, state) = (self.config, self.state);
         let mut values = resolve_values(r, config, self.secrets, ValueMode::Plan);
         let keys = config_keys(r, self.providers);
@@ -592,7 +592,7 @@ impl Run<'_> {
         }
         self.report.diagnostics(&found);
         let lines = agent_statuses(&r.agents, state, &plan, &drift, &found, &values.unusable);
-        self.report.status(&lines);
+        self.report.status(&lines, location);
         status_exit_code(&lines, &found)
     }
 

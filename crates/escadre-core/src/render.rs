@@ -1,8 +1,7 @@
 use std::borrow::Cow;
 
 use crate::ansi::{cyan, dim, green, red, yellow};
-use crate::git::{shown_agent, shown_unless_secret};
-use crate::grammar::is_name;
+use crate::git::{self, shown_agent, shown_unless_secret};
 use crate::hosts::display_label;
 use crate::plan::{AgentAction, AgentChange, Outside, Plan, PlanMode, ResourceAction, Sign};
 use crate::team::Audience;
@@ -35,11 +34,9 @@ fn shown(change: &AgentChange) -> Cow<'_, str> {
 /// a provider name (`@escadre/<name>` or a plugin's name), else `another provider` (DECISIONS
 /// 153 (e)).
 fn shown_provider(change: &AgentChange) -> &str {
-    let provider = change.provider.as_str();
-    let named = is_name(provider) || provider.strip_prefix("@escadre/").is_some_and(is_name);
     match change.action {
-        AgentAction::Destroy if !named => "another provider",
-        _ => provider,
+        AgentAction::Destroy => git::shown_provider(&change.provider),
+        _ => &change.provider,
     }
 }
 
