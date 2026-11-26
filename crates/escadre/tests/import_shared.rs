@@ -102,7 +102,14 @@ fn imports_into_imported_with_its_owner_and_inputs() {
     let record = &saved["imported"]["reviewer"];
     assert_eq!(
         keys(record),
-        ["provider", "owner", "rights", "inputs", "resources"]
+        [
+            "provider",
+            "workspace",
+            "owner",
+            "rights",
+            "inputs",
+            "resources"
+        ]
     );
     assert_eq!(record["owner"], "@alice");
     assert_eq!(keys(&record["inputs"]), INPUT_KEYS);

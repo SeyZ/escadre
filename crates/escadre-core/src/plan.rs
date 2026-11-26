@@ -571,6 +571,10 @@ pub struct Plan {
     /// others, with the ones `apply` records in its bookkeeping save (§7.1 step 9), in config
     /// order. Empty when the file uses no team features. Never serialized.
     pub refresh: IndexMap<String, IndexMap<String, String>>,
+    /// M11: the agents left out whose record lacks its workspace, with the one `apply` records
+    /// (canonical), so even an apply without changes fills it in (DECISIONS 182 (c)). Never
+    /// serialized.
+    pub workspaces: IndexMap<String, String>,
     /// M9: the engine that made it. An offline plan is never applied.
     pub mode: PlanMode,
     /// M9: the agents whose record the plan took from `State.imported` (spec §7.7), which the
@@ -881,6 +885,7 @@ pub fn compute_plan_with(
     // M9: with team features, state records the digests of each agent's config inputs (§3.3).
     let recorded = inputs.config.filter(|config| team_features(config));
     let mut refresh = IndexMap::new();
+    let mut workspaces = IndexMap::new();
 
     // One pass: inspect and render each placement, record what it renders, buffer diagnostics.
     for agent in agents {
@@ -1495,6 +1500,13 @@ pub fn compute_plan_with(
             if !next_inputs.is_empty() && previous.is_some_and(|p| p.inputs != next_inputs) {
                 refresh.insert(name.clone(), next_inputs);
             }
+            if let (None, Some(workspace), Some(_)) = (
+                &agent.target,
+                &agent.spec.workspace,
+                previous.filter(|p| p.workspace.is_none()),
+            ) {
+                workspaces.insert(name.clone(), crate::paths::recorded_workspace(workspace));
+            }
             continue;
         }
         changes.push(AgentChange {
@@ -1545,38 +1557,27 @@ pub fn compute_plan_with(
         }
     }
 
-    // Every local removal, before anything is deleted (DECISIONS 178 (a)).
-    let project = inputs
-        .config
-        .map(|c| std::fs::canonicalize(&c.dir).unwrap_or_else(|_| c.dir.clone()));
+    // Every local removal, before anything is deleted, against the workspace the record holds
+    // (DECISIONS 178 (a), 182 (a), (b)).
     for change in &changes {
-        let configured = agents.iter().find(|a| a.spec.name == change.agent);
-        let declared = configured
-            .and_then(|a| a.spec.workspace.as_deref())
-            .map(Path::new);
         let recorded = state
             .agents
             .get(&change.agent)
             .and_then(|a| a.workspace.as_deref())
             .map(Path::new);
-        let removed = change.resources.iter().filter(|r| {
-            r.action == ResourceAction::Delete && r.host.is_none() && r.account.is_none()
+        let mut removed = change.resources.iter().filter(|r| {
+            r.action == ResourceAction::Delete
+                && r.host.is_none()
+                && r.account.is_none()
+                && file_path(&r.id).is_some()
         });
-        let found = removed.into_iter().find_map(|resource| {
-            let path = Path::new(file_path(&resource.id)?);
-            if let Some(workspace) = declared.filter(|w| path.starts_with(w)) {
-                return refused_under(workspace, path, &resource.id);
-            }
-            match (recorded, configured) {
-                (Some(workspace), _) => refused_from_record(workspace, path, resource),
-                // A configured agent's record from before M11: under the project.
-                (None, Some(_)) => project
-                    .as_deref()
-                    .filter(|d| path.starts_with(d))
-                    .and_then(|d| refused_under(d, path, &resource.id)),
-                (None, None) => moved_since_applied(path, resource),
-            }
-        });
+        let found = match recorded {
+            Some(workspace) => removed.find_map(|resource| {
+                refused_by_record(workspace, Path::new(file_path(&resource.id)?), resource)
+            }),
+            None => (removed.next().is_some() && needs_workspace(&change.provider, providers))
+                .then(no_workspace),
+        };
         if let Some(d) = found {
             diagnostics.push(
                 d.with_agent(&change.agent)
@@ -1670,6 +1671,7 @@ pub fn compute_plan_with(
             changes,
             stale_hashes,
             refresh,
+            workspaces,
             mode: PlanMode::Online,
             imported: Vec::new(),
         },
@@ -2051,59 +2053,60 @@ fn refused_under(workspace: &Path, path: &Path, id: &str) -> Option<Diagnostic> 
     })
 }
 
-/// The workspace as `resource`'s id writes it, for a file in the workspace: the id less its
-/// label, when the label is relative (a label in the home starts with `~`).
-fn written_workspace(path: &Path, resource: &ResourceChange) -> Option<std::path::PathBuf> {
-    let label = Path::new(&resource.label);
-    if !label.is_relative() || resource.label.starts_with('~') || !path.ends_with(label) {
-        return None;
-    }
-    let mut written = path.to_path_buf();
-    for _ in label.components() {
-        written.pop();
-    }
-    Some(written)
-}
-
-/// A dropped agent's removal, checked against the workspace its record holds (DECISIONS 180
-/// (a)): the workspace as the id writes it ([`written_workspace`], else an ancestor of the id
-/// that resolves to `recorded`) must still resolve to `recorded`, and no folder from it to the
-/// file may be a link. A file outside the workspace is followed (DECISIONS 178 (b)).
-fn refused_from_record(
+/// A removal checked against `recorded`, the workspace its record holds (canonical when it was
+/// applied), DECISIONS 182 (a). The id names its file under the workspace as it was written: by
+/// `recorded` itself, or by a folder whose parent still resolves to `recorded`'s. That folder
+/// must still resolve to `recorded` (else the workspace, or a folder above it, now leads
+/// elsewhere), and no folder from it to the file may be a link. A file elsewhere (your tool's
+/// config in your home) isn't the workspace's: its link is followed (DECISIONS 178 (b)).
+fn refused_by_record(
     recorded: &Path,
     path: &Path,
     resource: &ResourceChange,
 ) -> Option<Diagnostic> {
-    match written_workspace(path, resource) {
-        Some(written) if crate::paths::canonical(&written) == recorded => {
-            refused_under(&written, path, &resource.id)
-        }
-        Some(_) => Some(moved(resource)),
-        None => {
-            let written = path
-                .ancestors()
-                .skip(1)
-                .find(|a| crate::paths::canonical(a) == recorded)?;
-            refused_under(written, path, &resource.id)
-        }
+    use crate::paths::canonical;
+    let written = match path.starts_with(recorded) {
+        true => recorded,
+        false => path.ancestors().skip(1).find(|folder| {
+            matches!(
+                (folder.parent(), folder.file_name()),
+                (Some(parent), Some(name)) if canonical(parent).join(name) == recorded
+            )
+        })?,
+    };
+    match canonical(written) == recorded {
+        true => refused_under(written, path, &resource.id),
+        false => Some(moved(resource)),
     }
 }
 
-/// A removal from a record written before M11, which holds no workspace: for a file in the
-/// workspace, refused when its folder now resolves somewhere else than the workspace the id
-/// writes, plus its folders (a link on the way). Links above the workspace (`/var` on macOS)
-/// don't count. A file outside the workspace is followed (DECISIONS 178 (b)).
-fn moved_since_applied(path: &Path, resource: &ResourceChange) -> Option<Diagnostic> {
-    let written = written_workspace(path, resource)?;
-    let folder = path.parent()?;
-    let existing = folder
-        .ancestors()
-        .find(|a| std::fs::symlink_metadata(a).is_ok())?;
-    let expected = crate::paths::canonical(&written).join(existing.strip_prefix(&written).ok()?);
-    match std::fs::canonicalize(existing) {
-        Ok(real) if real == expected => None,
-        _ => Some(moved(resource)),
-    }
+/// Whether `provider` needs a workspace: a record of its agents without one was written before
+/// M11 or edited by hand, and gets no local removal (DECISIONS 182 (b)). An agent with no
+/// workspace at all (Hermes) keeps its files outside one.
+fn needs_workspace(provider: &str, providers: &dyn ProviderResolver) -> bool {
+    let Ok(Some(provider)) = providers.resolve_recorded(provider, true) else {
+        return true;
+    };
+    let spec = AgentSpec {
+        name: "probe".into(),
+        provider: provider.name().into(),
+        ..AgentSpec::default()
+    };
+    provider
+        .check(&spec)
+        .iter()
+        .any(|d| d.code.ends_with("/needs-workspace"))
+}
+
+/// `resource/no-workspace`: the record holds no workspace, so nothing local is removed.
+fn no_workspace() -> Diagnostic {
+    Diagnostic::error(
+        "resource/no-workspace",
+        "its record in the state has no workspace, so Escadre won't remove its files",
+    )
+    .with_fix(
+        "put the agent back in escadre.yaml and run escadre apply, then destroy it, or remove its files by hand",
+    )
 }
 
 /// `resource/through-link` for a removal whose file isn't where its record says any more.
@@ -2111,11 +2114,11 @@ fn moved(resource: &ResourceChange) -> Diagnostic {
     Diagnostic::error(
         "resource/through-link",
         format!(
-            "{} isn't where its record says any more (a link on the way), so Escadre won't remove it",
+            "{} isn't where its record says any more (its workspace leads somewhere else now), so Escadre won't remove it",
             resource.shown_label()
         ),
     )
-    .with_fix("put the agent back in escadre.yaml and destroy it, or remove its files by hand")
+    .with_fix("point the workspace back where it was, or remove its files by hand")
 }
 
 /// `resource/through-link` when a folder between `base` (itself allowed to be a link) and the

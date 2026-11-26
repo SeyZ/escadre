@@ -131,7 +131,15 @@ fn run_phases(
             recorded.vars = stale.vars.clone();
         }
     }
-    let refreshed = refresh_connections(&mut state, hosts) || !plan.stale_hashes.is_empty();
+    // The workspace a record lacks, for an agent the plan left unchanged (DECISIONS 182 (c)).
+    for (name, workspace) in &plan.workspaces {
+        if let Some(agent) = state.agents.get_mut(name) {
+            agent.workspace = Some(workspace.clone());
+        }
+    }
+    let refreshed = refresh_connections(&mut state, hosts)
+        || !plan.stale_hashes.is_empty()
+        || !plan.workspaces.is_empty();
     // A plan without changes saves these with its inputs, after the last phase (M9 spec §7.1).
     let unsaved = refreshed && plan.changes.is_empty();
     if refreshed && !unsaved {
@@ -557,11 +565,10 @@ impl Run<'_> {
             AgentState {
                 provider: change.provider.clone(),
                 target: change.target.clone(),
-                workspace: change.workspace.as_deref().map(|w| {
-                    crate::paths::canonical(std::path::Path::new(w))
-                        .to_string_lossy()
-                        .into_owned()
-                }),
+                workspace: change
+                    .workspace
+                    .as_deref()
+                    .map(crate::paths::recorded_workspace),
                 owner: change.owner.clone(),
                 audience: change.audience,
                 rights: change.next_rights.clone().unwrap_or_default(),

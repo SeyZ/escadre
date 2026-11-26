@@ -98,6 +98,7 @@ fn imports_an_identical_workspace_and_plans_no_changes() {
             "version": 1,
             "agents": { "reviewer": {
                 "provider": "claude-code",
+                "workspace": std::fs::canonicalize(&ws).unwrap().display().to_string(),
                 "rights": { "allow": ["files.read"], "ask": [], "deny": ["shell"] },
                 "resources": {
                     format!("file:{w}/CLAUDE.md"): { "label": "CLAUDE.md", "hash": hash_content(&before["CLAUDE.md"]) },

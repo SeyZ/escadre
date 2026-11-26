@@ -120,6 +120,7 @@ fn with_state(f: &Fleet) {
         "agents": {
             "triager": {
                 "provider": "codex",
+                "workspace": workspace,
                 "rights": rights,
                 "resources": {
                     format!("file:{workspace}/AGENTS.md"): {
@@ -138,6 +139,7 @@ fn with_state(f: &Fleet) {
             },
             "legacy": {
                 "provider": "codex",
+                "workspace": dir.join("agents/legacy").display().to_string(),
                 "owner": "@carol",
                 "rights": rights,
                 "resources": {
@@ -441,6 +443,7 @@ fn records_an_adopted_agents_owner_and_audience_from_its_entry() {
         keys(record),
         [
             "provider",
+            "workspace",
             "owner",
             "audience",
             "rights",

@@ -1319,7 +1319,16 @@ impl<'a> Engine<'a> {
         let record = AgentState {
             provider: name_of.clone(),
             target: target.clone(),
-            workspace: None,
+            // As apply records it, so the agent's files can be removed once it's dropped
+            // (DECISIONS 182 (a)).
+            workspace: match target {
+                None => resolved
+                    .spec
+                    .workspace
+                    .as_deref()
+                    .map(crate::paths::recorded_workspace),
+                Some(_) => None,
+            },
             owner: resolved.owner.clone(),
             audience: resolved.audience,
             rights: rights_state.clone(),

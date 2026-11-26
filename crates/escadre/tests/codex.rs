@@ -350,3 +350,59 @@ fn refuses_a_link_at_a_file_holding_a_managed_block_in_the_workspace() {
     }
     assert_eq!(std::fs::read_to_string(&outside).unwrap(), theirs);
 }
+
+/// DECISIONS 182 (d), N3: a Codex home inside the workspace is workspace files once the agent is
+/// dropped too: a link at that folder, or at the file holding the block, is refused.
+#[test]
+fn refuses_a_dropped_agents_block_through_a_link_in_its_workspace() {
+    for (at_file, strip) in [(false, false), (true, false), (false, true), (true, true)] {
+        let p = project_with(&reviewer("codex"));
+        let codex_home = std::fs::canonicalize(p.dir.path()).unwrap().join("ws/ch");
+        let run = |args: &[&str]| {
+            let mut cmd = p.escadre();
+            cmd.env("CODEX_HOME", &codex_home).args(args);
+            cmd
+        };
+        run(&["apply", "--yes"]).assert().code(0);
+        if strip {
+            // A record without its workspace, as one written before M11.
+            let path = p.path(".escadre/state.json");
+            let mut state: serde_json::Value =
+                serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+            state["agents"]["reviewer"]
+                .as_object_mut()
+                .unwrap()
+                .remove("workspace");
+            std::fs::write(&path, state.to_string()).unwrap();
+        }
+        let outside = p.home.path().join("outside/och");
+        std::fs::create_dir_all(&outside).unwrap();
+        let theirs = format!(
+            "# victim keeps this\n{}",
+            std::fs::read_to_string(codex_home.join("config.toml")).unwrap()
+        );
+        std::fs::write(outside.join("config.toml"), &theirs).unwrap();
+        if at_file {
+            std::fs::remove_file(codex_home.join("config.toml")).unwrap();
+            std::os::unix::fs::symlink(outside.join("config.toml"), codex_home.join("config.toml"))
+                .unwrap();
+        } else {
+            std::fs::remove_dir_all(&codex_home).unwrap();
+            std::os::unix::fs::symlink(&outside, &codex_home).unwrap();
+        }
+        std::fs::write(p.path("escadre.yaml"), "agents: {}\n").unwrap();
+        let out = run(&["apply", "--yes"]).output().unwrap();
+        assert_eq!(out.status.code(), Some(1), "{at_file}");
+        let stderr = String::from_utf8(out.stderr).unwrap();
+        let named = match strip {
+            false => "ch/config.toml",
+            true => "its record in the state has no workspace",
+        };
+        assert!(stderr.contains(named), "{at_file} {strip}: {stderr}");
+        assert_eq!(
+            std::fs::read_to_string(outside.join("config.toml")).unwrap(),
+            theirs,
+            "{at_file}"
+        );
+    }
+}

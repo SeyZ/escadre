@@ -1114,8 +1114,8 @@ fn refuses_to_remove_a_dropped_agents_files_through_a_link_outside_the_project()
     );
 }
 
-/// DECISIONS 180 (a): a record written before M11 has no workspace, so a removal whose folder
-/// now leads somewhere else is refused.
+/// DECISIONS 182 (b): a record without a workspace (written before M11, or hand-edited) gets no
+/// local removal at all.
 #[test]
 fn refuses_to_remove_an_old_records_files_whose_folder_now_leads_elsewhere() {
     let p = project(REVIEWER);
@@ -1136,7 +1136,7 @@ fn refuses_to_remove_an_old_records_files_whose_folder_now_leads_elsewhere() {
     std::fs::remove_dir_all(p.path("ws/.claude")).unwrap();
     std::os::unix::fs::symlink(&yours, p.path("ws/.claude")).unwrap();
     reconfigure(&p, None);
-    let error = "  ✕ reviewer: .claude/settings.json isn't where its record says any more (a link on the way), so Escadre won't remove it\n    → put the agent back in escadre.yaml and destroy it, or remove its files by hand\n";
+    let error = "  ✕ reviewer: its record in the state has no workspace, so Escadre won't remove its files\n    → put the agent back in escadre.yaml and run escadre apply, then destroy it, or remove its files by hand\n";
     for args in [&["plan"][..], &["apply", "--yes"]] {
         p.escadre()
             .args(args)
@@ -1148,5 +1148,153 @@ fn refuses_to_remove_an_old_records_files_whose_folder_now_leads_elsewhere() {
     assert_eq!(
         std::fs::read_to_string(yours.join("settings.json")).unwrap(),
         "{\"mine\": 1}\n"
+    );
+}
+
+/// DECISIONS 182 (a), N1: once the agent is dropped, a workspace folder that is now a link, or
+/// one above it, leads somewhere else than the recorded workspace, so nothing is removed.
+#[test]
+fn refuses_to_remove_a_dropped_agents_files_once_its_workspace_leads_elsewhere() {
+    for strip in [false, true] {
+        dropped_with_a_workspace_leading_elsewhere(strip);
+    }
+}
+
+fn dropped_with_a_workspace_leading_elsewhere(strip: bool) {
+    // (case, workspace as written, the folder replaced by a link, relative to its root)
+    for (case, written, swapped) in [
+        ("A", "./agents/reviewer", "agents/reviewer"),
+        ("B", "./agents/reviewer", "agents"),
+        ("D2", "~/ws/reviewer", "ws/reviewer"),
+        ("F2", "./x/.claude/reviewer", "x/.claude"),
+    ] {
+        let p = project(REVIEWER);
+        reconfigure(&p, Some(written));
+        p.escadre().args(["apply", "--yes"]).assert().code(0);
+        if strip {
+            strip_workspace(&p);
+        }
+        let root = match written.starts_with('~') {
+            true => p.home.path().to_path_buf(),
+            false => p.dir.path().to_path_buf(),
+        };
+        // Where the link leads: a copy of the files, each with other content.
+        let outside = p.home.path().join("outside");
+        let workspace = root.join(written.trim_start_matches("~/").trim_start_matches("./"));
+        let inner = workspace
+            .strip_prefix(root.join(swapped))
+            .unwrap()
+            .to_path_buf();
+        for file in ["CLAUDE.md", ".claude/settings.json", ".mcp.json"] {
+            let at = outside.join(&inner).join(file);
+            std::fs::create_dir_all(at.parent().unwrap()).unwrap();
+            std::fs::write(&at, "victim\n").unwrap();
+        }
+        std::fs::remove_dir_all(root.join(swapped)).unwrap();
+        std::os::unix::fs::symlink(&outside, root.join(swapped)).unwrap();
+        reconfigure(&p, None);
+        for args in [&["plan"][..], &["apply", "--yes"]] {
+            let out = p.escadre().args(args).output().unwrap();
+            let stderr = String::from_utf8(out.stderr).unwrap();
+            assert_eq!(out.status.code(), Some(1), "{case} {args:?}: {stderr}");
+            let error = match strip {
+                false => {
+                    "  ✕ reviewer: CLAUDE.md isn't where its record says any more (its workspace leads somewhere else now), so Escadre won't remove it\n    → point the workspace back where it was, or remove its files by hand\n"
+                }
+                true => NO_WORKSPACE,
+            };
+            assert_eq!(stderr, error, "{case} {strip} {args:?}");
+        }
+        for file in ["CLAUDE.md", ".claude/settings.json", ".mcp.json"] {
+            assert_eq!(
+                std::fs::read_to_string(outside.join(&inner).join(file)).unwrap(),
+                "victim\n",
+                "{case} {strip} {file}"
+            );
+        }
+    }
+}
+
+/// DECISIONS 182 (a), N2: a declared agent whose workspace moved removes its old files from the
+/// recorded workspace, so a link there is refused even outside the project.
+#[test]
+fn refuses_to_remove_a_moved_workspaces_old_files_through_a_link() {
+    for strip in [false, true] {
+        moved_workspace_with(strip);
+    }
+}
+
+/// Drops the `workspace` of `p`'s reviewer record, as a record written before M11 lacks it.
+fn strip_workspace(p: &common::Project) {
+    let path = p.path(".escadre/state.json");
+    let mut state: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+    state["agents"]["reviewer"]
+        .as_object_mut()
+        .unwrap()
+        .remove("workspace");
+    std::fs::write(&path, state.to_string()).unwrap();
+}
+
+const NO_WORKSPACE: &str = "  ✕ reviewer: its record in the state has no workspace, so Escadre won't remove its files\n    → put the agent back in escadre.yaml and run escadre apply, then destroy it, or remove its files by hand\n";
+
+fn moved_workspace_with(strip: bool) {
+    let p = project(REVIEWER);
+    reconfigure(&p, Some("~/ws/reviewer"));
+    p.escadre().args(["apply", "--yes"]).assert().code(0);
+    if strip {
+        strip_workspace(&p);
+    }
+    reconfigure(&p, Some("~/ws2/reviewer"));
+    let outside = p.home.path().join("outside/.claude");
+    std::fs::create_dir_all(&outside).unwrap();
+    std::fs::write(outside.join("settings.json"), "victim\n").unwrap();
+    let old = p.home.path().join("ws/reviewer/.claude");
+    std::fs::remove_dir_all(&old).unwrap();
+    std::os::unix::fs::symlink(&outside, &old).unwrap();
+    let error = match strip {
+        false => {
+            "  ✕ reviewer: .claude/settings.json goes through a link at .claude, so Escadre won't write there\n    → replace the link with a folder\n"
+        }
+        true => NO_WORKSPACE,
+    };
+    for args in [&["plan"][..], &["apply", "--yes"]] {
+        p.escadre()
+            .args(args)
+            .assert()
+            .code(1)
+            .stdout("")
+            .stderr(error);
+    }
+    assert_eq!(
+        std::fs::read_to_string(outside.join("settings.json")).unwrap(),
+        "victim\n"
+    );
+}
+
+/// DECISIONS 182 (c): an apply with nothing to change still records the workspace a record
+/// lacks.
+#[test]
+fn records_a_missing_workspace_on_an_apply_with_no_changes() {
+    let p = project(REVIEWER);
+    p.escadre().args(["apply", "--yes"]).assert().code(0);
+    let path = p.path(".escadre/state.json");
+    let mut state: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+    let recorded = state["agents"]["reviewer"]
+        .as_object_mut()
+        .unwrap()
+        .remove("workspace");
+    std::fs::write(&path, state.to_string()).unwrap();
+    p.escadre()
+        .args(["apply", "--yes"])
+        .assert()
+        .code(0)
+        .stdout("\n  No changes. Your agents match escadre.yaml.\n");
+    let state: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+    assert_eq!(
+        state["agents"]["reviewer"].get("workspace"),
+        recorded.as_ref()
     );
 }

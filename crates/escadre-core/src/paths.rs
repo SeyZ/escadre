@@ -41,6 +41,13 @@ pub fn canonical(path: &Path) -> PathBuf {
     }
 }
 
+/// [`canonical`] for a workspace as state records it.
+pub fn recorded_workspace(workspace: &str) -> String {
+    canonical(Path::new(workspace))
+        .to_string_lossy()
+        .into_owned()
+}
+
 /// A path from `escadre.yaml`: `~/` expands to `home`, relative paths resolve against `dir`.
 pub fn resolve_path(written: &str, dir: &Path, home: &str) -> PathBuf {
     let path = match written.strip_prefix("~/") {
