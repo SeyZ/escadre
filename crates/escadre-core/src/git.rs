@@ -54,8 +54,10 @@ impl<R: GitRunner + ?Sized> GitRunner for Arc<R> {
 
 /// The `-c` options of every call: no repository found by discovery unless it's a `.git`
 /// (so a committed folder that looks like a git dir is never read, DECISIONS 135), no
-/// filesystem monitor command, no local hook, no signing, no maintenance.
-const FIXED_OPTIONS: [&str; 8] = [
+/// filesystem monitor command, no local hook, no signing, no maintenance. And git compares every
+/// stat field, the change time included, before it takes a file as unchanged without reading
+/// it, whatever the local config says (DECISIONS 147 (d)).
+const FIXED_OPTIONS: [&str; 10] = [
     "safe.bareRepository=explicit",
     "core.fsmonitor=false",
     "core.hooksPath=/dev/null",
@@ -64,6 +66,8 @@ const FIXED_OPTIONS: [&str; 8] = [
     "commit.gpgSign=false",
     "push.gpgSign=false",
     "protocol.version=2",
+    "core.checkStat=default",
+    "core.trustctime=true",
 ];
 
 /// The only variables of the environment it's handed that git gets (DECISIONS 131 (1), 135 (d),

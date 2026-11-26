@@ -308,7 +308,7 @@ impl<R: GitRunner> GitStore<R> {
                 Resolved::Outside => return Err(outside_repo(file)),
                 Resolved::Chain => return Err(chained(file)),
                 Resolved::NotUtf8 => return Err(dirty(&shown_file(file), 0)),
-                Resolved::Inside { links, real } => (links, real),
+                Resolved::Inside { link, real } => (Vec::from_iter(link), real),
             };
             // A file that can't be resolved, as when it's missing, is judged by its path.
             read.push(real.unwrap_or_else(|| top.clone()));
@@ -340,20 +340,39 @@ impl<R: GitRunner> GitStore<R> {
             .flatten()
             .map(|path| format!(":(top,literal){path}"))
             .collect();
-        let mut args = vec!["ls-files", "-z", "--error-unmatch", "--"];
+        let mut args = vec![
+            "ls-files",
+            "-z",
+            "-v",
+            "--full-name",
+            "--error-unmatch",
+            "--",
+        ];
         args.extend(tracked.iter().map(String::as_str));
         let out = self.git(&args)?;
         // 1: a path the index doesn't hold, which stdout then leaves out.
         if !matches!(out.code, 0 | 1) {
             return Err(self.exited(Op::Lock, "ls-files", &out));
         }
+        // `<tag> <path>`, from the top level. A lowercase tag (assume-unchanged) or `S`
+        // (skip-worktree) is an entry git trusts without looking at the file (DECISIONS 147 (d)).
         let listed: Vec<_> = out
             .stdout
             .split(|b| *b == 0)
-            .map(String::from_utf8_lossy)
+            .filter(|entry| !entry.is_empty())
+            .map(|entry| {
+                let trusted = entry[0].is_ascii_lowercase() || entry[0] == b'S';
+                let path = String::from_utf8_lossy(entry.get(2..).unwrap_or_default());
+                (path, trusted)
+            })
             .collect();
         let untracked = |read: &[String]| {
-            out.code == 1 && read.iter().any(|path| !listed.iter().any(|l| l == path))
+            read.iter().any(|path| {
+                listed
+                    .iter()
+                    .find(|(listed, _)| listed == path)
+                    .is_none_or(|(_, trusted)| *trusted)
+            })
         };
         // Named as escadre.yaml writes them, in config order; an entry no file explains (where a
         // rename came from) still counts, as git printed it.
@@ -1126,36 +1145,35 @@ enum Resolved {
     Chain,
     /// A link or the real path isn't UTF-8, so git can't be handed it.
     NotUtf8,
-    /// The links on its way and its real path, from the top level; `real` is `None` when it
+    /// The link on its way, if any, and its real path, from the top level; `real` is `None` when it
     /// can't be resolved, as when it's missing.
     Inside {
-        links: Vec<String>,
+        link: Option<String>,
         real: Option<String>,
     },
 }
 
-/// The file at `top`, a path from the top level, resolved one name at a time: each symlink in
-/// the top level is noted (git lists a changed link by its own path and never past it), and one
-/// met while following a link's target is a chain. Links outside the top level, as `/tmp`, are
-/// just followed.
+/// The file at `top`, a path from the top level, resolved one name at a time. The first symlink
+/// met is noted (git lists a changed link by its own path and never past it) and followed; a
+/// second one, in or out of the top level and on any part of the path, is a chain, since no
+/// commit may decide where it points (DECISIONS 147 (a)).
 fn resolve(top_level: &Path, top: &str) -> Resolved {
     let root = top_level
         .canonicalize()
         .unwrap_or_else(|_| top_level.to_path_buf());
     let mut real = root.clone();
-    // The names still to walk, last first, and whether a link's target brought each in.
-    let parts = |path: &Path, from_link| {
+    // The names still to walk, last first.
+    let parts = |path: &Path| {
         let parts: Vec<_> = path
             .components()
-            .map(|part| (PathBuf::from(part.as_os_str()), from_link))
+            .map(|part| PathBuf::from(part.as_os_str()))
             .collect();
         parts.into_iter().rev()
     };
-    let mut rest: Vec<(PathBuf, bool)> = parts(Path::new(top), false).collect();
-    let mut links = Vec::new();
-    let mut hops = 0;
-    let unresolved = |links| Resolved::Inside { links, real: None };
-    while let Some((part, from_link)) = rest.pop() {
+    let mut rest: Vec<PathBuf> = parts(Path::new(top)).collect();
+    let mut first = None;
+    let unresolved = |link| Resolved::Inside { link, real: None };
+    while let Some(part) = rest.pop() {
         match part.components().next() {
             Some(Component::RootDir) => real = PathBuf::from("/"),
             Some(Component::ParentDir) => {
@@ -1164,34 +1182,31 @@ fn resolve(top_level: &Path, top: &str) -> Resolved {
             Some(Component::Normal(name)) => {
                 let next = real.join(name);
                 let Ok(meta) = std::fs::symlink_metadata(&next) else {
-                    return unresolved(links);
+                    return unresolved(first);
                 };
                 if !meta.is_symlink() {
                     real = next;
                     continue;
                 }
-                if let Ok(link) = next.strip_prefix(&root) {
-                    if from_link {
-                        return Resolved::Chain;
-                    }
-                    let Some(link) = link.to_str() else {
-                        return Resolved::NotUtf8;
-                    };
-                    links.push(link.to_string());
+                if first.is_some() {
+                    return Resolved::Chain;
                 }
-                hops += 1;
-                let target = match std::fs::read_link(&next) {
-                    Ok(target) if hops <= 40 => target,
-                    _ => return unresolved(links),
+                // The first link is on `top` itself, so in the top level.
+                let Some(link) = next.strip_prefix(&root).unwrap_or(&next).to_str() else {
+                    return Resolved::NotUtf8;
                 };
-                rest.extend(parts(&target, true));
+                first = Some(link.to_string());
+                let Ok(target) = std::fs::read_link(&next) else {
+                    return unresolved(first);
+                };
+                rest.extend(parts(&target));
             }
             _ => {}
         }
     }
     // Named as the filesystem does, as `.git` for `.GIT` on a case-insensitive one.
     let Ok(real) = real.canonicalize() else {
-        return unresolved(links);
+        return unresolved(first);
     };
     match real.strip_prefix(&root) {
         Ok(path)
@@ -1202,7 +1217,7 @@ fn resolve(top_level: &Path, top: &str) -> Resolved {
         {
             match path.to_str() {
                 Some(path) => Resolved::Inside {
-                    links,
+                    link: first,
                     real: Some(path.to_string()),
                 },
                 None => Resolved::NotUtf8,

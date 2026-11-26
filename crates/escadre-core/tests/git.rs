@@ -17,7 +17,7 @@ use escadre_provider::{Diagnostic, Error, Result};
 use tempfile::TempDir;
 
 /// What §7.4 puts after `-C <config dir>` in every call.
-const FIXED: [&str; 16] = [
+const FIXED: [&str; 20] = [
     "-c",
     "safe.bareRepository=explicit",
     "-c",
@@ -34,6 +34,10 @@ const FIXED: [&str; 16] = [
     "push.gpgSign=false",
     "-c",
     "protocol.version=2",
+    "-c",
+    "core.checkStat=default",
+    "-c",
+    "core.trustctime=true",
 ];
 
 /// What every call adds to the environment, whatever it's handed.
