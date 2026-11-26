@@ -10,6 +10,7 @@ pub mod http;
 pub mod kit;
 mod listing;
 pub mod plugin;
+pub mod process;
 mod provider;
 mod secret;
 mod spec;

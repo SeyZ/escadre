@@ -2,9 +2,9 @@
 //! `<path> --version` prints, run so that it can't reach your files, your credentials or a model.
 
 use std::collections::BTreeSet;
-use std::ffi::{OsStr, OsString};
+use std::ffi::OsString;
 use std::io::Read;
-use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
+use std::os::unix::fs::DirBuilderExt;
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, ExitStatus, Stdio};
@@ -13,6 +13,8 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::mpsc::{self, Receiver};
 use std::time::{Duration, Instant};
 
+use escadre_provider::process::kill_group;
+pub(crate) use escadre_provider::process::{find_executable, system_tool};
 use escadre_provider::{Error, Probe, Result, VersionOutput, is_probe_name};
 
 /// How long `--version` may run before its process group is killed.
@@ -130,20 +132,6 @@ impl Deadline {
     }
 }
 
-/// The first regular file named `name` with an execute bit in an absolute entry of `path`, as
-/// joined: empty and relative entries (`.` among them) are skipped, and symlinks aren't resolved.
-pub(crate) fn find_executable(path: &OsStr, name: &str) -> Option<PathBuf> {
-    std::env::split_paths(path)
-        .filter(|dir| dir.is_absolute())
-        .map(|dir| dir.join(name))
-        .find(|candidate| is_executable(candidate))
-}
-
-fn is_executable(path: &Path) -> bool {
-    path.metadata()
-        .is_ok_and(|m| m.is_file() && m.permissions().mode() & 0o111 != 0)
-}
-
 /// This machine's probe, for one `detect`: `version` runs only paths `which` returned.
 pub struct LocalProbe {
     path: Option<OsString>,
@@ -227,31 +215,6 @@ impl Probe for LocalProbe {
             Some(status) => VersionOutput::Exited(status.code().unwrap_or(-1)),
         })
     }
-}
-
-/// The system's `name` (`/bin/<name>`, `/usr/bin/<name>`), else the one `which`'s rule finds in
-/// `path`, so neither one in the current directory nor one a package puts first on `PATH` ever
-/// runs.
-pub(crate) fn system_tool(name: &str, path: Option<&OsStr>) -> Option<PathBuf> {
-    [Path::new("/bin"), Path::new("/usr/bin")]
-        .into_iter()
-        .map(|dir| dir.join(name))
-        .find(|tool| is_executable(tool))
-        .or_else(|| path.and_then(|path| find_executable(path, name)))
-}
-
-/// `kill -KILL -- -<group>`: std can't signal a process group without `unsafe`. `kill` is the
-/// system's, as `system_tool` finds it.
-fn kill_group(group: u32, path: Option<&OsStr>) {
-    let Some(kill) = system_tool("kill", path) else {
-        return;
-    };
-    let _ = Command::new(kill)
-        .args(["-KILL", "--", &format!("-{group}")])
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .status();
 }
 
 /// A fresh empty directory, mode 700, removed on drop.
