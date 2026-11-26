@@ -53,6 +53,7 @@ $ escadre apply --yes
   "agents": {
     "reviewer": {
       "provider": "claude-code",
+      "workspace": "<DIR>/ws",
       "rights": {
         "allow": [
           "files.read",

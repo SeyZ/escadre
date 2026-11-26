@@ -1319,6 +1319,7 @@ impl<'a> Engine<'a> {
         let record = AgentState {
             provider: name_of.clone(),
             target: target.clone(),
+            workspace: None,
             owner: resolved.owner.clone(),
             audience: resolved.audience,
             rights: rights_state.clone(),

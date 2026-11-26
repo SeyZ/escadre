@@ -432,13 +432,14 @@ impl SshFs {
         let temp = shell_quote(&format!("{path}.escadre-tmp"));
         let error_msg = shell_quote(&format!("{path}: is a directory"));
         // A private file is 600. Any other keeps the mode of the file it replaces, read from
-        // `ls` (portable, unlike `stat`) and given to `chmod` in symbolic form.
+        // `ls` (portable, unlike `stat`) and given to `chmod` in symbolic form: the permission bits
+        // only, `s` and `t` read as `x` (DECISIONS 180 (b)).
         let (umask, keep) = match private {
             true => ("umask 077 && ", String::new()),
             false => (
                 "",
                 format!(
-                    " && {{ [ ! -f {p} ] || {{ m=$(ls -lLd -- {p} | cut -c2-10) && chmod \"u=$(printf %s \"$m\" | cut -c1-3 | tr -d 'ST-'),g=$(printf %s \"$m\" | cut -c4-6 | tr -d 'ST-'),o=$(printf %s \"$m\" | cut -c7-9 | tr -d 'ST-')\" {temp}; }}; }}"
+                    " && {{ [ ! -f {p} ] || {{ m=$(ls -lLd -- {p} | cut -c2-10) && chmod \"u=$(printf %s \"$m\" | cut -c1-3 | tr st xx | tr -d 'ST-'),g=$(printf %s \"$m\" | cut -c4-6 | tr st xx | tr -d 'ST-'),o=$(printf %s \"$m\" | cut -c7-9 | tr st xx | tr -d 'ST-')\" {temp}; }}; }}"
                 ),
             ),
         };

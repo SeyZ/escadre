@@ -398,6 +398,7 @@ fn writes_owner_after_target_and_audience_only_when_private() {
         AgentState {
             provider: "fake".into(),
             target: Some("ops".into()),
+            workspace: None,
             owner: Some("@alice".into()),
             audience: Audience::Private,
             rights: RightsState {

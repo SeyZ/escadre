@@ -43,6 +43,11 @@ pub struct AgentState {
     /// The target the agent was applied to; unset for this machine.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub target: Option<String>,
+    /// M11: its workspace on this machine, links resolved, as the last apply found it, so the
+    /// removals of an agent dropped from the config are checked against it (DECISIONS 180 (a)).
+    /// Unset on a host or an account, and in records written before M11.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub workspace: Option<String>,
     /// M9: its owner as `escadre.yaml` wrote it when it was applied.
     #[serde(
         default,

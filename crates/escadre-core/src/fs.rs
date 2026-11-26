@@ -11,7 +11,8 @@ use escadre_provider::{DirEntry, EntryKind, Error, FileSystem, Result};
 pub struct LocalFs;
 
 /// How [`replace`] creates what's missing: the private form (parents 700, file 600) or the
-/// default one (parents and a new file as the umask says, a replaced file keeping its mode).
+/// default one (parents and a new file as the umask says, a replaced file keeping its
+/// permission bits; setuid, setgid and sticky aren't carried over, DECISIONS 180 (b)).
 #[derive(Clone, Copy)]
 enum Modes {
     Private,
@@ -46,7 +47,7 @@ fn replace(
         Modes::Default => std::fs::symlink_metadata(path)
             .ok()
             .filter(|m| m.is_file())
-            .map(|m| m.permissions().mode() & 0o7777),
+            .map(|m| m.permissions().mode() & 0o777),
     };
     let temp = format!("{path}.escadre-tmp");
     let temp_path = Path::new(&temp);

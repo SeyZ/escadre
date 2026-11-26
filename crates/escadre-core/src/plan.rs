@@ -1550,21 +1550,32 @@ pub fn compute_plan_with(
         .config
         .map(|c| std::fs::canonicalize(&c.dir).unwrap_or_else(|_| c.dir.clone()));
     for change in &changes {
-        let workspace = agents
-            .iter()
-            .find(|a| a.spec.name == change.agent)
+        let configured = agents.iter().find(|a| a.spec.name == change.agent);
+        let declared = configured
             .and_then(|a| a.spec.workspace.as_deref())
+            .map(Path::new);
+        let recorded = state
+            .agents
+            .get(&change.agent)
+            .and_then(|a| a.workspace.as_deref())
             .map(Path::new);
         let removed = change.resources.iter().filter(|r| {
             r.action == ResourceAction::Delete && r.host.is_none() && r.account.is_none()
         });
         let found = removed.into_iter().find_map(|resource| {
             let path = Path::new(file_path(&resource.id)?);
-            // Under the agent's workspace when it's known, else under the project.
-            let base = workspace
-                .filter(|w| path.starts_with(w))
-                .or(project.as_deref().filter(|d| path.starts_with(d)))?;
-            link_on_the_way(base, path)
+            if let Some(workspace) = declared.filter(|w| path.starts_with(w)) {
+                return refused_under(workspace, path, &resource.id);
+            }
+            match (recorded, configured) {
+                (Some(workspace), _) => refused_from_record(workspace, path, resource),
+                // A configured agent's record from before M11: under the project.
+                (None, Some(_)) => project
+                    .as_deref()
+                    .filter(|d| path.starts_with(d))
+                    .and_then(|d| refused_under(d, path, &resource.id)),
+                (None, None) => moved_since_applied(path, resource),
+            }
         });
         if let Some(d) = found {
             diagnostics.push(
@@ -2014,9 +2025,97 @@ fn through_workspace_link(spec: &AgentSpec, rendered: &[Resource]) -> Option<Dia
     rendered.iter().find_map(|resource| {
         let path = Path::new(file_path(&resource.id)?);
         path.starts_with(workspace)
-            .then(|| link_on_the_way(workspace, path))
+            .then(|| refused_under(workspace, path, &resource.id))
             .flatten()
     })
+}
+
+/// [`link_on_the_way`] from `workspace` to `path`, the file of `id`; and for a managed block
+/// (an id with `#`), a link at the file itself, since only part of it is Escadre's
+/// (DECISIONS 180 (c)).
+fn refused_under(workspace: &Path, path: &Path, id: &str) -> Option<Diagnostic> {
+    link_on_the_way(workspace, path).or_else(|| {
+        let keyed = id.contains('#');
+        let linked = std::fs::symlink_metadata(path).is_ok_and(|m| m.file_type().is_symlink());
+        let relative = path.strip_prefix(workspace).ok()?;
+        (keyed && linked).then(|| {
+            Diagnostic::error(
+                "resource/through-link",
+                format!(
+                    "{} is a link, so Escadre won't edit the block it manages there",
+                    relative.display()
+                ),
+            )
+            .with_fix("replace the link with a copy of the file it points to")
+        })
+    })
+}
+
+/// The workspace as `resource`'s id writes it, for a file in the workspace: the id less its
+/// label, when the label is relative (a label in the home starts with `~`).
+fn written_workspace(path: &Path, resource: &ResourceChange) -> Option<std::path::PathBuf> {
+    let label = Path::new(&resource.label);
+    if !label.is_relative() || resource.label.starts_with('~') || !path.ends_with(label) {
+        return None;
+    }
+    let mut written = path.to_path_buf();
+    for _ in label.components() {
+        written.pop();
+    }
+    Some(written)
+}
+
+/// A dropped agent's removal, checked against the workspace its record holds (DECISIONS 180
+/// (a)): the workspace as the id writes it ([`written_workspace`], else an ancestor of the id
+/// that resolves to `recorded`) must still resolve to `recorded`, and no folder from it to the
+/// file may be a link. A file outside the workspace is followed (DECISIONS 178 (b)).
+fn refused_from_record(
+    recorded: &Path,
+    path: &Path,
+    resource: &ResourceChange,
+) -> Option<Diagnostic> {
+    match written_workspace(path, resource) {
+        Some(written) if crate::paths::canonical(&written) == recorded => {
+            refused_under(&written, path, &resource.id)
+        }
+        Some(_) => Some(moved(resource)),
+        None => {
+            let written = path
+                .ancestors()
+                .skip(1)
+                .find(|a| crate::paths::canonical(a) == recorded)?;
+            refused_under(written, path, &resource.id)
+        }
+    }
+}
+
+/// A removal from a record written before M11, which holds no workspace: for a file in the
+/// workspace, refused when its folder now resolves somewhere else than the workspace the id
+/// writes, plus its folders (a link on the way). Links above the workspace (`/var` on macOS)
+/// don't count. A file outside the workspace is followed (DECISIONS 178 (b)).
+fn moved_since_applied(path: &Path, resource: &ResourceChange) -> Option<Diagnostic> {
+    let written = written_workspace(path, resource)?;
+    let folder = path.parent()?;
+    let existing = folder
+        .ancestors()
+        .find(|a| std::fs::symlink_metadata(a).is_ok())?;
+    let expected = crate::paths::canonical(&written).join(existing.strip_prefix(&written).ok()?);
+    match std::fs::canonicalize(existing) {
+        Ok(real) if real == expected => None,
+        _ => Some(moved(resource)),
+    }
+}
+
+/// `resource/through-link` for a removal whose file isn't where its record says any more.
+fn moved(resource: &ResourceChange) -> Diagnostic {
+    Diagnostic::error(
+        "resource/through-link",
+        format!(
+            "{} isn't where its record says any more (a link on the way), so Escadre won't remove it",
+            resource.shown_label()
+        ),
+    )
+    .with_fix("put the agent back in escadre.yaml and destroy it, or remove its files by hand")
 }
 
 /// `resource/through-link` when a folder between `base` (itself allowed to be a link) and the

@@ -235,3 +235,18 @@ fn keeps_the_mode_of_the_file_it_replaces() {
     LocalFs.write(&fresh, "x\n").unwrap();
     assert_eq!(mode(&fresh) & 0o600, 0o600);
 }
+
+#[test]
+fn keeps_only_the_permission_bits_of_the_file_it_replaces() {
+    use std::os::unix::fs::PermissionsExt;
+    for (before, after) in [(0o4755, 0o755), (0o2755, 0o755), (0o1755, 0o755)] {
+        let dir = write_fixture(&[("ws/run.sh", "old\n")]);
+        let script = path(&dir, "ws/run.sh");
+        if std::fs::set_permissions(&script, std::fs::Permissions::from_mode(before)).is_err() {
+            continue;
+        }
+        LocalFs.write(&script, "new\n").unwrap();
+        let mode = std::fs::metadata(&script).unwrap().permissions().mode() & 0o7777;
+        assert_eq!(mode, after, "{before:o}");
+    }
+}

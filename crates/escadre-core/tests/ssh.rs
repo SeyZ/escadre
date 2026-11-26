@@ -785,3 +785,27 @@ fn keeps_the_mode_of_the_file_a_remote_write_replaces() {
     let mode = std::fs::metadata(&path).unwrap().permissions().mode() & 0o777;
     assert_eq!(mode, 0o600);
 }
+
+#[test]
+fn keeps_only_the_permission_bits_of_the_file_a_remote_write_replaces() {
+    use std::os::unix::fs::PermissionsExt;
+    let (_root, home, fs) = remote();
+    std::fs::create_dir_all(home.join("ws")).unwrap();
+    for (before, after) in [
+        (0o4755, 0o755),
+        (0o2755, 0o755),
+        (0o1755, 0o755),
+        (0o2750, 0o750),
+    ] {
+        let path = home.join("ws/run.sh");
+        std::fs::write(&path, "old\n").unwrap();
+        if std::fs::set_permissions(&path, std::fs::Permissions::from_mode(before)).is_err() {
+            continue;
+        }
+        let shown = path.to_string_lossy().into_owned();
+        assert_eq!(fs.write(&shown, "new\n"), Ok(()), "{before:o}");
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "new\n");
+        let mode = std::fs::metadata(&path).unwrap().permissions().mode() & 0o7777;
+        assert_eq!(mode, after, "{before:o}");
+    }
+}

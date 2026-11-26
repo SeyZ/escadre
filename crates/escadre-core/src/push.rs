@@ -24,6 +24,8 @@ const SHORTEST_VALUE: usize = 6;
 
 /// The longest label `state push` takes.
 const LABEL_MAX: usize = 300;
+/// The longest workspace a record holds.
+const PATH_MAX: usize = 4096;
 
 /// The longest key a message names.
 const KEY_MAX: usize = 64;
@@ -46,6 +48,7 @@ impl Shape {
             Shape::Agent => &[
                 "provider",
                 "target",
+                "workspace",
                 "owner",
                 "audience",
                 "rights",
@@ -266,6 +269,10 @@ impl Check<'_> {
                 })
             }
             (Shape::Rights, _) => each(is_right, "a right"),
+            (Shape::Agent, "workspace") => one(
+                |w| w.starts_with('/') && is_printable(w) && w.chars().count() <= PATH_MAX,
+                "an absolute path of at most 4096 characters",
+            ),
             (Shape::Resource, "label") => one(
                 |label| is_printable(label) && label.chars().count() <= LABEL_MAX,
                 "a printable label of at most 300 characters",

@@ -286,7 +286,8 @@ fn write(
 /// write replaces it with a regular file instead of following it (DECISIONS 178 (b)). Outside
 /// the workspace (the tool's own config in your home) the link is left for the write to follow.
 fn unlink_in_workspace(change: &AgentChange, resource: &ResourceChange, id: &str) -> Result<()> {
-    if resource.host.is_some() || resource.account.is_some() {
+    // A managed block's file is refused at plan time when it's a link (DECISIONS 180 (c)).
+    if resource.host.is_some() || resource.account.is_some() || id.contains('#') {
         return Ok(());
     }
     let (Some(workspace), Some(path)) = (change.workspace.as_deref(), crate::plan::file_path(id))
@@ -556,6 +557,11 @@ impl Run<'_> {
             AgentState {
                 provider: change.provider.clone(),
                 target: change.target.clone(),
+                workspace: change.workspace.as_deref().map(|w| {
+                    crate::paths::canonical(std::path::Path::new(w))
+                        .to_string_lossy()
+                        .into_owned()
+                }),
                 owner: change.owner.clone(),
                 audience: change.audience,
                 rights: change.next_rights.clone().unwrap_or_default(),

@@ -81,7 +81,14 @@ fn records_inputs_after_rights_only_when_the_file_uses_team_features() {
     let record = &state(&p)["agents"]["reviewer"];
     assert_eq!(
         keys(record),
-        ["provider", "owner", "rights", "inputs", "resources"]
+        [
+            "provider",
+            "workspace",
+            "owner",
+            "rights",
+            "inputs",
+            "resources"
+        ]
     );
     assert_eq!(record["inputs"], recorded());
     assert_eq!(
@@ -104,7 +111,7 @@ fn records_inputs_after_rights_only_when_the_file_uses_team_features() {
     assert!(!text.contains("inputs"), "{text}");
     assert_eq!(
         keys(&state(&p)["agents"]["reviewer"]),
-        ["provider", "rights", "resources"]
+        ["provider", "workspace", "rights", "resources"]
     );
 }
 

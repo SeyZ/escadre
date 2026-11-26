@@ -1033,7 +1033,7 @@ fn refuses_to_destroy_through_a_link_in_the_workspace() {
         (out.status.code(), String::from_utf8(out.stderr).unwrap()),
         (
             Some(1),
-            "  ✕ reviewer: ws/.claude/settings.json goes through a link at ws/.claude, so Escadre won't write there\n    → replace the link with a folder\n".to_string()
+            "  ✕ reviewer: .claude/settings.json goes through a link at .claude, so Escadre won't write there\n    → replace the link with a folder\n".to_string()
         )
     );
     assert_eq!(
@@ -1041,4 +1041,112 @@ fn refuses_to_destroy_through_a_link_in_the_workspace() {
         "{\"mine\": true}\n"
     );
     assert!(p.path("ws/CLAUDE.md").exists());
+}
+
+/// `p`'s `escadre.yaml` with the reviewer's workspace written as `workspace`, or no agent.
+fn reconfigure(p: &common::Project, workspace: Option<&str>) {
+    let config = match workspace {
+        Some(w) => format!(
+            "{TOOLS}agents:\n  reviewer:\n{}",
+            REVIEWER.replace("./ws", &format!("\"{w}\""))
+        ),
+        None => "agents: {}\n".to_string(),
+    };
+    std::fs::write(p.path("escadre.yaml"), config).unwrap();
+}
+
+/// DECISIONS 180 (a), I3 case 1: a workspace written through a link to the project; once the
+/// agent is dropped, removing its files still refuses a link on the way.
+#[test]
+fn refuses_to_remove_a_dropped_agents_files_through_a_link_when_its_workspace_was_written_through_one()
+ {
+    let p = project(REVIEWER);
+    let alias = p.home.path().join("alias");
+    std::os::unix::fs::symlink(p.dir.path(), &alias).unwrap();
+    reconfigure(&p, Some(&alias.join("ws").to_string_lossy()));
+    p.escadre().args(["apply", "--yes"]).assert().code(0);
+    let yours = p.home.path().join(".claude");
+    std::fs::create_dir_all(&yours).unwrap();
+    std::fs::write(yours.join("settings.json"), "{\"mine\": 1}\n").unwrap();
+    std::fs::remove_dir_all(p.path("ws/.claude")).unwrap();
+    std::os::unix::fs::symlink(&yours, p.path("ws/.claude")).unwrap();
+    reconfigure(&p, None);
+    let error = "  ✕ reviewer: .claude/settings.json goes through a link at .claude, so Escadre won't write there\n    → replace the link with a folder\n";
+    for args in [&["plan"][..], &["apply", "--yes"]] {
+        p.escadre()
+            .args(args)
+            .assert()
+            .code(1)
+            .stdout("")
+            .stderr(error);
+    }
+    assert_eq!(
+        std::fs::read_to_string(yours.join("settings.json")).unwrap(),
+        "{\"mine\": 1}\n"
+    );
+}
+
+/// DECISIONS 180 (a), I3 case 2: a workspace outside the project, then the agent dropped.
+#[test]
+fn refuses_to_remove_a_dropped_agents_files_through_a_link_outside_the_project() {
+    let p = project(REVIEWER);
+    reconfigure(&p, Some("~/ws/reviewer"));
+    p.escadre().args(["apply", "--yes"]).assert().code(0);
+    let victim = p.home.path().join("victim");
+    std::fs::create_dir_all(&victim).unwrap();
+    std::fs::write(victim.join("settings.json"), "{\"mine\": 1}\n").unwrap();
+    let ws = p.home.path().join("ws/reviewer");
+    std::fs::remove_dir_all(ws.join(".claude")).unwrap();
+    std::os::unix::fs::symlink(&victim, ws.join(".claude")).unwrap();
+    reconfigure(&p, None);
+    let error = "  ✕ reviewer: .claude/settings.json goes through a link at .claude, so Escadre won't write there\n    → replace the link with a folder\n";
+    for args in [&["plan"][..], &["apply", "--yes"]] {
+        p.escadre()
+            .args(args)
+            .assert()
+            .code(1)
+            .stdout("")
+            .stderr(error);
+    }
+    assert_eq!(
+        std::fs::read_to_string(victim.join("settings.json")).unwrap(),
+        "{\"mine\": 1}\n"
+    );
+}
+
+/// DECISIONS 180 (a): a record written before M11 has no workspace, so a removal whose folder
+/// now leads somewhere else is refused.
+#[test]
+fn refuses_to_remove_an_old_records_files_whose_folder_now_leads_elsewhere() {
+    let p = project(REVIEWER);
+    p.escadre().args(["apply", "--yes"]).assert().code(0);
+    let path = p.path(".escadre/state.json");
+    let mut state: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+    let recorded = state["agents"]["reviewer"]
+        .as_object_mut()
+        .unwrap()
+        .remove("workspace");
+    let canonical = std::fs::canonicalize(p.path("ws")).unwrap();
+    assert_eq!(recorded, Some(canonical.to_string_lossy().into()));
+    std::fs::write(&path, state.to_string()).unwrap();
+    let yours = p.home.path().join(".claude");
+    std::fs::create_dir_all(&yours).unwrap();
+    std::fs::write(yours.join("settings.json"), "{\"mine\": 1}\n").unwrap();
+    std::fs::remove_dir_all(p.path("ws/.claude")).unwrap();
+    std::os::unix::fs::symlink(&yours, p.path("ws/.claude")).unwrap();
+    reconfigure(&p, None);
+    let error = "  ✕ reviewer: .claude/settings.json isn't where its record says any more (a link on the way), so Escadre won't remove it\n    → put the agent back in escadre.yaml and destroy it, or remove its files by hand\n";
+    for args in [&["plan"][..], &["apply", "--yes"]] {
+        p.escadre()
+            .args(args)
+            .assert()
+            .code(1)
+            .stdout("")
+            .stderr(error);
+    }
+    assert_eq!(
+        std::fs::read_to_string(yours.join("settings.json")).unwrap(),
+        "{\"mine\": 1}\n"
+    );
 }

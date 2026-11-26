@@ -321,3 +321,32 @@ fn writes_your_codex_config_through_its_link_and_keeps_its_mode() {
     let mode = std::fs::metadata(&target).unwrap().permissions().mode() & 0o777;
     assert_eq!(mode, 0o600);
 }
+
+/// DECISIONS 180 (c): a managed block in a file inside the workspace (a Codex home set there)
+/// refuses a link at that file, whether the block is removed or rewritten.
+#[test]
+fn refuses_a_link_at_a_file_holding_a_managed_block_in_the_workspace() {
+    let p = project_with(&reviewer("codex"));
+    let codex_home = std::fs::canonicalize(p.dir.path()).unwrap().join("ws/ch");
+    let run = |args: &[&str]| {
+        let mut cmd = p.escadre();
+        cmd.env("CODEX_HOME", &codex_home).args(args);
+        cmd
+    };
+    run(&["apply", "--yes"]).assert().code(0);
+    let outside = p.home.path().join("outside/v.toml");
+    std::fs::create_dir_all(outside.parent().unwrap()).unwrap();
+    let theirs = format!(
+        "# victim keeps this\n{}",
+        std::fs::read_to_string(codex_home.join("config.toml")).unwrap()
+    );
+    std::fs::write(&outside, &theirs).unwrap();
+    std::fs::remove_file(codex_home.join("config.toml")).unwrap();
+    std::os::unix::fs::symlink(&outside, codex_home.join("config.toml")).unwrap();
+    let error = "  ✕ reviewer: ch/config.toml is a link, so Escadre won't edit the block it manages there\n    → replace the link with a copy of the file it points to\n";
+    // Rewriting the block (any plan renders it) and removing it.
+    for args in [&["plan"][..], &["apply", "--yes"], &["destroy", "--yes"]] {
+        run(args).assert().code(1).stdout("").stderr(error);
+    }
+    assert_eq!(std::fs::read_to_string(&outside).unwrap(), theirs);
+}
