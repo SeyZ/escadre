@@ -323,10 +323,14 @@ impl Store {
     /// Step 5: the state now, with what the read warns about reported. Read under the lock, it's
     /// also checked for where it came from (§7.5 step 4). Err: the error to report.
     fn state(&mut self, report: &Report) -> Result<State, Box<Diagnostic>> {
-        let snapshot = self
-            .inner
-            .read()
-            .map_err(|e| Box::new(e.into_diagnostic("state/invalid")))?;
+        let snapshot = self.inner.read().map_err(|e| {
+            let d = e.into_diagnostic("state/invalid");
+            // The lock is someone else's now, or gone: this run has none left to remove.
+            if d.code == "state/lock-lost" {
+                self.locked = false;
+            }
+            Box::new(d)
+        })?;
         report.diagnostics(&snapshot.diagnostics);
         if self.locked {
             self.inner

@@ -352,7 +352,9 @@ impl Run<'_> {
         });
         outcome.map_err(|error| {
             let d = match error {
-                Error::Diagnostic(d) if d.host.is_some() => *d,
+                // A host's failure, or the store's (a save refused or moved, M9 spec §4.2): its
+                // code and fix stand.
+                Error::Diagnostic(d) if d.host.is_some() || d.code.starts_with("state/") => *d,
                 error => Diagnostic::error("apply/failed", error.to_string()),
             };
             Error::from(d.with_agent(&change.agent))

@@ -651,7 +651,9 @@ fn masks_what_the_remote_says_refusing_a_push() {
         (
             Some(1),
             format!("{PLAN}\n"),
-            format!("  ✕ reviewer: can't save the state to origin: {shown}\n")
+            format!(
+                "  ✕ reviewer: can't save the state to origin: {shown}  escadre.yaml:1:1\n    → check that git ls-remote origin works in this directory\n"
+            )
         )
     );
     assert_eq!(s.on_origin(STATE), None);

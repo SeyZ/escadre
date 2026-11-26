@@ -1,5 +1,6 @@
 #![allow(dead_code, unused_imports)]
 
+pub mod bots;
 pub mod git;
 
 use tempfile::TempDir;
