@@ -7,7 +7,7 @@ use std::collections::BTreeMap;
 use std::ffi::OsStr;
 use std::io::Write;
 use std::os::unix::ffi::OsStrExt;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::Arc;
 
@@ -62,7 +62,7 @@ const FIXED_OPTIONS: [&str; 8] = [
 ];
 
 /// The only variables of the environment it's handed that git gets (DECISIONS 131 (1), 135 (d),
-/// (g)). Names are exact, except `LC_`, which stands for every `LC_*`. So no secret, no
+/// (g), 136 (c)). Names are exact, except `LC_`, which stands for every `LC_*`. So no secret, no
 /// `ANTHROPIC_*` and none of §7.4's `GIT_DIR`, `GIT_CONFIG_PARAMETERS`, `GIT_CONFIG_KEY_<n>`, …
 /// ever reach git, and neither does a variable no hide list can know of.
 pub const GIT_ENV_ALLOWLIST: &[&str] = &[
@@ -87,6 +87,9 @@ pub const GIT_ENV_ALLOWLIST: &[&str] = &[
     "HTTPS_PROXY",
     "HTTP_PROXY",
     "NO_PROXY",
+    "http_proxy",
+    "https_proxy",
+    "no_proxy",
     "GIT_SSL_CAINFO",
     "SSL_CERT_FILE",
 ];
@@ -258,21 +261,52 @@ pub fn git_line(stderr: &str) -> String {
     };
     // Controls go before the userinfo is found, so one can't split a URL in two; the cap comes
     // after, so it can't cut a userinfo off its `@`.
-    sanitize_line(&hide_userinfo(&strip_controls(line)))
+    sanitize_line(&hide_userinfo(&strip_unprintable(line)))
 }
 
 /// The most characters a git line keeps.
 const LINE_MAX: usize = 200;
 
-/// A line of git or remote text made safe to print (DECISIONS 135 (e)): without C0 and C1
-/// control characters (ESC, CR, BEL, DEL, …), so a remote can't send terminal escapes, and at
-/// most 200 characters long, so it can't flood a log.
+/// A line of git or remote text made safe to print (DECISIONS 135 (e), 137 (d)): without C0
+/// and C1 control characters (ESC, CR, BEL, DEL, …), so a remote can't send terminal escapes,
+/// without format characters (bidi overrides and isolates, zero-width ones), so it can't reorder
+/// or hide text in a log or a comment, and at most 200 characters long, so it can't flood a log.
 pub fn sanitize_line(line: &str) -> String {
-    strip_controls(line).chars().take(LINE_MAX).collect()
+    strip_unprintable(line).chars().take(LINE_MAX).collect()
 }
 
-fn strip_controls(line: &str) -> String {
-    line.chars().filter(|c| !c.is_control()).collect()
+fn strip_unprintable(line: &str) -> String {
+    line.chars()
+        .filter(|c| !c.is_control() && !is_format(*c))
+        .collect()
+}
+
+/// Unicode's format characters (general category Cf).
+fn is_format(c: char) -> bool {
+    matches!(
+        c,
+        '\u{ad}'
+            | '\u{600}'..='\u{605}'
+            | '\u{61c}'
+            | '\u{6dd}'
+            | '\u{70f}'
+            | '\u{890}'..='\u{891}'
+            | '\u{8e2}'
+            | '\u{180e}'
+            | '\u{200b}'..='\u{200f}'
+            | '\u{202a}'..='\u{202e}'
+            | '\u{2060}'..='\u{2064}'
+            | '\u{2066}'..='\u{206f}'
+            | '\u{feff}'
+            | '\u{fff9}'..='\u{fffb}'
+            | '\u{110bd}'
+            | '\u{110cd}'
+            | '\u{13430}'..='\u{1343f}'
+            | '\u{1bca0}'..='\u{1bca3}'
+            | '\u{1d173}'..='\u{1d17a}'
+            | '\u{e0001}'
+            | '\u{e0020}'..='\u{e007f}'
+    )
 }
 
 /// `scheme://user:password@host/…` becomes `scheme://***@host/…`. The authority ends at the
@@ -432,11 +466,22 @@ fn not_a_repo(config_file: &str) -> Error {
     )
 }
 
-/// G3, once: when `remote` is a remote name (`/^[A-Za-z0-9][A-Za-z0-9._-]*$/`), `remote get-url
-/// <remote>` must succeed (`state/unknown-remote`). A URL or a path runs nothing.
-pub fn check_remote(run: &dyn GitRunner, remote: &str) -> Result<()> {
+/// G3, once, before any call that talks to the remote: when `remote` is a remote name
+/// (`/^[A-Za-z0-9][A-Za-z0-9._-]*$/`), `remote get-url <remote>` must succeed
+/// (`state/unknown-remote`). A path or a `file://` URL runs nothing, and must not lie inside
+/// `repo`'s work tree (`state/bad-remote`, DECISIONS 137 (a)): git doesn't hand its `-c` options
+/// to a local `receive-pack`, so pushing there would run hooks a pull request can commit. Any
+/// other URL runs nothing.
+pub fn check_remote(run: &dyn GitRunner, repo: &RepoInfo, remote: &str) -> Result<()> {
     if !is_remote_name(remote) {
-        return Ok(());
+        return match local_path(remote) {
+            Some(path) if inside_work_tree(repo, &path) => Err(state_error(
+                "state/bad-remote",
+                "state.remote is inside your checkout, so a pull request could change the hooks git runs when it pushes there",
+                "keep that repository outside your checkout, or use a remote name like origin",
+            )),
+            _ => Ok(()),
+        };
     }
     let out = run.run(&["remote", "get-url", remote], None)?;
     if out.code != 0 {
@@ -453,4 +498,72 @@ fn is_remote_name(remote: &str) -> bool {
     let mut bytes = remote.bytes();
     bytes.next().is_some_and(|b| b.is_ascii_alphanumeric())
         && bytes.all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
+}
+
+/// The path git uses for a local `remote`, as git reads it: a `file://` URL's path (percent-decoded,
+/// from the first `/` after the host, which git ignores), or a path (no `:`, or a `/` before the
+/// first one). `None` for any other URL, a `host:path` or a `<transport>::` address.
+fn local_path(remote: &str) -> Option<PathBuf> {
+    if remote
+        .get(..7)
+        .is_some_and(|scheme| scheme.eq_ignore_ascii_case("file://"))
+    {
+        let decoded = percent_decode(&remote[7..]);
+        let slash = decoded.iter().position(|b| *b == b'/')?;
+        return Some(PathBuf::from(OsStr::from_bytes(&decoded[slash..])));
+    }
+    let local = match (remote.find(':'), remote.find('/')) {
+        (None, _) => true,
+        (Some(colon), slash) => slash.is_some_and(|slash| slash < colon),
+    };
+    local.then(|| PathBuf::from(remote))
+}
+
+/// `%XX` (two hex digits) becomes its byte; anything else stays.
+fn percent_decode(text: &str) -> Vec<u8> {
+    let digit = |b: u8| (b as char).to_digit(16).unwrap_or_default() as u8;
+    let mut out = Vec::with_capacity(text.len());
+    let mut rest = text.as_bytes();
+    loop {
+        match rest {
+            [b'%', hi, lo, tail @ ..] if hi.is_ascii_hexdigit() && lo.is_ascii_hexdigit() => {
+                out.push((digit(*hi) << 4) | digit(*lo));
+                rest = tail;
+            }
+            [byte, tail @ ..] => {
+                out.push(*byte);
+                rest = tail;
+            }
+            [] => return out,
+        }
+    }
+}
+
+/// Whether `path` (relative to the config dir) really lies in `repo`'s work tree, both resolved
+/// with symlinks followed (`resolve`).
+fn inside_work_tree(repo: &RepoInfo, path: &Path) -> bool {
+    let top_level = resolve(&repo.top_level);
+    resolve(&repo.top_level.join(&repo.prefix).join(path)).starts_with(top_level)
+}
+
+/// `path` with every symlink resolved: the canonical form of its longest part that exists, then
+/// the rest, whose `..` steps are taken by name since nothing there exists to follow.
+fn resolve(path: &Path) -> PathBuf {
+    let parts: Vec<Component> = path.components().collect();
+    for n in (1..=parts.len()).rev() {
+        let Ok(mut found) = parts[..n].iter().collect::<PathBuf>().canonicalize() else {
+            continue;
+        };
+        for part in &parts[n..] {
+            match part {
+                Component::ParentDir => {
+                    found.pop();
+                }
+                Component::Normal(name) => found.push(name),
+                _ => {}
+            }
+        }
+        return found;
+    }
+    path.to_path_buf()
 }

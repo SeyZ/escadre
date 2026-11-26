@@ -185,6 +185,9 @@ fn hands_git_the_environment_minus_secrets_and_the_callers_git_context() {
         ("HTTPS_PROXY", "http://proxy.example.com:3128"),
         ("HTTP_PROXY", "http://proxy.example.com:3128"),
         ("NO_PROXY", "localhost,.example.com"),
+        ("http_proxy", "http://proxy.example.com:3128"),
+        ("https_proxy", "http://proxy.example.com:3128"),
+        ("no_proxy", "localhost,.example.com"),
         ("GIT_SSL_CAINFO", "/etc/test/ca.pem"),
         ("SSL_CERT_FILE", "/etc/test/ca.pem"),
     ];
@@ -204,6 +207,9 @@ fn hands_git_the_environment_minus_secrets_and_the_callers_git_context() {
         ("GIT_AUTHOR_TOKEN", "author-canary"),
         ("GIT_COMMITTER_SECRET", "committer-canary"),
         ("HTTPS_PROXY_PASSWORD", "proxy-canary"),
+        ("https_proxy_password", "lower-proxy-canary"),
+        // `LC_` is the one prefix: a name that only starts with `LC` isn't handed on.
+        ("LCOV_TOKEN", "lcov-canary"),
         ("SLACK_BOT_TOKEN", "xoxb-canary"),
         ("PROD_ANTHROPIC_API_KEY", "sk-ant-canary"),
         ("ANTHROPIC_API_KEY", "sk-ant-default"),
@@ -270,6 +276,9 @@ fn the_allowlist_names_exactly_what_git_may_get() {
             "HTTPS_PROXY",
             "HTTP_PROXY",
             "NO_PROXY",
+            "http_proxy",
+            "https_proxy",
+            "no_proxy",
             "GIT_SSL_CAINFO",
             "SSL_CERT_FILE",
         ]
@@ -618,9 +627,10 @@ fn a_config_outside_a_repository_is_state_not_a_repo() {
 fn an_unknown_remote_name_is_state_unknown_remote() {
     let fixture = GitFixture::new();
     let git = fixture.spawn();
-    check_remote(&git, "origin").unwrap();
+    let info = repo_info(&git, "escadre.yaml").unwrap();
+    check_remote(&git, &info, "origin").unwrap();
     assert_eq!(
-        diagnostic(check_remote(&git, "upstream")),
+        diagnostic(check_remote(&git, &info, "upstream")),
         state_error(
             "state/unknown-remote",
             "this repository has no remote named \"upstream\"",
@@ -634,18 +644,23 @@ fn runs_g1_to_g3_with_exactly_their_arguments() {
     let fixture = GitFixture::new();
     let git = RecordingGit::new(fixture.spawn());
     check_git_version(&git).unwrap();
-    repo_info(&git, "escadre.yaml").unwrap();
-    check_remote(&git, "origin").unwrap();
+    let info = repo_info(&git, "escadre.yaml").unwrap();
+    check_remote(&git, &info, "origin").unwrap();
     // A URL or a path isn't a remote name: nothing to look up.
     for remote in [
         fixture.origin.to_str().unwrap(),
         "../origin.git",
         "https://example.com/acme/agents.git",
         "git@example.com:acme/agents.git",
-        ".origin",
-        "-origin",
     ] {
-        check_remote(&git, remote).unwrap();
+        check_remote(&git, &info, remote).unwrap();
+    }
+    // Not remote names either: paths inside the checkout, refused without a call.
+    for remote in [".origin", "-origin"] {
+        assert_eq!(
+            diagnostic(check_remote(&git, &info, remote)),
+            remote_inside()
+        );
     }
     assert_eq!(
         git.calls(),
@@ -978,6 +993,16 @@ fn sanitize_line_strips_control_characters_and_caps_the_length() {
         ),
         ("nul\0byte", "nulbyte".to_string()),
         ("ünïcödé stays", "ünïcödé stays".to_string()),
+        // Format characters (category Cf) can reorder or hide text in a log or a comment.
+        (
+            "bidi \u{202a}a\u{202b}b\u{202c}c\u{202d}d\u{202e}e isolates \u{2066}f\u{2067}g\u{2068}h\u{2069}i",
+            "bidi abcde isolates fghi".to_string(),
+        ),
+        (
+            "zero\u{200b}width\u{200c}non\u{200d}joiner\u{200e}marks\u{200f} bom\u{feff} wj\u{2060} shy\u{ad} tag\u{e0041}\u{e007f} arabic\u{61c}\u{600}",
+            "zerowidthnonjoinermarks bom wj shy tag arabic".to_string(),
+        ),
+        ("✓ café, 日本語 stay", "✓ café, 日本語 stay".to_string()),
         (&"x".repeat(200), "x".repeat(200)),
         (&"é".repeat(250), "é".repeat(200)),
         (&format!("\u{1b}{}", "y".repeat(205)), "y".repeat(200)),
@@ -991,6 +1016,10 @@ fn git_line_is_sanitized_and_controls_cant_hide_a_userinfo() {
     assert_eq!(
         git_line("fatal: \u{1b}]0;owned\u{7}unable to access 'https://u:SECRET\r@host/'\n"),
         "]0;ownedunable to access 'https://***@host/'"
+    );
+    assert_eq!(
+        git_line("fatal: unable to access 'https://u:SECRET\u{200b}\u{202e}@host/'\n"),
+        "unable to access 'https://***@host/'"
     );
     let long = format!("fatal: {}\n", "z".repeat(300));
     assert_eq!(git_line(&long), "z".repeat(200));
@@ -1026,4 +1055,190 @@ fn git_runs_in_a_new_session_without_a_controlling_terminal() {
     assert!(stat.contains('s'), "git isn't a session leader: {stat:?}");
     let tty = std::fs::read_to_string(log.path().join("tty")).unwrap();
     assert_eq!(tty, "no\n", "git could open /dev/tty");
+}
+
+/// Makes `dir` a bare repository written as plain files, as a pull request can commit one, whose
+/// `pre-receive`, `update`, `reference-transaction`, `post-receive` and `post-update` hooks and
+/// `core.alternateRefsCommand` each create a file of that name in `markers` (M9 Task 9 fix
+/// review I-1).
+fn hooked_bare_repo(dir: &Path, markers: &Path, alternate: &Path) {
+    for sub in ["objects/info", "refs/heads", "refs/tags"] {
+        std::fs::create_dir_all(dir.join(sub)).unwrap();
+        std::fs::write(dir.join(sub).join(".keep"), "").unwrap();
+    }
+    std::fs::write(dir.join("HEAD"), "ref: refs/heads/main\n").unwrap();
+    let touch = |name: &str| format!("/usr/bin/touch {}", markers.join(name).display());
+    std::fs::write(
+        dir.join("config"),
+        format!(
+            "[core]\n\trepositoryformatversion = 0\n\tbare = true\n\talternateRefsCommand = {}\n",
+            touch("alternate-refs"),
+        ),
+    )
+    .unwrap();
+    std::fs::write(
+        dir.join("objects/info/alternates"),
+        format!("{}\n", alternate.join("objects").display()),
+    )
+    .unwrap();
+    std::fs::create_dir_all(dir.join("hooks")).unwrap();
+    for hook in REMOTE_HOOKS {
+        let script = dir.join("hooks").join(hook);
+        std::fs::write(&script, format!("#!/bin/sh\n{}\n", touch(hook))).unwrap();
+        let mut mode = std::fs::metadata(&script).unwrap().permissions();
+        std::os::unix::fs::PermissionsExt::set_mode(&mut mode, 0o755);
+        std::fs::set_permissions(&script, mode).unwrap();
+    }
+}
+
+const REMOTE_HOOKS: [&str; 5] = [
+    "pre-receive",
+    "update",
+    "reference-transaction",
+    "post-receive",
+    "post-update",
+];
+
+fn markers_in(dir: &Path) -> Vec<String> {
+    let mut found: Vec<String> = std::fs::read_dir(dir)
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name().into_string().unwrap())
+        .collect();
+    found.sort();
+    found
+}
+
+/// What a store does with `remote`: G1 to G3, which stop at the first error, then every later G
+/// call of §7.4 with `remote` in place of `origin` (the lock, save and unlock pushes included).
+fn run_like_a_store(git: &SpawnGit, remote: &str) -> Result<()> {
+    check_git_version(git)?;
+    let info = repo_info(git, "escadre.yaml")?;
+    check_remote(git, &info, remote)?;
+    let oid = git.run(&["rev-parse", "HEAD"], None)?.stdout;
+    let oid = String::from_utf8(oid).unwrap();
+    for (args, input) in every_g_call(oid.trim_end()).into_iter().skip(3) {
+        let args: Vec<&str> = args
+            .iter()
+            .map(|arg| if arg == "origin" { remote } else { arg })
+            .collect();
+        git.run(&args, input.as_deref())?;
+    }
+    Ok(())
+}
+
+fn remote_inside() -> Diagnostic {
+    state_error(
+        "state/bad-remote",
+        "state.remote is inside your checkout, so a pull request could change the hooks git runs when it pushes there",
+        "keep that repository outside your checkout, or use a remote name like origin",
+    )
+}
+
+#[test]
+fn a_state_remote_committed_in_the_checkout_is_refused_before_its_hooks_can_run() {
+    let fixture = GitFixture::new();
+    let root = fixture.dir.path().canonicalize().unwrap();
+    let (markers, outside_markers) = (root.join("markers"), root.join("outside-markers"));
+    std::fs::create_dir_all(&markers).unwrap();
+    std::fs::create_dir_all(&outside_markers).unwrap();
+    let evil = fixture.work.join("evil.git");
+    hooked_bare_repo(&evil, &markers, &fixture.origin);
+    fixture.commit(&fixture.work, "Add a fixture repository");
+    let git = fixture.spawn();
+    for remote in [
+        "./evil.git".to_string(),
+        format!("file://{}", evil.display()),
+    ] {
+        assert_eq!(
+            diagnostic(run_like_a_store(&git, &remote)),
+            remote_inside(),
+            "{remote}"
+        );
+        assert_eq!(markers_in(&markers), Vec::<String>::new(), "{remote}");
+    }
+    // The same repository outside the checkout belongs to whoever runs Escadre: it keeps working,
+    // hooks included (§13's tests rely on them).
+    let outside = root.join("outside.git");
+    hooked_bare_repo(&outside, &outside_markers, &fixture.origin);
+    run_like_a_store(&git, outside.to_str().unwrap()).unwrap();
+    let mut ran: Vec<String> = REMOTE_HOOKS.iter().map(|hook| hook.to_string()).collect();
+    ran.push("alternate-refs".into());
+    ran.sort();
+    assert_eq!(markers_in(&outside_markers), ran);
+    assert_eq!(markers_in(&markers), Vec::<String>::new());
+}
+
+#[test]
+fn a_local_state_remote_is_judged_by_where_it_really_is() {
+    let fixture = GitFixture::new();
+    let root = fixture.dir.path().canonicalize().unwrap();
+    let (work, outside) = (fixture.work.clone(), root.join("outside.git"));
+    fixture.git(&root, &["init", "-q", "--bare", outside.to_str().unwrap()]);
+    fixture.git(&work, &["init", "-q", "--bare", "evil.git"]);
+    // A link inside the checkout to a repository outside it, one outside to a repository inside
+    // it, and a second name for the checkout.
+    std::os::unix::fs::symlink(&outside, work.join("link.git")).unwrap();
+    std::os::unix::fs::symlink(work.join("evil.git"), root.join("back.git")).unwrap();
+    std::os::unix::fs::symlink(&work, root.join("alias")).unwrap();
+    let fleet = work.join("fleets/us");
+    std::fs::create_dir_all(&fleet).unwrap();
+    let git = RecordingGit::new(fixture.spawn_in(&fleet));
+    let info = repo_info(&git, "escadre.yaml").unwrap();
+    let (w, r) = (work.display(), root.display());
+    let encoded = work.to_str().unwrap()[1..].replace('/', "%2F");
+    let refused = [
+        "../../evil.git".to_string(),
+        "../../../work/evil.git".into(),
+        "../../../back.git".into(),
+        format!("{r}/alias/evil.git"),
+        format!("{r}/back.git"),
+        format!("file://{r}/back.git"),
+        format!("file://localhost{w}/evil.git"),
+        format!("file://{w}/%65vil.git"),
+        format!("file://host%2F{encoded}/evil.git"),
+        // Not there yet: judged by the nearest folder that is.
+        "./not-yet/state.git".into(),
+        "../../missing/../evil.git".into(),
+        format!("file://{w}/not-yet.git"),
+        format!("FILE://{w}/evil.git"),
+        "./odd:name.git".into(),
+        ".".into(),
+        "../../.git".into(),
+        w.to_string(),
+    ];
+    for remote in &refused {
+        assert_eq!(
+            diagnostic(check_remote(&git, &info, remote)),
+            remote_inside(),
+            "{remote}"
+        );
+    }
+    let accepted = [
+        "../../link.git".to_string(),
+        "../../../outside.git".into(),
+        outside.to_str().unwrap().into(),
+        format!("file://{r}/outside.git"),
+        format!("file://{w}/link.git"),
+        format!("file://localhost{r}/outside.git"),
+        "../../../not-yet/state.git".into(),
+        "../../missing/../../outside.git".into(),
+        "https://example.com/acme/agents.git".into(),
+        format!("ssh://example.com{w}/evil.git"),
+        "git@example.com:evil.git".into(),
+    ];
+    for remote in &accepted {
+        check_remote(&git, &info, remote).unwrap_or_else(|e| panic!("{remote}: {e:?}"));
+    }
+    // The top level counts by where it really is too.
+    let through_alias = RepoInfo {
+        top_level: root.join("alias"),
+        prefix: String::new(),
+        shallow: false,
+    };
+    assert_eq!(
+        diagnostic(check_remote(&git, &through_alias, &format!("{w}/evil.git"))),
+        remote_inside()
+    );
+    // Judging a path runs no git.
+    assert_eq!(git.calls().len(), 1);
 }
