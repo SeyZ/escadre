@@ -129,7 +129,7 @@ $ npx escadre plan
 
 Escadre connects with the `ssh` you already use, so your keys and `~/.ssh/config` apply. Nothing gets installed on the host: Escadre writes the agent's files and nothing else. Hosts need a POSIX shell as the login shell (sh, bash, zsh, dash; fish and csh are not supported). Escadre replaces each managed file when it writes it, so permissions you set on a managed file by hand are reset.
 
-If a host is gone for good, remove its resources from `.escadre/state.json`, since Escadre can't reach it to delete them.
+If a host is gone for good, remove its resources from `.escadre/state.json`, since Escadre can't reach it to delete them. With shared state, edit a copy and save it with `escadre state push` (see [State](#state)).
 
 Agents that run in a provider account use a target with an `api_key` instead of `hosts`.
 
@@ -278,9 +278,9 @@ npx escadre state unlock 3f9a1c07b2de
 
 Only remove a lock once you know its run has stopped: a run that is still going can save after its lock is gone.
 
-Shared state needs git 2.38 or newer. `apply` and `destroy` also need a full clone, checked out on a branch, with every file `escadre.yaml` reads committed. To keep the state somewhere other than `origin`, set `remote` to another remote name, a URL, or a path outside your checkout written in full, without `~`.
+Shared state needs git 2.38 or newer. `apply` and `destroy` also need a full clone, checked out on a branch, with every file `escadre.yaml` reads committed. Avoid partial clones (`--filter`): on git older than 2.44, reading the state in one can fetch missing objects. Role files and skills can be links, followed once: a link to another link is refused, so point each one straight at the file. To keep the state somewhere other than `origin`, set `remote` to another remote name, a URL, or a path outside your checkout written in full, without `~`.
 
-Anyone who can push to the repository can rewrite the state, and the next apply acts on it, so protect it like your main branch. Branch rules don't cover `refs/escadre/`; with `prefix: refs/heads/escadre`, the state and its lock become branches your rulesets apply to.
+Anyone who can push to the repository can rewrite the state, and the next apply acts on it, so protect it like your main branch. Branch rules don't cover `refs/escadre/`; with `prefix: refs/heads/escadre`, the state and its lock become branches your rulesets apply to. A ruleset that restricts updates or deletions there must still let the apply job update `escadre/state` and create and delete `escadre/lock`, or every apply fails.
 
 ### Pull Requests
 
@@ -423,6 +423,15 @@ Escadre records what it manages in `.escadre/state.json`, next to your `escadre.
 ```gitignore
 .escadre/
 ```
+
+With [shared state](#shared-state), the state lives in git instead. To change it by hand, fetch a copy, edit it, and save it back under the lock:
+
+```bash
+git fetch origin refs/escadre/state && git show FETCH_HEAD:state.json > state.json
+npx escadre state push state.json
+```
+
+`state push` checks the file before it replaces the state, and asks first.
 
 An agent in a provider account belongs to the state that created it: another checkout or a CI job can't manage it until you share that state, and without the key its `plan` can't see the account, so it shows the agent as new.
 

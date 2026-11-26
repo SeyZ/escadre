@@ -231,6 +231,27 @@ fn gives_pull_requests_no_secret_and_applies_only_main() {
         })
         .unwrap();
     assert_eq!(checkout["with"]["fetch-depth"], 0);
+    // The plan reads the state from origin and the apply pushes it, with the token the checkout
+    // keeps by default.
+    for job in [plan, apply] {
+        for s in steps(job) {
+            assert!(s["with"].get("persist-credentials").is_none(), "{s}");
+        }
+    }
+    assert_eq!(
+        text.matches("persist-credentials").count(),
+        2,
+        "a comment above each checkout says why it stays"
+    );
+    // A run whose plan step was skipped (validate or CODEOWNERS failed) still replaces the last
+    // comment, with the no-plan text, so an outdated plan never stays up.
+    let comment = steps(plan)
+        .into_iter()
+        .find(|s| s["name"] == "Comment")
+        .unwrap();
+    let when = comment["if"].as_str().unwrap();
+    assert!(when.starts_with("always() && "), "{when}");
+    assert!(!when.contains("steps.plan"), "{when}");
     let runs = |job: &Value| -> Vec<String> {
         steps(job)
             .iter()
@@ -284,6 +305,40 @@ fn gives_pull_requests_no_secret_and_applies_only_main() {
                 "{name} isn't in the README's table"
             );
         }
+    }
+}
+
+/// GitHub's Run workflow form labels each input with its description, so the README names each
+/// field by the start of its label, never by the input's name.
+#[test]
+fn names_the_run_workflow_fields_by_their_labels() {
+    let text = read(&example().join(".github/workflows/escadre.yml"));
+    let workflow = parse_yaml(&text).unwrap();
+    let inputs = &workflow["on"]["workflow_dispatch"]["inputs"];
+    let readme = read(&example().join("README.md"));
+    for (input, label) in [
+        ("init_state", "First apply with shared state"),
+        ("handover", "I stopped the old gateways"),
+        ("force_unlock", "Remove the lock an interrupted run left"),
+    ] {
+        let description = inputs[input]["description"].as_str().unwrap();
+        assert!(description.starts_with(label), "{input}: {description}");
+        assert!(readme.contains(&format!("**{label}**")), "{label}");
+        let name = input.replace('_', " ");
+        assert!(!readme.contains(&format!("**{name}**")), "{name}");
+    }
+}
+
+/// A ruleset over the state's branches must leave the apply job able to save and lock.
+#[test]
+fn says_what_a_ruleset_must_still_allow() {
+    let sentence =
+        "must still let the apply job update `escadre/state` and create and delete `escadre/lock`";
+    for readme in [
+        read(&repo().join("README.md")),
+        read(&example().join("README.md")),
+    ] {
+        assert!(readme.contains(sentence), "{sentence}");
     }
 }
 

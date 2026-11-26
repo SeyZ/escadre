@@ -36,20 +36,20 @@ state:
   prefix: refs/heads/escadre
 ```
 
-The state and its lock then show up as the branches `escadre/state` and `escadre/lock`.
+The state and its lock then show up as the branches `escadre/state` and `escadre/lock`. A ruleset that restricts updates or deletions there must still let the apply job update `escadre/state` and create and delete `escadre/lock`, or every apply fails.
 
 The state lives in `origin` by default. To keep it in another repository, set `remote` to a remote name, a URL or a path outside this checkout, written in full: Escadre refuses a path inside the checkout, and one that starts with `~`.
 
 ## The first apply
 
-Run this workflow from the Actions tab, on `main`, with **init state** checked. If you already ran Escadre with a local state, run `escadre state push .escadre/state.json` from an up-to-date `main` instead.
+Run this workflow from the Actions tab, on `main`, with **First apply with shared state** checked. If you already ran Escadre with a local state, run `escadre state push .escadre/state.json` from an up-to-date `main` instead.
 
 OpenClaw on `agents-1.internal` needs `"agents": { "ownership": "explicit" }` in its `openclaw.json` before the first apply that reaches it.
 
 ## When an apply stops
 
-- **A bot moves** to another agent, provider or machine: stop the old gateway, then run the workflow by hand with **handover** checked.
-- **A lock is left** by a cancelled or timed-out run: run the workflow by hand with the lock id from the error in **force unlock**, or run `escadre state unlock <id>` from your checkout. Only do this once you know that run has stopped: a run that is still going can save after you remove its lock.
+- **A bot moves** to another agent, provider or machine: stop the old gateway, then run the workflow by hand with **I stopped the old gateways** checked.
+- **A lock is left** by a cancelled or timed-out run: run the workflow by hand with the lock id from the error in **Remove the lock an interrupted run left**, or run `escadre state unlock <id>` from your checkout. Only do this once you know that run has stopped: a run that is still going can save after you remove its lock.
 - **A host or remote stops answering**: git and ssh never prompt in CI, and the job's `timeout-minutes` stops the run. It leaves its lock, so remove it as above.
 - **A gateway needs a restart**: Escadre never restarts gateways. When an apply changes `support`, its log tells you to restart the OpenClaw gateway on `agents-1.internal`.
 
