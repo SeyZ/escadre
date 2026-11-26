@@ -1,0 +1,68 @@
+name: Bug Report
+description: Escadre did something wrong or failed with an error.
+labels: [bug]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thanks for reporting a bug. Before you paste a file or output, remove every secret from it: tokens, API keys, `.env` values and private hostnames.
+  - type: textarea
+    id: version
+    attributes:
+      label: Escadre Version
+      description: The output of `escadre --version`.
+      placeholder: escadre 0.1.0
+      render: shell
+    validations:
+      required: true
+  - type: input
+    id: provider
+    attributes:
+      label: Provider and Tool Version
+      description: The provider your agent uses and the version of the tool it configures.
+      placeholder: claude-code, 2.1.0
+    validations:
+      required: false
+  - type: dropdown
+    id: os
+    attributes:
+      label: Operating System
+      options:
+        - macOS
+        - Linux
+        - Other
+    validations:
+      required: true
+  - type: textarea
+    id: config
+    attributes:
+      label: Your escadre.yaml
+      description: The smallest `escadre.yaml` that shows the bug, with secrets removed.
+      render: yaml
+    validations:
+      required: false
+  - type: textarea
+    id: output
+    attributes:
+      label: Command and Output
+      description: The command you ran and its full output.
+      placeholder: |
+        $ escadre plan
+        ...
+      render: shell
+    validations:
+      required: true
+  - type: textarea
+    id: expected
+    attributes:
+      label: Expected Behavior
+      description: What you expected Escadre to do.
+    validations:
+      required: true
+  - type: textarea
+    id: actual
+    attributes:
+      label: Actual Behavior
+      description: What Escadre did instead.
+    validations:
+      required: true
