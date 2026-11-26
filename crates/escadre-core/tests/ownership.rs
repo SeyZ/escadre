@@ -406,6 +406,7 @@ fn writes_owner_after_target_and_audience_only_when_private() {
                 deny: vec!["shell".into()],
             },
             listens: vec!["support".into()],
+            inputs: IndexMap::new(),
             resources,
             retiring: Some(RetiringState {
                 provider: "fake2".into(),

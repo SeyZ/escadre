@@ -56,7 +56,12 @@ pub fn apply_plan(
 ///    so an agent's entry outlives its bindings (DECISIONS 53);
 /// 3. each create and update's channel resources: record, save, write, then drop the tombstones
 ///    of the bots its record holds;
-/// 4. destroys, as M1: remove what's left, drop the record (the agent, or its `retiring` one).
+/// 4. destroys, as M1: remove what's left, drop the record (the agent, or its `retiring` one);
+///
+/// then, when `plan.refresh` names agents it left unchanged, one bookkeeping save recording the
+/// digests of their config inputs (M9 spec §7.1 step 9). A failed phase returns before it. A plan
+/// without changes saves its refreshed records there too, so that save is its only write, and a
+/// plan with nothing to refresh saves nothing more.
 ///
 /// Without channel resources, phases 2 and 3 are empty and the run is M1's. `on_change` runs
 /// after each completed change: in phase 1 for changes without channel work, after phase 3 for
@@ -94,7 +99,10 @@ pub fn apply_plan_with(
             recorded.vars = stale.vars.clone();
         }
     }
-    if refresh_connections(&mut state, hosts) || !plan.stale_hashes.is_empty() {
+    let refreshed = refresh_connections(&mut state, hosts) || !plan.stale_hashes.is_empty();
+    // A plan without changes saves these with its inputs, after the last phase (M9 spec §7.1).
+    let unsaved = refreshed && plan.changes.is_empty();
+    if refreshed && !unsaved {
         write_state(state_dir, &state)?;
     }
     let mut run = Run {
@@ -138,6 +146,7 @@ pub fn apply_plan_with(
         run.step(change, Run::destroy)?;
         on_change(change, &run.report(change));
     }
+    run.refresh(plan, unsaved)?;
     Ok(run.state)
 }
 
@@ -470,6 +479,7 @@ impl Run<'_> {
                 audience: change.audience,
                 rights: change.next_rights.clone().unwrap_or_default(),
                 listens: change.next_listens.clone(),
+                inputs: change.next_inputs.clone(),
                 resources,
                 retiring,
             },
@@ -577,6 +587,20 @@ impl Run<'_> {
             .map(|record| record.values().filter_map(|r| r.bot.clone()).collect())
             .unwrap_or_default();
         self.state.released.retain(|r| !held.contains(&r.bot));
+        self.save()
+    }
+
+    /// After phase 4: record the inputs of the agents `plan` left unchanged, in one save, also
+    /// when `unsaved` refreshed records wait for it.
+    fn refresh(&mut self, plan: &Plan, unsaved: bool) -> Result<()> {
+        if plan.refresh.is_empty() && !unsaved {
+            return Ok(());
+        }
+        for (name, inputs) in &plan.refresh {
+            if let Some(record) = self.state.agents.get_mut(name) {
+                record.inputs = inputs.clone();
+            }
+        }
         self.save()
     }
 

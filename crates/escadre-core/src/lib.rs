@@ -17,6 +17,7 @@ mod handover;
 mod hosts;
 mod import;
 mod init;
+mod inputs;
 mod load;
 mod lock;
 mod paths;
@@ -58,6 +59,7 @@ pub use init::{
     Found, STARTER_ROLE, STARTER_ROLE_PATH, create_files, detect_starters, existing, nested,
     render_example, render_init, starter_config,
 };
+pub use inputs::{INPUT_KEYS, inputs};
 pub use load::{
     LoadOutcome, LoadedConfig, RawAgent, RawChannel, RawConfig, RawId, RawPerson, RawRights,
     RawState, RawTarget, RawTool, config_not_found, find_config, load_config, load_config_source,

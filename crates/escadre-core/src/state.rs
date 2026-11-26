@@ -53,6 +53,10 @@ pub struct AgentState {
     /// The channels it listens to, in config order.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub listens: Vec<String>,
+    /// M9: the digest of each config input (`INPUT_KEYS`) when it was applied, only when the file
+    /// uses team features (§7.8).
+    #[serde(default, skip_serializing_if = "IndexMap::is_empty")]
+    pub inputs: IndexMap<String, String>,
     /// Located resource ids (see `located_id`) → label and hash, in the order they were recorded.
     pub resources: IndexMap<String, ResourceState>,
     /// The previous provider's record during a provider switch, kept until its

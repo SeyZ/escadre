@@ -1315,6 +1315,7 @@ impl<'a> Engine<'a> {
             audience: resolved.audience,
             rights: rights_state.clone(),
             listens: listens.clone(),
+            inputs: indexmap::IndexMap::new(),
             resources,
             retiring: None,
         };

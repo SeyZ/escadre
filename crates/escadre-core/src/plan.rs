@@ -27,7 +27,7 @@ use crate::state::{
     AgentState, Record, ResourceState, RightsState, State, hash_content, recorded_vars,
 };
 use crate::targets::Host;
-use crate::team::Audience;
+use crate::team::{Audience, team_features};
 
 // The plan types serialize to the `changes` of `--json` (M2 spec §6).
 
@@ -269,6 +269,9 @@ pub struct AgentChange {
     /// dropped from that record once written. The changed ones are in `resources` too. Never
     /// serialized.
     pub taken_over: Vec<ResourceChange>,
+    /// M9: the digests of the agent's config inputs to record (§7.8), for `Create` and `Update`
+    /// when the file uses team features; empty otherwise. Never serialized.
+    pub next_inputs: IndexMap<String, String>,
 }
 
 /// An `AgentChange` in `--json`: `owner` when the change has one, and `audience` exactly then,
@@ -346,6 +349,10 @@ pub struct Plan {
     pub changes: Vec<AgentChange>,
     /// Hashes apply records without writing anything. They aren't changes, so the plan doesn't show them.
     pub stale_hashes: Vec<StaleHash>,
+    /// M9: the agents left out whose record lacks the digests of their config inputs, or holds
+    /// others, with the ones `apply` records in its bookkeeping save (§7.1 step 9), in config
+    /// order. Empty when the file uses no team features. Never serialized.
+    pub refresh: IndexMap<String, IndexMap<String, String>>,
 }
 
 /// How many agent lines a plan has, by action.
@@ -631,6 +638,9 @@ pub fn compute_plan_with(
     // Account failures already reported, as (key variable, code, message): an account that fails
     // once fails the same way for every agent in it (M6 spec §5.1).
     let mut account_errors: HashSet<(String, String, String)> = HashSet::new();
+    // M9: with team features, state records the digests of each agent's config inputs (§3.3).
+    let recorded = inputs.config.filter(|config| team_features(config));
+    let mut refresh = IndexMap::new();
 
     // One pass: inspect and render each placement, record what it renders, buffer diagnostics.
     for agent in agents {
@@ -1191,6 +1201,9 @@ pub fn compute_plan_with(
         let ownership = previous
             .map(|p| diff_ownership(p, agent.owner.as_deref(), agent.audience))
             .unwrap_or_default();
+        let next_inputs = recorded
+            .map(|config| crate::inputs::inputs(agent, config, providers))
+            .unwrap_or_default();
         // Switching back always shows, so apply swaps the records, and so does taking a file
         // over, whose record would otherwise go with `retiring`.
         if action == AgentAction::Update
@@ -1202,6 +1215,10 @@ pub fn compute_plan_with(
             && taken_over.is_empty()
             && ownership.is_empty()
         {
+            // Unchanged: `apply` records the digests its record lacks or holds others of.
+            if !next_inputs.is_empty() && previous.is_some_and(|p| p.inputs != next_inputs) {
+                refresh.insert(name.clone(), next_inputs);
+            }
             continue;
         }
         changes.push(AgentChange {
@@ -1222,6 +1239,7 @@ pub fn compute_plan_with(
             replaces,
             materialized: agent.materialized.clone(),
             taken_over,
+            next_inputs,
         });
     }
 
@@ -1359,6 +1377,7 @@ pub fn compute_plan_with(
         plan: Plan {
             changes,
             stale_hashes,
+            refresh,
         },
         channel_diagnostics: by_location(channel_diagnostics),
         diagnostics,
@@ -2006,6 +2025,7 @@ fn destroy(
         replaces: Vec::new(),
         materialized: recorded_vars(record.resources),
         taken_over: Vec::new(),
+        next_inputs: IndexMap::new(),
     })
 }
 

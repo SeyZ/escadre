@@ -856,7 +856,7 @@ fn never_removes_a_file_the_new_provider_wrote_whatever_the_old_record_says() {
                 resource(old, "ci-1.internal", ResourceAction::Delete, None),
             ),
         ],
-        stale_hashes: vec![],
+        ..Plan::default()
     };
     let providers = resolver([
         in_workspace_as(fake(), "mem:"),

@@ -298,7 +298,14 @@ fn shows_a_private_agent_graduating_to_the_team_and_changing_hands() {
     let record = &state["agents"]["reviewer"];
     assert_eq!(
         keys(record),
-        ["provider", "target", "owner", "rights", "resources"]
+        [
+            "provider",
+            "target",
+            "owner",
+            "rights",
+            "inputs",
+            "resources"
+        ]
     );
     assert_eq!(record["owner"], "@bob");
     f.escadre()
@@ -323,6 +330,7 @@ fn records_owner_and_audience_after_target_in_state() {
             "owner",
             "audience",
             "rights",
+            "inputs",
             "resources"
         ]
     );

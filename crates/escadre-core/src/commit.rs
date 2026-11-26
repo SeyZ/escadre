@@ -629,7 +629,7 @@ mod tests {
         PlanOutput {
             plan: Plan {
                 changes,
-                stale_hashes: Vec::new(),
+                ..Plan::default()
             },
             channel_diagnostics: Vec::new(),
             diagnostics,
