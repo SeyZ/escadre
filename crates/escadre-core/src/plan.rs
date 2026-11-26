@@ -20,8 +20,10 @@ use crate::hosts::{
     provider_context, provider_id, reached_place,
 };
 use crate::load::LoadedConfig;
-use crate::paths::resolve_path;
-use crate::resolve::{ProviderResolver, ResolvedAgent, by_location, channel_marks, escadre_ids};
+use crate::paths::{normalize, resolve_path};
+use crate::resolve::{
+    ProviderResolver, ResolvedAgent, by_location, channel_marks, escadre_ids, workspace_is_home,
+};
 use crate::rights::format_right;
 use crate::secrets::value_char;
 use crate::shown::{self, Kind};
@@ -953,6 +955,20 @@ pub fn compute_plan_with(
                 }
             };
             let spec = placed(&agent.spec, key, &ctx.home);
+            // A host's home is known only now (DECISIONS 177 (c)).
+            if key.is_some()
+                && let Some(workspace) = &spec.workspace
+                && normalize(Path::new(workspace)) == normalize(Path::new(&ctx.home))
+            {
+                let path: Vec<PathSegment> = vec!["agents".into(), name.into(), "workspace".into()];
+                let mut d = workspace_is_home(name).with_agent(name);
+                d.location = inputs.config.map(|c| c.locate(&path));
+                d.path = path;
+                d.host = key.map(str::to_string);
+                agent_diags.push(d);
+                blocked = true;
+                continue;
+            }
             let valued = match &with_values {
                 Some(with) => placed(with, key, &ctx.home),
                 None => Cow::Borrowed(spec.as_ref()),
@@ -991,6 +1007,17 @@ pub fn compute_plan_with(
                     }
                 },
             };
+            if key.is_none()
+                && account.is_none()
+                && let Some(d) = through_workspace_link(&spec, &rendered)
+            {
+                agent_diags.push(
+                    d.with_agent(name)
+                        .with_path(vec!["agents".into(), name.into()]),
+                );
+                blocked = true;
+                continue;
+            }
             let values = if resolved {
                 match value_render(agent.provider.as_ref(), &valued, &ctx.host(), &rendered) {
                     Ok(values) => values,
@@ -1932,6 +1959,36 @@ fn escadre_ids_on_host(
     d.location = config.map(|c| c.locate(&path));
     d.path = path;
     Some(d)
+}
+
+/// `resource/through-link` for the first managed file under `spec`'s workspace whose path goes
+/// through a link below the workspace folder, which may itself be a link (DECISIONS 177 (b)):
+/// a write there would land wherever the link leads.
+fn through_workspace_link(spec: &AgentSpec, rendered: &[Resource]) -> Option<Diagnostic> {
+    let workspace = Path::new(spec.workspace.as_deref()?);
+    rendered.iter().find_map(|resource| {
+        let path = resource.id.strip_prefix("file:")?.split('#').next()?;
+        let relative = Path::new(path).strip_prefix(workspace).ok()?;
+        let mut at = workspace.to_path_buf();
+        for part in relative.parent()?.components() {
+            at.push(part);
+            if std::fs::symlink_metadata(&at).is_ok_and(|m| m.file_type().is_symlink()) {
+                let link = at.strip_prefix(workspace).ok()?;
+                return Some(
+                    Diagnostic::error(
+                        "resource/through-link",
+                        format!(
+                            "{} goes through a link at {}, so Escadre won't write there",
+                            relative.display(),
+                            link.display()
+                        ),
+                    )
+                    .with_fix("replace the link with a folder"),
+                );
+            }
+        }
+        None
+    })
 }
 
 pub(crate) fn failed(error: Error, agent: &str, host: Option<&str>) -> Diagnostic {

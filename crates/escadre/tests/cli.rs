@@ -942,3 +942,41 @@ fn refuses_a_workspace_that_is_your_home_before_writing_anything() {
         assert!(!p.path(".escadre").exists());
     }
 }
+
+#[test]
+fn refuses_a_managed_file_that_goes_through_a_link_in_the_workspace() {
+    let p = project(REVIEWER);
+    std::fs::create_dir_all(p.path("ws")).unwrap();
+    // A folder outside the project that the run may reach (the jail allows the home).
+    let outside = p.home.path().join("outside");
+    std::fs::create_dir_all(&outside).unwrap();
+    std::os::unix::fs::symlink(&outside, p.path("ws/.claude")).unwrap();
+    let error = "  ✕ reviewer: .claude/settings.json goes through a link at .claude, so Escadre won't write there\n    → replace the link with a folder\n";
+    p.escadre()
+        .arg("plan")
+        .assert()
+        .code(1)
+        .stdout("")
+        .stderr(error);
+    p.escadre()
+        .args(["apply", "--yes"])
+        .assert()
+        .code(1)
+        .stdout("")
+        .stderr(error);
+    assert_eq!(std::fs::read_dir(&outside).unwrap().count(), 0);
+    assert!(!p.path("ws/CLAUDE.md").exists());
+}
+
+#[test]
+fn writes_through_a_workspace_folder_that_is_itself_a_link() {
+    let p = project(REVIEWER);
+    std::fs::create_dir_all(p.path("real-ws")).unwrap();
+    std::os::unix::fs::symlink(p.path("real-ws"), p.path("ws")).unwrap();
+    p.escadre().args(["apply", "--yes"]).assert().code(0);
+    assert!(
+        p.read("real-ws/CLAUDE.md")
+            .contains("Review pull requests.")
+    );
+    assert!(p.path("real-ws/.claude/settings.json").is_file());
+}

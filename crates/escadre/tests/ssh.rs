@@ -1001,3 +1001,27 @@ fn refuses_a_recorded_user_that_isnt_a_user_name_before_reaching_ssh() {
         assert!(!f.args_log().contains("ProxyCommand"));
     }
 }
+
+#[test]
+fn refuses_a_remote_workspace_that_is_the_hosts_home_written_out() {
+    let target = "targets:\n  ci:\n    hosts: [ci-1.internal]\n";
+    let f = Fleet::new(&format!("{target}agents:\n{REMOTE}"));
+    let home = f.home("ci-1.internal");
+    std::fs::create_dir_all(&home).unwrap();
+    f.configure(&format!(
+        "{target}agents:\n{}",
+        REMOTE.replace("~/agents/reviewer", &home.to_string_lossy())
+    ));
+    for args in [&["plan"][..], &["apply", "--yes"]] {
+        let out = f.escadre().args(args).output().unwrap();
+        let stderr = String::from_utf8(out.stderr).unwrap();
+        assert_eq!(out.status.code(), Some(1), "{args:?}: {stderr}");
+        assert_eq!(
+            stderr,
+            "  ✕ reviewer on ci-1.internal: its workspace is your home folder, so Escadre would write your own settings as the agent's  escadre.yaml:8:5\n    → use a folder under your home, such as ~/agents/reviewer\n",
+            "{args:?}"
+        );
+    }
+    assert!(!home.join("CLAUDE.md").exists());
+    assert!(!home.join(".claude").exists());
+}

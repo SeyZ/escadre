@@ -859,12 +859,7 @@ impl<'a> Resolver<'a> {
         if let Some(workspace) = &raw.workspace
             && is_home(workspace, on_hosts, &self.config.dir, home)
         {
-            let d = Diagnostic::error(
-                "workspace/home",
-                "its workspace is your home folder, so Escadre would write your own settings as the agent's",
-            )
-            .with_fix(format!("use a folder under your home, such as ~/agents/{name}"));
-            self.push(d, at(&["workspace".into()]));
+            self.push(workspace_is_home(name), at(&["workspace".into()]));
         }
         // The channels it listens to, in `listens` order, and what its provider can't do with them.
         // Like tools, a channel listed twice is used once.
@@ -1479,10 +1474,20 @@ fn walk(
     Ok(())
 }
 
+/// `workspace/home` for `agent`, whose workspace is the home of where it runs.
+pub(crate) fn workspace_is_home(agent: &str) -> Diagnostic {
+    Diagnostic::error(
+        "workspace/home",
+        "its workspace is your home folder, so Escadre would write your own settings as the agent's",
+    )
+    .with_fix(format!("use a folder under your home, such as ~/agents/{agent}"))
+}
+
 /// Whether the workspace `written` is the home: `~` itself (taken as written elsewhere), or a
 /// path that leads there after `~/` is expanded and `.` and `..` are resolved. On this machine
 /// it is also compared with links resolved, so `$HOME` written out or a link to the home count;
-/// on a host (`on_hosts`) only the `~/` forms can be told before the host is reached.
+/// on a host (`on_hosts`) only the `~/` forms can be told before the host is reached; the plan
+/// checks the home written out once it has read the host's (DECISIONS 177 (c)).
 fn is_home(written: &str, on_hosts: bool, dir: &Path, home: &str) -> bool {
     if written == "~" {
         return !on_hosts;
