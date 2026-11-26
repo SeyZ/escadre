@@ -449,3 +449,44 @@ fn records_channels_and_released_bots_by_name_in_order() {
     );
     assert_eq!(read_state(dir.path()), Ok(state));
 }
+
+#[test]
+fn refuses_a_recorded_user_that_isnt_a_user_name_in_any_record() {
+    const RIGHTS: &str = r#"{"allow": [], "ask": [], "deny": []}"#;
+    let resource = |user: &str| {
+        format!(
+            r#"{{"ssh://ci-1.internal/file:/home/a/CLAUDE.md": {{"label": "CLAUDE.md", "host": "ci-1.internal", "user": "{user}", "hash": "sha256-{}"}}}}"#,
+            "0".repeat(64)
+        )
+    };
+    let own = |user: &str| {
+        format!(
+            r#"{{"version": 1, "agents": {{"a": {{"provider": "claude-code", "rights": {RIGHTS}, "resources": {}}}}}}}"#,
+            resource(user)
+        )
+    };
+    let retiring = |user: &str| {
+        format!(
+            r#"{{"version": 1, "agents": {{"a": {{"provider": "codex", "rights": {RIGHTS}, "resources": {{}}, "retiring": {{"provider": "claude-code", "resources": {}}}}}}}}}"#,
+            resource(user)
+        )
+    };
+    for (text, at) in [
+        (own("-oProxyCommand=x"), "agents.a.resources[0].user"),
+        (own("deploy%r"), "agents.a.resources[0].user"),
+        (retiring("$(id)"), "agents.a.retiring.resources[0].user"),
+    ] {
+        let dir = write_fixture(&[(".escadre/state.json", &text)]);
+        let Err(Error::Diagnostic(d)) = read_state(dir.path()) else {
+            panic!("{text} was read");
+        };
+        assert_eq!(d.code, "state/invalid");
+        assert_eq!(
+            d.message,
+            format!(".escadre/state.json: {at} isn't a user name")
+        );
+    }
+    let dir = write_fixture(&[(".escadre/state.json", &own("deploy"))]);
+    let read = read_state(dir.path());
+    assert!(read.is_ok(), "{read:?}");
+}

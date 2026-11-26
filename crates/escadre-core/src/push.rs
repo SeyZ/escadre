@@ -112,6 +112,23 @@ pub fn read_pushed(bytes: &[u8], file: &str, values: &[(String, String)]) -> Res
     serde_json::from_slice(bytes).map_err(|e| unreadable(e, file, &fix))
 }
 
+/// Where the first resource `user` is that isn't a user name, in `value`, a state read from
+/// anywhere: a recorded user reaches `ssh -l` (DECISIONS 153 (f)), so every read checks it, not
+/// only `state push`.
+pub(crate) fn bad_user(value: &Value, file: &str) -> Option<String> {
+    let check = Check { file, values: &[] };
+    let mut nodes = Vec::new();
+    check.collect(value, Shape::Root, String::new(), None, &mut nodes);
+    nodes
+        .iter()
+        .filter(|node| node.shape == Shape::Resource)
+        .find_map(|node| {
+            let user = node.fields.get("user")?;
+            check.bad_value(node.shape, "user", user, &join(&node.path, "user"))
+        })
+        .map(|(path, _)| path)
+}
+
 struct Check<'a> {
     file: &'a str,
     values: &'a [(String, String)],

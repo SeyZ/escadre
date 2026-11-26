@@ -249,9 +249,18 @@ pub(crate) fn read_state_file(dir: &Path) -> Result<(State, Vec<u8>)> {
 }
 
 /// `bytes` as `state.json`, with messages naming the state `location` (§4.3): `state/invalid`
-/// with `fix`, or `state/version` for a state a newer Escadre wrote.
+/// with `fix` (a resource `user` that isn't a user name included), or `state/version` for a
+/// state a newer Escadre wrote.
 pub(crate) fn parse_state(bytes: &[u8], location: &str, fix: &str) -> Result<State> {
-    state_value(bytes, location, fix)?;
+    let value = state_value(bytes, location, fix)?;
+    if let Some(path) = crate::push::bad_user(&value, location) {
+        return Err(Diagnostic::error(
+            "state/invalid",
+            format!("{location}: {path} isn't a user name"),
+        )
+        .with_fix(fix)
+        .into());
+    }
     // Parsed again from the bytes, so a shape error has its position too.
     serde_json::from_slice(bytes).map_err(|e| unreadable(e, location, fix))
 }

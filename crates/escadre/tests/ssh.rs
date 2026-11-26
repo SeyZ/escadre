@@ -963,3 +963,41 @@ fn reads_no_env_file_for_what_a_host_prints_of_a_tool_variable() {
         .stdout("")
         .stderr("  ✕ reviewer on down.internal: can't reach down.internal: ssh: connect to host down.internal port 22: Connection refused\n    → check that ssh down.internal works without a password prompt\n");
 }
+
+#[test]
+fn refuses_a_recorded_user_that_isnt_a_user_name_before_reaching_ssh() {
+    for user in [
+        "-oProxyCommand=touch /tmp/pwn",
+        "$(touch${IFS}/tmp/pwn)%r'\"\n-oProxyCommand=x",
+    ] {
+        let target =
+            "targets:\n  ci:\n    hosts: [ci-1.internal, ci-2.internal]\n    user: deploy\n";
+        let f = Fleet::new(&format!("{target}agents:\n{REMOTE}"));
+        f.escadre().args(["apply", "--yes"]).assert().code(0);
+        let path = f.project.path(".escadre/state.json");
+        let mut state: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        for resource in state["agents"]["reviewer"]["resources"]
+            .as_object_mut()
+            .unwrap()
+            .values_mut()
+        {
+            resource["user"] = user.into();
+        }
+        std::fs::write(&path, state.to_string()).unwrap();
+        f.configure("agents: {}\n");
+        for args in [
+            &["plan"][..],
+            &["apply", "--yes"],
+            &["drift"],
+            &["destroy", "--yes"],
+        ] {
+            let before = f.calls().len();
+            f.escadre().args(args).assert().code(1).stdout("").stderr(
+                "  ✕ .escadre/state.json: agents.reviewer.resources[0].user isn't a user name\n    → restore it from git or a backup\n",
+            );
+            assert_eq!(f.calls().len(), before, "{args:?}");
+        }
+        assert!(!f.args_log().contains("ProxyCommand"));
+    }
+}
