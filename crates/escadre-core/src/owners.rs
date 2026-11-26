@@ -1,6 +1,7 @@
 //! `escadre owners` (M9 spec §8): CODEOWNERS lines for the files that make up each owned agent.
 //! It reads the config and looks for `.git` above it: no state, no git, no host.
 
+use std::ffi::{OsStr, OsString};
 use std::path::{Path, PathBuf};
 
 use escadre_provider::{Diagnostic, PathSegment};
@@ -11,6 +12,7 @@ use crate::git::is_printable;
 use crate::load::LoadedConfig;
 use crate::paths::resolve_path;
 use crate::resolve::ResolvedAgent;
+use crate::shown::{self, Kind};
 use crate::team::same_owner;
 
 /// The first line `escadre owners` prints, even when no line follows.
@@ -42,6 +44,9 @@ pub fn repository_root(dir: &Path) -> Option<PathBuf> {
 enum Skip {
     Outside,
     Pattern,
+    Link,
+    /// Spelled otherwise than on disk, which is the path as written with the names on disk.
+    Case(String),
 }
 
 /// §8's lines for `agents` (resolved, in config order): each owned agent's role file, then each
@@ -77,22 +82,42 @@ pub fn code_owners(
             .map(|(i, skill)| (skill, true, vec!["skills".into(), PathSegment::Index(i)]));
         for (written, is_dir, key) in std::iter::once(role).chain(skills) {
             let full = resolve_path(written, &config.dir, home);
-            let d = match line_path(&full, &root, is_dir) {
+            // A path is config text, but it may hold what a terminal shouldn't print as is
+            // (DECISIONS 163 (c)).
+            let shown = shown::name(Kind::File, written);
+            let d = match line_path(written, &full, &root, is_dir) {
                 Ok(path) => {
                     add_owners(lines.entry(path).or_default(), [owner]);
                     continue;
                 }
                 Err(Skip::Outside) => Diagnostic::warning(
                     "owners/outside-repo",
-                    format!("{written} is outside the repository, so CODEOWNERS can't cover it"),
+                    format!("{shown} is outside the repository, so CODEOWNERS can't cover it"),
                 ),
                 Err(Skip::Pattern) => Diagnostic::warning(
                     "owners/pattern-path",
                     format!(
-                        "{written} has characters CODEOWNERS reads as a pattern, so it gets no line"
+                        "{shown} has characters CODEOWNERS reads as a pattern, so it gets no line"
                     ),
                 )
                 .with_fix("rename it, or add a line for it by hand"),
+                Err(Skip::Link) => Diagnostic::warning(
+                    "owners/link",
+                    format!(
+                        "{shown} goes through a link, so a CODEOWNERS line can't cover what it points to"
+                    ),
+                )
+                .with_fix("point escadre.yaml at the real path"),
+                Err(Skip::Case(disk)) => {
+                    let disk = shown::name(Kind::File, &disk);
+                    Diagnostic::warning(
+                        "owners/case",
+                        format!(
+                            "{shown} is spelled {disk} on disk, and CODEOWNERS matches case exactly"
+                        ),
+                    )
+                    .with_fix(format!("write it as {disk}"))
+                }
             };
             let mut path = vec!["agents".into(), name.into()];
             path.extend(key);
@@ -120,7 +145,8 @@ fn add_owners<'a>(owners: &mut Vec<String>, new: impl IntoIterator<Item = &'a St
 }
 
 /// `/` plus `full`'s path from `root` with posix separators, ending in `/` for a directory.
-fn line_path(full: &Path, root: &Path, is_dir: bool) -> Result<String, Skip> {
+/// `written` is how the config spells `full`.
+fn line_path(written: &str, full: &Path, root: &Path, is_dir: bool) -> Result<String, Skip> {
     let relative = full.strip_prefix(root).map_err(|_| Skip::Outside)?;
     let mut path = String::new();
     for part in relative.components() {
@@ -137,7 +163,79 @@ fn line_path(full: &Path, root: &Path, is_dir: bool) -> Result<String, Skip> {
     if path.contains(pattern) || !is_printable(&path) {
         return Err(Skip::Pattern);
     }
+    let disk = on_disk(root, relative)?;
+    if let Some(spelled) = respelled(written, root, relative, &disk) {
+        return Err(Skip::Case(spelled));
+    }
     Ok(path)
+}
+
+/// The names `relative`'s parts have on disk under `root`, each read by listing its directory,
+/// as far as they exist; `Skip::Link` when one is a link. git stores a link as a link, so a
+/// CODEOWNERS line through one covers neither what it points to nor, with a trailing `/`, the
+/// link itself (DECISIONS 163 (a)). A filesystem that ignores case finds a name spelled in
+/// another case, which CODEOWNERS wouldn't match (163 (b)).
+fn on_disk(root: &Path, relative: &Path) -> Result<Vec<OsString>, Skip> {
+    let mut dir = root.to_path_buf();
+    let mut names = Vec::new();
+    for part in relative.components() {
+        let name = part.as_os_str();
+        let path = dir.join(name);
+        let Ok(meta) = std::fs::symlink_metadata(&path) else {
+            break;
+        };
+        if meta.is_symlink() {
+            return Err(Skip::Link);
+        }
+        let listed: Vec<OsString> = std::fs::read_dir(&dir)
+            .map(|entries| entries.flatten().map(|e| e.file_name()).collect())
+            .unwrap_or_default();
+        let folded = |n: &OsStr| n.to_string_lossy().to_lowercase();
+        let disk = match listed.iter().find(|n| *n == name) {
+            Some(n) => n.clone(),
+            // Any other spelling the filesystem finds is wrong for CODEOWNERS, whatever it is.
+            None => listed
+                .into_iter()
+                .find(|n| folded(n) == folded(name))
+                .or_else(|| path.canonicalize().ok()?.file_name().map(OsStr::to_owned))
+                .unwrap_or_else(|| OsString::from("?")),
+        };
+        dir.push(&disk);
+        names.push(disk);
+    }
+    Ok(names)
+}
+
+/// `None` when `relative`'s parts below `root` are spelled as on `disk` (their names there, as
+/// far as they exist). Else `written` with the names it ends with as they are on disk, or the
+/// whole path on disk when a name spelled otherwise is above what `written` names.
+fn respelled(written: &str, root: &Path, relative: &Path, disk: &[OsString]) -> Option<String> {
+    let mut names: Vec<OsString> = relative
+        .components()
+        .map(|c| c.as_os_str().into())
+        .collect();
+    let wrong = names.iter().zip(disk).position(|(n, d)| n != d)?;
+    names.splice(..disk.len(), disk.iter().cloned());
+    let mut parts: Vec<String> = written.split('/').map(String::from).collect();
+    let mut tail = names.len();
+    for (i, part) in parts.iter_mut().enumerate().rev() {
+        if part.is_empty() || part == "." {
+            continue;
+        }
+        if part == ".." || (i == 0 && part == "~") || tail == 0 {
+            break;
+        }
+        tail -= 1;
+        *part = names[tail].to_string_lossy().into_owned();
+    }
+    if wrong < tail {
+        return Some(
+            root.join(names.iter().collect::<PathBuf>())
+                .to_string_lossy()
+                .into_owned(),
+        );
+    }
+    Some(parts.join("/"))
 }
 
 /// The header, then each line: its path padded with spaces to the longest path, two spaces,

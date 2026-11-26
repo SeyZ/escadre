@@ -15,6 +15,7 @@ use serde_json::json;
 use tempfile::TempDir;
 
 const PATTERN_FIX: &str = "rename it, or add a line for it by hand";
+const LINK_FIX: &str = "point escadre.yaml at the real path";
 
 /// `escadre.yaml` at `config` under `dir` (which must load and resolve cleanly with the `fake`
 /// provider), then its owners lines with the `--add` owners `add`.
@@ -215,6 +216,9 @@ fn skips_paths_with_a_space_or_a_character_codeowners_reads_as_a_pattern() {
         "a\\b",
         "a#b",
         "a\tb",
+        // Whitespace that is neither a space nor a control character.
+        "a\u{a0}b",
+        "a\u{3000}b",
     ];
     let mut files: Vec<(String, String)> = names
         .iter()
@@ -254,8 +258,9 @@ fn skips_paths_with_a_space_or_a_character_codeowners_reads_as_a_pattern() {
         location(5, 5),
     )];
     for (i, name) in names.iter().enumerate() {
+        // The message leaves the tab out, as it does every control character.
         expected.push(pattern(
-            &format!("skills/{name}"),
+            &format!("skills/{}", name.replace('\t', "")),
             at(&[
                 key("agents"),
                 key("triager"),
@@ -410,36 +415,40 @@ fn serializes_each_line_as_its_path_and_owners() {
 }
 
 #[test]
-fn skips_paths_with_characters_that_render_as_nothing() {
-    // A bidi override or a zero-width space would make the line read as another path in a
-    // review, so such a path gets no line either.
-    let names = ["a\u{202e}b", "a\u{200b}b"];
+fn skips_paths_with_characters_that_render_as_nothing_naming_them_without_those() {
+    // A bidi override, a zero-width space or an escape would make the line read as another
+    // path in a review, so such a path gets no line either, and the warning names it without
+    // them (DECISIONS 163 (c)).
+    let names = ["a\u{202e}b", "a\u{200b}b", "a\u{1b}[31mb"];
     let mut files: Vec<(String, String)> = names
         .iter()
-        .map(|n| (format!("skills/{n}/SKILL.md"), "Skill.\n".to_string()))
+        .map(|n| (format!("repo/skills/{n}/SKILL.md"), "Skill.\n".to_string()))
         .collect();
-    files.push(("roles/triager.md".into(), "Triage.\n".into()));
+    files.push(("repo/roles/triager.md".into(), "Triage.\n".into()));
+    files.push(("shared/x\u{202e}y/SKILL.md".into(), "Skill.\n".into()));
     let items: String = names
         .iter()
         .map(|n| format!("      - {}\n", json!(format!("skills/{n}"))))
         .collect();
     files.push((
-        "escadre.yaml".into(),
+        "repo/escadre.yaml".into(),
         format!(
-            "agents:\n  triager:\n    provider: fake\n    owner: \"@bob\"\n    role: ./roles/triager.md\n    skills:\n{items}"
+            "agents:\n  triager:\n    provider: fake\n    owner: \"@bob\"\n    role: ./roles/triager.md\n    skills:\n{items}      - {}\n",
+            json!("../shared/x\u{202e}y")
         ),
     ));
     let files: Vec<(&str, &str)> = files
         .iter()
         .map(|(p, c)| (p.as_str(), c.as_str()))
         .collect();
-    let dir = repository(&files);
-    let out = owners_of(dir.path(), "escadre.yaml", &[]);
+    let dir = write_fixture(&files);
+    std::fs::create_dir(dir.path().join("repo/.git")).unwrap();
+    let out = owners_of(dir.path(), "repo/escadre.yaml", &[]);
     assert_eq!(out.lines, [line("/roles/triager.md", &["@bob"])]);
-    let codes: Vec<(&str, Vec<PathSegment>)> = out
+    let messages: Vec<(&str, &str, Vec<PathSegment>)> = out
         .diagnostics
         .iter()
-        .map(|d| (d.code.as_str(), d.path.clone()))
+        .map(|d| (d.code.as_str(), d.message.as_str(), d.path.clone()))
         .collect();
     let skill = |i| {
         at(&[
@@ -449,11 +458,270 @@ fn skips_paths_with_characters_that_render_as_nothing() {
             PathSegment::Index(i),
         ])
     };
+    let pattern = "has characters CODEOWNERS reads as a pattern, so it gets no line";
     assert_eq!(
-        codes,
+        messages,
         [
-            ("owners/pattern-path", skill(0)),
-            ("owners/pattern-path", skill(1))
+            (
+                "owners/pattern-path",
+                &*format!("skills/ab {pattern}"),
+                skill(0)
+            ),
+            (
+                "owners/pattern-path",
+                &*format!("skills/ab {pattern}"),
+                skill(1)
+            ),
+            (
+                "owners/pattern-path",
+                &*format!("skills/a[31mb {pattern}"),
+                skill(2)
+            ),
+            (
+                "owners/outside-repo",
+                "../shared/xy is outside the repository, so CODEOWNERS can't cover it",
+                skill(3)
+            ),
         ]
+    );
+}
+
+#[test]
+fn hides_a_path_that_looks_like_a_secret_in_its_warning() {
+    let token = "ghp_0123456789abcdefghijABCDEFGHIJ012345";
+    let dir = write_fixture(&[
+        ("repo/roles/triager.md", "Triage.\n"),
+        (&format!("shared/{token}/SKILL.md"), "Skill.\n"),
+        (
+            "repo/escadre.yaml",
+            &format!(
+                "agents:\n  triager:\n    provider: fake\n    owner: \"@bob\"\n    role: ./roles/triager.md\n    skills: [../shared/{token}]\n"
+            ),
+        ),
+    ]);
+    std::fs::create_dir(dir.path().join("repo/.git")).unwrap();
+    let out = owners_of(dir.path(), "repo/escadre.yaml", &[]);
+    let messages: Vec<&str> = out.diagnostics.iter().map(|d| d.message.as_str()).collect();
+    assert_eq!(
+        messages,
+        [
+            "a file (it looks like it holds a secret, so it isn't shown) is outside the repository, so CODEOWNERS can't cover it"
+        ]
+    );
+}
+
+#[test]
+fn skips_paths_that_go_through_a_link() {
+    // A link is stored as a link, so a line for it covers neither what it points to nor, with
+    // a trailing `/`, the link itself (DECISIONS 163 (a)).
+    use std::os::unix::fs::symlink;
+    let dir = repository(&[
+        ("shared/triage/SKILL.md", "Triage.\n"),
+        ("shared/support.md", "Help.\n"),
+        ("shared/skills/escalate/SKILL.md", "Escalate.\n"),
+        ("fleet/skills/plain/SKILL.md", "Plain.\n"),
+        ("fleet/roles/reviewer.md", "Review.\n"),
+        (
+            "fleet/escadre.yaml",
+            "agents:\n  support:\n    provider: fake\n    owner: \"@acme/support\"\n    role: ./roles/support.md\n    skills: [./triage, ./linked/escalate/, ./skills/plain]\n  reviewer:\n    provider: fake\n    owner: \"@alice\"\n    role: ./roles/reviewer.md\n",
+        ),
+    ]);
+    let fleet = dir.path().join("fleet");
+    // A skill directory that is a link, a role file that is one, and a parent directory that is.
+    symlink("../shared/triage", fleet.join("triage")).unwrap();
+    symlink("../../shared/support.md", fleet.join("roles/support.md")).unwrap();
+    symlink("../shared/skills", fleet.join("linked")).unwrap();
+    let link = |written: &str, path: Vec<PathSegment>, location: Location| {
+        Diagnostic::warning(
+            "owners/link",
+            format!(
+                "{written} goes through a link, so a CODEOWNERS line can't cover what it points to"
+            ),
+        )
+        .with_fix(LINK_FIX)
+        .with_agent("support")
+        .with_path(path)
+        .with_location(location)
+    };
+    let skill = |i| {
+        at(&[
+            key("agents"),
+            key("support"),
+            key("skills"),
+            PathSegment::Index(i),
+        ])
+    };
+    assert_eq!(
+        owners_of(dir.path(), "fleet/escadre.yaml", &[]),
+        OwnersOutput {
+            lines: vec![
+                line("/fleet/skills/plain/", &["@acme/support"]),
+                line("/fleet/roles/reviewer.md", &["@alice"]),
+            ],
+            diagnostics: vec![
+                link(
+                    "./roles/support.md",
+                    at(&[key("agents"), key("support"), key("role")]),
+                    location(5, 5),
+                ),
+                link("./triage", skill(0), location(6, 14)),
+                link("./linked/escalate/", skill(1), location(6, 24)),
+            ],
+        }
+    );
+}
+
+/// Whether the filesystem holding `dir` finds a file by a name spelled in another case.
+fn ignores_case(dir: &Path) -> bool {
+    std::fs::write(dir.join("Probe"), "").unwrap();
+    let found = dir.join("pROBE").exists();
+    std::fs::remove_file(dir.join("Probe")).unwrap();
+    found
+}
+
+#[test]
+fn skips_paths_spelled_in_another_case_than_on_disk() {
+    // GitHub matches CODEOWNERS paths case exactly, so on a filesystem that ignores case a path
+    // spelled otherwise than on disk would get a line that matches nothing (DECISIONS 163 (b)).
+    let dir = repository(&[
+        ("fleet/Roles/Support.md", "Help.\n"),
+        ("fleet/skills/TRIAGE/SKILL.md", "Triage.\n"),
+        ("fleet/skills/plain/SKILL.md", "Plain.\n"),
+    ]);
+    let fleet = dir.path().join("fleet");
+    if !ignores_case(&fleet) {
+        // The written paths wouldn't resolve, so there's nothing to warn about.
+        return;
+    }
+    std::fs::write(
+        fleet.join("escadre.yaml"),
+        "agents:\n  support:\n    provider: fake\n    owner: \"@acme/support\"\n    role: ./roles/support.md\n    skills: [./skills/triage/, ./skills/plain]\n",
+    )
+    .unwrap();
+    let case = |written: &str, disk: &str, path: Vec<PathSegment>, location: Location| {
+        Diagnostic::warning(
+            "owners/case",
+            format!("{written} is spelled {disk} on disk, and CODEOWNERS matches case exactly"),
+        )
+        .with_fix(format!("write it as {disk}"))
+        .with_agent("support")
+        .with_path(path)
+        .with_location(location)
+    };
+    assert_eq!(
+        owners_of(dir.path(), "fleet/escadre.yaml", &[]),
+        OwnersOutput {
+            lines: vec![line("/fleet/skills/plain/", &["@acme/support"])],
+            diagnostics: vec![
+                case(
+                    "./roles/support.md",
+                    "./Roles/Support.md",
+                    at(&[key("agents"), key("support"), key("role")]),
+                    location(5, 5),
+                ),
+                case(
+                    "./skills/triage/",
+                    "./skills/TRIAGE/",
+                    at(&[
+                        key("agents"),
+                        key("support"),
+                        key("skills"),
+                        PathSegment::Index(0)
+                    ]),
+                    location(6, 14),
+                ),
+            ],
+        }
+    );
+}
+
+#[test]
+fn names_the_on_disk_path_when_the_case_differs_above_the_written_path() {
+    // The config's own directory is spelled otherwise than on disk, which the written path
+    // can't fix, so the warning gives the whole path as it is on disk.
+    let dir = repository(&[
+        ("Fleet/roles/support.md", "Help.\n"),
+        (
+            "Fleet/escadre.yaml",
+            "agents:\n  support:\n    provider: fake\n    owner: \"@acme/support\"\n    role: ./roles/support.md\n",
+        ),
+    ]);
+    if !ignores_case(dir.path()) {
+        return;
+    }
+    let out = owners_of(dir.path(), "fleet/escadre.yaml", &[]);
+    let disk = dir.path().join("Fleet/roles/support.md");
+    let disk = disk.display();
+    assert_eq!(out.lines, []);
+    let messages: Vec<(&str, &str, Option<&str>)> = out
+        .diagnostics
+        .iter()
+        .map(|d| (d.code.as_str(), d.message.as_str(), d.fix.as_deref()))
+        .collect();
+    assert_eq!(
+        messages,
+        [(
+            "owners/case",
+            &*format!(
+                "./roles/support.md is spelled {disk} on disk, and CODEOWNERS matches case exactly"
+            ),
+            Some(&*format!("write it as {disk}")),
+        )]
+    );
+}
+
+#[test]
+fn hides_both_spellings_of_a_path_that_looks_like_a_secret() {
+    let dir = repository(&[
+        (
+            "skills/ghp_0123456789ABCDEFGHIJabcdefghij012345/SKILL.md",
+            "Skill.\n",
+        ),
+        ("roles/support.md", "Help.\n"),
+    ]);
+    if !ignores_case(dir.path()) {
+        return;
+    }
+    std::fs::write(
+        dir.path().join("escadre.yaml"),
+        "agents:\n  support:\n    provider: fake\n    owner: \"@acme/support\"\n    role: ./roles/support.md\n    skills: [./skills/ghp_0123456789abcdefghijABCDEFGHIJ012345]\n",
+    )
+    .unwrap();
+    let out = owners_of(dir.path(), "escadre.yaml", &[]);
+    let hidden = "a file (it looks like it holds a secret, so it isn't shown)";
+    let messages: Vec<(&str, Option<&str>)> = out
+        .diagnostics
+        .iter()
+        .map(|d| (d.message.as_str(), d.fix.as_deref()))
+        .collect();
+    assert_eq!(
+        messages,
+        [(
+            &*format!("{hidden} is spelled {hidden} on disk, and CODEOWNERS matches case exactly"),
+            Some(&*format!("write it as {hidden}")),
+        )]
+    );
+}
+
+#[test]
+fn keeps_paths_spelled_as_on_disk() {
+    // Listing each directory finds the exact names, on any filesystem.
+    let dir = repository(&[
+        ("Fleet/Roles/Support.md", "Help.\n"),
+        ("Fleet/Skills/Triage/SKILL.md", "Triage.\n"),
+        (
+            "Fleet/escadre.yaml",
+            "agents:\n  support:\n    provider: fake\n    owner: \"@acme/support\"\n    role: ./Roles/Support.md\n    skills: [./Skills/Triage]\n",
+        ),
+    ]);
+    assert_eq!(
+        owners_of(dir.path(), "Fleet/escadre.yaml", &[]),
+        OwnersOutput {
+            lines: vec![
+                line("/Fleet/Roles/Support.md", &["@acme/support"]),
+                line("/Fleet/Skills/Triage/", &["@acme/support"]),
+            ],
+            diagnostics: vec![],
+        }
     );
 }
