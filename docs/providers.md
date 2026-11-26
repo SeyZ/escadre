@@ -73,7 +73,7 @@ Each resource has an `id` that's unique and stable, so Escadre can find it again
 When a file also belongs to the user or the tool, own only your part of it:
 
 - A managed block is the text between a `BEGIN escadre:<name>` and an `END escadre:<name>` comment line. Its id is `file:<path>#escadre:<name>`, and everything outside the markers stays yours. See `block_id`, `read_block`, `write_block` and `remove_block`.
-- Key-level ownership covers JSON and JSON5 files such as a tool's settings: the provider owns single keys or array elements and keeps every other key. See `kit::json_keys`.
+- Key-level ownership covers JSON and JSON5 files such as a tool's settings: the provider owns single keys or array elements and keeps every other key. A changed file is rewritten as plain JSON, so its comments and JSON5 syntax aren't kept. See `kit::json_keys`.
 
 ### Testing
 
@@ -97,7 +97,7 @@ providers/notes/
   tests/conformance.rs
 ```
 
-1. Create the crate under `providers/<name>` and add it to the workspace members in `Cargo.toml`.
+1. Create the crate under `providers/<name>`. In the root `Cargo.toml`, add it to the workspace `members` and to `[workspace.dependencies]`, then add it to the dependencies in `crates/escadre/Cargo.toml`.
 2. Register it in `builtins()` in [`crates/escadre/src/providers.rs`](../crates/escadre/src/providers.rs). A built-in name always wins over a plugin with the same name.
 3. Give it its own test suite under `providers/<name>/tests`, including the conformance suite.
 4. Add a row to the Providers table in the [README](../README.md#providers), with the status `Experimental` until its behavior is verified against the tool's official docs.
@@ -106,9 +106,9 @@ Tests never run the real tool and never read your real home: use temp directorie
 
 ## Plugins
 
-A plugin is an executable named `escadre-provider-<name>` in one of your `PATH` directories. The name starts with a lowercase letter and holds only lowercase letters, digits and dashes, up to 63 characters. Escadre runs the first match in an absolute `PATH` directory, starts it at most once per command, and closes its stdin when it's done. A plugin that hasn't exited two seconds later is stopped.
+A plugin is an executable named `escadre-provider-<name>` in one of your `PATH` directories. The name starts with a lowercase letter and holds only lowercase letters, digits and dashes, up to 63 characters. Escadre runs the first executable file with that name in an absolute `PATH` directory, starts it at most once per command, and closes its stdin when it's done. A plugin that hasn't exited two seconds later is stopped.
 
-The plugin speaks JSON-RPC 2.0 over stdin and stdout, one JSON object per line. Write logs to stderr: stdout carries the protocol, and Escadre masks secret values in every stderr line before showing it. The plugin starts with an empty environment except `PATH`. Declare the variables you read in `initialize`'s `env`: those that are set arrive in the `env` of each request.
+The plugin speaks JSON-RPC 2.0 over stdin and stdout, one JSON object per line. Write logs to stderr: stdout carries the protocol, and Escadre masks secret values in every stderr line before showing it. The plugin starts with an empty environment except `PATH`. Declare the variables you read in `initialize`'s `env`: those that are set arrive in the `env` of `render`, `inspect`, `read`, `write`, `remove`, `detect` and `list`.
 
 | Method | When Escadre calls it | Params | Result |
 |---|---|---|---|
@@ -121,22 +121,24 @@ The plugin speaks JSON-RPC 2.0 over stdin and stdout, one JSON object per line. 
 | `remove` | `apply` and `destroy`, for each resource an agent no longer needs | `{ id, home, env, envPresent? }` | `{}` |
 | `materializes` | Before `render` | `{ agent }` | `{ names }` |
 | `takeWarnings` | After each change | `{}` | `{ diagnostics }` |
-| `applyNote` | After each applied change of an agent | `{ agent, action }` | `{ note }` |
-| `gatewayName` | When a message names what serves an agent's channels | `{ agent }` | `{ name }` |
-| `gatewayHint` | After a change of an agent with channels | `{ agent, action }` | `{ hint }` |
+| `applyNote` | After each applied change of an agent | `{ agent: name, action }` | `{ note }` |
+| `gatewayName` | When a message names what serves an agent's channels | `{ agent: name }` | `{ name }` |
+| `gatewayHint` | While building the plan, for each change of an agent with channels, before anything is written | `{ agent: name, action }` | `{ hint }` |
 | `unmanagedFix` | When a resource the agent needs exists and Escadre doesn't manage it | `{ agent, resource }` | `{ fix }` |
 | `detect` | `init`, `import` and `doctor` | `{ home, env, envPresent?, systemRoot? }` | `{ detection }` |
 | `starter` | `init` | `{}` | `{ starter }` |
 | `list` | `import` | `{ home, env, envPresent?, systemRoot?, paths }` | `{ agents }` |
 | `normalize` | `import`, for each file it compares | `{ id, text }` | `{ text }` |
 
-The `initialize` handshake sends `{ "protocol": 1 }`. Answer with the same protocol and the name your executable carries, or Escadre stops with `provider/protocol`. `action` is `create`, `update` or `destroy`.
+The `initialize` handshake sends `{ "protocol": 1 }`. Answer with protocol `1` and the name after `escadre-provider-` (`notes` for `escadre-provider-notes`), or Escadre stops with `provider/protocol`. In `check`, `render`, `inspect`, `materializes` and `unmanagedFix`, `agent` is the whole agent, as in the request below. In `applyNote`, `gatewayName` and `gatewayHint`, `agent: name` means it's only the agent's name, a string. `action` is `create`, `update` or `destroy`.
 
 Every method after `remove` is optional: answer error `-32601` (method not found) and Escadre uses the trait's default. A provider error is code `-32000`, with a diagnostic in `data` when there is one:
 
 ```json
 {"jsonrpc":"2.0","id":2,"error":{"code":-32000,"message":"reviewer needs a workspace"}}
 ```
+
+For `takeWarnings`, `applyNote`, `gatewayName`, `gatewayHint`, `unmanagedFix`, `normalize` and `starter`, any error other than `-32601` becomes Escadre's own `provider/failed`, and your message and `data` are dropped. After a change that's done, it's only a warning, and a failed `starter` means no starter. A `materializes` error is held back and fails that agent's next `render`.
 
 ### A Render Request
 
@@ -201,7 +203,14 @@ fn main() -> ExitCode {
 }
 ```
 
-Build it and copy it into a directory on your `PATH`, such as `~/.local/bin`:
+Until `escadre-provider` is published, build your own plugin against a clone of this repository, as a path dependency:
+
+```toml
+[dependencies]
+escadre-provider = { path = "../escadre/crates/escadre-provider" }
+```
+
+To try the example, build it and copy it into a directory on your `PATH`, such as `~/.local/bin`:
 
 ```bash
 cargo build -p escadre-provider --example minimal_plugin
