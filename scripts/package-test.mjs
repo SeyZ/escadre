@@ -200,6 +200,16 @@ const installed = join(project, "node_modules/.bin/escadre");
 check("npm package", installed);
 check("npm launcher with ESCADRE_BINARY", installed, { ESCADRE_BINARY: binary });
 
+// Without this platform's package, the launcher tells you how to build Escadre from source.
+rmSync(join(project, "node_modules", platformName), { recursive: true, force: true });
+const bare = { ...process.env, HOME: home };
+delete bare.ESCADRE_BINARY;
+const missing = run(installed, ["--version"], { env: bare });
+const advice = `${platformName} isn't installed. Reinstall escadre, or build it from source: https://github.com/escadre/escadre/blob/main/CONTRIBUTING.md#running-your-build\n`;
+if (missing.status !== 1 || missing.stdout !== "" || missing.stderr !== advice) {
+  fail(`launcher without ${platformName}: expected exit 1 and ${JSON.stringify(advice)} on stderr, got ${missing.status} and ${JSON.stringify(missing.stderr)}`);
+}
+
 const root = join(temp, "cargo");
 must("cargo", ["install", "--path", "crates/escadre", "--root", root, "--locked", "--target-dir", join(repo, "target")], { cwd: repo });
 check("cargo install", join(root, "bin/escadre"));
