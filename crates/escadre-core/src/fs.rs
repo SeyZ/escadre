@@ -208,19 +208,14 @@ fn touched(id: &str) -> Option<std::path::PathBuf> {
 /// the folder of the file it touches, links resolved. A folder not created yet resolves through
 /// its nearest existing ancestor, as the write then creates it.
 pub(crate) fn written_folder(id: &str) -> Option<String> {
-    let folder = touched(id)?.parent()?.to_path_buf();
-    Some(
-        crate::paths::canonical(&folder)
-            .to_string_lossy()
-            .into_owned(),
-    )
+    let folder = crate::paths::canonical(touched(id)?.parent()?);
+    Some(folder.to_string_lossy().into_owned())
 }
 
 /// The real folder of the local resource `id` now, for a removal to compare with the one state
 /// records; `None` when that folder can't be resolved (it, or a folder above it, is gone).
 pub(crate) fn current_folder(id: &str) -> Option<String> {
-    let folder = touched(id)?.parent()?.to_path_buf();
-    let real = std::fs::canonicalize(folder).ok()?;
+    let real = std::fs::canonicalize(touched(id)?.parent()?).ok()?;
     Some(real.to_string_lossy().into_owned())
 }
 

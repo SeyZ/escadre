@@ -312,6 +312,7 @@ fn records_channels_and_released_bots_by_name_in_order() {
     let dir = write_fixture(&[]);
     let bot = |host: Option<&str>, channel: &str, vars: &[&str], hash: &str| ResourceState {
         label: format!("bots/{channel}"),
+        folder: None,
         host: host.map(str::to_string),
         user: host.map(|_| "deploy".to_string()),
         port: host.map(|_| 2222),
