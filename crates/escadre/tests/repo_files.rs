@@ -31,9 +31,9 @@ fn read(path: &str) -> String {
     fs::read_to_string(&full).unwrap_or_else(|e| panic!("read {}: {e}", full.display()))
 }
 
-/// Targets of `[text](target)`, `[ref]: target` and `<a href="target">`, outside code blocks and
-/// inline code, without a link title or `<>`. Skips external links (any `scheme:` or `//host`) and
-/// links to an anchor in the same file.
+/// Targets of `[text](target)`, `[ref]: target`, `<a href="target">` and `<img src="target">`
+/// (either quote), outside code blocks and inline code, without a link title or `<>`. Skips
+/// external links (any `scheme:` or `//host`) and links to an anchor in the same file.
 fn relative_links(markdown: &str) -> Vec<String> {
     let mut targets = Vec::new();
     let mut fence = None;
@@ -73,10 +73,9 @@ fn line_targets(line: &str) -> impl Iterator<Item = &str> {
         .split("](")
         .skip(1)
         .filter_map(|rest| rest.split_once(')').map(|(target, _)| target));
-    let html = line
-        .split("href=\"")
-        .skip(1)
-        .filter_map(|rest| rest.split_once('"').map(|(target, _)| target));
+    let html = ["href", "src"]
+        .into_iter()
+        .flat_map(move |name| attribute_values(line, name));
     let reference = line
         .trim_start()
         .strip_prefix('[')
@@ -84,6 +83,44 @@ fn line_targets(line: &str) -> impl Iterator<Item = &str> {
         .filter(|(label, _)| !label.contains(']'))
         .map(|(_, target)| target);
     inline.chain(html).chain(reference)
+}
+
+/// The values of HTML attribute `name` on `line`, quoted with `"` or `'`: `href="x"` or `src='x'`,
+/// never `data-src="x"`.
+fn attribute_values<'a>(line: &'a str, name: &str) -> Vec<&'a str> {
+    let key = format!("{name}=");
+    line.match_indices(&key)
+        .filter(|(at, _)| line[..*at].ends_with(char::is_whitespace))
+        .filter_map(|(at, _)| {
+            let rest = &line[at + key.len()..];
+            let quote = rest.chars().next().filter(|c| matches!(c, '"' | '\''))?;
+            rest[1..].split_once(quote).map(|(value, _)| value)
+        })
+        .collect()
+}
+
+/// `path` with each `%XX` escape decoded; any other `%` stays as it is.
+fn percent_decoded(path: &str) -> String {
+    let bytes = path.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        let escape = (bytes[i] == b'%')
+            .then(|| path.get(i + 1..i + 3))
+            .flatten()
+            .and_then(|hex| u8::from_str_radix(hex, 16).ok());
+        match escape {
+            Some(byte) => {
+                out.push(byte);
+                i += 3;
+            }
+            None => {
+                out.push(bytes[i]);
+                i += 1;
+            }
+        }
+    }
+    String::from_utf8_lossy(&out).into_owned()
 }
 
 /// The destination of `target`: what `<>` encloses, otherwise its first word (dropping a title).
@@ -108,13 +145,14 @@ fn is_external(target: &str) -> bool {
     })
 }
 
-/// Relative links in `markdown` whose path, without its `?query` or `#anchor`, doesn't exist. A
-/// leading `/` resolves against `root` (as GitHub does), anything else against `dir`.
+/// Relative links in `markdown` whose path, without its `?query` or `#anchor` and with `%XX`
+/// escapes decoded, doesn't exist. A leading `/` resolves against `root` (as GitHub does),
+/// anything else against `dir`.
 fn broken_links(root: &Path, dir: &Path, markdown: &str) -> Vec<String> {
     relative_links(markdown)
         .into_iter()
         .filter(|link| {
-            let path = link.split(['?', '#']).next().unwrap_or_default();
+            let path = percent_decoded(link.split(['?', '#']).next().unwrap_or_default());
             let full = match path.strip_prefix('/') {
                 Some(from_root) => root.join(from_root),
                 None => dir.join(path),
@@ -214,6 +252,31 @@ fn relative_links_skips_any_scheme_or_host() {
         assert!(relative_links(&format!("[a]({link})")).is_empty(), "{link}");
     }
     assert_eq!(relative_links("[a](docs/a:b.md)"), ["docs/a:b.md"]);
+}
+
+#[test]
+fn relative_links_reads_html_attributes_in_either_quote() {
+    assert_eq!(
+        relative_links("<a href='examples/x/'>x</a> <a class=\"b\" href=\"docs/y.md\">"),
+        ["examples/x/", "docs/y.md"]
+    );
+    assert_eq!(
+        relative_links("<img src=\"docs/a.png\"> <img alt='a' src='docs/b.png' width=\"9\">"),
+        ["docs/a.png", "docs/b.png"]
+    );
+    assert!(relative_links("<img data-src=\"docs/a.png\" src=\"https://e.com/b.png\">").is_empty());
+}
+
+#[test]
+fn broken_links_decodes_percent_escapes() {
+    let dir = tempfile::tempdir().unwrap();
+    fs::write(dir.path().join("x y.md"), "").unwrap();
+    fs::write(dir.path().join("100%.md"), "").unwrap();
+    let markdown = "[a](x%20y.md) [b](<x y.md>) [c](100%25.md#z) [d](x%2520y.md) [e](gone%20.md)";
+    assert_eq!(
+        broken_links(dir.path(), dir.path(), markdown),
+        ["x%2520y.md", "gone%20.md"]
+    );
 }
 
 #[test]
