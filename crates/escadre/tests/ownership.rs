@@ -145,6 +145,7 @@ fn with_state(f: &Fleet) {
                 "resources": {
                     format!("file:{}/agents/legacy/AGENTS.md", dir.display()): {
                         "label": "AGENTS.md",
+                        "folder": dir.join("agents/legacy").display().to_string(),
                         "hash": hash(&format!("{MANAGED}Retire old issues.\n"))
                     }
                 }

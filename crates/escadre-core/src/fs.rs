@@ -204,19 +204,13 @@ fn touched(id: &str) -> Option<std::path::PathBuf> {
     })
 }
 
-/// What state records as the real folder of the local resource `id` when Escadre writes it:
-/// the folder of the file it touches, links resolved. A folder not created yet resolves through
-/// its nearest existing ancestor, as the write then creates it.
-pub(crate) fn written_folder(id: &str) -> Option<String> {
+/// The real folder of the local resource `id`: the folder of the file it touches, links
+/// resolved. State records it when Escadre writes the file, and a removal compares it again. A
+/// folder that doesn't exist (not created yet, or gone) resolves through its nearest existing
+/// ancestor: a write then creates it there, and a removal finds nothing in it to remove.
+pub(crate) fn real_folder(id: &str) -> Option<String> {
     let folder = crate::paths::canonical(touched(id)?.parent()?);
     Some(folder.to_string_lossy().into_owned())
-}
-
-/// The real folder of the local resource `id` now, for a removal to compare with the one state
-/// records; `None` when that folder can't be resolved (it, or a folder above it, is gone).
-pub(crate) fn current_folder(id: &str) -> Option<String> {
-    let real = std::fs::canonicalize(touched(id)?.parent()?).ok()?;
-    Some(real.to_string_lossy().into_owned())
 }
 
 /// Where `path` leads when it is a link, followed to the end as written (dangling or not), else

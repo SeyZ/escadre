@@ -267,7 +267,7 @@ fn recorded(resource: &ResourceChange, hosts: &dyn Hosts) -> ResourceState {
     ResourceState {
         label: resource.label.clone(),
         folder: local
-            .then(|| crate::fs::written_folder(&resource.id))
+            .then(|| crate::fs::real_folder(&resource.id))
             .flatten(),
         host: resource.host.clone(),
         user: reached.and_then(|h| h.user.clone()),
@@ -539,7 +539,7 @@ impl Run<'_> {
             else {
                 continue;
             };
-            let folder = crate::fs::written_folder(&resource.id);
+            let folder = crate::fs::real_folder(&resource.id);
             if record.folder != folder {
                 record.folder = folder;
                 moved = true;

@@ -21,13 +21,6 @@ fn unrecorded(label: &str) -> String {
     )
 }
 
-/// `reviewer: the folder of <label> is gone …`, as stderr shows it.
-fn gone(label: &str) -> String {
-    format!(
-        "  ✕ reviewer: the folder of {label} is gone, so Escadre can't check it and won't remove it\n    → run escadre apply with it still in escadre.yaml first, or remove it by hand\n"
-    )
-}
-
 /// `p`'s `escadre.yaml` with the reviewer (and `extra` lines) at `workspace`, or no agent.
 fn configure(p: &Project, workspace: Option<&str>, extra: &str) {
     let config = match workspace {
@@ -153,24 +146,44 @@ fn destroys_an_agent_whose_workspace_is_a_link_it_wrote_through() {
     assert!(!p.path("real-ws/.claude").exists());
 }
 
-/// A moved project leaves the folders its records name: nothing can be checked there, so
-/// nothing is removed (fail closed). (Its apply already stops at the files it finds unmanaged.)
+/// A moved project: the folders its records name are gone, so its destroy finds nothing to
+/// remove there and leaves the moved files alone; and once a link stands where the project was,
+/// it is refused.
 #[test]
-fn refuses_to_destroy_the_files_of_a_moved_project() {
-    let p = project(REVIEWER);
-    assert_eq!(run(&p, &["apply", "--yes"]), (Some(0), String::new()));
-    let moved = PathBuf::from(format!("{}-moved", p.dir.path().display()));
-    std::fs::rename(p.dir.path(), &moved).unwrap();
-    let out = p
-        .escadre_in(&moved)
-        .env("ESCADRE_TEST_FS_ROOTS", p.fs_roots(&[&moved]))
-        .args(["destroy", "--yes"])
-        .output()
-        .unwrap();
-    let stderr = String::from_utf8(out.stderr).unwrap();
-    std::fs::rename(&moved, p.dir.path()).unwrap();
-    assert_eq!((out.status.code(), stderr), (Some(1), gone("CLAUDE.md")));
-    assert!(p.path("ws/CLAUDE.md").exists());
+fn removes_nothing_from_a_moved_project_and_refuses_a_link_where_it_was() {
+    for linked in [false, true] {
+        let p = project(REVIEWER);
+        assert_eq!(run(&p, &["apply", "--yes"]), (Some(0), String::new()));
+        let moved = PathBuf::from(format!("{}-moved", p.dir.path().display()));
+        std::fs::rename(p.dir.path(), &moved).unwrap();
+        let outside = p.home.path().join("outside");
+        if linked {
+            put(&outside.join("ws/CLAUDE.md"), "victim\n");
+            std::os::unix::fs::symlink(&outside, p.dir.path()).unwrap();
+        }
+        let out = p
+            .escadre_in(&moved)
+            .env("ESCADRE_TEST_FS_ROOTS", p.fs_roots(&[&moved]))
+            .args(["destroy", "--yes"])
+            .output()
+            .unwrap();
+        let stderr = String::from_utf8(out.stderr).unwrap();
+        if linked {
+            std::fs::remove_file(p.dir.path()).unwrap();
+        }
+        std::fs::rename(&moved, p.dir.path()).unwrap();
+        match linked {
+            false => assert_eq!((out.status.code(), stderr.as_str()), (Some(0), "")),
+            true => {
+                assert_eq!(
+                    (out.status.code(), stderr),
+                    (Some(1), elsewhere("CLAUDE.md"))
+                );
+                assert_eq!(read(&outside.join("ws/CLAUDE.md")), "victim\n");
+            }
+        }
+        assert!(p.path("ws/CLAUDE.md").exists(), "{linked}");
+    }
 }
 
 /// review-wave-a R1-1 (and fix2 F3): an update that drops a skill refuses once a folder on the

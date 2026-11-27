@@ -503,7 +503,13 @@ fn checks_a_recorded_id_before_reading_it_and_shows_the_providers_error_safely()
         let p = applied(|_| {});
         let (id, message) = case(&p);
         edit_state(&p, |state| {
-            state["agents"]["writer"]["resources"][&id] = json!({ "label": "x", "hash": "0000" });
+            // Its real folder, so the removal it plans gets as far as reading it (DECISIONS 184).
+            let parent = std::path::Path::new(id.trim_start_matches("file:"))
+                .parent()
+                .unwrap();
+            let folder = std::fs::canonicalize(parent).unwrap_or_else(|_| parent.into());
+            state["agents"]["writer"]["resources"][&id] =
+                json!({ "label": "x", "folder": folder, "hash": "0000" });
         });
         for command in ["drift", "status"] {
             let (_, stdout, stderr) = run(p.escadre().arg(command));

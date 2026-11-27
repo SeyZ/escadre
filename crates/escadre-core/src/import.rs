@@ -1859,7 +1859,7 @@ impl<'a> Engine<'a> {
                 }
                 // Where the file is now, as apply records a file it writes (DECISIONS 184).
                 let folder = (key.is_none() && account.is_none())
-                    .then(|| crate::fs::written_folder(&id))
+                    .then(|| crate::fs::real_folder(&id))
                     .flatten();
                 round.records.push((
                     id,

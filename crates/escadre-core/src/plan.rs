@@ -1443,7 +1443,7 @@ pub fn compute_plan_with(
                     && !resources.iter().any(|c| &c.id == *id)
             });
             folders.extend(lacking.filter_map(|(id, _)| {
-                Some((name.clone(), id.clone(), crate::fs::written_folder(id)?))
+                Some((name.clone(), id.clone(), crate::fs::real_folder(id)?))
             }));
         }
 
@@ -2078,41 +2078,42 @@ fn recorded_folder<'s>(state: &'s State, agent: &str, id: &str) -> Option<&'s st
 
 /// A local removal (or the rewrite that removes a managed block) checked against `recorded`, the
 /// real folder Escadre wrote the file to (DECISIONS 184 (b), (c)): the file's folder must still
-/// resolve to it, else a link on the way changed since. Without a recorded folder, or once the
-/// folder is gone, nothing can be checked, so nothing is removed.
+/// resolve to it, else a link on the way changed since. Without a recorded folder nothing can be
+/// checked, so nothing is removed.
 fn refused_removal(recorded: Option<&str>, resource: &ResourceChange) -> Option<Diagnostic> {
     let label = resource.shown_label();
-    let unchecked = |message: String| {
-        Diagnostic::error("resource/no-folder", message)
-            .with_fix("run escadre apply with it still in escadre.yaml first, or remove it by hand")
-    };
     let Some(recorded) = recorded else {
-        return Some(unchecked(format!(
-            "{label} has no folder recorded in the state, so Escadre won't remove it"
-        )));
-    };
-    match crate::fs::current_folder(&resource.id) {
-        None => Some(unchecked(format!(
-            "the folder of {label} is gone, so Escadre can't check it and won't remove it"
-        ))),
-        Some(now) if now != recorded => Some(
+        return Some(
             Diagnostic::error(
-                "resource/through-link",
-                format!(
-                    "{label} now resolves to another folder than the one Escadre wrote to, so Escadre won't remove it"
-                ),
+                "resource/no-folder",
+                format!("{label} has no folder recorded in the state, so Escadre won't remove it"),
             )
-            .with_fix(format!(
-                "check the links on the way to {}, or remove it by hand",
-                // A managed block's label names its file, then the block: `config.toml (trust)`.
-                match resource.id.contains('#') {
-                    true => label.rsplit_once(" (").map_or(label.as_str(), |(file, _)| file),
-                    false => label.as_str(),
-                }
-            )),
-        ),
-        Some(_) => None,
+            .with_fix(
+                "run escadre apply with it still in escadre.yaml first, or remove it by hand",
+            ),
+        );
+    };
+    if crate::fs::real_folder(&resource.id).as_deref() == Some(recorded) {
+        return None;
     }
+    // A managed block's label names its file, then the block: `config.toml (trust)`.
+    let path = match resource.id.contains('#') {
+        true => label
+            .rsplit_once(" (")
+            .map_or(label.as_str(), |(file, _)| file),
+        false => label.as_str(),
+    };
+    Some(
+        Diagnostic::error(
+            "resource/through-link",
+            format!(
+                "{label} now resolves to another folder than the one Escadre wrote to, so Escadre won't remove it"
+            ),
+        )
+        .with_fix(format!(
+            "check the links on the way to {path}, or remove it by hand"
+        )),
+    )
 }
 
 /// `resource/through-link` when a folder between `base` (itself allowed to be a link) and the
