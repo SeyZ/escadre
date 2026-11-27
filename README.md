@@ -5,7 +5,7 @@ Escadre is infrastructure as code for AI agents.
 Define your agents in a single file and deploy them to Claude Code, Codex, OpenCode, OpenClaw, Hermes and more. Review every change before it ships. Move an agent to another provider by changing one line.
 
 > [!NOTE]
-> Escadre is in early development and isn't published yet. The examples below show the API we're building.
+> Escadre is in early development and isn't published yet. To try the commands below, build it from source (see [Running Your Build](CONTRIBUTING.md#running-your-build)) and run `escadre` in place of `npx escadre`.
 
 ## Getting Started
 
@@ -323,6 +323,8 @@ $ npx escadre status
 | Kimi Code | `@escadre/kimi` | Experimental |
 | Grok Build | `@escadre/grok-build` | Experimental |
 
+Grok Bot isn't supported: it has no configuration you can write. Grok Build, xAI's coding CLI, is.
+
 Experimental providers can't enforce every right yet. `plan` fails for each right a provider can't enforce, including the ones you leave out of `rights`, and tells you which levels work there. When something Escadre writes relies on behavior we haven't confirmed, `plan` warns you.
 
 Some tools load an agent's settings only after you trust its workspace, the first time you run them there. Escadre never relies on that trust for an agent's rights: anything that would only hold once you trust the folder is an error in `plan`. Trust the folder anyway, or the tool skips the tools and skills Escadre wrote.
@@ -413,8 +415,6 @@ With `--json`, Escadre never prompts, so `apply` and `destroy` need `--yes`. Exi
 Escadre is a CLI and a state file. There's no server to run and nothing to host. On a team, the state file lives in your git repository, next to your agents.
 
 Each provider package knows how to read and write its tool's native configuration, over SSH or through an API. Your providers keep running your agents and enforcing their permissions. Escadre writes the configuration, shows you the diff, and tells you when something drifts.
-
-For monitoring, `apply` connects each agent's telemetry to the tools you already use, through OpenTelemetry where the provider supports it.
 
 ## State
 
