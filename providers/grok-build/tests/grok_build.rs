@@ -151,7 +151,7 @@ fn reads_its_model_from_your_own_settings() {
         vec![error(
             "grok-build/no-model",
             "grok-build reads its model from your own settings, so Escadre can't set one for reviewer",
-            "remove model, and pick it when you start grok, e.g. grok -m <model>",
+            "remove model, and pick it when you start grok, for example grok -m <model>",
             &["model"],
         )]
     );

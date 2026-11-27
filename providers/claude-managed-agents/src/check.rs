@@ -62,7 +62,7 @@ pub fn check(agent: &AgentSpec) -> Vec<Diagnostic> {
     match &agent.model {
         None => push(
             Diagnostic::error(format!("{p}/needs-model"), format!("{p} needs a model"))
-                .with_fix("add model, e.g. model: claude-opus-5-5"),
+                .with_fix("add model, for example model: claude-opus-5-5"),
             at(&[]),
         ),
         Some(model) if !model_id(model) => push(
@@ -79,7 +79,7 @@ pub fn check(agent: &AgentSpec) -> Vec<Diagnostic> {
         push(
             Diagnostic::error(
                 format!("{p}/no-budget"),
-                format!("{p} has no spend limits per agent, but budget is set"),
+                format!("{p} has no spend limits Escadre can set, but budget is set"),
             )
             .with_fix(format!(
                 "remove budget, or move {a} to a provider that supports it"
@@ -236,7 +236,7 @@ pub fn check(agent: &AgentSpec) -> Vec<Diagnostic> {
         push(
             Diagnostic::warning(
                 format!("{p}/experimental"),
-                format!("{p} support for rights, which a session can override, is experimental"),
+                format!("Escadre's {p} support for rights, which a session can override, is experimental"),
             )
             .with_fix("start sessions with the agent's id and no agent_with_overrides, so they use its latest version"),
             at(&["rights".into()]),
@@ -378,7 +378,7 @@ pub fn check(agent: &AgentSpec) -> Vec<Diagnostic> {
         push(
             Diagnostic::warning(
                 format!("{p}/experimental"),
-                format!("{p} support for custom skills is experimental"),
+                format!("Escadre's {p} support for custom skills is experimental"),
             )
             .with_fix(format!(
                 "after apply, check that {a} lists {} in the account",

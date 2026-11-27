@@ -286,7 +286,7 @@ rejects! {
     rejects_a_scoped_name_that_isnt_official: agents("    provider: \"@acme/fake\"\n    role: ./roles/reviewer.md\n"), &[]
         => "provider/unknown", "unknown provider \"@acme/fake\"", Some("available providers: fake");
     rejects_a_missing_role: agents("    provider: fake\n    role: ./roles/missing.md\n"), &[]
-        => "role/not-found", "role file not found: ./roles/missing.md", None;
+        => "role/not-found", "can't find the role file ./roles/missing.md", None;
     rejects_a_skill_without_skill_md: agents(&format!("{REVIEWER}    skills: [./skills/empty]\n")), &[("skills/empty/notes.md", "x")]
         => "skill/no-skill-md", "./skills/empty has no SKILL.md", None;
     rejects_duplicate_skill_names: agents(&format!("{REVIEWER}    skills: [./skills/code-review, ./other/code-review]\n")),
@@ -599,4 +599,84 @@ fn accepts_the_long_name_of_a_built_in_provider() {
     );
     assert_eq!(out.diagnostics, vec![]);
     assert_eq!(out.agents[0].spec.provider, "fake");
+}
+
+/// `reviewer`'s diagnostics when its workspace is `workspace`, resolved with `home` as the home
+/// (`HOME` written in `workspace` is replaced by it), `on_ci` putting it on a target.
+fn workspace_diagnostics(workspace: &str, home: &std::path::Path, on_ci: bool) -> Vec<Diagnostic> {
+    let workspace = workspace.replace("HOME", &home.to_string_lossy());
+    let yaml = match on_ci {
+        true => format!(
+            "targets:\n  ci:\n    hosts: [x]\nagents:\n  reviewer:\n{REVIEWER}    on: ci\n    workspace: \"{workspace}\"\n"
+        ),
+        false => agents(&format!("{REVIEWER}    workspace: \"{workspace}\"\n")),
+    };
+    let dir = write_config(&yaml, FILES);
+    let loaded = load_config(&config_path(&dir), "escadre.yaml");
+    assert_eq!(loaded.diagnostics, vec![]);
+    let host = HostInfo {
+        home: home.to_string_lossy().into_owned(),
+        env: BTreeMap::new(),
+    };
+    resolve_config(&loaded.config.unwrap(), &resolver([fake().arc()]), &host).diagnostics
+}
+
+#[test]
+fn refuses_a_workspace_that_is_the_home() {
+    let t = |key: &str| escadre_provider::PathSegment::Key(key.into());
+    let base = write_fixture(&[("home/agents/reviewer/keep", "")]);
+    let home = base.path().join("home");
+    std::os::unix::fs::symlink(&home, base.path().join("link")).unwrap();
+    let link = base.path().join("link").to_string_lossy().into_owned();
+    let home_error = Diagnostic::error(
+        "workspace/home",
+        "its workspace is your home folder, so Escadre would write your own settings as the agent's",
+    )
+    .with_fix("use a folder under your home, such as ~/agents/reviewer")
+    .with_agent("reviewer");
+    for (workspace, on_ci) in [
+        ("~", false),
+        ("~/", false),
+        ("~/.", false),
+        ("~/agents/..", false),
+        ("HOME", false),
+        ("HOME/", false),
+        (link.as_str(), false),
+        ("~/", true),
+        ("~/agents/../", true),
+    ] {
+        let found = workspace_diagnostics(workspace, &home, on_ci);
+        let codes: Vec<(&str, Option<&str>, &str)> = found
+            .iter()
+            .map(|d| (d.code.as_str(), d.fix.as_deref(), d.message.as_str()))
+            .collect();
+        assert_eq!(
+            codes,
+            [(
+                home_error.code.as_str(),
+                home_error.fix.as_deref(),
+                home_error.message.as_str()
+            )],
+            "{workspace} on_ci={on_ci}"
+        );
+        assert_eq!(found[0].agent.as_deref(), Some("reviewer"));
+        assert_eq!(
+            found[0].path,
+            [t("agents"), t("reviewer"), t("workspace")],
+            "{workspace}"
+        );
+    }
+    for (workspace, on_ci) in [
+        ("~/agents/reviewer", false),
+        ("HOME/agents/reviewer", false),
+        ("./ws", false),
+        ("~/agents/reviewer", true),
+        ("/srv/agents/reviewer", true),
+    ] {
+        assert_eq!(
+            workspace_diagnostics(workspace, &home, on_ci),
+            vec![],
+            "{workspace}"
+        );
+    }
 }

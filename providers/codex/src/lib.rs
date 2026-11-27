@@ -108,7 +108,7 @@ impl Provider for Codex {
             found.push(
                 Diagnostic::error(
                     "codex/no-budget",
-                    "codex has no spend limits, but budget is set",
+                    "codex has no spend limits Escadre can set, but budget is set",
                 )
                 .with_fix(format!(
                     "remove budget, or move {name} to a provider that supports it"

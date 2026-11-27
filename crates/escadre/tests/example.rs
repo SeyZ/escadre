@@ -264,10 +264,10 @@ fn keeps_the_readme_channel_switch_true() {
         .code(1)
         .stdout("")
         .stderr(contains(
-            "    → add users to channels.support, e.g. users: [U024BE7LH]\n",
+            "    → add users to channels.support, for example users: [U024BE7LH]\n",
         ))
         .stderr(contains(
-            "    → add users to channels.alerts, e.g. users: [123456789]\n",
+            "    → add users to channels.alerts, for example users: [123456789]\n",
         ));
 
     std::fs::write(&config, patch(&yaml, diff)).unwrap();
@@ -276,7 +276,7 @@ fn keeps_the_readme_channel_switch_true() {
         .code(0)
         .stdout(readme_output(&readme, marker))
         .stderr(contains(
-            "hermes support for channels through one gateway per profile is experimental",
+            "Escadre's hermes support for channels through one gateway per profile is experimental",
         ));
     run(&["apply", "--yes"]).assert().code(1).stdout("");
     run(&["apply", "--yes", "--handover"])
@@ -368,7 +368,7 @@ fn keeps_the_readme_managed_agents_examples_true() {
         .assert()
         .code(0)
         .stdout(create)
-        .stderr("  ! researcher: ANTHROPIC_API_KEY isn't set, so plan skips the checks that need its value  escadre.yaml:7:5\n    → set it for a full plan; apply needs it\n");
+        .stderr("  ! researcher: ANTHROPIC_API_KEY isn't set, so plan skips the checks that need its value  escadre.yaml:7:5\n    → export it or add it to .env for a full plan; apply needs it\n");
     run(None, &["apply", "--yes"])
         .assert()
         .code(1)
@@ -478,7 +478,7 @@ fn keeps_the_readme_managed_agents_examples_true() {
         .assert()
         .code(0)
         .stdout(create)
-        .stderr("  ! researcher: PROD_ANTHROPIC_API_KEY isn't set, so plan skips the checks that need its value  escadre.yaml:3:5\n    → set it for a full plan; apply needs it\n");
+        .stderr("  ! researcher: PROD_ANTHROPIC_API_KEY isn't set, so plan skips the checks that need its value  escadre.yaml:3:5\n    → export it or add it to .env for a full plan; apply needs it\n");
     assert!(prod.calls().is_empty(), "nothing was sent without the key");
     run(Some(("PROD_ANTHROPIC_API_KEY", README_PROD_KEY)), &["apply", "--yes"])
         .assert()
@@ -636,6 +636,7 @@ fn lists_gemini_cli_as_an_experimental_provider() {
         .arg("validate")
         .assert()
         .code(0)
+        .stderr("  ! reviewer: gemini-cli may not ask before shell, web.fetch, web.search when escadre.yaml doesn't list them  escadre.yaml:6:5\n    → list them where gemini-cli can enforce them, or check its behavior after apply\n  ! reviewer: reviewer can get around its files.write rules through shell commands, which run without asking  escadre.yaml:6:5\n    → move reviewer to a provider that can deny shell or ask before it\n")
         .stdout("\n  ✓ escadre.yaml is valid (1 agent)\n");
 }
 
@@ -656,13 +657,14 @@ fn lists_cursor_as_an_experimental_provider() {
         "agents:\n  reviewer:\n    provider: \"@escadre/cursor\"\n    workspace: ./ws\n    role: ./reviewer.md\n    rights:\n      ask: [shell]\n",
     )
     .unwrap();
+    let unlisted = "  ! reviewer: cursor may not ask before files.write, web.search when escadre.yaml doesn't list them  escadre.yaml:6:5\n    → list them where cursor can enforce them, or check its behavior after apply\n";
     p.escadre()
         .arg("validate")
         .assert()
         .code(0)
+        .stderr(unlisted)
         .stdout("\n  ✓ escadre.yaml is valid (1 agent)\n");
     // Asking needs allowlist mode in your Cursor CLI config.
-    let unlisted = "  ! reviewer: cursor may not ask before files.write, web.search when escadre.yaml doesn't list them  escadre.yaml:6:5\n    → list them where cursor can enforce them, or check its behavior after apply\n";
     p.escadre()
         .arg("plan")
         .assert()
@@ -692,14 +694,14 @@ fn lists_cursor_as_an_experimental_provider() {
         .arg("plan")
         .assert()
         .code(0)
-        .stderr("  ! reviewer: cursor support for allowing shell with Shell(*) is experimental  escadre.yaml:11:7
+        .stderr("  ! reviewer: Escadre's cursor support for allowing shell with Shell(*) is experimental  escadre.yaml:11:7
     → check after apply that agent runs it without asking, or remove it from allow
   ! reviewer: cursor may not ask before files.write, web.search when escadre.yaml doesn't list them  escadre.yaml:10:5
     → list them where cursor can enforce them, or check its behavior after apply
   ! reviewer: Cursor's editor loads reviewer's MCP servers but not its rules, so they apply only to the agent command
     → use reviewer with agent, not in the editor
 ")
-        .stdout(contains("  + reviewer  cursor  create\n"));
+        .stdout("\n  + reviewer  cursor  create\n      + allow  shell\n\n  1 to create\n");
 }
 
 /// The README lists OpenCode as experimental under the package name the binary takes, and each
@@ -744,7 +746,7 @@ fn lists_opencode_as_an_experimental_provider() {
         .arg("plan")
         .assert()
         .code(0)
-        .stderr("  ! reviewer: opencode support for model variants (#…) is experimental  escadre.yaml:5:5\n    → it works on opencode 2.x; on 1.x, remove the #… from model\n")
+        .stderr("  ! reviewer: Escadre's opencode support for model variants (#…) is experimental  escadre.yaml:5:5\n    → it works on opencode 2.x; on 1.x, remove the #… from model\n")
         .stdout("\n  ~ reviewer  opencode  update\n      ~ opencode.json\n\n  1 to update\n");
     // Looking for OpenCode runs `opencode --version` and nothing else.
     let tools = Tools::new(&["opencode"]);
@@ -753,7 +755,7 @@ fn lists_opencode_as_an_experimental_provider() {
         .assert()
         .code(0)
         .stderr("")
-        .stdout("\n  ✓ escadre.yaml is valid (1 agent)\n  ! reviewer: opencode support for model variants (#…) is experimental  escadre.yaml:5:5\n    → it works on opencode 2.x; on 1.x, remove the #… from model\n  ✓ .escadre/state.json is readable (1 agent) and not in use\n  ✓ opencode 1.1.53 on this machine\n  ✓ 1 agent checked where it runs, nothing to report\n\n  All checks passed, 1 warning.\n");
+        .stdout("\n  ✓ escadre.yaml is valid (1 agent)\n  ! reviewer: Escadre's opencode support for model variants (#…) is experimental  escadre.yaml:5:5\n    → it works on opencode 2.x; on 1.x, remove the #… from model\n  ✓ .escadre/state.json is readable (1 agent) and not in use\n  ✓ opencode 1.1.53 on this machine\n  ✓ 1 agent checked where it runs, nothing to report\n\n  All checks passed, 1 warning.\n");
     let runs: Vec<String> = tools.runs().into_iter().map(|run| run.args).collect();
     assert_eq!(runs, ["--version"]);
     tools.assert_only_version();
@@ -802,7 +804,7 @@ fn lists_pi_as_an_experimental_provider() {
             "    url: https://mcp.example.com/mcp\n    headers:\n{lines}"
         ))
     };
-    let bearer = "  ! reviewer: pi support for a variable after Bearer in a header (tools.docs.headers.Authorization) is experimental  escadre.yaml:5:7\n    → check that the server accepts reviewer's calls after apply\n";
+    let bearer = "  ! reviewer: Escadre's pi support for a variable after Bearer in a header (tools.docs.headers.Authorization) is experimental  escadre.yaml:5:7\n    → check that the server accepts reviewer's calls after apply\n";
     // A whole variable, or one after `Bearer` in a header, is accepted.
     std::fs::write(
         p.path("escadre.yaml"),
@@ -927,7 +929,7 @@ fn lists_kimi_as_an_experimental_provider() {
             "    url: https://mcp.example.com/mcp\n    headers:\n      Authorization: \"{value}\"\n"
         )
     };
-    let started = "  ! reviewer: kimi support for agents started with kimi --agent-file is experimental  escadre.yaml:7:3\n    → start reviewer in ~/ws with kimi --agent-file .kimi-code/agents/reviewer.md; plain kimi doesn't load its rights\n";
+    let started = "  ! reviewer: Escadre's kimi support for agents started with kimi --agent-file is experimental  escadre.yaml:7:3\n    → start reviewer in ~/ws with kimi --agent-file .kimi-code/agents/reviewer.md; plain kimi doesn't load its rights\n";
     // The values go into `mcp.json`, mode 600 and git-ignored, and `plan` says the agent can read
     // them; `apply` prints the command to start the agent with.
     std::fs::write(
@@ -936,7 +938,7 @@ fn lists_kimi_as_an_experimental_provider() {
     )
     .unwrap();
     let plaintext = "  ! reviewer: .kimi-code/mcp.json in reviewer's workspace stores secrets in plaintext: DOCS_TOKEN, and reviewer can read it with its own file tools\n    → keep the workspace private (Escadre writes the file with mode 600 and lists it in .kimi-code/.gitignore)\n";
-    let untrusted = "  ! reviewer: kimi support for workspaces it hasn't been asked to trust is experimental\n    → after apply, start reviewer as kimi --agent-file shows, trust the folder if it asks, and check its tools\n";
+    let untrusted = "  ! reviewer: Escadre's kimi support for workspaces it hasn't been asked to trust is experimental\n    → after apply, start reviewer as kimi --agent-file shows, trust the folder if it asks, and check its tools\n";
     let out = p
         .escadre()
         .env("DOCS_TOKEN", "docs-example-456")
@@ -978,7 +980,7 @@ fn lists_kimi_as_an_experimental_provider() {
         (
             stdio("    args: [\"--token\", \"${DOCS_TOKEN}\"]\n"),
             "kimi would put ${DOCS_TOKEN} on the command line of tools.docs (args[1])  escadre.yaml:4:23",
-            "pass it through env instead, e.g. DOCS_TOKEN: ${DOCS_TOKEN}",
+            "pass it through env instead, for example DOCS_TOKEN: ${DOCS_TOKEN}",
         ),
         (
             "    url: https://mcp.example.com/${DOCS_TOKEN}\n".to_string(),
@@ -1022,7 +1024,7 @@ fn lists_kimi_as_an_experimental_provider() {
         .assert()
         .code(0)
         .stdout("\n  ✓ escadre.yaml is valid (1 agent)\n")
-        .stderr(format!("{started}  ! reviewer: kimi support for allowing MCP tools whose names hold characters other than letters and digits is experimental (docs.get_page)  escadre.yaml:13:7\n    → check after apply that kimi offers the tool\n"));
+        .stderr(format!("{started}  ! reviewer: Escadre's kimi support for allowing MCP tools whose names hold characters other than letters and digits is experimental (docs.get_page)  escadre.yaml:13:7\n    → check after apply that kimi offers the tool\n"));
     let out = p
         .escadre()
         .env("DOCS_TOKEN", "docs-example-456")
@@ -1057,12 +1059,12 @@ fn lists_kimi_as_an_experimental_provider() {
 /// claim of its note holds: the first `plan` says to trust the workspace, a `$` that doesn't start
 /// a `${NAME}` is refused, `web.search` must be allowed, your own settings and `GROK_CONFIG` stop
 /// `plan` when they could run an asked right without asking, and managed settings warn, a macOS
-/// managed preferences file with `Escadre can't read them`.
+/// managed preferences file with `Escadre can't read them`. It also says Grok Bot isn't supported.
 #[test]
 fn lists_grok_build_as_an_experimental_provider() {
     let readme = std::fs::read_to_string(repo().join("README.md")).unwrap();
     assert!(readme.contains(
-        "| Kimi Code | `@escadre/kimi` | Experimental |\n| Grok Build | `@escadre/grok-build` | Experimental |\n\nExperimental providers"
+        "| Kimi Code | `@escadre/kimi` | Experimental |\n| Grok Build | `@escadre/grok-build` | Experimental |\n\nGrok Bot isn't supported: it has no configuration you can write. Grok Build, xAI's coding CLI, is.\n\nExperimental providers"
     ));
     assert!(readme.contains(GROK_BUILD_NOTE), "{GROK_BUILD_NOTE}");
     let p = empty_project();
@@ -1250,14 +1252,14 @@ const EXPERIMENTAL: [(&str, &str, &str); 12] = [
         "    rights: {}\n",
         "  ! reviewer: gemini-cli may not ask before shell, web.fetch, web.search when escadre.yaml doesn't list them  escadre.yaml:6:5
     → list them where gemini-cli can enforce them, or check its behavior after apply
-  ! reviewer: gemini-cli support for workspace settings in folders it hasn't trusted is experimental
+  ! reviewer: Escadre's gemini-cli support for workspace settings in folders it hasn't trusted is experimental
     → after apply, run gemini in ~/agents/reviewer, trust the folder if it asks, and check /settings
 ",
     ),
     (
         "gemini-cli",
         "    rights:\n      allow: [files.read]\n      deny: [shell]\n",
-        "  ! reviewer: gemini-cli support for allowing files.read, which relies on Gemini CLI's built-in policy, is experimental  escadre.yaml:7:7
+        "  ! reviewer: Escadre's gemini-cli support for allowing files.read, which relies on Gemini CLI's built-in policy, is experimental  escadre.yaml:7:7
     → check that reviewer reads files without asking after apply, or remove files.read from allow
   ✕ reviewer: escadre can't deny shell on gemini-cli yet  escadre.yaml:8:7
     → remove it from deny, or move reviewer to a provider that can deny it
@@ -1277,7 +1279,7 @@ const EXPERIMENTAL: [(&str, &str, &str); 12] = [
     (
         "cursor",
         "    rights:\n      allow: [shell]\n      deny: [files.write]\n",
-        "  ! reviewer: cursor support for allowing shell with Shell(*) is experimental  escadre.yaml:7:7
+        "  ! reviewer: Escadre's cursor support for allowing shell with Shell(*) is experimental  escadre.yaml:7:7
     → check after apply that agent runs it without asking, or remove it from allow
   ✕ reviewer: escadre can't deny files.write on cursor yet  escadre.yaml:8:7
     → remove it from deny, or move reviewer to a provider that can deny it
@@ -1314,9 +1316,9 @@ const EXPERIMENTAL: [(&str, &str, &str); 12] = [
     (
         "kimi",
         "    rights: {}\n",
-        "  ! reviewer: kimi support for agents started with kimi --agent-file is experimental  escadre.yaml:2:3
+        "  ! reviewer: Escadre's kimi support for agents started with kimi --agent-file is experimental  escadre.yaml:2:3
     → start reviewer in ~/agents/reviewer with kimi --agent-file .kimi-code/agents/reviewer.md; plain kimi doesn't load its rights
-  ! reviewer: kimi support for workspaces it hasn't been asked to trust is experimental
+  ! reviewer: Escadre's kimi support for workspaces it hasn't been asked to trust is experimental
     → after apply, start reviewer as kimi --agent-file shows, trust the folder if it asks, and check its tools
 ",
     ),
@@ -1325,7 +1327,7 @@ const EXPERIMENTAL: [(&str, &str, &str); 12] = [
         "    rights:\n      ask: [shell]\n",
         "  ✕ reviewer: escadre can't make kimi ask before shell yet  escadre.yaml:7:7
     → move shell to allow (kimi's default mode still asks before it, unless you start kimi with --yolo or --auto) or to deny
-  ! reviewer: kimi support for agents started with kimi --agent-file is experimental  escadre.yaml:2:3
+  ! reviewer: Escadre's kimi support for agents started with kimi --agent-file is experimental  escadre.yaml:2:3
     → start reviewer in ~/agents/reviewer with kimi --agent-file .kimi-code/agents/reviewer.md; plain kimi doesn't load its rights
 ",
     ),
@@ -1339,7 +1341,7 @@ const EXPERIMENTAL: [(&str, &str, &str); 12] = [
     (
         "grok-build",
         "    rights:\n      allow: [shell, web.search]\n      ask: [files.write]\n",
-        "  ! reviewer: grok-build support for allowing shell with a bare Bash rule is experimental  escadre.yaml:7:7
+        "  ! reviewer: Escadre's grok-build support for allowing shell with a bare Bash rule is experimental  escadre.yaml:7:7
     → check after apply that grok runs it without asking, or remove it from allow
   ✕ reviewer: escadre can't make grok-build ask before files.write yet  escadre.yaml:8:7
     → remove it from ask; grok-build then asks on its own
@@ -1353,7 +1355,7 @@ const EXPERIMENTAL: [(&str, &str, &str); 12] = [
 #[test]
 fn keeps_the_readme_experimental_providers_true() {
     let readme = std::fs::read_to_string(repo().join("README.md")).unwrap();
-    assert!(readme.contains("| Grok Build | `@escadre/grok-build` | Experimental |\n\nExperimental providers can't enforce every right yet. `plan` fails for each right a provider can't enforce, including the ones you leave out of `rights`, and tells you which levels work there. When something Escadre writes relies on behavior we haven't confirmed, `plan` warns you.\n\n"));
+    assert!(readme.contains("| Grok Build | `@escadre/grok-build` | Experimental |\n\nGrok Bot isn't supported: it has no configuration you can write. Grok Build, xAI's coding CLI, is.\n\nExperimental providers can't enforce every right yet. `plan` fails for each right a provider can't enforce, including the ones you leave out of `rights`, and tells you which levels work there. When something Escadre writes relies on behavior that isn't confirmed yet, `plan` warns you.\n\n"));
     let experimental: Vec<String> = readme_providers(&readme)
         .into_iter()
         .filter(|(_, _, status)| status == "Experimental")
@@ -1544,4 +1546,138 @@ fn keeps_the_readme_import_path_example_true() {
     let runs: Vec<String> = tools.runs().into_iter().map(|run| run.name).collect();
     assert_eq!(runs, ["opencode"], "only import's detect ran it, once");
     tools.assert_only_version();
+}
+
+/// The code blocks of the README section under `heading`, up to the next `## ` heading.
+fn readme_blocks(readme: &str, heading: &str) -> Vec<String> {
+    let section = &readme[readme.find(heading).expect("README has the section")..];
+    let section = &section[..section[heading.len()..]
+        .find("\n## ")
+        .map_or(section.len(), |end| end + heading.len())];
+    section
+        .split("```\n")
+        .skip(1)
+        .step_by(2)
+        .map(str::to_string)
+        .collect()
+}
+
+/// Workspaces and Links: each output block is what the binary prints, and each claim between
+/// them holds: a link at a managed file in the workspace is replaced and its target left alone,
+/// and a tool's config outside the workspace that links into your dotfiles is written through
+/// the link, keeping its mode.
+#[test]
+fn keeps_the_readme_workspaces_and_links_true() {
+    let readme = std::fs::read_to_string(repo().join("README.md")).unwrap();
+    let blocks = readme_blocks(&readme, "### Workspaces and Links");
+    let [home, link, moved, gone] = blocks.as_slice() else {
+        panic!("{blocks:?}");
+    };
+    let tools = Tools::new(&["claude", "codex"]);
+    let agent = |provider: &str, workspace: &str| {
+        format!(
+            "version: 1\n\nagents:\n  reviewer:\n    provider: {provider}\n    workspace: {workspace}\n    role: ./roles/reviewer.md\n"
+        )
+    };
+    let p = empty_project();
+    std::fs::create_dir_all(p.path("roles")).unwrap();
+    std::fs::write(p.path("roles/reviewer.md"), "Review pull requests.\n").unwrap();
+    let plan = |p: &Project, config: &str| {
+        std::fs::write(p.path("escadre.yaml"), config).unwrap();
+        p.escadre_with(&tools).arg("plan").output().unwrap()
+    };
+    let home_folder = p.home.path().to_str().unwrap().to_string();
+    for workspace in ["\"~\"", "~/", home_folder.as_str()] {
+        let out = plan(&p, &agent("claude-code", workspace));
+        assert_eq!(out.status.code(), Some(1), "{workspace}");
+        assert_eq!(String::from_utf8(out.stderr).unwrap(), *home, "{workspace}");
+    }
+
+    // A folder in the workspace that is a link.
+    let elsewhere = p.home.path().join("elsewhere");
+    std::fs::create_dir_all(&elsewhere).unwrap();
+    std::fs::create_dir_all(p.path("agents/reviewer")).unwrap();
+    std::os::unix::fs::symlink(&elsewhere, p.path("agents/reviewer/.claude")).unwrap();
+    let out = plan(&p, &agent("claude-code", "./agents/reviewer"));
+    assert_eq!(out.status.code(), Some(1));
+    assert_eq!(String::from_utf8(out.stderr).unwrap(), *link);
+    std::fs::remove_file(p.path("agents/reviewer/.claude")).unwrap();
+    p.escadre_with(&tools)
+        .args(["apply", "--yes"])
+        .assert()
+        .code(0);
+
+    // A managed file replaced with a link becomes a file again; its target is left alone.
+    let mine = p.home.path().join("mine.md");
+    std::fs::write(&mine, "mine\n").unwrap();
+    std::fs::remove_file(p.path("agents/reviewer/CLAUDE.md")).unwrap();
+    std::os::unix::fs::symlink(&mine, p.path("agents/reviewer/CLAUDE.md")).unwrap();
+    p.escadre_with(&tools)
+        .args(["apply", "--yes"])
+        .assert()
+        .code(0);
+    let claude = std::fs::symlink_metadata(p.path("agents/reviewer/CLAUDE.md")).unwrap();
+    assert!(claude.file_type().is_file());
+    assert_eq!(std::fs::read_to_string(&mine).unwrap(), "mine\n");
+
+    // The workspace now resolves to another folder: the removal is refused.
+    std::fs::rename(p.path("agents/reviewer"), p.path("agents/old")).unwrap();
+    std::fs::create_dir_all(p.path("agents/other")).unwrap();
+    for name in ["CLAUDE.md", ".mcp.json"] {
+        let _ = std::fs::copy(
+            p.path(&format!("agents/old/{name}")),
+            p.path(&format!("agents/other/{name}")),
+        );
+    }
+    std::os::unix::fs::symlink("other", p.path("agents/reviewer")).unwrap();
+    let out = p
+        .escadre_with(&tools)
+        .args(["destroy", "--yes"])
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(1));
+    assert_eq!(String::from_utf8(out.stderr).unwrap(), *moved);
+
+    // A file already gone: destroy says so, on stderr.
+    std::fs::remove_file(p.path("agents/reviewer")).unwrap();
+    std::fs::rename(p.path("agents/old"), p.path("agents/reviewer")).unwrap();
+    std::fs::remove_file(p.path("agents/reviewer/CLAUDE.md")).unwrap();
+    let out = p
+        .escadre_with(&tools)
+        .args(["destroy", "--yes"])
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(0));
+    assert_eq!(String::from_utf8(out.stderr).unwrap(), *gone);
+
+    // A tool's config in the home that links into dotfiles: written through, mode kept.
+    let p = empty_project();
+    std::fs::create_dir_all(p.path("roles")).unwrap();
+    std::fs::write(p.path("roles/reviewer.md"), "Review pull requests.\n").unwrap();
+    let dotfiles = p.home.path().join("dotfiles/config.toml");
+    std::fs::create_dir_all(dotfiles.parent().unwrap()).unwrap();
+    std::fs::write(&dotfiles, "model = \"x\"\n").unwrap();
+    std::fs::set_permissions(&dotfiles, std::fs::Permissions::from_mode(0o640)).unwrap();
+    std::fs::create_dir_all(p.home.path().join(".codex")).unwrap();
+    let config = p.home.path().join(".codex/config.toml");
+    std::os::unix::fs::symlink("../dotfiles/config.toml", &config).unwrap();
+    std::fs::write(p.path("escadre.yaml"), agent("codex", "./agents/reviewer")).unwrap();
+    p.escadre_with(&tools)
+        .args(["apply", "--yes"])
+        .assert()
+        .code(0);
+    assert!(
+        std::fs::symlink_metadata(&config)
+            .unwrap()
+            .file_type()
+            .is_symlink()
+    );
+    let written = std::fs::metadata(&dotfiles).unwrap();
+    assert_eq!(written.permissions().mode() & 0o777, 0o640);
+    assert!(
+        std::fs::read_to_string(&dotfiles)
+            .unwrap()
+            .contains("trust_level = \"trusted\"")
+    );
+    assert!(readme.contains("Outside the workspace, links are followed: when your tool's config in your home, such as `~/.codex/config.toml`, links into your dotfiles, Escadre writes the file the link points to, keeps its mode, and leaves the link in place."));
 }

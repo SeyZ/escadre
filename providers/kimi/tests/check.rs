@@ -118,7 +118,7 @@ fn reads_its_model_from_your_own_settings() {
             error(
                 "kimi/no-model",
                 "kimi reads its model from your own settings, so Escadre can't set one for reviewer",
-                "remove model, and pick it when you start kimi, e.g. kimi --model <alias>",
+                "remove model, and pick it when you start kimi, for example kimi --model <alias>",
                 at(&["model"]),
             ),
             reviewer_started(),

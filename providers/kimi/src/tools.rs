@@ -144,7 +144,7 @@ pub(crate) fn check(agent: &AgentSpec) -> Vec<Diagnostic> {
                 .with_fix(match hidden {
                     true => "pass it through env instead, where Escadre writes its value in".to_string(),
                     false => format!(
-                        "pass it through env instead, e.g. {variable}: ${{{variable}}}"
+                        "pass it through env instead, for example {variable}: ${{{variable}}}"
                     ),
                 }),
                 None => Diagnostic::error(

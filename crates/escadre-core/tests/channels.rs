@@ -100,13 +100,13 @@ fn checks_ids_lists_and_direct_messages() {
             "  support:\n    type: slack\n    token: ${SLACK_BOT_TOKEN}\n    app_token: ${SLACK_APP_TOKEN}\n    channel: \"#support\"\n    users: [bob, U024BE7LH, U024BE7LH]\n    dm_only: true\n  alerts:\n    type: telegram\n    token: ${ALERTS_BOT_TOKEN}\n    chats: [team, -1001234567890, \"-01\"]\n    users: [\"@bob\", 123456789, 1234567890123456789]\n  quiet:\n    type: telegram\n    token: ${QUIET_BOT_TOKEN}\n    users: []\n    chats: [-100]\n    dm_only: true\n"
         ),
         [
-            "channel/bad-id | - | \"#support\" isn't a Slack channel ID | copy the ID from the channel's details in Slack, e.g. C0123456789 | 6:5",
-            "channel/bad-id | - | \"bob\" isn't a Slack user ID | copy the member ID from the person's Slack profile, e.g. U024BE7LH | 7:13",
+            "channel/bad-id | - | \"#support\" isn't a Slack channel ID | copy the ID from the channel's details in Slack, for example C0123456789 | 6:5",
+            "channel/bad-id | - | \"bob\" isn't a Slack user ID | copy the member ID from the person's Slack profile, for example U024BE7LH | 7:13",
             "channel/duplicate-id | - | U024BE7LH appears twice in channels.support.users | - | 7:29",
             "channel/dm-only-place | - | channels.support can't be dm_only and limited to a channel | remove dm_only or channel | 8:5",
-            "channel/bad-id | - | \"team\" isn't a Telegram chat ID | use the numeric ID, e.g. -1001234567890 | 12:13",
-            "channel/bad-id | - | \"-01\" isn't a Telegram chat ID | use the numeric ID, e.g. -1001234567890 | 12:35",
-            "channel/bad-id | - | \"@bob\" isn't a Telegram user ID | use the numeric ID, e.g. 123456789 | 13:13",
+            "channel/bad-id | - | \"team\" isn't a Telegram chat ID | use the numeric ID, for example -1001234567890 | 12:13",
+            "channel/bad-id | - | \"-01\" isn't a Telegram chat ID | use the numeric ID, for example -1001234567890 | 12:35",
+            "channel/bad-id | - | \"@bob\" isn't a Telegram user ID | use the numeric ID, for example 123456789 | 13:13",
             "channel/empty-list | - | channels.quiet.users is empty | list at least one, or remove users | 17:5",
             "channel/dm-only-place | - | channels.quiet can't be dm_only and limited to a channel | remove dm_only or chats | 19:5",
         ]
@@ -243,7 +243,7 @@ fn says_what_a_provider_cant_do_with_channels() {
         [
             "picky/channel-place | support | picky can't keep a Slack bot to one channel | remove channel from channels.support, or move support to a provider that can | 6:5",
             "picky/channel-users | support | picky can't limit who talks to a channel | remove users from channels.support, or move support to a provider that can | 7:5",
-            "strict/channel-needs-users | helper | strict answers nobody on help unless you list users | add users to channels.help, e.g. users: [U024BE7LH] | 12:3",
+            "strict/channel-needs-users | helper | strict answers nobody on help unless you list users | add users to channels.help, for example users: [U024BE7LH] | 12:3",
             "strict/channel-place | ops | strict can't limit a Telegram bot to some chats | remove chats from channels.ops, or move ops to a provider that can | 22:5",
             "picky/channel-dm-only | support | picky can't limit a channel to direct messages | remove dm_only from channels.dms, or move support to a provider that can | 28:5",
             "picky/channel-type | support | picky can't listen to telegram channels | remove alerts from listens, or move support to a provider that can | 33:24",
@@ -278,7 +278,7 @@ fn needs_users_on_telegram_when_the_provider_needs_them() {
     assert_eq!(
         shown(&out.channel_diagnostics),
         [
-            "strict/channel-needs-users | oncall | strict answers nobody on alerts unless you list users | add users to channels.alerts, e.g. users: [123456789] | 2:3"
+            "strict/channel-needs-users | oncall | strict answers nobody on alerts unless you list users | add users to channels.alerts, for example users: [123456789] | 2:3"
         ]
     );
     let none = resolve(
@@ -417,9 +417,9 @@ fn warns_once_per_agent_and_key_about_experimental_support() {
     assert_eq!(
         shown(&out.channel_diagnostics),
         [
-            "trying/experimental | oncall | trying support for Telegram chat limits is experimental | test it after apply, or remove chats from channels.ops | 5:5",
-            "trying/experimental | oncall | trying support for channels through one gateway per profile is experimental | test it after apply, or remove ops from listens | 13:15",
-            "trying/experimental | oncall | trying support for channels through one gateway per profile is experimental | test it after apply, or remove alerts from listens | 13:20",
+            "trying/experimental | oncall | Escadre's trying support for Telegram chat limits is experimental | test it after apply, or remove chats from channels.ops | 5:5",
+            "trying/experimental | oncall | Escadre's trying support for channels through one gateway per profile is experimental | test it after apply, or remove ops from listens | 13:15",
+            "trying/experimental | oncall | Escadre's trying support for channels through one gateway per profile is experimental | test it after apply, or remove alerts from listens | 13:20",
         ]
     );
     assert_eq!(out.agents.len(), 1, "warnings don't stop the agent");
@@ -454,7 +454,7 @@ fn uses_a_channel_listed_twice_once_and_reports_capability_diagnostics_once() {
     assert_eq!(
         shown(&out.channel_diagnostics),
         [
-            "picky/experimental | oncall | picky support for chat limits is experimental | test it after apply, or remove chats from channels.ops | 5:5",
+            "picky/experimental | oncall | Escadre's picky support for chat limits is experimental | test it after apply, or remove chats from channels.ops | 5:5",
             "channel/listed-twice | oncall | oncall lists channel \"ops\" twice | - | 10:20",
             "channel/listed-twice | oncall | oncall lists channel \"ops\" twice | - | 10:25",
         ]

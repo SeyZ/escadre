@@ -164,7 +164,7 @@ fn takes_values_from_the_environment_first_then_env_next_to_the_config() {
                 "secret/unresolved",
                 "ALERTS_BOT_TOKEN isn't set, so plan skips the checks that need its value"
             )
-            .with_fix("set it for a full plan; apply needs it")
+            .with_fix("export it or add it to .env for a full plan; apply needs it")
             .with_agent("oncall")
             .with_path(vec!["channels".into(), "alerts".into(), "token".into()])
             .with_location(at(8, 5))

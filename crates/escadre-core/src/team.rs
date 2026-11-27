@@ -255,7 +255,7 @@ pub(crate) fn state_diagnostics(state: Option<&RawState>) -> Vec<Diagnostic> {
         found.push(
             Diagnostic::error("state/bad-prefix", message)
                 .with_fix(
-                    "use refs/ and lowercase names other than state and lock, e.g. refs/escadre/eu",
+                    "use refs/ and lowercase names other than state and lock, for example refs/escadre/eu",
                 )
                 .with_path(at(&["state", "prefix"])),
         );
@@ -456,11 +456,12 @@ fn bad_id(kind: ChannelKind, id: &str) -> Option<Diagnostic> {
     let (what, fix) = match kind {
         ChannelKind::Slack if !is_slack_user(id) => (
             "a Slack member ID",
-            "copy the member ID from the person's Slack profile, e.g. U024BE7LH",
+            "copy the member ID from the person's Slack profile, for example U024BE7LH",
         ),
-        ChannelKind::Telegram if !is_telegram_user(id) => {
-            ("a Telegram user ID", "use the numeric ID, e.g. 123456789")
-        }
+        ChannelKind::Telegram if !is_telegram_user(id) => (
+            "a Telegram user ID",
+            "use the numeric ID, for example 123456789",
+        ),
         _ => return None,
     };
     let message = match quoted(id) {

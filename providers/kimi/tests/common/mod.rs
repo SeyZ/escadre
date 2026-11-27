@@ -322,7 +322,7 @@ pub fn strings(items: &[&str]) -> Vec<String> {
 pub fn started(name: &str, workspace: &str) -> Diagnostic {
     Diagnostic::warning(
         "kimi/experimental",
-        "kimi support for agents started with kimi --agent-file is experimental",
+        "Escadre's kimi support for agents started with kimi --agent-file is experimental",
     )
     .with_fix(format!(
         "start {name} in {workspace} with kimi --agent-file .kimi-code/agents/{name}.md; plain kimi doesn't load its rights"
@@ -340,7 +340,7 @@ pub fn reviewer_started() -> Diagnostic {
 pub fn project_skills() -> Diagnostic {
     Diagnostic::warning(
         "kimi/experimental",
-        "kimi support for project skills in .kimi-code/skills is experimental",
+        "Escadre's kimi support for project skills in .kimi-code/skills is experimental",
     )
     .with_fix("check that kimi lists reviewer's skills after apply")
     .with_agent("reviewer")

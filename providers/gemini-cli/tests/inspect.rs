@@ -245,7 +245,7 @@ fn untrusted() -> Diagnostic {
     on_agent(
         Diagnostic::warning(
             "gemini-cli/experimental",
-            "gemini-cli support for workspace settings in folders it hasn't trusted is experimental",
+            "Escadre's gemini-cli support for workspace settings in folders it hasn't trusted is experimental",
         )
         .with_fix(
             "after apply, run gemini in ~/agents/reviewer, trust the folder if it asks, and check /settings",

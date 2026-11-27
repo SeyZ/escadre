@@ -23,7 +23,7 @@ use serde_json::{Value, json};
 use tempfile::TempDir;
 
 /// What `validate` says of `researcher`, which lists its rights (M6's experimental rights).
-const RIGHTS_WARNING: &str = "  ! researcher: claude-managed-agents support for rights, which a session can override, is experimental  escadre.yaml:41:5
+const RIGHTS_WARNING: &str = "  ! researcher: Escadre's claude-managed-agents support for rights, which a session can override, is experimental  escadre.yaml:41:5
     → start sessions with the agent's id and no agent_with_overrides, so they use its latest version
 ";
 

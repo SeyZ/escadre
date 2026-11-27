@@ -133,7 +133,7 @@ fn imports_an_agent_from_the_account_only_when_you_ask() {
         (
             Some(0),
             "\n  No drift. Everything matches the last apply.\n".into(),
-            "  ! researcher: claude-managed-agents support for rights, which a session can override, is experimental  escadre.yaml:8:5\n    → start sessions with the agent's id and no agent_with_overrides, so they use its latest version\n".into()
+            "  ! researcher: Escadre's claude-managed-agents support for rights, which a session can override, is experimental  escadre.yaml:8:5\n    → start sessions with the agent's id and no agent_with_overrides, so they use its latest version\n".into()
         )
     );
     assert!(only_gets(&server, before), "import sends only GETs");

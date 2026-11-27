@@ -475,7 +475,7 @@ fn stops_on_the_configs_errors_and_leaves_its_warnings_to_validate() {
     let validate = p.escadre().arg("validate").output().unwrap();
     let warnings = String::from_utf8(validate.stderr).unwrap();
     assert!(
-        warnings.contains("  ! researcher: claude-managed-agents support for rights"),
+        warnings.contains("  ! researcher: Escadre's claude-managed-agents support for rights"),
         "{warnings}"
     );
     assert_eq!(owners(&mut p.escadre(), &[]).2, "");
@@ -490,7 +490,7 @@ fn stops_on_the_configs_errors_and_leaves_its_warnings_to_validate() {
     let validate = p.escadre().arg("validate").output().unwrap();
     let all = String::from_utf8(validate.stderr).unwrap();
     assert!(
-        all.contains("  ! researcher: claude-managed-agents"),
+        all.contains("  ! researcher: Escadre's claude-managed-agents"),
         "{all}"
     );
     assert_eq!(
@@ -569,14 +569,14 @@ fn describes_owners_and_add_in_help_and_takes_add_nowhere_else() {
     );
     assert!(
         help.lines()
-            .any(|l| l.trim_start().starts_with("--add <OWNER>  ")
+            .any(|l| l.trim_start().starts_with("--add <owner>  ")
                 && l.ends_with("  Also list this owner on every line")),
         "{help}"
     );
     let (code, stdout, stderr) = owners(&mut p.escadre(), &["--add"]);
     assert_eq!((code, stdout), (Some(1), String::new()));
     assert!(
-        stderr.contains("a value is required for '--add <OWNER>'"),
+        stderr.contains("a value is required for '--add <owner>'"),
         "{stderr}"
     );
     let out = p

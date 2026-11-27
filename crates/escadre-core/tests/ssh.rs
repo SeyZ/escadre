@@ -56,11 +56,11 @@ fn args(list: &[&str]) -> Vec<String> {
 fn builds_ssh_arguments_with_the_host_after_dashes() {
     assert_eq!(
         ssh_args(&ci2(), "true", None).join(" "),
-        "-o BatchMode=yes -o ConnectTimeout=10 -p 2222 -i /keys/ci -l deploy -- ci-2.internal true"
+        "-o BatchMode=yes -o ConnectTimeout=10 -o ServerAliveInterval=15 -o ServerAliveCountMax=4 -p 2222 -i /keys/ci -l deploy -- ci-2.internal true"
     );
     assert_eq!(
         ssh_args(&ci1(), "true", Some("/tmp/escadre-1-%C")).join(" "),
-        "-o BatchMode=yes -o ConnectTimeout=10 -o ControlMaster=auto -o ControlPath=/tmp/escadre-1-%C -o ControlPersist=60 -- ci-1.internal true"
+        "-o BatchMode=yes -o ConnectTimeout=10 -o ServerAliveInterval=15 -o ServerAliveCountMax=4 -o ControlMaster=auto -o ControlPath=/tmp/escadre-1-%C -o ControlPersist=60 -- ci-1.internal true"
     );
     let one = ssh_args(&ci1(), "cat '/a b'", None);
     assert_eq!(
@@ -91,6 +91,27 @@ fn round_trips_paths_with_spaces_and_single_quotes() {
     assert!(!std::path::Path::new(&format!("{path}.escadre-tmp")).exists());
     fs.write(path, "").unwrap();
     assert_eq!(fs.read(path), Ok(Some(String::new())));
+}
+
+#[test]
+fn replaces_a_link_planted_at_the_temp_path_instead_of_writing_through_it() {
+    let (_root, home, fs) = remote();
+    let ws = home.join("agents/reviewer");
+    std::fs::create_dir_all(&ws).unwrap();
+    let victim = home.join("victim");
+    std::fs::write(&victim, "mine\n").unwrap();
+    let path = ws.join("CLAUDE.md").to_string_lossy().into_owned();
+    std::os::unix::fs::symlink("../../victim", format!("{path}.escadre-tmp")).unwrap();
+    fs.write(&path, "managed\n").unwrap();
+    assert_eq!(std::fs::read_to_string(&victim).unwrap(), "mine\n");
+    assert_eq!(fs.read(&path), Ok(Some("managed\n".into())));
+    assert!(
+        std::fs::symlink_metadata(&path)
+            .unwrap()
+            .file_type()
+            .is_file()
+    );
+    assert!(!std::path::Path::new(&format!("{path}.escadre-tmp")).exists());
 }
 
 #[test]
@@ -744,4 +765,47 @@ fn shows_what_a_host_wrote_on_stderr_only_as_its_runner_does() {
     assert_eq!(SpawnSsh::default().show("xoxb-1"), "xoxb-1");
     let masking = SpawnSsh::default().masking(Arc::new(|line: &str| line.replace("xoxb", "<x>")));
     assert_eq!(masking.show("xoxb-1"), "<x>-1");
+}
+
+#[test]
+fn keeps_the_mode_of_the_file_a_remote_write_replaces() {
+    use std::os::unix::fs::PermissionsExt;
+    let (_root, home, fs) = remote();
+    let path = home.join("ws/run.sh");
+    std::fs::create_dir_all(home.join("ws")).unwrap();
+    std::fs::write(&path, "old\n").unwrap();
+    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o750)).unwrap();
+    let shown = path.to_string_lossy().into_owned();
+    fs.write(&shown, "new\n").unwrap();
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), "new\n");
+    let mode = std::fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+    assert_eq!(mode, 0o750);
+    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
+    fs.write(&shown, "again\n").unwrap();
+    let mode = std::fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+    assert_eq!(mode, 0o600);
+}
+
+#[test]
+fn keeps_only_the_permission_bits_of_the_file_a_remote_write_replaces() {
+    use std::os::unix::fs::PermissionsExt;
+    let (_root, home, fs) = remote();
+    std::fs::create_dir_all(home.join("ws")).unwrap();
+    for (before, after) in [
+        (0o4755, 0o755),
+        (0o2755, 0o755),
+        (0o1755, 0o755),
+        (0o2750, 0o750),
+    ] {
+        let path = home.join("ws/run.sh");
+        std::fs::write(&path, "old\n").unwrap();
+        if std::fs::set_permissions(&path, std::fs::Permissions::from_mode(before)).is_err() {
+            continue;
+        }
+        let shown = path.to_string_lossy().into_owned();
+        assert_eq!(fs.write(&shown, "new\n"), Ok(()), "{before:o}");
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "new\n");
+        let mode = std::fs::metadata(&path).unwrap().permissions().mode() & 0o7777;
+        assert_eq!(mode, after, "{before:o}");
+    }
 }

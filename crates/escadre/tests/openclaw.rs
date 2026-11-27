@@ -595,7 +595,7 @@ fn plans_and_checks_drift_without_any_secret_set() {
     assert_eq!(with_values(&["apply", "--yes"]).status.code(), Some(0));
     let unresolved = |name: &str, at: &str| {
         format!(
-            "  ! support: {name} isn't set, so plan skips the checks that need its value  escadre.yaml:{at}\n    → set it for a full plan; apply needs it\n"
+            "  ! support: {name} isn't set, so plan skips the checks that need its value  escadre.yaml:{at}\n    → export it or add it to .env for a full plan; apply needs it\n"
         )
     };
     let warnings = format!(
@@ -1085,4 +1085,64 @@ fn refuses_one_value_for_a_slack_channels_two_tokens_before_writing_anything() {
         BEFORE
     );
     assert!(!p.path(".escadre/state.json").exists());
+}
+
+/// DECISIONS 184 (b), fix I3's key-level JSON row: removing the agent's entries from
+/// `openclaw.json` is refused once `~/.openclaw` leads to another folder.
+#[test]
+fn refuses_to_remove_its_entries_once_the_openclaw_folder_leads_elsewhere() {
+    let p = openclaw_project(CONFIG);
+    let run = |args: &[&str]| {
+        let out = p
+            .escadre()
+            .envs(VALUES.iter().copied())
+            .args(args)
+            .output()
+            .unwrap();
+        (out.status.code(), String::from_utf8(out.stderr).unwrap())
+    };
+    assert_eq!(run(&["apply", "--yes"]).0, Some(0));
+    let folder = p.home.path().join(".openclaw");
+    let outside = p.home.path().join("outside");
+    std::fs::create_dir_all(&outside).unwrap();
+    std::fs::copy(folder.join("openclaw.json"), outside.join("openclaw.json")).unwrap();
+    let theirs = std::fs::read_to_string(outside.join("openclaw.json")).unwrap();
+    std::fs::rename(&folder, p.home.path().join(".openclaw.orig")).unwrap();
+    std::os::unix::fs::symlink(&outside, &folder).unwrap();
+    let (code, stderr) = run(&["destroy", "--yes"]);
+    assert_eq!(code, Some(1), "{stderr}");
+    assert!(
+        stderr.contains("now resolves to another folder than the one Escadre wrote to"),
+        "{stderr}"
+    );
+    assert_eq!(
+        std::fs::read_to_string(outside.join("openclaw.json")).unwrap(),
+        theirs
+    );
+}
+
+/// DECISIONS 184 (a): a link at `openclaw.json` is replaced by its private write, so the folder
+/// recorded is the one the file is in now, and destroy then removes the agent's entries.
+#[test]
+fn records_the_folder_a_private_write_left_the_file_in() {
+    let p = openclaw_project(CONFIG);
+    let config = p.home.path().join(".openclaw/openclaw.json");
+    let dotfiles = p.home.path().join("dotfiles");
+    std::fs::create_dir_all(&dotfiles).unwrap();
+    std::fs::rename(&config, dotfiles.join("openclaw.json")).unwrap();
+    std::os::unix::fs::symlink(dotfiles.join("openclaw.json"), &config).unwrap();
+    let run = |args: &[&str]| {
+        let out = p
+            .escadre()
+            .envs(VALUES.iter().copied())
+            .args(args)
+            .output()
+            .unwrap();
+        (out.status.code(), String::from_utf8(out.stderr).unwrap())
+    };
+    assert_eq!(run(&["apply", "--yes"]).0, Some(0));
+    assert!(std::fs::symlink_metadata(&config).unwrap().is_file());
+    let (code, stderr) = run(&["destroy", "--yes"]);
+    assert_eq!(code, Some(0), "{stderr}");
+    assert_eq!(std::fs::read_to_string(&config).unwrap(), BEFORE);
 }

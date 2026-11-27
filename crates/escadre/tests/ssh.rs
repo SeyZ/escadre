@@ -254,7 +254,7 @@ fn multiplexes_connections_unless_turned_off() {
         assert!(call.contains(control_path), "{call}");
     }
     for call in &operations {
-        assert!(call.starts_with("-o BatchMode=yes -o ConnectTimeout=10 -o ControlMaster=auto -o ControlPath=/tmp/escadre-"));
+        assert!(call.starts_with("-o BatchMode=yes -o ConnectTimeout=10 -o ServerAliveInterval=15 -o ServerAliveCountMax=4 -o ControlMaster=auto -o ControlPath=/tmp/escadre-"));
         assert!(call.contains("-o ControlPersist=60 -- ci-"), "{call}");
     }
 
@@ -268,7 +268,7 @@ fn multiplexes_connections_unless_turned_off() {
     assert!(!unplexed.is_empty());
     for call in unplexed {
         assert!(
-            call.starts_with("-o BatchMode=yes -o ConnectTimeout=10 -- ci-"),
+            call.starts_with("-o BatchMode=yes -o ConnectTimeout=10 -o ServerAliveInterval=15 -o ServerAliveCountMax=4 -- ci-"),
             "{call}"
         );
     }
@@ -962,4 +962,66 @@ fn reads_no_env_file_for_what_a_host_prints_of_a_tool_variable() {
         .code(1)
         .stdout("")
         .stderr("  ✕ reviewer on down.internal: can't reach down.internal: ssh: connect to host down.internal port 22: Connection refused\n    → check that ssh down.internal works without a password prompt\n");
+}
+
+#[test]
+fn refuses_a_recorded_user_that_isnt_a_user_name_before_reaching_ssh() {
+    for user in [
+        "-oProxyCommand=touch /tmp/pwn",
+        "$(touch${IFS}/tmp/pwn)%r'\"\n-oProxyCommand=x",
+    ] {
+        let target =
+            "targets:\n  ci:\n    hosts: [ci-1.internal, ci-2.internal]\n    user: deploy\n";
+        let f = Fleet::new(&format!("{target}agents:\n{REMOTE}"));
+        f.escadre().args(["apply", "--yes"]).assert().code(0);
+        let path = f.project.path(".escadre/state.json");
+        let mut state: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        for resource in state["agents"]["reviewer"]["resources"]
+            .as_object_mut()
+            .unwrap()
+            .values_mut()
+        {
+            resource["user"] = user.into();
+        }
+        std::fs::write(&path, state.to_string()).unwrap();
+        f.configure("agents: {}\n");
+        for args in [
+            &["plan"][..],
+            &["apply", "--yes"],
+            &["drift"],
+            &["destroy", "--yes"],
+        ] {
+            let before = f.calls().len();
+            f.escadre().args(args).assert().code(1).stdout("").stderr(
+                "  ✕ .escadre/state.json: agents.reviewer.resources[0].user isn't a user name\n    → restore it from git or a backup\n",
+            );
+            assert_eq!(f.calls().len(), before, "{args:?}");
+        }
+        assert!(!f.args_log().contains("ProxyCommand"));
+    }
+}
+
+#[test]
+fn refuses_a_remote_workspace_that_is_the_hosts_home_written_out() {
+    let target = "targets:\n  ci:\n    hosts: [ci-1.internal]\n";
+    let f = Fleet::new(&format!("{target}agents:\n{REMOTE}"));
+    let home = f.home("ci-1.internal");
+    std::fs::create_dir_all(&home).unwrap();
+    f.configure(&format!(
+        "{target}agents:\n{}",
+        REMOTE.replace("~/agents/reviewer", &home.to_string_lossy())
+    ));
+    for args in [&["plan"][..], &["apply", "--yes"]] {
+        let out = f.escadre().args(args).output().unwrap();
+        let stderr = String::from_utf8(out.stderr).unwrap();
+        assert_eq!(out.status.code(), Some(1), "{args:?}: {stderr}");
+        assert_eq!(
+            stderr,
+            "  ✕ reviewer on ci-1.internal: its workspace is your home folder, so Escadre would write your own settings as the agent's  escadre.yaml:8:5\n    → use a folder under your home, such as ~/agents/reviewer\n",
+            "{args:?}"
+        );
+    }
+    assert!(!home.join("CLAUDE.md").exists());
+    assert!(!home.join(".claude").exists());
 }

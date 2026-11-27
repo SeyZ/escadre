@@ -816,7 +816,7 @@ fn hashed() -> Vec<(AgentSpec, Vec<Row>)> {
     };
     let experimental = row(
         "openclaw/experimental",
-        "openclaw support for workspace skills is experimental",
+        "Escadre's openclaw support for workspace skills is experimental",
         "check that support lists its skills after apply",
         "agents.support.skills",
     );
@@ -1016,7 +1016,7 @@ fn has_no_spend_limits_and_no_tools_of_its_own() {
         [
             row(
                 "openclaw/no-budget",
-                "openclaw has no spend limits, but budget is set",
+                "openclaw has no spend limits Escadre can set, but budget is set",
                 "remove budget, or move support to a provider that supports it",
                 "agents.support.budget"
             ),
@@ -1114,7 +1114,7 @@ fn calls_workspace_skills_experimental() {
         codes(&agent),
         [row(
             "openclaw/experimental",
-            "openclaw support for workspace skills is experimental",
+            "Escadre's openclaw support for workspace skills is experimental",
             "check that support lists its skills after apply",
             "agents.support.skills"
         )]

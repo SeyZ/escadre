@@ -34,11 +34,13 @@ pub fn detect(ctx: &DetectContext) -> Detection {
                 Diagnostic::warning(
                     "hermes/not-set-up",
                     format!(
-                        "hermes is on PATH, but {} doesn't exist, so Hermes Agent hasn't run here",
+                        "can't find {}, so Hermes Agent hasn't run here",
                         tilde(&config, &ctx.host.home)
                     ),
                 )
-                .with_fix("run hermes once, or ignore this if that hermes is another tool"),
+                .with_fix(
+                    "run hermes once, then rerun, or ignore this if that hermes is another tool",
+                ),
             ],
             ..Detection::default()
         },

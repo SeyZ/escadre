@@ -67,9 +67,11 @@ fn never_runs_a_hermes_that_hasnt_set_up_its_home() {
             diagnostics: vec![
                 Diagnostic::warning(
                     "hermes/not-set-up",
-                    "hermes is on PATH, but ~/.hermes/config.yaml doesn't exist, so Hermes Agent hasn't run here"
+                    "can't find ~/.hermes/config.yaml, so Hermes Agent hasn't run here"
                 )
-                .with_fix("run hermes once, or ignore this if that hermes is another tool")
+                .with_fix(
+                    "run hermes once, then rerun, or ignore this if that hermes is another tool"
+                )
             ],
         }
     );

@@ -80,13 +80,13 @@ fn says_the_model_comes_from_your_own_settings_with_each_provider_s_example() {
             "grok-build",
             "grok",
             Some("grok -m <model>"),
-            "remove model, and pick it when you start grok, e.g. grok -m <model>",
+            "remove model, and pick it when you start grok, for example grok -m <model>",
         ),
         (
             "kimi",
             "kimi",
             Some("kimi --model <alias>"),
-            "remove model, and pick it when you start kimi, e.g. kimi --model <alias>",
+            "remove model, and pick it when you start kimi, for example kimi --model <alias>",
         ),
         (
             "cursor",
@@ -304,7 +304,7 @@ fn says_a_feature_is_experimental_with_the_row_s_fix_and_path() {
         ),
         warning(
             "gemini-cli/experimental",
-            "gemini-cli support for allowing files.read, which relies on Gemini CLI's built-in policy, is experimental",
+            "Escadre's gemini-cli support for allowing files.read, which relies on Gemini CLI's built-in policy, is experimental",
             "check that reviewer reads files without asking after apply, or remove files.read from allow",
             &["rights", "allow"]
         )
@@ -319,7 +319,7 @@ fn says_a_feature_is_experimental_with_the_row_s_fix_and_path() {
         ),
         warning(
             "kimi/experimental",
-            "kimi support for agents started with kimi --agent-file is experimental",
+            "Escadre's kimi support for agents started with kimi --agent-file is experimental",
             "start reviewer in ~/agents/reviewer with kimi --agent-file .kimi-code/agents/reviewer.md; plain kimi doesn't load its rights",
             &[]
         )

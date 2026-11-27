@@ -71,7 +71,7 @@ fn reports_the_audience_rows_in_json_at_the_channel_they_name() {
 fn says_hermes_cant_enforce_dm_only_and_keeps_its_listening_warning() {
     let experimental = |channel: &str, col: usize| {
         format!(
-            "  ! assistant: hermes support for channels through one gateway per profile is experimental  escadre.yaml:24:{col}\n    → test it after apply, or remove {channel} from listens\n"
+            "  ! assistant: Escadre's hermes support for channels through one gateway per profile is experimental  escadre.yaml:24:{col}\n    → test it after apply, or remove {channel} from listens\n"
         )
     };
     project_with(&assistant("hermes", "private"))
@@ -102,9 +102,9 @@ fn gives_a_shared_agent_m4s_channel_checks_back() {
             "    → remove dm_only from channels.assistant-dm, or move assistant to a provider that can\n",
             "  ✕ assistant: hermes can't limit a channel to direct messages  escadre.yaml:16:5\n",
             "    → remove dm_only from channels.assistant-tg, or move assistant to a provider that can\n",
-            "  ! assistant: hermes support for channels through one gateway per profile is experimental  escadre.yaml:24:15\n",
+            "  ! assistant: Escadre's hermes support for channels through one gateway per profile is experimental  escadre.yaml:24:15\n",
             "    → test it after apply, or remove assistant-dm from listens\n",
-            "  ! assistant: hermes support for channels through one gateway per profile is experimental  escadre.yaml:24:29\n",
+            "  ! assistant: Escadre's hermes support for channels through one gateway per profile is experimental  escadre.yaml:24:29\n",
             "    → test it after apply, or remove assistant-tg from listens\n",
         ));
 }

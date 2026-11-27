@@ -1,7 +1,9 @@
 //! The Escadre side: a [`Provider`] backed by a plugin process.
 
 use std::collections::HashMap;
+use std::ffi::OsString;
 use std::io::{BufRead, BufReader, Read, Write};
+use std::os::unix::process::CommandExt;
 use std::path::Path;
 use std::process::{Child, Command, Stdio};
 use std::sync::mpsc::{Receiver, channel};
@@ -22,6 +24,7 @@ use super::wire::{
     PathParams, RenderParams, ResourcesResult, RpcError, StarterResult, TextResult,
     UnmanagedFixParams, VersionResult, WhichResult, WriteParams, receive, send,
 };
+use crate::process::kill_group;
 use crate::provider::{no_detection, no_listing};
 use crate::{
     AgentSpec, Capabilities, ChangeAction, DetectContext, Detection, Diagnostic, Error, FileSystem,
@@ -39,7 +42,10 @@ pub struct ExternalProvider {
     /// `escadre-provider-<name>`, used in messages.
     label: String,
     connection: Mutex<Connection>,
+    /// The plugin, the leader of its own process group.
     child: Option<Child>,
+    /// The `PATH` it was started with, where `kill` is looked for after the system's own.
+    path: Option<OsString>,
     /// Reads the plugin's stderr until it exits.
     stderr: Option<JoinHandle<()>>,
     /// Signals when the stderr reader finishes.
@@ -87,8 +93,8 @@ impl From<SpawnError> for Error {
 }
 
 impl ExternalProvider {
-    /// Starts `program`, sends `initialize`, and hands each line the plugin writes on stderr to
-    /// `stderr`.
+    /// Starts `program` in a process group of its own, sends `initialize`, and hands each line the
+    /// plugin writes on stderr to `stderr`.
     pub fn spawn(
         name: &str,
         program: &Path,
@@ -101,7 +107,8 @@ impl ExternalProvider {
         cmd.env_clear()
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
-            .stderr(Stdio::piped());
+            .stderr(Stdio::piped())
+            .process_group(0);
         if let Some(path) = path {
             cmd.env("PATH", path);
         }
@@ -124,11 +131,13 @@ impl ExternalProvider {
         match ExternalProvider::connect(name, Box::new(BufReader::new(stdout)), Box::new(stdin)) {
             Ok(mut provider) => {
                 provider.child = Some(child);
+                provider.path = path.map(OsString::from);
                 provider.stderr = Some(reader);
                 provider.stderr_done = Some(Mutex::new(done_rx));
                 Ok(provider)
             }
             Err(error) => {
+                kill_group(child.id(), path);
                 let _ = child.kill();
                 let _ = child.wait();
                 wait_for_stderr(reader, done_rx);
@@ -152,6 +161,7 @@ impl ExternalProvider {
                 next_id: 1,
             }),
             child: None,
+            path: None,
             stderr: None,
             stderr_done: None,
             capabilities: Capabilities::default(),
@@ -749,8 +759,8 @@ fn as_warnings(found: Vec<Diagnostic>) -> Vec<Diagnostic> {
 }
 
 impl Drop for ExternalProvider {
-    /// Closes the plugin's stdin, gives it two seconds to exit, then kills it, and waits until its
-    /// stderr is read to the end.
+    /// Closes the plugin's stdin, gives it two seconds to exit, then kills its process group (so
+    /// what it started ends with it), and waits until its stderr is read to the end.
     fn drop(&mut self) {
         if let Ok(connection) = self.connection.get_mut() {
             connection.output = Box::new(std::io::sink());
@@ -767,7 +777,9 @@ impl Drop for ExternalProvider {
                 }
                 std::thread::sleep(Duration::from_millis(10));
             };
+            kill_group(child.id(), self.path.as_deref());
             if !exited {
+                // The plugin itself, should the group kill have failed, so the wait can't hang.
                 let _ = child.kill();
                 let _ = child.wait();
             }

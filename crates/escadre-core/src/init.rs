@@ -85,8 +85,9 @@ pub(crate) fn starter_spec(name: &str, provider: &str, starter: &Starter, dir: &
 }
 
 /// Runs `detect` on this machine for every built-in provider but the API ones, in built-in order
-/// (§6.1, M8 spec §3.5), then `inspect` on each installed one's starter, read-only: an error
-/// leaves it out with `init/not-ready`. An installed one without a starter gets
+/// (§6.1, M8 spec §3.5); the warnings of one that isn't installed start `left <p> out: `. Then
+/// `inspect` on each installed one's starter, read-only: an error leaves it out with
+/// `init/not-ready`. An installed one without a starter gets
 /// `init/no-starter`. With nothing left, the `claude-code` starter and `init/none-detected`,
 /// naming `config_name`.
 pub fn detect_starters(
@@ -106,7 +107,13 @@ pub fn detect_starters(
         let Ok(Some(provider)) = providers.resolve(&name) else {
             continue;
         };
-        let detection = detect_on(provider.as_ref(), hosts, None);
+        let mut detection = detect_on(provider.as_ref(), hosts, None);
+        // A tool `detect` didn't find installed is left out, and its warnings say so.
+        if !detection.installed {
+            for d in &mut detection.diagnostics {
+                d.message = format!("left {name} out: {}", d.message);
+            }
+        }
         detected.diagnostics.extend(detection.diagnostics);
         let Some(starter) = provider.starter() else {
             if detection.installed {

@@ -1230,14 +1230,14 @@ fn adds_needs_trust_to_section_7_3_s_two_warnings_on_the_first_plan_only() {
     };
     let model = Diagnostic::warning(
         "pi/experimental",
-        "pi support for model selection through defaultProvider and defaultModel is experimental",
+        "Escadre's pi support for model selection through defaultProvider and defaultModel is experimental",
     )
     .with_fix("check the model pi shows after apply")
     .with_agent("reviewer")
     .with_path(path(&["agents", "reviewer", "model"]));
     let bearer = Diagnostic::warning(
         "pi/experimental",
-        "pi support for a variable after Bearer in a header (tools.docs.headers.Authorization) is experimental",
+        "Escadre's pi support for a variable after Bearer in a header (tools.docs.headers.Authorization) is experimental",
     )
     .with_fix("check that the server accepts reviewer's calls after apply")
     .with_agent("reviewer")

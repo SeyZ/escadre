@@ -31,9 +31,9 @@ fn read(path: &str) -> String {
     fs::read_to_string(&full).unwrap_or_else(|e| panic!("read {}: {e}", full.display()))
 }
 
-/// Targets of `[text](target)`, `[ref]: target` and `<a href="target">`, outside code blocks and
-/// inline code, without a link title or `<>`. Skips external links (any `scheme:` or `//host`) and
-/// links to an anchor in the same file.
+/// Targets of `[text](target)`, `[ref]: target`, `<a href="target">` and `<img src="target">`
+/// (either quote), outside code blocks and inline code, without a link title or `<>`. Skips
+/// external links (any `scheme:` or `//host`) and links to an anchor in the same file.
 fn relative_links(markdown: &str) -> Vec<String> {
     let mut targets = Vec::new();
     let mut fence = None;
@@ -73,10 +73,9 @@ fn line_targets(line: &str) -> impl Iterator<Item = &str> {
         .split("](")
         .skip(1)
         .filter_map(|rest| rest.split_once(')').map(|(target, _)| target));
-    let html = line
-        .split("href=\"")
-        .skip(1)
-        .filter_map(|rest| rest.split_once('"').map(|(target, _)| target));
+    let html = ["href", "src"]
+        .into_iter()
+        .flat_map(move |name| attribute_values(line, name));
     let reference = line
         .trim_start()
         .strip_prefix('[')
@@ -84,6 +83,44 @@ fn line_targets(line: &str) -> impl Iterator<Item = &str> {
         .filter(|(label, _)| !label.contains(']'))
         .map(|(_, target)| target);
     inline.chain(html).chain(reference)
+}
+
+/// The values of HTML attribute `name` on `line`, quoted with `"` or `'`: `href="x"` or `src='x'`,
+/// never `data-src="x"`.
+fn attribute_values<'a>(line: &'a str, name: &str) -> Vec<&'a str> {
+    let key = format!("{name}=");
+    line.match_indices(&key)
+        .filter(|(at, _)| line[..*at].ends_with(char::is_whitespace))
+        .filter_map(|(at, _)| {
+            let rest = &line[at + key.len()..];
+            let quote = rest.chars().next().filter(|c| matches!(c, '"' | '\''))?;
+            rest[1..].split_once(quote).map(|(value, _)| value)
+        })
+        .collect()
+}
+
+/// `path` with each `%XX` escape decoded; any other `%` stays as it is.
+fn percent_decoded(path: &str) -> String {
+    let bytes = path.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        let escape = (bytes[i] == b'%')
+            .then(|| path.get(i + 1..i + 3))
+            .flatten()
+            .and_then(|hex| u8::from_str_radix(hex, 16).ok());
+        match escape {
+            Some(byte) => {
+                out.push(byte);
+                i += 3;
+            }
+            None => {
+                out.push(bytes[i]);
+                i += 1;
+            }
+        }
+    }
+    String::from_utf8_lossy(&out).into_owned()
 }
 
 /// The destination of `target`: what `<>` encloses, otherwise its first word (dropping a title).
@@ -108,13 +145,14 @@ fn is_external(target: &str) -> bool {
     })
 }
 
-/// Relative links in `markdown` whose path, without its `?query` or `#anchor`, doesn't exist. A
-/// leading `/` resolves against `root` (as GitHub does), anything else against `dir`.
+/// Relative links in `markdown` whose path, without its `?query` or `#anchor` and with `%XX`
+/// escapes decoded, doesn't exist. A leading `/` resolves against `root` (as GitHub does),
+/// anything else against `dir`.
 fn broken_links(root: &Path, dir: &Path, markdown: &str) -> Vec<String> {
     relative_links(markdown)
         .into_iter()
         .filter(|link| {
-            let path = link.split(['?', '#']).next().unwrap_or_default();
+            let path = percent_decoded(link.split(['?', '#']).next().unwrap_or_default());
             let full = match path.strip_prefix('/') {
                 Some(from_root) => root.join(from_root),
                 None => dir.join(path),
@@ -214,6 +252,31 @@ fn relative_links_skips_any_scheme_or_host() {
         assert!(relative_links(&format!("[a]({link})")).is_empty(), "{link}");
     }
     assert_eq!(relative_links("[a](docs/a:b.md)"), ["docs/a:b.md"]);
+}
+
+#[test]
+fn relative_links_reads_html_attributes_in_either_quote() {
+    assert_eq!(
+        relative_links("<a href='examples/x/'>x</a> <a class=\"b\" href=\"docs/y.md\">"),
+        ["examples/x/", "docs/y.md"]
+    );
+    assert_eq!(
+        relative_links("<img src=\"docs/a.png\"> <img alt='a' src='docs/b.png' width=\"9\">"),
+        ["docs/a.png", "docs/b.png"]
+    );
+    assert!(relative_links("<img data-src=\"docs/a.png\" src=\"https://e.com/b.png\">").is_empty());
+}
+
+#[test]
+fn broken_links_decodes_percent_escapes() {
+    let dir = tempfile::tempdir().unwrap();
+    fs::write(dir.path().join("x y.md"), "").unwrap();
+    fs::write(dir.path().join("100%.md"), "").unwrap();
+    let markdown = "[a](x%20y.md) [b](<x y.md>) [c](100%25.md#z) [d](x%2520y.md) [e](gone%20.md)";
+    assert_eq!(
+        broken_links(dir.path(), dir.path(), markdown),
+        ["x%2520y.md", "gone%20.md"]
+    );
 }
 
 #[test]
@@ -546,25 +609,45 @@ fn issue_form_problems(form: &Yaml) -> Vec<String> {
             return problems;
         }
     };
-    let mut ids = BTreeSet::new();
+    let (mut ids, mut labels) = (BTreeSet::new(), BTreeSet::new());
     for (index, item) in items.iter().enumerate() {
         let kind = item.get("type").and_then(Yaml::text).unwrap_or_default();
         if !FORM_ITEM_TYPES.contains(&kind) {
             problems.push(format!("body[{index}] has type {kind:?}"));
         }
-        if let Some(id) = item.get("id").and_then(Yaml::text)
-            && !ids.insert(id)
-        {
-            problems.push(format!("body[{index}] repeats id {id:?}"));
+        if let Some(id) = item.get("id").and_then(Yaml::text) {
+            if !id
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_'))
+            {
+                problems.push(format!(
+                    "body[{index}] has id {id:?}: use only letters, digits, - and _"
+                ));
+            }
+            if !ids.insert(id) {
+                problems.push(format!("body[{index}] repeats id {id:?}"));
+            }
         }
         let attributes = item.get("attributes");
         let field = if kind == "markdown" { "value" } else { "label" };
-        if attributes
-            .and_then(|a| a.get(field))
-            .and_then(Yaml::text)
-            .is_none_or(str::is_empty)
-        {
+        let text = attributes.and_then(|a| a.get(field)).and_then(Yaml::text);
+        if text.is_none_or(str::is_empty) {
             problems.push(format!("body[{index}] has no attributes.{field}"));
+        }
+        if let Some(label) = text.filter(|_| kind != "markdown")
+            && !labels.insert(label)
+        {
+            problems.push(format!("body[{index}] repeats label {label:?}"));
+        }
+        if kind != "textarea" && attributes.and_then(|a| a.get("render")).is_some() {
+            problems.push(format!(
+                "body[{index}] has attributes.render, which only a textarea takes"
+            ));
+        }
+        if matches!(kind, "markdown" | "checkboxes") && item.get("validations").is_some() {
+            problems.push(format!(
+                "body[{index}] has validations, which a {kind} item doesn't take"
+            ));
         }
         let options = attributes.and_then(|a| a.get("options"));
         let has_options = matches!(options, Some(Yaml::Seq(list)) if !list.is_empty());
@@ -623,7 +706,33 @@ fn issue_form_problems_names_what_github_needs() {
             "name: A\ndescription: B\nbody: [{type: input, id: a, attributes: {label: x}}, {type: input, id: a, attributes: {label: y}}]\n",
             "body[1] repeats id \"a\"",
         ),
+        (
+            "name: A\ndescription: B\nbody: [{type: input, attributes: {label: x, render: shell}}]\n",
+            "body[0] has attributes.render, which only a textarea takes",
+        ),
+        (
+            "name: A\ndescription: B\nbody: [{type: markdown, attributes: {value: x}, validations: {required: true}}]\n",
+            "body[0] has validations, which a markdown item doesn't take",
+        ),
+        (
+            "name: A\ndescription: B\nbody: [{type: checkboxes, attributes: {label: x, options: [{label: y}]}, validations: {required: true}}]\n",
+            "body[0] has validations, which a checkboxes item doesn't take",
+        ),
+        (
+            "name: A\ndescription: B\nbody: [{type: input, id: a.b, attributes: {label: x}}]\n",
+            "body[0] has id \"a.b\": use only letters, digits, - and _",
+        ),
+        (
+            "name: A\ndescription: B\nbody: [{type: input, id: a, attributes: {label: x}}, {type: textarea, id: b, attributes: {label: x}}]\n",
+            "body[1] repeats label \"x\"",
+        ),
     ];
+    // A textarea's render and an input's validations are fine.
+    let fine = "name: A\ndescription: B\nbody: [{type: textarea, id: a_1-b, attributes: {label: x, render: shell}, validations: {required: true}}, {type: input, attributes: {label: y}, validations: {required: false}}]\n";
+    assert_eq!(
+        issue_form_problems(&parse_yaml(fine).unwrap()),
+        Vec::<String>::new()
+    );
     for (form, problem) in cases {
         assert_eq!(
             issue_form_problems(&parse_yaml(form).unwrap()),
@@ -661,6 +770,24 @@ fn issue_forms_parse_and_have_what_github_needs() {
         }
     }
 
+    // The bug report asks for `escadre --version`, always.
+    let bug = parse_yaml(&read(".github/ISSUE_TEMPLATE/bug_report.yml")).unwrap();
+    let Some(Yaml::Seq(items)) = bug.get("body") else {
+        panic!("bug_report.yml has no body");
+    };
+    let version = items
+        .iter()
+        .find(|item| item.get("id").and_then(Yaml::text) == Some("version"))
+        .expect("bug_report.yml has no version field");
+    assert_eq!(
+        version
+            .get("validations")
+            .and_then(|v| v.get("required"))
+            .and_then(Yaml::text),
+        Some("true"),
+        "bug_report.yml's version field isn't required"
+    );
+
     let config = parse_yaml(&read(".github/ISSUE_TEMPLATE/config.yml")).unwrap();
     assert_eq!(
         config.get("blank_issues_enabled"),
@@ -682,22 +809,20 @@ fn issue_forms_parse_and_have_what_github_needs() {
     );
 }
 
-/// Whether a `uses:` value pins an action by full commit SHA, with its version or `stable` in a
-/// comment: `owner/repo@<40 hex> # v1.2.3`.
+/// Whether a `uses:` value pins an action by full commit SHA, with its version in a comment:
+/// `owner/repo@<40 hex> # v1.2.3`. For `dtolnay/rust-toolchain` the comment is the toolchain
+/// branch instead: `stable` or a Rust version such as `1.88`.
 fn is_pinned_action(value: &str) -> bool {
     let is_name = |s: &str| {
         !s.is_empty()
             && s.chars()
                 .all(|c| c.is_ascii_alphanumeric() || "_.-".contains(c))
     };
-    let is_version = |v: &str| {
-        v == "stable"
-            || v.strip_prefix('v').is_some_and(|numbers| {
-                numbers
-                    .split('.')
-                    .all(|n| !n.is_empty() && n.chars().all(|c| c.is_ascii_digit()))
-            })
+    let is_numbers = |v: &str| {
+        v.split('.')
+            .all(|n| !n.is_empty() && n.chars().all(|c| c.is_ascii_digit()))
     };
+    let is_toolchain = |v: &str| v == "stable" || (v.starts_with("1.") && is_numbers(v));
     let Some((action, version)) = value.split_once(" # ") else {
         return false;
     };
@@ -711,7 +836,11 @@ fn is_pinned_action(value: &str) -> bool {
         && is_name(name)
         && sha.len() == 40
         && sha.chars().all(|c| matches!(c, '0'..='9' | 'a'..='f'))
-        && is_version(version)
+        && if repo == "dtolnay/rust-toolchain" {
+            is_toolchain(version)
+        } else {
+            version.strip_prefix('v').is_some_and(is_numbers)
+        }
 }
 
 /// The value of every `uses:` key in a workflow, comment included.
@@ -733,6 +862,7 @@ fn is_pinned_action_accepts_only_a_commit_and_its_version() {
         format!("actions/checkout@{sha} # v7.0.1"),
         format!("actions/setup-node@{sha} # v6"),
         format!("dtolnay/rust-toolchain@{sha} # stable"),
+        format!("dtolnay/rust-toolchain@{sha} # 1.88"),
         format!("Swatinem/rust-cache@{sha} # v2.8.2"),
     ] {
         assert!(is_pinned_action(&pinned), "{pinned}");
@@ -745,6 +875,11 @@ fn is_pinned_action_accepts_only_a_commit_and_its_version() {
         format!("actions/checkout@{sha} # 7.0.1"),
         format!("actions/checkout@{sha} # v7."),
         format!("actions/checkout@{sha} # main"),
+        format!("actions/checkout@{sha} # stable"),
+        format!("actions/checkout@{sha} # 1.88"),
+        format!("dtolnay/rust-toolchain@{sha} # v1.88"),
+        format!("dtolnay/rust-toolchain@{sha} # 1."),
+        format!("dtolnay/rust-toolchain@{sha} # nightly"),
         format!("actions/checkout@{} # v7", &sha[..39]),
         format!("actions/checkout@{} # v7", sha.to_uppercase()),
         format!("checkout@{sha} # v7"),
@@ -794,6 +929,51 @@ fn ci_pins_every_action_by_commit() {
     ] {
         assert!(ci.contains(promised), "ci.yml lacks {promised:?}");
     }
+}
+
+#[test]
+fn ci_builds_and_tests_on_the_promised_rust_version() {
+    let rust_version = read("Cargo.toml")
+        .lines()
+        .find_map(|line| line.strip_prefix("rust-version = "))
+        .map(|v| v.trim_matches('"').to_string())
+        .expect("Cargo.toml has no rust-version");
+    let ci = read(".github/workflows/ci.yml");
+    let workflow = parse_yaml(&ci).unwrap_or_else(|e| panic!("ci.yml: {e}"));
+    let job = workflow
+        .get("jobs")
+        .and_then(|jobs| jobs.get("msrv"))
+        .expect("ci.yml has no msrv job");
+    assert_eq!(
+        job.get("runs-on").and_then(Yaml::text),
+        Some("ubuntu-latest")
+    );
+    let Some(Yaml::Seq(steps)) = job.get("steps") else {
+        panic!("the msrv job has no steps");
+    };
+    let values = |key: &str| -> Vec<&str> {
+        steps
+            .iter()
+            .filter_map(|step| step.get(key).and_then(Yaml::text))
+            .collect()
+    };
+    let toolchain: Vec<&str> = values("uses")
+        .into_iter()
+        .filter(|uses| uses.starts_with("dtolnay/rust-toolchain@"))
+        .collect();
+    assert_eq!(toolchain.len(), 1, "the msrv job installs one toolchain");
+    // The pin's comment names the branch it was resolved from: the promised version.
+    assert!(
+        action_uses(&ci).contains(&format!("{} # {rust_version}", toolchain[0]).as_str()),
+        "the msrv job doesn't pin dtolnay/rust-toolchain at {rust_version}"
+    );
+    assert_eq!(
+        values("run"),
+        [
+            "cargo build --workspace --locked",
+            "cargo test --workspace --locked"
+        ]
+    );
 }
 
 #[test]

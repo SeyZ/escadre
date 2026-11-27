@@ -38,9 +38,9 @@ const SWEEP: Canaries = Canaries {
 /// §9's `plan` stderr.
 const WARNINGS: &str = "  ! researcher: claude-managed-agents takes tool credentials from a vault when a session starts, so Escadre doesn't send the Authorization header of tools.docs  escadre.yaml:6:7
     → add a static_bearer credential for https://mcp.example.com/mcp to the vault your sessions use
-  ! researcher: claude-managed-agents support for rights, which a session can override, is experimental  escadre.yaml:15:5
+  ! researcher: Escadre's claude-managed-agents support for rights, which a session can override, is experimental  escadre.yaml:15:5
     → start sessions with the agent's id and no agent_with_overrides, so they use its latest version
-  ! researcher: claude-managed-agents support for custom skills is experimental  escadre.yaml:13:5
+  ! researcher: Escadre's claude-managed-agents support for custom skills is experimental  escadre.yaml:13:5
     → after apply, check that researcher lists cite-sources in the account
 ";
 /// §9's `plan` stdout.
@@ -311,7 +311,7 @@ fn applies_the_spec_example_end_to_end() {
     assert_eq!(
         stderr,
         format!(
-            "  ! researcher: ANTHROPIC_API_KEY isn't set, so plan skips the checks that need its value  escadre.yaml:10:5\n    → set it for a full plan; apply needs it\n{WARNINGS}"
+            "  ! researcher: ANTHROPIC_API_KEY isn't set, so plan skips the checks that need its value  escadre.yaml:10:5\n    → export it or add it to .env for a full plan; apply needs it\n{WARNINGS}"
         )
     );
     assert_eq!(
@@ -435,7 +435,7 @@ fn plans_and_checks_drift_without_the_key() {
         "You research questions.\n",
     )
     .unwrap();
-    let unresolved = "  ! researcher: ANTHROPIC_API_KEY isn't set, so plan skips the checks that need its value  escadre.yaml:10:5\n    → set it for a full plan; apply needs it\n";
+    let unresolved = "  ! researcher: ANTHROPIC_API_KEY isn't set, so plan skips the checks that need its value  escadre.yaml:10:5\n    → export it or add it to .env for a full plan; apply needs it\n";
     assert_eq!(
         SWEEP.check(&mut keyless(&f, &server), &["plan"]),
         (
@@ -889,7 +889,7 @@ fn sends_another_checkout_to_the_state_that_manages_the_agent() {
         "GETs only"
     );
     // Without the key, plan can't see the account, so the agent reads as new.
-    let unresolved = "  ! researcher: ANTHROPIC_API_KEY isn't set, so plan skips the checks that need its value  escadre.yaml:10:5\n    → set it for a full plan; apply needs it\n";
+    let unresolved = "  ! researcher: ANTHROPIC_API_KEY isn't set, so plan skips the checks that need its value  escadre.yaml:10:5\n    → export it or add it to .env for a full plan; apply needs it\n";
     assert_eq!(
         SWEEP.check(&mut keyless(&second, &server), &["plan"]),
         (Some(0), PLAN.into(), format!("{unresolved}{WARNINGS}"))

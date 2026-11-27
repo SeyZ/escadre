@@ -151,3 +151,102 @@ fn exists_returns_false_when_a_path_component_is_a_file() {
     assert_eq!(LocalFs.exists(&path(&dir, "a/b")), Ok(false));
     assert_eq!(LocalFs.exists(&path(&dir, "a/b/c")), Ok(false));
 }
+
+/// DECISIONS 178 (b): a link at the path is followed, as for your dotfiles: its target is
+/// replaced in its own folder and keeps its mode; the link stays. (The core replaces a link in an
+/// agent's workspace before it writes there.)
+#[test]
+fn writes_a_links_target_in_place_and_keeps_its_mode() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = write_fixture(&[("dotfiles/codex.toml", "mine\n"), ("home/.codex/keep", "")]);
+    let target = dir.path().join("dotfiles/codex.toml");
+    std::fs::set_permissions(&target, std::fs::Permissions::from_mode(0o600)).unwrap();
+    let link = dir.path().join("home/.codex/config.toml");
+    std::os::unix::fs::symlink("../../dotfiles/codex.toml", &link).unwrap();
+    LocalFs
+        .write(&path(&dir, "home/.codex/config.toml"), "managed\n")
+        .unwrap();
+    assert!(
+        std::fs::symlink_metadata(&link)
+            .unwrap()
+            .file_type()
+            .is_symlink()
+    );
+    assert_eq!(std::fs::read_to_string(&target).unwrap(), "managed\n");
+    assert_eq!(mode(&target.to_string_lossy()), 0o600);
+    assert!(!dir.path().join("dotfiles/codex.toml.escadre-tmp").exists());
+    assert!(
+        !dir.path()
+            .join("home/.codex/config.toml.escadre-tmp")
+            .exists()
+    );
+}
+
+#[test]
+fn writes_where_a_dangling_link_leads() {
+    let dir = write_fixture(&[("home/.codex/keep", "")]);
+    let link = dir.path().join("home/.codex/config.toml");
+    std::os::unix::fs::symlink(dir.path().join("dotfiles/new.toml"), &link).unwrap();
+    LocalFs
+        .write(&path(&dir, "home/.codex/config.toml"), "managed\n")
+        .unwrap();
+    assert!(
+        std::fs::symlink_metadata(&link)
+            .unwrap()
+            .file_type()
+            .is_symlink()
+    );
+    assert_eq!(
+        std::fs::read_to_string(dir.path().join("dotfiles/new.toml")).unwrap(),
+        "managed\n"
+    );
+}
+
+#[test]
+fn refuses_a_link_planted_at_the_temp_path() {
+    let dir = write_fixture(&[("outside/victim.txt", "mine\n"), ("ws/keep", "")]);
+    std::os::unix::fs::symlink(
+        dir.path().join("outside/victim.txt"),
+        dir.path().join("ws/CLAUDE.md.escadre-tmp"),
+    )
+    .unwrap();
+    LocalFs
+        .write(&path(&dir, "ws/CLAUDE.md"), "managed\n")
+        .unwrap();
+    assert_eq!(
+        std::fs::read_to_string(dir.path().join("outside/victim.txt")).unwrap(),
+        "mine\n"
+    );
+    assert_eq!(
+        LocalFs.read(&path(&dir, "ws/CLAUDE.md")),
+        Ok(Some("managed\n".into()))
+    );
+}
+
+#[test]
+fn keeps_the_mode_of_the_file_it_replaces() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = write_fixture(&[("ws/run.sh", "old\n")]);
+    let script = path(&dir, "ws/run.sh");
+    std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o750)).unwrap();
+    LocalFs.write(&script, "new\n").unwrap();
+    assert_eq!(mode(&script), 0o750);
+    let fresh = path(&dir, "ws/new.md");
+    LocalFs.write(&fresh, "x\n").unwrap();
+    assert_eq!(mode(&fresh) & 0o600, 0o600);
+}
+
+#[test]
+fn keeps_only_the_permission_bits_of_the_file_it_replaces() {
+    use std::os::unix::fs::PermissionsExt;
+    for (before, after) in [(0o4755, 0o755), (0o2755, 0o755), (0o1755, 0o755)] {
+        let dir = write_fixture(&[("ws/run.sh", "old\n")]);
+        let script = path(&dir, "ws/run.sh");
+        if std::fs::set_permissions(&script, std::fs::Permissions::from_mode(before)).is_err() {
+            continue;
+        }
+        LocalFs.write(&script, "new\n").unwrap();
+        let mode = std::fs::metadata(&script).unwrap().permissions().mode() & 0o7777;
+        assert_eq!(mode, after, "{before:o}");
+    }
+}

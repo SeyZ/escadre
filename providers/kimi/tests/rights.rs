@@ -634,7 +634,7 @@ fn odd_names(rights: &str) -> Diagnostic {
     Diagnostic::warning(
         "kimi/experimental",
         format!(
-            "kimi support for allowing MCP tools whose names hold characters other than letters and digits is experimental ({rights})"
+            "Escadre's kimi support for allowing MCP tools whose names hold characters other than letters and digits is experimental ({rights})"
         ),
     )
     .with_fix("check after apply that kimi offers the tool")

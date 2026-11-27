@@ -21,6 +21,33 @@ pub fn normalize(path: &Path) -> PathBuf {
     out
 }
 
+/// `path` with its links resolved: its nearest existing ancestor canonicalized, then the rest as
+/// written (normalized), so a workspace not created yet still has one.
+pub fn canonical(path: &Path) -> PathBuf {
+    let path = normalize(path);
+    let mut rest = Vec::new();
+    let mut at = path.as_path();
+    loop {
+        if let Ok(real) = std::fs::canonicalize(at) {
+            return rest.iter().rev().fold(real, |out, part| out.join(part));
+        }
+        match (at.parent(), at.file_name()) {
+            (Some(parent), Some(name)) => {
+                rest.push(name.to_os_string());
+                at = parent;
+            }
+            _ => return path,
+        }
+    }
+}
+
+/// [`canonical`] for a workspace as state records it.
+pub fn recorded_workspace(workspace: &str) -> String {
+    canonical(Path::new(workspace))
+        .to_string_lossy()
+        .into_owned()
+}
+
 /// A path from `escadre.yaml`: `~/` expands to `home`, relative paths resolve against `dir`.
 pub fn resolve_path(written: &str, dir: &Path, home: &str) -> PathBuf {
     let path = match written.strip_prefix("~/") {

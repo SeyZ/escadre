@@ -43,6 +43,11 @@ pub struct AgentState {
     /// The target the agent was applied to; unset for this machine.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub target: Option<String>,
+    /// M11: its workspace on this machine, links resolved, as the last apply found it, for
+    /// information only: removals are checked against each file's real folder (DECISIONS 184
+    /// (e)). Unset on a host or an account, and in records written before M11.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub workspace: Option<String>,
     /// M9: its owner as `escadre.yaml` wrote it when it was applied.
     #[serde(
         default,
@@ -136,6 +141,11 @@ pub struct RightsState {
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ResourceState {
     pub label: String,
+    /// M11: for a file on this machine, the real folder Escadre wrote it to (its parent folder,
+    /// links resolved, when it was written); a removal there is refused once that folder resolves
+    /// elsewhere (DECISIONS 184). Unset elsewhere, and in records written before it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub folder: Option<String>,
     /// The host key of a remote resource; unset for this machine.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub host: Option<String>,
@@ -249,9 +259,18 @@ pub(crate) fn read_state_file(dir: &Path) -> Result<(State, Vec<u8>)> {
 }
 
 /// `bytes` as `state.json`, with messages naming the state `location` (§4.3): `state/invalid`
-/// with `fix`, or `state/version` for a state a newer Escadre wrote.
+/// with `fix` (a resource `user` that isn't a user name included), or `state/version` for a
+/// state a newer Escadre wrote.
 pub(crate) fn parse_state(bytes: &[u8], location: &str, fix: &str) -> Result<State> {
-    state_value(bytes, location, fix)?;
+    let value = state_value(bytes, location, fix)?;
+    if let Some(path) = crate::push::bad_user(&value, location) {
+        return Err(Diagnostic::error(
+            "state/invalid",
+            format!("{location}: {path} isn't a user name"),
+        )
+        .with_fix(fix)
+        .into());
+    }
     // Parsed again from the bytes, so a shape error has its position too.
     serde_json::from_slice(bytes).map_err(|e| unreadable(e, location, fix))
 }

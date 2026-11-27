@@ -315,22 +315,38 @@ fn takes_paths(provider: &dyn Provider) -> bool {
     !provider.capabilities().list_paths.is_no()
 }
 
-/// `import/path-needs-provider`, naming the built-ins whose `list` takes paths, in built-in
-/// order (M8 spec §3.5).
-fn path_needs_provider(builtins: &[Arc<dyn Provider>]) -> Diagnostic {
+/// The built-ins whose `list` takes paths, in built-in order: `a, b or c`.
+fn path_providers(builtins: &[Arc<dyn Provider>]) -> String {
     let names: Vec<&str> = builtins
         .iter()
         .filter(|p| takes_paths(p.as_ref()))
         .map(|p| p.name())
         .collect();
-    let names = match names.as_slice() {
+    match names.as_slice() {
         [] => String::new(),
         [one] => one.to_string(),
         [rest @ .., last] => format!("{} or {last}", rest.join(", ")),
-    };
+    }
+}
+
+/// `import --path`'s help, naming the providers that take it as `import/path-needs-provider`
+/// does.
+pub fn path_help() -> String {
+    format!(
+        "Also look in this workspace, with --provider set to {}",
+        path_providers(&crate::providers::builtins())
+    )
+}
+
+/// `import/path-needs-provider`, naming the built-ins whose `list` takes paths, in built-in
+/// order (M8 spec §3.5).
+fn path_needs_provider(builtins: &[Arc<dyn Provider>]) -> Diagnostic {
     Diagnostic::error(
         "import/path-needs-provider",
-        format!("--path needs --provider set to {names}"),
+        format!(
+            "--path needs --provider set to {}",
+            path_providers(builtins)
+        ),
     )
 }
 

@@ -7,7 +7,7 @@
     {
       "severity": "warning",
       "code": "claude-managed-agents/experimental",
-      "message": "claude-managed-agents support for rights, which a session can override, is experimental",
+      "message": "Escadre's claude-managed-agents support for rights, which a session can override, is experimental",
       "fix": "start sessions with the agent's id and no agent_with_overrides, so they use its latest version",
       "agent": "researcher",
       "path": [

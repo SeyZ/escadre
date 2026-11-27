@@ -97,7 +97,7 @@ fn has_no_spend_limits() {
         vec![
             Diagnostic::error(
                 "claude-code/no-budget",
-                "claude-code has no spend limits, but budget is set"
+                "claude-code has no spend limits Escadre can set, but budget is set"
             )
             .with_fix("remove budget, or move reviewer to a provider that supports it")
             .with_agent("reviewer")

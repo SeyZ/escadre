@@ -92,17 +92,19 @@ fn imports_an_identical_workspace_and_plans_no_changes() {
     assert_eq!(tree(&ws), before, "not a byte of the agent changed");
     let state: Value = serde_json::from_str(&p.read(".escadre/state.json")).unwrap();
     let w = ws.display();
+    let real = std::fs::canonicalize(&ws).unwrap().display().to_string();
     assert_eq!(
         state,
         json!({
             "version": 1,
             "agents": { "reviewer": {
                 "provider": "claude-code",
+                "workspace": real,
                 "rights": { "allow": ["files.read"], "ask": [], "deny": ["shell"] },
                 "resources": {
-                    format!("file:{w}/CLAUDE.md"): { "label": "CLAUDE.md", "hash": hash_content(&before["CLAUDE.md"]) },
-                    format!("file:{w}/.claude/settings.json"): { "label": ".claude/settings.json", "hash": hash_content(&before[".claude/settings.json"]) },
-                    format!("file:{w}/.claude/skills/code-review/SKILL.md"): { "label": ".claude/skills/code-review/SKILL.md", "hash": hash_content(SKILL) }
+                    format!("file:{w}/CLAUDE.md"): { "label": "CLAUDE.md", "folder": real, "hash": hash_content(&before["CLAUDE.md"]) },
+                    format!("file:{w}/.claude/settings.json"): { "label": ".claude/settings.json", "folder": format!("{real}/.claude"), "hash": hash_content(&before[".claude/settings.json"]) },
+                    format!("file:{w}/.claude/skills/code-review/SKILL.md"): { "label": ".claude/skills/code-review/SKILL.md", "folder": format!("{real}/.claude/skills/code-review"), "hash": hash_content(SKILL) }
                 }
             }}
         })
@@ -467,15 +469,21 @@ fn keeps_the_files_it_wrote_when_escadre_yaml_changed_meanwhile() {
 }
 
 /// DECISIONS 89: a folder that became a link since the preview is refused before anything is
-/// written.
+/// written, even when it became one after the other checks, right before the first write.
 #[test]
 fn checks_for_links_again_before_it_writes() {
+    for fault in ["link", "late-link"] {
+        checks_for_links_again_with(fault);
+    }
+}
+
+fn checks_for_links_again_with(fault: &str) {
     let p = empty_project();
     let tools = Tools::new(&["claude"]);
     reviewer(&p, false);
     let out = p
         .escadre_with(&tools)
-        .env("ESCADRE_TEST_IMPORT_FAULT", "link")
+        .env("ESCADRE_TEST_IMPORT_FAULT", fault)
         .args(["import", "--yes"])
         .output()
         .unwrap();

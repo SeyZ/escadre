@@ -1,7 +1,7 @@
 use std::borrow::Cow;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fmt;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use escadre_provider::{
     AgentSpec, ChangeAction, Diagnostic, Error, HostInfo, InspectState, PathSegment, Provider,
@@ -20,8 +20,10 @@ use crate::hosts::{
     provider_context, provider_id, reached_place,
 };
 use crate::load::LoadedConfig;
-use crate::paths::resolve_path;
-use crate::resolve::{ProviderResolver, ResolvedAgent, by_location, channel_marks, escadre_ids};
+use crate::paths::{normalize, resolve_path};
+use crate::resolve::{
+    ProviderResolver, ResolvedAgent, by_location, channel_marks, escadre_ids, workspace_is_home,
+};
 use crate::rights::format_right;
 use crate::secrets::value_char;
 use crate::shown::{self, Kind};
@@ -439,6 +441,9 @@ pub struct AgentChange {
     /// M9: the digests of the agent's config inputs to record (§7.8), for `Create` and `Update`
     /// when the file uses team features; empty otherwise. Never serialized.
     pub next_inputs: IndexMap<String, String>,
+    /// The agent's workspace on this machine, for a create or update there: a link at a managed
+    /// file inside it is replaced, not followed (DECISIONS 178 (b)). Never serialized.
+    pub workspace: Option<String>,
 }
 
 /// Like a derived `Default`, except that the record's inputs count as recorded, so a change
@@ -466,6 +471,7 @@ impl Default for AgentChange {
             materialized: Vec::new(),
             taken_over: Vec::new(),
             next_inputs: IndexMap::new(),
+            workspace: None,
         }
     }
 }
@@ -565,6 +571,14 @@ pub struct Plan {
     /// others, with the ones `apply` records in its bookkeeping save (§7.1 step 9), in config
     /// order. Empty when the file uses no team features. Never serialized.
     pub refresh: IndexMap<String, IndexMap<String, String>>,
+    /// M11: the agents left out whose record lacks its workspace, with the one `apply` records
+    /// (canonical), so even an apply without changes fills it in (DECISIONS 182 (c)). Never
+    /// serialized.
+    pub workspaces: IndexMap<String, String>,
+    /// M11: for a configured agent on this machine, each local file its record keeps unchanged
+    /// without a real folder (written before DECISIONS 184), as (agent, id, folder), so an apply
+    /// fills it in and the file can be removed later. Never serialized.
+    pub folders: Vec<(String, String, String)>,
     /// M9: the engine that made it. An offline plan is never applied.
     pub mode: PlanMode,
     /// M9: the agents whose record the plan took from `State.imported` (spec §7.7), which the
@@ -875,6 +889,8 @@ pub fn compute_plan_with(
     // M9: with team features, state records the digests of each agent's config inputs (§3.3).
     let recorded = inputs.config.filter(|config| team_features(config));
     let mut refresh = IndexMap::new();
+    let mut workspaces = IndexMap::new();
+    let mut folders = Vec::new();
 
     // One pass: inspect and render each placement, record what it renders, buffer diagnostics.
     for agent in agents {
@@ -953,6 +969,20 @@ pub fn compute_plan_with(
                 }
             };
             let spec = placed(&agent.spec, key, &ctx.home);
+            // A host's home is known only now (DECISIONS 177 (c)).
+            if key.is_some()
+                && let Some(workspace) = &spec.workspace
+                && normalize(Path::new(workspace)) == normalize(Path::new(&ctx.home))
+            {
+                let path: Vec<PathSegment> = vec!["agents".into(), name.into(), "workspace".into()];
+                let mut d = workspace_is_home(name).with_agent(name);
+                d.location = inputs.config.map(|c| c.locate(&path));
+                d.path = path;
+                d.host = key.map(str::to_string);
+                agent_diags.push(d);
+                blocked = true;
+                continue;
+            }
             let valued = match &with_values {
                 Some(with) => placed(with, key, &ctx.home),
                 None => Cow::Borrowed(spec.as_ref()),
@@ -991,6 +1021,17 @@ pub fn compute_plan_with(
                     }
                 },
             };
+            if key.is_none()
+                && account.is_none()
+                && let Some(d) = through_workspace_link(&spec, &rendered)
+            {
+                agent_diags.push(
+                    d.with_agent(name)
+                        .with_path(vec!["agents".into(), name.into()]),
+                );
+                blocked = true;
+                continue;
+            }
             let values = if resolved {
                 match value_render(agent.provider.as_ref(), &valued, &ctx.host(), &rendered) {
                     Ok(values) => values,
@@ -1393,6 +1434,18 @@ pub fn compute_plan_with(
             blocked_agents.insert(name.clone());
             continue;
         }
+        // The real folder a record of a file kept as it is lacks (DECISIONS 184 (c)).
+        if let (None, Some(record)) = (&target, same_provider) {
+            let lacking = record.resources.iter().filter(|(id, r)| {
+                r.folder.is_none()
+                    && r.host.is_none()
+                    && r.account.is_none()
+                    && !resources.iter().any(|c| &c.id == *id)
+            });
+            folders.extend(lacking.filter_map(|(id, _)| {
+                Some((name.clone(), id.clone(), crate::fs::real_folder(id)?))
+            }));
+        }
 
         // The other record (the one being switched from, or still retiring) goes once this
         // agent's files are written. What it takes over is rendered, so kept; an id the agent's
@@ -1464,6 +1517,13 @@ pub fn compute_plan_with(
             if !next_inputs.is_empty() && previous.is_some_and(|p| p.inputs != next_inputs) {
                 refresh.insert(name.clone(), next_inputs);
             }
+            if let (None, Some(workspace), Some(_)) = (
+                &agent.target,
+                &agent.spec.workspace,
+                previous.filter(|p| p.workspace.is_none()),
+            ) {
+                workspaces.insert(name.clone(), crate::paths::recorded_workspace(workspace));
+            }
             continue;
         }
         changes.push(AgentChange {
@@ -1487,6 +1547,11 @@ pub fn compute_plan_with(
             materialized: agent.materialized.clone(),
             taken_over,
             next_inputs,
+            workspace: agent
+                .target
+                .is_none()
+                .then(|| agent.spec.workspace.clone())
+                .flatten(),
         });
     }
 
@@ -1508,6 +1573,44 @@ pub fn compute_plan_with(
             }
         }
     }
+
+    // Every local removal, before anything is deleted, against the real folder its record holds
+    // (DECISIONS 184).
+    for change in &changes {
+        let declared = agents
+            .iter()
+            .find(|a| a.spec.name == change.agent && a.target.is_none())
+            .and_then(|a| a.spec.workspace.as_deref());
+        let recorded = state
+            .agents
+            .get(&change.agent)
+            .and_then(|a| a.workspace.as_deref());
+        let workspaces: Vec<PathBuf> = declared
+            .into_iter()
+            .chain(recorded)
+            .map(PathBuf::from)
+            .collect();
+        let found = change
+            .resources
+            .iter()
+            .filter(|r| {
+                r.action == ResourceAction::Delete
+                    && r.host.is_none()
+                    && r.account.is_none()
+                    && file_path(&r.id).is_some()
+            })
+            .find_map(|r| {
+                refused_removal(recorded_folder(state, &change.agent, &r.id), r, &workspaces)
+            });
+        if let Some(d) = found {
+            diagnostics.push(
+                d.with_agent(&change.agent)
+                    .with_path(vec!["agents".into(), change.agent.as_str().into()]),
+            );
+            blocked_agents.insert(change.agent.clone());
+        }
+    }
+    changes.retain(|c| !blocked_agents.contains(&c.agent));
 
     // Handovers, `listens` lines, restart warnings and hints, now that every change is known. A
     // provider that fails to name its gateway or give its hint stops the plan for that agent.
@@ -1592,6 +1695,8 @@ pub fn compute_plan_with(
             changes,
             stale_hashes,
             refresh,
+            workspaces,
+            folders,
             mode: PlanMode::Online,
             imported: Vec::new(),
         },
@@ -1932,6 +2037,160 @@ fn escadre_ids_on_host(
     d.location = config.map(|c| c.locate(&path));
     d.path = path;
     Some(d)
+}
+
+/// The file a local `file:` id names, without its `#` part.
+pub(crate) fn file_path(id: &str) -> Option<&str> {
+    id.strip_prefix("file:")?.split('#').next()
+}
+
+/// `resource/through-link` for the first managed file under `spec`'s workspace whose path goes
+/// through a link below the workspace folder, which may itself be a link (DECISIONS 177 (b)):
+/// a write there would land wherever the link leads.
+fn through_workspace_link(spec: &AgentSpec, rendered: &[Resource]) -> Option<Diagnostic> {
+    let workspace = Path::new(spec.workspace.as_deref()?);
+    rendered.iter().find_map(|resource| {
+        let path = Path::new(file_path(&resource.id)?);
+        path.starts_with(workspace)
+            .then(|| refused_under(workspace, path, &resource.id))
+            .flatten()
+    })
+}
+
+/// [`link_on_the_way`] from `workspace` to `path`, the file of `id`; and for a managed block
+/// (an id with `#`), a link at the file itself, since only part of it is Escadre's
+/// (DECISIONS 180 (c)).
+fn refused_under(workspace: &Path, path: &Path, id: &str) -> Option<Diagnostic> {
+    link_on_the_way(workspace, path).or_else(|| linked_block(workspace, path, id))
+}
+
+/// `resource/through-link` for a managed block (an id with `#`) whose file `path`, in
+/// `workspace`, is a link, whatever it leads to: only part of the file is Escadre's, so it's
+/// neither replaced nor followed (DECISIONS 180 (c), 186 (a)). Shown relative to `workspace`.
+fn linked_block(workspace: &Path, path: &Path, id: &str) -> Option<Diagnostic> {
+    let linked = std::fs::symlink_metadata(path).is_ok_and(|m| m.file_type().is_symlink());
+    let relative = path.strip_prefix(workspace).ok()?;
+    (id.contains('#') && linked).then(|| {
+        Diagnostic::error(
+            "resource/through-link",
+            format!(
+                "{} is a link, so Escadre won't edit the block it manages there",
+                relative.display()
+            ),
+        )
+        .with_fix("replace the link with a copy of the file it points to")
+    })
+}
+
+/// The file `label` names: a managed block's label names its file, then the block
+/// (`config.toml (trust)`).
+fn file_of_label<'l>(id: &str, label: &'l str) -> &'l str {
+    match id.contains('#') {
+        true => label.rsplit_once(" (").map_or(label, |(file, _)| file),
+        false => label,
+    }
+}
+
+/// The real folder state records for the local file `id` of `agent` (DECISIONS 184 (a)).
+fn recorded_folder<'s>(state: &'s State, agent: &str, id: &str) -> Option<&'s str> {
+    let record = state
+        .agents
+        .get(agent)
+        .or_else(|| state.imported.get(agent))?;
+    record
+        .records()
+        .find_map(|r| r.resources.get(id))?
+        .folder
+        .as_deref()
+}
+
+/// A local removal (or the rewrite that removes a managed block) checked against `recorded`, the
+/// real folder Escadre wrote the file to (DECISIONS 184 (b), (c), 186): the file's folder must
+/// still resolve to it, else a link on the way changed since. Without a recorded folder nothing
+/// can be checked, so nothing is removed. In one of `workspaces` (the agent's declared and
+/// recorded ones), a managed block's file that is a link is refused whatever its target, and a
+/// path the file system can't resolve is refused too.
+fn refused_removal(
+    recorded: Option<&str>,
+    resource: &ResourceChange,
+    workspaces: &[PathBuf],
+) -> Option<Diagnostic> {
+    let label = resource.shown_label();
+    let Some(recorded) = recorded else {
+        return Some(
+            Diagnostic::error(
+                "resource/no-folder",
+                format!("{label} has no folder recorded in the state, so Escadre won't remove it"),
+            )
+            .with_fix(
+                "run escadre apply with it still in escadre.yaml first, or remove it by hand",
+            ),
+        );
+    };
+    let path = Path::new(file_path(&resource.id)?);
+    // The file as its id names it, and under its folder's real path, so a recorded (canonical)
+    // workspace matches an id written through a link.
+    let real = path
+        .parent()
+        .zip(path.file_name())
+        .map(|(folder, name)| crate::paths::canonical(folder).join(name));
+    let linked = workspaces.iter().find_map(|workspace| {
+        linked_block(workspace, path, &resource.id)
+            .or_else(|| linked_block(workspace, real.as_deref()?, &resource.id))
+    });
+    if linked.is_some() {
+        return linked;
+    }
+    let file = file_of_label(&resource.id, &label);
+    match crate::fs::resolved_folder(&resource.id)? {
+        Ok(now) if now == recorded => None,
+        // A link that loops (DECISIONS 186 (c)): refused here, before anything is removed.
+        Err(error) => Some(
+            Diagnostic::error(
+                "resource/through-link",
+                format!(
+                    "{label} goes through a link Escadre can't follow ({error}), so Escadre won't remove it"
+                ),
+            )
+            .with_fix(format!("fix the links on the way to {file}")),
+        ),
+        Ok(_) => Some(
+            Diagnostic::error(
+                "resource/through-link",
+                format!(
+                    "{label} now resolves to another folder than the one Escadre wrote to, so Escadre won't remove it"
+                ),
+            )
+            .with_fix(format!(
+                "check the links on the way to {file}, or remove it by hand"
+            )),
+        ),
+    }
+}
+
+/// `resource/through-link` when a folder between `base` (itself allowed to be a link) and the
+/// file `path` under it is a link; both paths are shown relative to `base`.
+fn link_on_the_way(base: &Path, path: &Path) -> Option<Diagnostic> {
+    let relative = path.strip_prefix(base).ok()?;
+    let mut at = base.to_path_buf();
+    for part in relative.parent()?.components() {
+        at.push(part);
+        if std::fs::symlink_metadata(&at).is_ok_and(|m| m.file_type().is_symlink()) {
+            let link = at.strip_prefix(base).ok()?;
+            return Some(
+                Diagnostic::error(
+                    "resource/through-link",
+                    format!(
+                        "{} goes through a link at {}, so Escadre won't write there",
+                        relative.display(),
+                        link.display()
+                    ),
+                )
+                .with_fix("replace the link with a folder"),
+            );
+        }
+    }
+    None
 }
 
 pub(crate) fn failed(error: Error, agent: &str, host: Option<&str>) -> Diagnostic {
@@ -2380,6 +2639,7 @@ pub(crate) fn destroy(
         materialized: recorded_vars(record.resources),
         taken_over: Vec::new(),
         next_inputs: IndexMap::new(),
+        workspace: None,
     })
 }
 

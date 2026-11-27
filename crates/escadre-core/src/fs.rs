@@ -1,6 +1,6 @@
 use std::fs::{DirBuilder, OpenOptions};
 use std::io::{ErrorKind, Write};
-use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
+use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
 use std::path::Path;
 #[cfg(debug_assertions)]
 use std::path::{Component, PathBuf};
@@ -10,9 +10,21 @@ use escadre_provider::{DirEntry, EntryKind, Error, FileSystem, Result};
 /// The machine Escadre runs on.
 pub struct LocalFs;
 
-fn write_private_inner(
+/// How [`replace`] creates what's missing: the private form (parents 700, file 600) or the
+/// default one (parents and a new file as the umask says, a replaced file keeping its
+/// permission bits; setuid, setgid and sticky aren't carried over, DECISIONS 180 (b)).
+#[derive(Clone, Copy)]
+enum Modes {
+    Private,
+    Default,
+}
+
+/// Writes `content` to a temp file next to `path`, created exclusively, then renames it over
+/// `path`, so a link at `path` or at the temp path is replaced, never followed.
+fn replace(
     path: &str,
     content: &str,
+    modes: Modes,
     after_temp: impl FnOnce(&Path) -> std::io::Result<()>,
 ) -> Result<()> {
     let failed = |e: std::io::Error| Error::Message(format!("can't write {path}: {e}"));
@@ -22,12 +34,21 @@ fn write_private_inner(
         )));
     }
     if let Some(parent) = Path::new(path).parent() {
-        DirBuilder::new()
-            .recursive(true)
-            .mode(0o700)
-            .create(parent)
-            .map_err(failed)?;
+        let mut dirs = DirBuilder::new();
+        dirs.recursive(true);
+        if matches!(modes, Modes::Private) {
+            dirs.mode(0o700);
+        }
+        dirs.create(parent).map_err(failed)?;
     }
+    // The mode of the regular file being replaced (a link's target doesn't count).
+    let kept = match modes {
+        Modes::Private => None,
+        Modes::Default => std::fs::symlink_metadata(path)
+            .ok()
+            .filter(|m| m.is_file())
+            .map(|m| m.permissions().mode() & 0o777),
+    };
     let temp = format!("{path}.escadre-tmp");
     let temp_path = Path::new(&temp);
     match std::fs::remove_file(temp_path) {
@@ -38,12 +59,21 @@ fn write_private_inner(
     let mut file = OpenOptions::new()
         .write(true)
         .create_new(true)
-        .mode(0o600)
+        .mode(match modes {
+            Modes::Private => 0o600,
+            Modes::Default => 0o666,
+        })
         .open(temp_path)
         .map_err(failed)?;
     let cleanup = || {
         let _ = std::fs::remove_file(temp_path);
     };
+    if let Some(mode) = kept
+        && let Err(e) = file.set_permissions(std::fs::Permissions::from_mode(mode))
+    {
+        cleanup();
+        return Err(failed(e));
+    }
     if let Err(e) = file.write_all(content.as_bytes()) {
         cleanup();
         return Err(failed(e));
@@ -73,17 +103,15 @@ impl FileSystem for LocalFs {
         }
     }
 
+    /// A link at `path` is followed (a dotfiles setup keeps its link): its target is written
+    /// through a temp file in the target's folder and a rename, keeping the target's mode.
+    /// Missing parents are created. The core replaces a link in an agent's workspace before it
+    /// writes there (DECISIONS 178 (b)).
     fn write(&self, path: &str, content: &str) -> Result<()> {
-        let failed = |e: std::io::Error| Error::Message(format!("can't write {path}: {e}"));
-        if std::fs::metadata(path).is_ok_and(|m| m.is_dir()) {
-            return Err(Error::Message(format!(
-                "can't write {path}: is a directory"
-            )));
-        }
-        if let Some(parent) = Path::new(path).parent() {
-            std::fs::create_dir_all(parent).map_err(failed)?;
-        }
-        std::fs::write(path, content).map_err(failed)
+        let target = followed(Path::new(path));
+        replace(&target.to_string_lossy(), content, Modes::Default, |_| {
+            Ok(())
+        })
     }
 
     fn remove(&self, path: &str, prune_up_to: Option<&str>) -> Result<()> {
@@ -101,7 +129,7 @@ impl FileSystem for LocalFs {
     /// Missing parents are created with mode 700, then a temp file with mode 600 is written and
     /// renamed over `path`.
     fn write_private(&self, path: &str, content: &str) -> Result<()> {
-        write_private_inner(path, content, |_| Ok(()))
+        replace(path, content, Modes::Private, |_| Ok(()))
     }
 
     fn exists(&self, path: &str) -> Result<bool> {
@@ -164,6 +192,58 @@ impl FileSystem for LocalFs {
     }
 }
 
+/// `path` resolved by the file system, each component through the kernel, as `canonicalize`
+/// does: a `..` is never folded as text, so one after a link goes up from the link's target. A
+/// missing tail (a folder or file not there, or a dangling link) is kept as written under its
+/// nearest existing ancestor. Fails for a path the kernel can't resolve otherwise, such as a link
+/// that loops.
+fn resolved(path: &Path) -> std::io::Result<std::path::PathBuf> {
+    match std::fs::canonicalize(path) {
+        Err(e) if matches!(e.kind(), ErrorKind::NotFound | ErrorKind::NotADirectory) => {
+            match (path.parent(), path.file_name()) {
+                (Some(parent), Some(name)) => Ok(resolved(parent)?.join(name)),
+                _ => Err(e),
+            }
+        }
+        found => found,
+    }
+}
+
+/// The real folder of the local resource `id` (DECISIONS 184 (a), 186 (a)), resolved by the file
+/// system: for a managed block (an id with `#`), edited through a link at its file, the folder of
+/// the file that link leads to; any other file is replaced or removed without following a link at
+/// it, so its own folder. `None` for an id that names no local file. State records it when
+/// Escadre writes the file, and a removal compares it again. A folder that doesn't exist resolves
+/// through its nearest existing ancestor: a write then creates it there, and a removal finds
+/// nothing in it to remove.
+pub(crate) fn resolved_folder(id: &str) -> Option<std::io::Result<String>> {
+    let path = Path::new(crate::plan::file_path(id)?);
+    let folder = match id.contains('#') {
+        true => resolved(path).map(|file| file.parent().map(Path::to_path_buf)),
+        false => path.parent().map(resolved).transpose(),
+    };
+    let folder = folder.transpose()?;
+    Some(folder.map(|f| f.to_string_lossy().into_owned()))
+}
+
+/// [`resolved_folder`] for what state records: `None` when it can't be resolved.
+pub(crate) fn real_folder(id: &str) -> Option<String> {
+    resolved_folder(id)?.ok()
+}
+
+/// Where `path` leads when it is a link, followed to the end as written (dangling or not), else
+/// `path`. More than 40 links stop at the last one, whose write then fails.
+fn followed(path: &Path) -> std::path::PathBuf {
+    let mut at = path.to_path_buf();
+    for _ in 0..40 {
+        match std::fs::read_link(&at) {
+            Ok(target) => at = at.parent().unwrap_or(Path::new("/")).join(target),
+            Err(_) => break,
+        }
+    }
+    at
+}
+
 /// Removes empty parents of `path` strictly inside `boundary`, nearest first, stopping at the
 /// first directory that isn't empty. Never removes `boundary`, never fails.
 fn prune(path: &Path, boundary: &Path) {
@@ -191,9 +271,10 @@ fn prune(path: &Path, boundary: &Path) {
 ///
 /// A path counts by where it really leads, as the kernel resolves it: each symlink is followed
 /// where it stands, a `..` after one goes up from its target, and a dangling link counts as its
-/// target (so a write through it can't create a file outside). Roots are resolved the same way,
-/// so a root given through a symlink, or a path spelled through one (`/var` for `/private/var`
-/// on macOS), compares by its real path. More than 40 links, or a path that isn't absolute, is
+/// target (so a write at it is refused when that target is outside, even though `write` replaces
+/// the link rather than following it). Roots are resolved the same way, so a root given through
+/// a symlink, or a path spelled through one (`/var` for `/private/var` on macOS), compares by its
+/// real path. More than 40 links, or a path that isn't absolute, is
 /// refused. Each check is made before the access, which gets the path as given.
 ///
 /// A root inside `HOME`, or one that holds it (`/`, `/Users`), makes the jail refuse everything
@@ -455,7 +536,7 @@ mod tests {
         let temp_path = Path::new(&temp);
 
         // Inject an error after the temp file is created
-        let result = write_private_inner(&path_str, "secret content", |_| {
+        let result = replace(&path_str, "secret content", Modes::Private, |_| {
             Err(io::Error::other("injected failure"))
         });
 

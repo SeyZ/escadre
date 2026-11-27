@@ -2,7 +2,7 @@
 ### escadre plan
 
 ```
-! researcher: claude-managed-agents support for rights, which a session can override, is experimental
+! researcher: Escadre's claude-managed-agents support for rights, which a session can override, is experimental
   → start sessions with the agent's id and no agent_with_overrides, so they use its latest version
 ```
 

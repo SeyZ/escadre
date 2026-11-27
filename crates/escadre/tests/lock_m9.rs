@@ -1,6 +1,6 @@
 //! M9 spec §7.1 to §7.3 and §7.10 with the local backend: `apply` and `destroy` lock before they
-//! read the state and unlock on every path after, `--force-unlock <ID>` removes a lock an
-//! interrupted run left before locking, and `escadre state unlock <ID>` removes one without
+//! read the state and unlock on every path after, `--force-unlock <id>` removes a lock an
+//! interrupted run left before locking, and `escadre state unlock <id>` removes one without
 //! applying anything.
 
 mod common;
@@ -164,7 +164,7 @@ fn refuses_a_malformed_lock_id_as_a_usage_error() {
             .code(1)
             .stdout("")
             .stderr(format!(
-                "error: invalid value '{id}' for '--force-unlock <ID>': a lock id is 12 lowercase hex digits, e.g. 3f9a1c07b2de\n\nFor more information, try '--help'.\n"
+                "error: invalid value '{id}' for '--force-unlock <id>': a lock id is 12 lowercase hex digits, for example 3f9a1c07b2de\n\nFor more information, try '--help'.\n"
             ));
         p.escadre()
             .args(["state", "unlock", id])
@@ -172,7 +172,7 @@ fn refuses_a_malformed_lock_id_as_a_usage_error() {
             .code(1)
             .stdout("")
             .stderr(format!(
-                "error: invalid value '{id}' for '<ID>': a lock id is 12 lowercase hex digits, e.g. 3f9a1c07b2de\n\nFor more information, try '--help'.\n"
+                "error: invalid value '{id}' for '<id>': a lock id is 12 lowercase hex digits, for example 3f9a1c07b2de\n\nFor more information, try '--help'.\n"
             ));
     }
     for command in ["plan", "drift", "validate"] {
@@ -195,7 +195,7 @@ fn describes_force_unlock_and_state_unlock_in_help() {
             .assert()
             .code(0)
             .stdout(contains(
-                "      --force-unlock <ID>  Remove the lock an interrupted run left, then continue\n",
+                "      --force-unlock <id>  Remove the lock an interrupted run left, then continue\n",
             ));
     }
     p.escadre()

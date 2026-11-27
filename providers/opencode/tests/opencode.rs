@@ -312,7 +312,7 @@ fn warns_that_a_model_variant_works_on_opencode_2_only() {
         found,
         [Diagnostic::warning(
             "opencode/experimental",
-            "opencode support for model variants (#…) is experimental"
+            "Escadre's opencode support for model variants (#…) is experimental"
         )
         .with_fix("it works on opencode 2.x; on 1.x, remove the #… from model")
         .with_agent("reviewer")

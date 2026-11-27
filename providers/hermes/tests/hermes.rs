@@ -642,7 +642,7 @@ fn reports_its_checks_in_table_order() {
         [
             (
                 "hermes/no-budget".into(),
-                "hermes has no spend limits, but budget is set".into(),
+                "hermes has no spend limits Escadre can set, but budget is set".into(),
                 Some("remove budget, or move default to a provider that supports it".into()),
                 path(&["agents", "default", "budget"])
             ),
@@ -683,7 +683,7 @@ fn reports_its_checks_in_table_order() {
             ),
             (
                 "hermes/experimental".into(),
-                "hermes support for turning off toolsets is experimental".into(),
+                "Escadre's hermes support for turning off toolsets is experimental".into(),
                 Some(
                     "after apply, check that default still has the tools it needs, MCP tools included"
                         .into()
@@ -694,7 +694,7 @@ fn reports_its_checks_in_table_order() {
                 "hermes/variable".into(),
                 "hermes would put ${GITHUB_TOKEN} on the command line of tools.github (args[1])"
                     .into(),
-                Some("pass it through env instead, e.g. GITHUB_TOKEN: ${GITHUB_TOKEN}".into()),
+                Some("pass it through env instead, for example GITHUB_TOKEN: ${GITHUB_TOKEN}".into()),
                 path(&["tools", "github", "args", "1"])
             ),
             (

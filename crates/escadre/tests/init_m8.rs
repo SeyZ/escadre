@@ -351,3 +351,42 @@ fn lists_only_the_tools_with_a_starter_as_detected_in_json() {
     );
     tools.assert_only_version();
 }
+
+/// DECISIONS 120 (a): kimi's, pi's, cursor's and opencode's not-on-path warnings name a home
+/// whose path looks like a secret through the variable that locates it.
+#[test]
+fn names_secret_looking_homes_through_their_variables() {
+    let token = "ghp_abcdefghijklmnopqrstuvwxyz0123456789";
+    let tools = Tools::new(&[]);
+    let p = empty_project();
+    let base = p.home.path().join(format!("x-{token}"));
+    let mut cmd = p.escadre_with(&tools);
+    for (var, folder) in [
+        ("KIMI_CODE_HOME", "kimi"),
+        ("PI_CODING_AGENT_DIR", "pi"),
+        ("CURSOR_CONFIG_DIR", "cursor"),
+        ("XDG_CONFIG_HOME", "config"),
+    ] {
+        std::fs::create_dir_all(base.join(folder)).unwrap();
+        cmd.env(var, base.join(folder));
+    }
+    std::fs::create_dir_all(base.join("config/opencode")).unwrap();
+    let out = cmd.arg("init").output().unwrap();
+    let stderr = String::from_utf8(out.stderr).unwrap();
+    let stdout = String::from_utf8(out.stdout).unwrap();
+    for text in [&stdout, &stderr] {
+        assert!(!text.contains(token) && !text.contains("x-ghp"), "{text}");
+    }
+    assert_eq!(out.status.code(), Some(0));
+    for (provider, var, binary) in [
+        ("kimi", "KIMI_CODE_HOME", "kimi"),
+        ("pi", "PI_CODING_AGENT_DIR", "pi"),
+        ("cursor", "CURSOR_CONFIG_DIR", "agent"),
+        ("opencode", "XDG_CONFIG_HOME", "opencode"),
+    ] {
+        let row = format!(
+            "  ! left {provider} out: the folder {var} names exists, but {binary} isn't on PATH\n    → add its directory to PATH\n"
+        );
+        assert!(stderr.contains(&row), "{var}: {stderr}");
+    }
+}

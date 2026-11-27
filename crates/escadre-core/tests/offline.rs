@@ -212,6 +212,7 @@ impl Project {
             let record = AgentState {
                 provider: agent.spec.provider.clone(),
                 target: agent.target.as_ref().map(|t| t.name.clone()),
+                workspace: None,
                 owner: agent.owner.clone(),
                 audience: agent.audience,
                 rights: RightsState::from_rights(&agent.spec.rights),

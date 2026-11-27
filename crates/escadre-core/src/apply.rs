@@ -131,7 +131,26 @@ fn run_phases(
             recorded.vars = stale.vars.clone();
         }
     }
-    let refreshed = refresh_connections(&mut state, hosts) || !plan.stale_hashes.is_empty();
+    // The workspace a record lacks, for an agent the plan left unchanged (DECISIONS 182 (c)).
+    for (name, workspace) in &plan.workspaces {
+        if let Some(agent) = state.agents.get_mut(name) {
+            agent.workspace = Some(workspace.clone());
+        }
+    }
+    // The real folder a record of an unchanged file lacks (DECISIONS 184 (c)).
+    for (name, id, folder) in &plan.folders {
+        if let Some(recorded) = state
+            .agents
+            .get_mut(name)
+            .and_then(|a| a.resources.get_mut(id))
+        {
+            recorded.folder = Some(folder.clone());
+        }
+    }
+    let refreshed = refresh_connections(&mut state, hosts)
+        || !plan.stale_hashes.is_empty()
+        || !plan.workspaces.is_empty()
+        || !plan.folders.is_empty();
     // A plan without changes saves these with its inputs, after the last phase (M9 spec §7.1).
     let unsaved = refreshed && plan.changes.is_empty();
     if refreshed && !unsaved {
@@ -240,11 +259,16 @@ fn refresh_connections(state: &mut State, hosts: &dyn Hosts) -> bool {
     changed
 }
 
-/// What state records for a written resource: the hash of its placeholder render, names only.
+/// What state records for a written resource: the hash of its placeholder render, names only,
+/// and for a file on this machine its real folder (DECISIONS 184 (a)).
 fn recorded(resource: &ResourceChange, hosts: &dyn Hosts) -> ResourceState {
     let reached = resource.host.as_deref().and_then(|key| hosts.host(key));
+    let local = resource.host.is_none() && resource.account.is_none();
     ResourceState {
         label: resource.label.clone(),
+        folder: local
+            .then(|| crate::fs::real_folder(&resource.id))
+            .flatten(),
         host: resource.host.clone(),
         user: reached.and_then(|h| h.user.clone()),
         port: reached.and_then(|h| h.port),
@@ -271,6 +295,7 @@ fn write(
         .cloned()
         .unwrap_or_default();
     let (ctx, id) = reach(change, resource, provider, hosts)?;
+    unlink_in_workspace(change, resource, id)?;
     let to_write = Resource {
         id: id.to_string(),
         label: resource.label.clone(),
@@ -279,6 +304,32 @@ fn write(
         uploads: resource.uploads.clone(),
     };
     provider.write(&to_write, &ctx)
+}
+
+/// Removes a link at the local file `id` names when it sits in `change`'s workspace, so the
+/// write replaces it with a regular file instead of following it (DECISIONS 178 (b)). Outside
+/// the workspace (the tool's own config in your home) the link is left for the write to follow.
+fn unlink_in_workspace(change: &AgentChange, resource: &ResourceChange, id: &str) -> Result<()> {
+    // A managed block's file is refused at plan time when it's a link (DECISIONS 180 (c)).
+    if resource.host.is_some() || resource.account.is_some() || id.contains('#') {
+        return Ok(());
+    }
+    let (Some(workspace), Some(path)) = (change.workspace.as_deref(), crate::plan::file_path(id))
+    else {
+        return Ok(());
+    };
+    let path = std::path::Path::new(path);
+    if !path.starts_with(workspace)
+        || !std::fs::symlink_metadata(path).is_ok_and(|m| m.file_type().is_symlink())
+    {
+        return Ok(());
+    }
+    std::fs::remove_file(path).map_err(|e| {
+        escadre_provider::Error::Message(format!(
+            "can't replace the link at {}: {e}",
+            path.display()
+        ))
+    })
 }
 
 /// The context of the host or account `resource`, of `change`, lives on, and its id as the
@@ -462,13 +513,16 @@ impl Run<'_> {
         }
     }
 
-    /// Writes what `change` writes in this phase, in render order.
+    /// Writes what `change` writes in this phase, in render order. A local file whose real
+    /// folder the write changed (a link at it replaced, not followed) records the new one, and
+    /// that is saved (DECISIONS 184 (a)).
     fn write_all(
         &mut self,
         change: &AgentChange,
         channel: bool,
         provider: &dyn Provider,
     ) -> Result<()> {
+        let mut moved = false;
         for resource in written(change, channel) {
             write(change, resource, provider, self.hosts)?;
             self.wrote.insert(reached_place(
@@ -476,14 +530,32 @@ impl Run<'_> {
                 resource.host.as_deref(),
                 &resource.id,
             ));
+            let Some(record) = self
+                .state
+                .agents
+                .get_mut(&change.agent)
+                .and_then(|a| a.resources.get_mut(&resource.id))
+                .filter(|r| r.folder.is_some())
+            else {
+                continue;
+            };
+            let folder = crate::fs::real_folder(&resource.id);
+            if record.folder != folder {
+                record.folder = folder;
+                moved = true;
+            }
+        }
+        if moved {
+            self.save()?;
         }
         Ok(())
     }
 
     /// Removes `resource`, of `change`, unless this apply wrote its file: that remove would undo
-    /// the write.
+    /// the write. A local file that isn't there any more leaves a warning: the run never reports
+    /// a removal it couldn't do as a silent success (DECISIONS 185 (a), 186 (b)).
     fn remove(
-        &self,
+        &mut self,
         change: &AgentChange,
         resource: &ResourceChange,
         provider: &dyn Provider,
@@ -493,6 +565,22 @@ impl Run<'_> {
             return Ok(());
         }
         let (ctx, id) = reach(change, resource, provider, self.hosts)?;
+        let local = resource.host.is_none() && resource.account.is_none();
+        if let Some(path) = crate::plan::file_path(id).filter(|_| local)
+            && !ctx.fs.exists(path)?
+        {
+            let gone = Diagnostic::warning(
+                "resource/gone",
+                format!(
+                    "{} isn't there anymore, so Escadre had nothing to remove",
+                    resource.shown_label()
+                ),
+            );
+            self.warnings
+                .entry(change_key(change))
+                .or_default()
+                .push(gone);
+        }
         provider.remove(id, &ctx)
     }
 
@@ -530,6 +618,10 @@ impl Run<'_> {
             AgentState {
                 provider: change.provider.clone(),
                 target: change.target.clone(),
+                workspace: change
+                    .workspace
+                    .as_deref()
+                    .map(crate::paths::recorded_workspace),
                 owner: change.owner.clone(),
                 audience: change.audience,
                 rights: change.next_rights.clone().unwrap_or_default(),

@@ -538,11 +538,12 @@ fn hides_a_dotted_name_or_rule_that_looks_like_a_secret() {
     let token = "ghp_abcdefghijklmnopqrstuvwxyz0123456789";
     let hidden = "(it looks like it holds a secret, so it isn't shown)";
     let github = r#""github": {"type": "stdio", "command": "npx"}"#;
-    for (servers, deny, row) in [
+    for (servers, deny, row, fix) in [
         (
             format!(r#""github": {{"command": "npx", "env": {{"X.{token}": "debug"}}}}"#),
             String::new(),
             format!(".cursor/mcp.json server github keeps a secret in the file: env {hidden}"),
+            "rename that env key, then rerun escadre import",
         ),
         (
             format!(
@@ -550,22 +551,26 @@ fn hides_a_dotted_name_or_rule_that_looks_like_a_secret() {
             ),
             String::new(),
             format!(".cursor/mcp.json server docs keeps a secret in the file: header {hidden}"),
+            "rename that header, then rerun escadre import",
         ),
         (
             format!(r#""x.{token}": {{"command": "npx"}}"#),
             String::new(),
             format!(".cursor/mcp.json has a server name Escadre can't use {hidden}"),
+            "rename it with lowercase letters, digits and dashes (not shell, files or web)",
         ),
         (
             format!(r#""github": {{"command": "npx", "x.{token}": 1}}"#),
             String::new(),
             format!(".cursor/mcp.json holds settings Escadre doesn't manage {hidden}"),
+            "remove them, then rerun escadre import",
         ),
         (
             github.to_string(),
             format!(r#""Shell(x.{token})""#),
             ".cursor/cli.json has a rule that looks like it holds a secret, so it isn't shown"
                 .to_string(),
+            "if it holds a secret, remove it from the tool's settings and add it to escadre.yaml as a variable; otherwise leave this agent out of Escadre for now",
         ),
     ] {
         let tools = Tools::new(&[]);
@@ -587,25 +592,34 @@ fn hides_a_dotted_name_or_rule_that_looks_like_a_secret() {
         let mut all = String::new();
         for args in [&[][..], &["--json"], &["--yes"]] {
             let out = import(&p, &tools, Agent::Elsewhere, args).output().unwrap();
-            assert_eq!(out.status.code(), Some(0), "{args:?}");
-            let printed = String::from_utf8(out.stdout.clone()).unwrap()
-                + &String::from_utf8(out.stderr).unwrap();
+            let (stdout, stderr) = (
+                String::from_utf8(out.stdout).unwrap(),
+                String::from_utf8(out.stderr).unwrap(),
+            );
+            assert_eq!(
+                (out.status.code(), stderr.as_str()),
+                (Some(0), ""),
+                "{args:?}"
+            );
             if args == ["--json"] {
-                // `--json` gives the label and the message apart.
+                // `--json` gives the label, the message and the fix apart.
                 let (label, message) = row.split_once(' ').unwrap();
-                let document: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
-                let rows = &document["candidates"][0]["reasons"];
-                assert!(
-                    rows.as_array()
-                        .unwrap()
-                        .iter()
-                        .any(|r| r["label"] == label && r["message"] == message),
+                let document: serde_json::Value = serde_json::from_str(&stdout).unwrap();
+                assert_eq!(
+                    document["candidates"][0]["reasons"],
+                    serde_json::json!([{"label": label, "message": message, "fix": fix}]),
                     "{document}"
                 );
             } else {
-                assert!(printed.contains(&format!("      {row}\n")), "{printed}");
+                assert_eq!(
+                    stdout,
+                    format!(
+                        "\n  ✕ reviewer  cursor  ~/agents/reviewer\n      {row}\n        → {fix}\n\n  1 can't be imported\n"
+                    ),
+                    "{args:?}"
+                );
             }
-            all += &printed;
+            all += &stdout;
         }
         assert!(!p.path("escadre.yaml").exists(), "nothing was imported");
         for part in [token.to_string(), token.to_uppercase()] {

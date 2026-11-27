@@ -937,7 +937,7 @@ impl<R: GitRunner> StateStore for GitStore<R> {
                 return Err(state_error(
                     "state/detached",
                     "HEAD is detached, so this checkout isn't on a branch",
-                    "switch to the branch you apply from, e.g. git switch main",
+                    "switch to the branch you apply from, for example git switch main",
                 ));
             }
             _ => return Err(self.exited(Op::Lock, "symbolic-ref", &head)),

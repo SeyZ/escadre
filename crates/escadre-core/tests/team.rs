@@ -18,7 +18,7 @@ const ROLE: (&str, &str) = ("roles/reviewer.md", "Review pull requests.\n");
 /// A valid `reviewer` agent on the `fake` provider, after the root keys a test adds.
 const AGENTS: &str = "agents:\n  reviewer:\n    provider: fake\n    role: ./roles/reviewer.md\n";
 const OWNER_FORMAT: &str = "use an email, or a quoted \"@handle\" or \"@org/team\"";
-const QUOTE_OWNER: &str = "put values that start with @ in quotes, e.g. owner: \"@alice\"";
+const QUOTE_OWNER: &str = "put values that start with @ in quotes, for example owner: \"@alice\"";
 /// An obviously fake token that would be a valid handle with an `@` in front.
 const SECRET: &str = "ghp_FAKEfake0123456789FAKEfake0123456789";
 
@@ -641,11 +641,13 @@ fn never_shows_a_secret_looking_people_key() {
         vec![
             secret_person(2),
             Diagnostic::error("people/bad-id", "\"bob\" isn't a Slack member ID")
-                .with_fix("copy the member ID from the person's Slack profile, e.g. U024BE7LH")
+                .with_fix(
+                    "copy the member ID from the person's Slack profile, for example U024BE7LH"
+                )
                 .with_path(path(&["people"]))
                 .with_location(at(3, 5)),
             Diagnostic::error("people/bad-id", "\"@bob\" isn't a Telegram user ID")
-                .with_fix("use the numeric ID, e.g. 123456789")
+                .with_fix("use the numeric ID, for example 123456789")
                 .with_path(path(&["people"]))
                 .with_location(at(4, 5)),
         ]
@@ -700,7 +702,7 @@ fn refuses_the_same_person_twice_whatever_the_case() {
 fn checks_slack_member_ids_and_telegram_user_ids() {
     let slack = |id: &str| {
         Diagnostic::error("people/bad-id", format!("\"{id}\" isn't a Slack member ID"))
-            .with_fix("copy the member ID from the person's Slack profile, e.g. U024BE7LH")
+            .with_fix("copy the member ID from the person's Slack profile, for example U024BE7LH")
             .with_path(path(&["people", "@bob", "slack"]))
             .with_location(at(3, 5))
     };
@@ -709,7 +711,7 @@ fn checks_slack_member_ids_and_telegram_user_ids() {
             "people/bad-id",
             format!("\"{id}\" isn't a Telegram user ID"),
         )
-        .with_fix("use the numeric ID, e.g. 123456789")
+        .with_fix("use the numeric ID, for example 123456789")
         .with_path(path(&["people", "@bob", "telegram"]))
         .with_location(at(4, 5))
     };
@@ -1045,7 +1047,7 @@ fn refuses_prefixes_that_tags_remotes_or_another_files_state_would_clash_with() 
                     format!("\"{prefix}\" isn't a valid state prefix")
                 )
                 .with_fix(
-                    "use refs/ and lowercase names other than state and lock, e.g. refs/escadre/eu"
+                    "use refs/ and lowercase names other than state and lock, for example refs/escadre/eu"
                 )
                 .with_path(path(&["state", "prefix"]))
                 .with_location(at(3, 3))
@@ -1061,7 +1063,7 @@ fn refuses_prefixes_that_tags_remotes_or_another_files_state_would_clash_with() 
                 "state/bad-prefix",
                 "state.prefix isn't a valid state prefix (it looks like it holds a secret, so it isn't shown)"
             )
-            .with_fix("use refs/ and lowercase names other than state and lock, e.g. refs/escadre/eu")
+            .with_fix("use refs/ and lowercase names other than state and lock, for example refs/escadre/eu")
             .with_path(path(&["state", "prefix"]))
             .with_location(at(3, 3))
         ]

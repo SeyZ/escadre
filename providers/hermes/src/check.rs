@@ -27,7 +27,7 @@ pub fn check(agent: &AgentSpec) -> Vec<Diagnostic> {
         push(
             Diagnostic::error(
                 "hermes/no-budget",
-                "hermes has no spend limits, but budget is set",
+                "hermes has no spend limits Escadre can set, but budget is set",
             )
             .with_fix(format!(
                 "remove budget, or move {name} to a provider that supports it"
@@ -99,7 +99,7 @@ pub fn check(agent: &AgentSpec) -> Vec<Diagnostic> {
         push(
             Diagnostic::warning(
                 "hermes/experimental",
-                "hermes support for turning off toolsets is experimental",
+                "Escadre's hermes support for turning off toolsets is experimental",
             )
             .with_fix(format!(
                 "after apply, check that {name} still has the tools it needs, MCP tools included"
@@ -237,7 +237,7 @@ fn exposed_variables(tool: &ToolSpec) -> Vec<(Diagnostic, Vec<PathSegment>)> {
                 ),
             )
             .with_fix(format!(
-                "pass it through env instead, e.g. {variable}: ${{{variable}}}"
+                "pass it through env instead, for example {variable}: ${{{variable}}}"
             )),
         };
         found.push((d, at));

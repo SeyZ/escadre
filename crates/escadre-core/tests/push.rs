@@ -120,6 +120,29 @@ fn reads_every_field_escadre_writes_as_it_is() {
     );
 }
 
+/// DECISIONS 184 (a): a local file's record holds its real folder.
+#[test]
+fn reads_the_real_folder_of_a_local_file() {
+    let mut value = full();
+    let workspace = &mut value["agents"]["researcher"];
+    workspace["workspace"] = json!("/home/me/agents/researcher");
+    workspace["resources"] = json!({
+        "file:/home/me/agents/researcher/.claude/settings.json": {
+            "label": ".claude/settings.json",
+            "folder": "/home/me/agents/researcher/.claude",
+            "hash": format!("sha256-{}", "ab".repeat(32))
+        }
+    });
+    let text = serde_json::to_string_pretty(&value).unwrap() + "\n";
+    let state = read_pushed(text.as_bytes(), "state.json", &[]).unwrap();
+    let record = &state.agents["researcher"].resources["file:/home/me/agents/researcher/.claude/settings.json"];
+    assert_eq!(
+        record.folder.as_deref(),
+        Some("/home/me/agents/researcher/.claude")
+    );
+    assert_eq!(state, serde_json::from_str::<State>(&text).unwrap());
+}
+
 #[test]
 fn refuses_an_unknown_field_naming_where_it_is() {
     assert_eq!(
@@ -330,6 +353,13 @@ fn checks_hosts_accounts_resource_ids_and_labels() {
             not(
                 "agents.reviewer.resources[0].label",
                 "a printable label of at most 300 characters",
+            ),
+        ),
+        (
+            Box::new(|v| first_resource(v)["folder"] = json!("agents/reviewer")),
+            not(
+                "agents.reviewer.resources[0].folder",
+                "an absolute path of at most 4096 characters",
             ),
         ),
         (

@@ -124,7 +124,7 @@ fn unverified(rights: &str) -> Diagnostic {
 fn experimental(right: &str, rule: &str) -> Diagnostic {
     Diagnostic::warning(
         "cursor/experimental",
-        format!("cursor support for allowing {right} with {rule} is experimental"),
+        format!("Escadre's cursor support for allowing {right} with {rule} is experimental"),
     )
     .with_fix("check after apply that agent runs it without asking, or remove it from allow")
     .with_agent("reviewer")

@@ -25,7 +25,7 @@ pub fn check(agent: &AgentSpec) -> Vec<Diagnostic> {
         push(
             Diagnostic::error(
                 "openclaw/no-budget",
-                "openclaw has no spend limits, but budget is set",
+                "openclaw has no spend limits Escadre can set, but budget is set",
             )
             .with_fix(format!(
                 "remove budget, or move {name} to a provider that supports it"
@@ -97,7 +97,7 @@ pub fn check(agent: &AgentSpec) -> Vec<Diagnostic> {
         push(
             Diagnostic::warning(
                 "openclaw/experimental",
-                "openclaw support for workspace skills is experimental",
+                "Escadre's openclaw support for workspace skills is experimental",
             )
             .with_fix(format!("check that {name} lists its skills after apply")),
             &["skills"],

@@ -93,7 +93,7 @@ fn server(tool: &ToolSpec) -> Server {
                             format!("codex can't pass ${{{variable}}} as {key}"),
                         )
                         .with_fix(format!(
-                            "use the same name on both sides, e.g. {variable}: ${{{variable}}}"
+                            "use the same name on both sides, for example {variable}: ${{{variable}}}"
                         ))
                         .with_path(here()),
                     ),

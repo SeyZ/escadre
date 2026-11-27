@@ -874,7 +874,8 @@ fn bounds_plugin_shutdown_time() {
     let sink = Arc::new(|_: &str| {});
     let path = Some(dir.as_os_str());
     // Its child keeps stderr open for 30 s after the plugin exits: Escadre waits 500 ms for it.
-    let held = "/bin/sleep 30 &";
+    // `set -m` starts the child in a group of its own, out of reach of the plugin's group kill.
+    let held = "set -m\n/bin/sleep 30 &\nset +m";
     let program = sh_plugin(
         &dir,
         "sleeper",

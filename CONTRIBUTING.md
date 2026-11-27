@@ -97,7 +97,7 @@ Every change in behavior comes with a test that fails without it.
 
 ## Commits
 
-Use [Conventional Commits](https://www.conventionalcommits.org):
+Start each commit subject with its type (`feat`, `fix`, `docs`, `test`, `ci`) and an optional scope:
 
 ```text
 feat: add the kimi provider

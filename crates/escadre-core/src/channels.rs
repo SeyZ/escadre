@@ -102,7 +102,7 @@ pub(crate) fn check_channel(
         out.push(bad_id(
             at(name, &["channel".into()]),
             format!("\"{channel}\" isn't a Slack channel ID"),
-            "copy the ID from the channel's details in Slack, e.g. C0123456789",
+            "copy the ID from the channel's details in Slack, for example C0123456789",
         ));
     }
     let list = |key: &str, ids: &Option<Vec<RawId>>, out: &mut Vec<Diagnostic>| {
@@ -132,17 +132,17 @@ pub(crate) fn check_channel(
                     (ChannelKind::Slack, _) => bad_id(
                         path,
                         format!("\"{text}\" isn't a Slack user ID"),
-                        "copy the member ID from the person's Slack profile, e.g. U024BE7LH",
+                        "copy the member ID from the person's Slack profile, for example U024BE7LH",
                     ),
                     (ChannelKind::Telegram, "chats") => bad_id(
                         path,
                         format!("\"{text}\" isn't a Telegram chat ID"),
-                        "use the numeric ID, e.g. -1001234567890",
+                        "use the numeric ID, for example -1001234567890",
                     ),
                     (ChannelKind::Telegram, _) => bad_id(
                         path,
                         format!("\"{text}\" isn't a Telegram user ID"),
-                        "use the numeric ID, e.g. 123456789",
+                        "use the numeric ID, for example 123456789",
                     ),
                 });
                 continue;
@@ -311,7 +311,7 @@ pub(crate) fn capability_diagnostics(
     let experimental = |feature: &str, fix: String, path: Vec<PathSegment>| {
         Diagnostic::warning(
             format!("{p}/experimental"),
-            format!("{p} support for {feature} is experimental"),
+            format!("Escadre's {p} support for {feature} is experimental"),
         )
         .with_fix(fix)
         .with_agent(agent)
@@ -404,7 +404,7 @@ pub(crate) fn capability_diagnostics(
                             format!("{p} answers nobody on {c} unless you list users"),
                         )
                         .with_fix(format!(
-                            "add users to channels.{c}, e.g. users: [{example}]"
+                            "add users to channels.{c}, for example users: [{example}]"
                         ))
                         .with_agent(agent)
                         .with_path(at(c, &[])),

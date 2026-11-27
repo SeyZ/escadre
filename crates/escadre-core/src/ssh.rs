@@ -204,12 +204,23 @@ pub fn shell_quote(s: &str) -> String {
     format!("'{}'", s.replace('\'', r"'\''"))
 }
 
-/// `-o BatchMode=yes -o ConnectTimeout=10`, the multiplexing options when `control_path` is set,
-/// `-p`, `-i`, `-l` for the parts that are set, then `--`, the bare host and `command`.
+/// `-o BatchMode=yes -o ConnectTimeout=10`, keepalives that end the run within about a minute
+/// when a connected host stops answering (`ServerAliveInterval=15`, `ServerAliveCountMax=4`), the
+/// multiplexing options when `control_path` is set, `-p`, `-i`, `-l` for the parts that are set,
+/// then `--`, the bare host and `command`.
 pub fn ssh_args(host: &Host, command: &str, control_path: Option<&str>) -> Vec<String> {
-    let mut args: Vec<String> = ["-o", "BatchMode=yes", "-o", "ConnectTimeout=10"]
-        .map(String::from)
-        .into();
+    let mut args: Vec<String> = [
+        "-o",
+        "BatchMode=yes",
+        "-o",
+        "ConnectTimeout=10",
+        "-o",
+        "ServerAliveInterval=15",
+        "-o",
+        "ServerAliveCountMax=4",
+    ]
+    .map(String::from)
+    .into();
     if let Some(path) = control_path {
         for option in [
             "ControlMaster=auto".to_string(),
@@ -409,7 +420,8 @@ impl SshFs {
         self.exec_bounded("true", &[0]).map(drop)
     }
 
-    /// Writes a file atomically through a temp file, with optional mode 600 and directory 700.
+    /// Writes a file atomically through a temp file created exclusively (so a link planted at the
+    /// temp path is never followed), with optional mode 600 and directory 700.
     fn replace(&self, path: &str, content: &str, private: bool) -> Result<()> {
         let path = absolute(path)?;
         let dir = match path.rsplit_once('/') {
@@ -419,17 +431,22 @@ impl SshFs {
         let p = shell_quote(path);
         let temp = shell_quote(&format!("{path}.escadre-tmp"));
         let error_msg = shell_quote(&format!("{path}: is a directory"));
-        let command = if private {
-            format!(
-                "if [ -d {p} ]; then echo {error_msg} >&2; exit 1; fi; umask 077 && mkdir -p {} && rm -f {temp} && (set -C && cat > {temp}) && mv -f {temp} {p} || {{ rm -f {temp}; exit 1; }}",
-                shell_quote(dir)
-            )
-        } else {
-            format!(
-                "if [ -d {p} ]; then echo {error_msg} >&2; exit 1; fi; mkdir -p {} && cat > {temp} && mv -f {temp} {p} || {{ rm -f {temp}; exit 1; }}",
-                shell_quote(dir)
-            )
+        // A private file is 600. Any other keeps the mode of the file it replaces, read from
+        // `ls` (portable, unlike `stat`) and given to `chmod` in symbolic form: the permission bits
+        // only, `s` and `t` read as `x` (DECISIONS 180 (b)).
+        let (umask, keep) = match private {
+            true => ("umask 077 && ", String::new()),
+            false => (
+                "",
+                format!(
+                    " && {{ [ ! -f {p} ] || {{ m=$(ls -lLd -- {p} | cut -c2-10) && chmod \"u=$(printf %s \"$m\" | cut -c1-3 | tr st xx | tr -d 'ST-'),g=$(printf %s \"$m\" | cut -c4-6 | tr st xx | tr -d 'ST-'),o=$(printf %s \"$m\" | cut -c7-9 | tr st xx | tr -d 'ST-')\" {temp}; }}; }}"
+                ),
+            ),
         };
+        let command = format!(
+            "if [ -d {p} ]; then echo {error_msg} >&2; exit 1; fi; {umask}mkdir -p {} && rm -f {temp} && (set -C && cat > {temp}){keep} && mv -f {temp} {p} || {{ rm -f {temp}; exit 1; }}",
+            shell_quote(dir)
+        );
         self.exec(&command, Some(content), &[0]).map(|_| ())
     }
 }

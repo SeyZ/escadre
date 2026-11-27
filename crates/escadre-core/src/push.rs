@@ -24,6 +24,8 @@ const SHORTEST_VALUE: usize = 6;
 
 /// The longest label `state push` takes.
 const LABEL_MAX: usize = 300;
+/// The longest workspace a record holds.
+const PATH_MAX: usize = 4096;
 
 /// The longest key a message names.
 const KEY_MAX: usize = 64;
@@ -46,6 +48,7 @@ impl Shape {
             Shape::Agent => &[
                 "provider",
                 "target",
+                "workspace",
                 "owner",
                 "audience",
                 "rights",
@@ -56,7 +59,8 @@ impl Shape {
             ],
             Shape::Rights => &["allow", "ask", "deny"],
             Shape::Resource => &[
-                "label", "host", "user", "port", "account", "channel", "bot", "vars", "hash",
+                "label", "folder", "host", "user", "port", "account", "channel", "bot", "vars",
+                "hash",
             ],
             Shape::Retiring => &["provider", "target", "resources"],
             Shape::Released => &[
@@ -110,6 +114,23 @@ pub fn read_pushed(bytes: &[u8], file: &str, values: &[(String, String)]) -> Res
         .into());
     }
     serde_json::from_slice(bytes).map_err(|e| unreadable(e, file, &fix))
+}
+
+/// Where the first resource `user` is that isn't a user name, in `value`, a state read from
+/// anywhere: a recorded user reaches `ssh -l` (DECISIONS 153 (f)), so every read checks it, not
+/// only `state push`.
+pub(crate) fn bad_user(value: &Value, file: &str) -> Option<String> {
+    let check = Check { file, values: &[] };
+    let mut nodes = Vec::new();
+    check.collect(value, Shape::Root, String::new(), None, &mut nodes);
+    nodes
+        .iter()
+        .filter(|node| node.shape == Shape::Resource)
+        .find_map(|node| {
+            let user = node.fields.get("user")?;
+            check.bad_value(node.shape, "user", user, &join(&node.path, "user"))
+        })
+        .map(|(path, _)| path)
 }
 
 struct Check<'a> {
@@ -249,6 +270,10 @@ impl Check<'_> {
                 })
             }
             (Shape::Rights, _) => each(is_right, "a right"),
+            (Shape::Agent, "workspace") | (Shape::Resource, "folder") => one(
+                |w| w.starts_with('/') && is_printable(w) && w.chars().count() <= PATH_MAX,
+                "an absolute path of at most 4096 characters",
+            ),
             (Shape::Resource, "label") => one(
                 |label| is_printable(label) && label.chars().count() <= LABEL_MAX,
                 "a printable label of at most 300 characters",

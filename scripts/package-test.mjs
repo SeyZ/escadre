@@ -4,7 +4,7 @@
 import { spawnSync } from "node:child_process";
 import { chmodSync, copyFileSync, cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { dirname, join } from "node:path";
+import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 
 const repo = join(dirname(fileURLToPath(import.meta.url)), "..");
@@ -171,7 +171,8 @@ function check(label, binary, extraEnv = {}) {
 
 if (!existsSync(platformDir)) fail(`there's no npm/cli-${platform} package`);
 must("cargo", ["build", "--release", "--locked", "-p", "escadre"], { cwd: repo, stdio: ["ignore", "inherit", "inherit"] });
-const binary = join(repo, "target/release/escadre");
+// Cargo builds into CARGO_TARGET_DIR when it is set, relative to the repository.
+const binary = join(resolve(repo, process.env.CARGO_TARGET_DIR || "target"), "release/escadre");
 
 // Stage the two packages as they would be published. Only this platform's binary package is built,
 // so the launcher keeps only that optional dependency and the install stays offline.
@@ -199,6 +200,16 @@ must("npm", ["install", "--offline", "--no-audit", "--no-fund", ...tarballs], { 
 const installed = join(project, "node_modules/.bin/escadre");
 check("npm package", installed);
 check("npm launcher with ESCADRE_BINARY", installed, { ESCADRE_BINARY: binary });
+
+// Without this platform's package, the launcher tells you how to build Escadre from source.
+rmSync(join(project, "node_modules", platformName), { recursive: true, force: true });
+const bare = { ...process.env, HOME: home };
+delete bare.ESCADRE_BINARY;
+const missing = run(installed, ["--version"], { env: bare });
+const advice = `${platformName} isn't installed. Reinstall escadre, or build it from source: https://github.com/escadre/escadre/blob/main/CONTRIBUTING.md#running-your-build\n`;
+if (missing.status !== 1 || missing.stdout !== "" || missing.stderr !== advice) {
+  fail(`launcher without ${platformName}: expected exit 1 and ${JSON.stringify(advice)} on stderr, got ${missing.status} and ${JSON.stringify(missing.stderr)}`);
+}
 
 const root = join(temp, "cargo");
 must("cargo", ["install", "--path", "crates/escadre", "--root", root, "--locked", "--target-dir", join(repo, "target")], { cwd: repo });

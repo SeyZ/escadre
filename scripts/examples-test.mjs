@@ -134,6 +134,17 @@ test("cuts a plan too long for a comment at a whole row and says so", () => {
   assert.equal(comment.fit(render(plan([update({})]))), render(plan([update({})])), "a short plan stays whole");
 });
 
+test("leaves no header-only table when the first row doesn't fit", () => {
+  const body = render(plan([update({ agent: "a".repeat(70000) })]));
+  assert.ok(body.length > LIMIT, "the test plan must be too long");
+  assert.equal(comment.fit(body), `${MARKER}\n### escadre plan\n\n${TOO_LONG}\n`);
+  const diagnostics = [{ severity: "warning", code: "x/y", message: "check this" }];
+  assert.equal(
+    comment.fit(render(plan([update({ agent: "a".repeat(70000) })], { diagnostics }))),
+    `${MARKER}\n### escadre plan\n\n\`\`\`\n! check this\n\`\`\`\n\n${TOO_LONG}\n`,
+  );
+});
+
 test("closes the diagnostics fence when the cut falls inside it", () => {
   const diagnostics = Array.from({ length: 2000 }, (_, i) => ({ severity: "warning", code: "x/y", message: `warning ${i} ${"w".repeat(60)}` }));
   const cut = comment.fit(render(plan([], { ok: false, diagnostics })));

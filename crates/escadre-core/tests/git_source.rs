@@ -623,7 +623,7 @@ fn a_detached_head_is_state_detached() {
         state_error(
             "state/detached",
             "HEAD is detached, so this checkout isn't on a branch",
-            "switch to the branch you apply from, e.g. git switch main",
+            "switch to the branch you apply from, for example git switch main",
         )
     );
     let mut expected = g1_to_g3();

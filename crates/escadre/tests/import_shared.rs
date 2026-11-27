@@ -102,7 +102,14 @@ fn imports_into_imported_with_its_owner_and_inputs() {
     let record = &saved["imported"]["reviewer"];
     assert_eq!(
         keys(record),
-        ["provider", "owner", "rights", "inputs", "resources"]
+        [
+            "provider",
+            "workspace",
+            "owner",
+            "rights",
+            "inputs",
+            "resources"
+        ]
     );
     assert_eq!(record["owner"], "@alice");
     assert_eq!(keys(&record["inputs"]), INPUT_KEYS);
@@ -231,14 +238,18 @@ fn refuses_a_bad_owner_flag_before_anything_and_takes_owner_on_import_only() {
     )
     .unwrap();
     for (flag, text) in [
-        ("--owner <OWNER>", "Owner of the imported agents"),
+        ("--owner <owner>", "Owner of the imported agents"),
         (
-            "--force-unlock <ID>",
+            "--force-unlock <id>",
             "Remove the lock an interrupted run left, then continue",
         ),
         (
             "--init-state",
             "Start the shared state from nothing (when there's none yet)",
+        ),
+        (
+            "--path <dir>",
+            "Also look in this workspace, with --provider set to claude-code, codex, gemini-cli, cursor, opencode, pi, kimi or grok-build",
         ),
     ] {
         assert!(

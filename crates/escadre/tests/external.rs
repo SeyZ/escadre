@@ -121,6 +121,94 @@ fn starts_each_community_provider_once_per_command() {
     assert_eq!(std::fs::read_to_string(&log).unwrap(), "started\n");
 }
 
+/// Whether process `pid` is still alive, waiting up to five seconds for it to go.
+#[cfg(unix)]
+fn outlives(pid: &str) -> bool {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    loop {
+        let alive = std::process::Command::new("/bin/kill")
+            .args(["-0", pid])
+            .stderr(std::process::Stdio::null())
+            .status()
+            .unwrap()
+            .success();
+        if !alive || std::time::Instant::now() >= deadline {
+            return alive;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn ends_what_a_community_provider_started_when_it_ends() {
+    use std::os::unix::fs::PermissionsExt;
+    // One plugin exits when its stdin closes; the other ignores that and `TERM`, so it's killed.
+    for after in ["", "trap '' TERM\nwhile :; do /bin/sleep 1; done\n"] {
+        let (p, bin) = plugin_project();
+        let pid = p.path("child.pid");
+        let wrapper = bin.path().join("escadre-provider-example");
+        let real = bin.path().join("real-plugin");
+        std::fs::rename(&wrapper, &real).unwrap();
+        std::fs::write(
+            &wrapper,
+            format!(
+                "#!/bin/sh\n/bin/sleep 60 &\necho $! > '{}'\n'{}'\n{after}",
+                pid.display(),
+                real.display()
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&wrapper, std::fs::Permissions::from_mode(0o755)).unwrap();
+        p.escadre()
+            .env("PATH", bin.path())
+            .arg("validate")
+            .assert()
+            .code(0);
+        let pid = std::fs::read_to_string(&pid).unwrap();
+        let pid = pid.trim();
+        let alive = outlives(pid);
+        if alive {
+            let _ = std::process::Command::new("/bin/kill").arg(pid).status();
+        }
+        assert!(!alive, "the plugin's child {pid} outlived it ({after:?})");
+    }
+}
+
+/// A plugin whose handshake fails has its group killed too, so what it started ends with it.
+#[cfg(unix)]
+#[test]
+fn ends_what_a_community_provider_started_when_its_handshake_fails() {
+    use std::os::unix::fs::PermissionsExt;
+    let (p, bin) = plugin_project();
+    let pid = p.path("child.pid");
+    let wrapper = bin.path().join("escadre-provider-example");
+    std::fs::write(
+        &wrapper,
+        format!(
+            "#!/bin/sh\n/bin/sleep 60 &\necho $! > '{}'\nread line\necho 'not json'\n",
+            pid.display()
+        ),
+    )
+    .unwrap();
+    std::fs::set_permissions(&wrapper, std::fs::Permissions::from_mode(0o755)).unwrap();
+    p.escadre()
+        .env("PATH", bin.path())
+        .arg("validate")
+        .assert()
+        .code(1);
+    let pid = std::fs::read_to_string(&pid).unwrap();
+    let pid = pid.trim();
+    let alive = outlives(pid);
+    if alive {
+        let _ = std::process::Command::new("/bin/kill").arg(pid).status();
+    }
+    assert!(
+        !alive,
+        "the plugin's child {pid} outlived a failed handshake"
+    );
+}
+
 #[test]
 fn still_names_unknown_providers() {
     let (p, bin) = plugin_project();
@@ -1191,7 +1279,9 @@ fn masks_a_plugins_feature_texts_and_labels_never_its_ids() {
     let (code, _, stderr) = l.run(&["validate"]);
     assert_eq!(code, Some(0));
     assert!(
-        stderr.contains("leaky support for beta listening for ${DOCS_TOKEN} is experimental"),
+        stderr.contains(
+            "Escadre's leaky support for beta listening for ${DOCS_TOKEN} is experimental"
+        ),
         "{stderr}"
     );
     let (_, stdout, _) = l.run(&["plan", "--json"]);

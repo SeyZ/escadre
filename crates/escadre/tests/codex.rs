@@ -281,3 +281,254 @@ fn trusts_each_hosts_workspace_in_that_hosts_codex_home() {
     assert!(!f.home("ci-2.internal").join(".codex").exists());
     assert!(!f.project.home.path().join("local-codex").exists());
 }
+
+/// DECISIONS 178 (b): your Codex config kept as a link into a dotfiles folder is followed, as
+/// before M11: the link stays, its target gets the trust table and keeps its mode.
+#[test]
+fn writes_your_codex_config_through_its_link_and_keeps_its_mode() {
+    use std::os::unix::fs::PermissionsExt;
+    let p = project_with(&reviewer("codex"));
+    let dotfiles = p.home.path().join("dotfiles");
+    std::fs::create_dir_all(&dotfiles).unwrap();
+    std::fs::create_dir_all(p.home.path().join(".codex")).unwrap();
+    let target = dotfiles.join("codex.toml");
+    let yours = "[tui]\nanimations = false\n";
+    std::fs::write(&target, yours).unwrap();
+    std::fs::set_permissions(&target, std::fs::Permissions::from_mode(0o600)).unwrap();
+    let link = p.home.path().join(".codex/config.toml");
+    std::os::unix::fs::symlink("../dotfiles/codex.toml", &link).unwrap();
+    p.escadre().args(["apply", "--yes"]).assert().code(0);
+    assert!(
+        std::fs::symlink_metadata(&link)
+            .unwrap()
+            .file_type()
+            .is_symlink()
+    );
+    assert_eq!(
+        std::fs::read_to_string(&target).unwrap(),
+        trusted(yours, &workspace(&p))
+    );
+    let mode = std::fs::metadata(&target).unwrap().permissions().mode() & 0o777;
+    assert_eq!(mode, 0o600);
+    p.escadre().args(["destroy", "--yes"]).assert().code(0);
+    assert!(
+        std::fs::symlink_metadata(&link)
+            .unwrap()
+            .file_type()
+            .is_symlink()
+    );
+    assert_eq!(std::fs::read_to_string(&target).unwrap(), yours);
+    let mode = std::fs::metadata(&target).unwrap().permissions().mode() & 0o777;
+    assert_eq!(mode, 0o600);
+}
+
+/// DECISIONS 180 (c): a managed block in a file inside the workspace (a Codex home set there)
+/// refuses a link at that file, whether the block is removed or rewritten.
+#[test]
+fn refuses_a_link_at_a_file_holding_a_managed_block_in_the_workspace() {
+    let p = project_with(&reviewer("codex"));
+    let codex_home = std::fs::canonicalize(p.dir.path()).unwrap().join("ws/ch");
+    let run = |args: &[&str]| {
+        let mut cmd = p.escadre();
+        cmd.env("CODEX_HOME", &codex_home).args(args);
+        cmd
+    };
+    run(&["apply", "--yes"]).assert().code(0);
+    let outside = p.home.path().join("outside/v.toml");
+    std::fs::create_dir_all(outside.parent().unwrap()).unwrap();
+    let theirs = format!(
+        "# victim keeps this\n{}",
+        std::fs::read_to_string(codex_home.join("config.toml")).unwrap()
+    );
+    std::fs::write(&outside, &theirs).unwrap();
+    std::fs::remove_file(codex_home.join("config.toml")).unwrap();
+    std::os::unix::fs::symlink(&outside, codex_home.join("config.toml")).unwrap();
+    let error = "  ✕ reviewer: ch/config.toml is a link, so Escadre won't edit the block it manages there\n    → replace the link with a copy of the file it points to\n";
+    // Rewriting the block (any plan renders it), then removing it (DECISIONS 186 (a)).
+    for args in [&["plan"][..], &["apply", "--yes"], &["destroy", "--yes"]] {
+        run(args).assert().code(1).stdout("").stderr(error);
+    }
+    assert_eq!(std::fs::read_to_string(&outside).unwrap(), theirs);
+}
+
+const LINKED_BLOCK: &str = "  ✕ reviewer: ch/config.toml is a link, so Escadre won't edit the block it manages there\n    → replace the link with a copy of the file it points to\n";
+
+/// review-redesign R1 (DECISIONS 186 (a)): a link at the block's file in the workspace whose
+/// target goes through another link and back up (`L/../config.toml`), and one to a file in the
+/// same folder, are refused on removal, for a declared destroy and for a drop.
+#[test]
+fn refuses_to_remove_a_block_through_any_link_at_its_file_in_the_workspace() {
+    for (case, drop) in [
+        ("dotdot", false),
+        ("dotdot", true),
+        ("same", false),
+        ("same", true),
+    ] {
+        let p = project_with(&reviewer("codex"));
+        let codex_home = std::fs::canonicalize(p.dir.path()).unwrap().join("ws/ch");
+        let run = |args: &[&str]| {
+            let out = p
+                .escadre()
+                .env("CODEX_HOME", &codex_home)
+                .args(args)
+                .output()
+                .unwrap();
+            (out.status.code(), String::from_utf8(out.stderr).unwrap())
+        };
+        assert_eq!(run(&["apply", "--yes"]).0, Some(0));
+        let config = codex_home.join("config.toml");
+        let theirs = format!(
+            "# victim keeps this\n{}",
+            std::fs::read_to_string(&config).unwrap()
+        );
+        let victim = match case {
+            "dotdot" => {
+                let outside = p.home.path().join("outside");
+                std::fs::create_dir_all(outside.join("sub")).unwrap();
+                std::os::unix::fs::symlink(outside.join("sub"), codex_home.join("L")).unwrap();
+                outside.join("config.toml")
+            }
+            _ => codex_home.join("user.toml"),
+        };
+        std::fs::write(&victim, &theirs).unwrap();
+        std::fs::remove_file(&config).unwrap();
+        let target = match case {
+            "dotdot" => "L/../config.toml",
+            _ => "user.toml",
+        };
+        std::os::unix::fs::symlink(target, &config).unwrap();
+        let outcome = match drop {
+            true => {
+                std::fs::write(p.path("escadre.yaml"), "agents: {}\n").unwrap();
+                run(&["apply", "--yes"])
+            }
+            false => run(&["destroy", "--yes"]),
+        };
+        assert_eq!(
+            outcome,
+            (Some(1), LINKED_BLOCK.to_string()),
+            "{case} {drop}"
+        );
+        assert_eq!(
+            std::fs::read_to_string(&victim).unwrap(),
+            theirs,
+            "{case} {drop}"
+        );
+    }
+}
+
+/// DECISIONS 184 (b): removing the trust block from `codex_home/config.toml`, refused.
+fn moved_block(codex_home: &std::path::Path) -> String {
+    let file = codex_home.join("config.toml");
+    let file = file.display();
+    format!(
+        "  ✕ reviewer: {file} (trust) now resolves to another folder than the one Escadre wrote to, so Escadre won't remove it\n    → check the links on the way to {file}, or remove it by hand\n"
+    )
+}
+
+/// fix2 J2 and the m2 variant, fix3 P2: once the agent is dropped, a link at its Codex home,
+/// or at the file holding the block, is refused, whatever the recorded workspace says.
+#[test]
+fn refuses_a_dropped_agents_block_through_a_link_in_its_workspace() {
+    for (at_file, strip) in [(false, false), (true, false), (false, true), (true, true)] {
+        let p = project_with(&reviewer("codex"));
+        let codex_home = std::fs::canonicalize(p.dir.path()).unwrap().join("ws/ch");
+        let run = |args: &[&str]| {
+            let mut cmd = p.escadre();
+            cmd.env("CODEX_HOME", &codex_home).args(args);
+            cmd
+        };
+        run(&["apply", "--yes"]).assert().code(0);
+        if strip {
+            // A hand-edited workspace that has nothing to do with the files.
+            let path = p.path(".escadre/state.json");
+            let mut state: serde_json::Value =
+                serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+            let elsewhere = p.home.path().join("elsewhere");
+            state["agents"]["reviewer"]["workspace"] = elsewhere.to_string_lossy().as_ref().into();
+            std::fs::write(&path, state.to_string()).unwrap();
+        }
+        let outside = p.home.path().join("outside/och");
+        std::fs::create_dir_all(&outside).unwrap();
+        let theirs = format!(
+            "# victim keeps this\n{}",
+            std::fs::read_to_string(codex_home.join("config.toml")).unwrap()
+        );
+        std::fs::write(outside.join("config.toml"), &theirs).unwrap();
+        if at_file {
+            std::fs::remove_file(codex_home.join("config.toml")).unwrap();
+            std::os::unix::fs::symlink(outside.join("config.toml"), codex_home.join("config.toml"))
+                .unwrap();
+        } else {
+            std::fs::remove_dir_all(&codex_home).unwrap();
+            std::os::unix::fs::symlink(&outside, &codex_home).unwrap();
+        }
+        std::fs::write(p.path("escadre.yaml"), "agents: {}\n").unwrap();
+        let out = run(&["apply", "--yes"]).output().unwrap();
+        let stderr = String::from_utf8(out.stderr).unwrap();
+        // A link at the file in the recorded workspace is refused whatever its target; with a
+        // hand-edited workspace, its target's folder still isn't the recorded one.
+        let error = match (at_file, strip) {
+            (true, false) => LINKED_BLOCK.to_string(),
+            _ => moved_block(&codex_home),
+        };
+        assert_eq!(
+            (out.status.code(), stderr),
+            (Some(1), error),
+            "{at_file} {strip}"
+        );
+        assert_eq!(
+            std::fs::read_to_string(outside.join("config.toml")).unwrap(),
+            theirs,
+            "{at_file}"
+        );
+    }
+}
+
+/// DECISIONS 186 (a): the folder a removal checks is resolved by the file system, so a `..` after
+/// a link goes up from the link's target. Your Codex config outside the workspace, linked after
+/// apply through `L/../config.toml`, leads to another folder, and its block isn't removed there.
+#[test]
+fn resolves_a_dot_dot_after_a_link_the_way_the_file_system_does() {
+    let p = project_with(&reviewer("codex"));
+    p.escadre().args(["apply", "--yes"]).assert().code(0);
+    let codex = p.home.path().join(".codex");
+    let config = codex.join("config.toml");
+    let outside = p.home.path().join("outside");
+    std::fs::create_dir_all(outside.join("sub")).unwrap();
+    let theirs = format!(
+        "# victim keeps this\n{}",
+        std::fs::read_to_string(&config).unwrap()
+    );
+    std::fs::write(outside.join("config.toml"), &theirs).unwrap();
+    std::os::unix::fs::symlink(outside.join("sub"), codex.join("L")).unwrap();
+    std::fs::remove_file(&config).unwrap();
+    std::os::unix::fs::symlink("L/../config.toml", &config).unwrap();
+    let out = p.escadre().args(["destroy", "--yes"]).output().unwrap();
+    let stderr = String::from_utf8(out.stderr).unwrap();
+    assert_eq!(out.status.code(), Some(1), "{stderr}");
+    assert!(
+        stderr.contains("~/.codex/config.toml (trust) now resolves to another folder"),
+        "{stderr}"
+    );
+    assert_eq!(
+        std::fs::read_to_string(outside.join("config.toml")).unwrap(),
+        theirs
+    );
+}
+
+/// DECISIONS 186 (c): a link that loops on the way to a file Escadre would write is refused at
+/// plan time, before any write.
+#[test]
+fn refuses_a_looping_link_before_writing_anything() {
+    let p = project_with(&reviewer("codex"));
+    std::os::unix::fs::symlink(".codex", p.home.path().join(".codex")).unwrap();
+    for args in [&["plan"][..], &["apply", "--yes"]] {
+        let out = p.escadre().args(args).output().unwrap();
+        let stderr = String::from_utf8(out.stderr).unwrap();
+        assert_eq!(out.status.code(), Some(1), "{args:?}: {stderr}");
+        assert!(stderr.contains("/.codex/config.toml"), "{args:?}: {stderr}");
+    }
+    assert!(!p.path("ws").exists());
+    assert!(!p.path(".escadre").exists());
+}

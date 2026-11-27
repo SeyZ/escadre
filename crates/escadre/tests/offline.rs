@@ -100,7 +100,7 @@ const PLAN: &str = "
 /// What `validate` says of the example too: M6's warning about `researcher`'s rights, written at
 /// `line` (38 in `EXAMPLE`, 37 in the pull request).
 fn rights_warning(line: usize) -> String {
-    format!("  ! researcher: claude-managed-agents support for rights, which a session can override, is experimental  escadre.yaml:{line}:5
+    format!("  ! researcher: Escadre's claude-managed-agents support for rights, which a session can override, is experimental  escadre.yaml:{line}:5
     → start sessions with the agent's id and no agent_with_overrides, so they use its latest version
 ")
 }
@@ -550,5 +550,5 @@ fn keeps_the_configs_channel_warnings_and_owner_missing_offline() {
         .assert()
         .code(0)
         .stdout("\n  + support  hermes  create\n      + listens  alerts\n\n  1 to create\n  Offline: compared escadre.yaml with the recorded state only. No host, account or file was read.\n")
-        .stderr("  ! support: hermes support for channels through one gateway per profile is experimental  escadre.yaml:11:15\n    → test it after apply, or remove alerts from listens\n  ! support has no owner  escadre.yaml:8:3\n    → add owner: \"@you\" or owner: you@example.com to each agent\n");
+        .stderr("  ! support: Escadre's hermes support for channels through one gateway per profile is experimental  escadre.yaml:11:15\n    → test it after apply, or remove alerts from listens\n  ! support has no owner  escadre.yaml:8:3\n    → add owner: \"@you\" or owner: you@example.com to each agent\n");
 }

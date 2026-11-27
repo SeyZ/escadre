@@ -248,19 +248,19 @@ fn stops_on_resolve_errors_before_computing_a_plan() {
         .assert()
         .code(1)
         .stdout("")
-        .stderr(contains("role file not found"));
+        .stderr(contains("can't find the role file"));
     p.escadre()
         .args(["apply", "--yes"])
         .assert()
         .code(1)
         .stdout("")
-        .stderr(contains("role file not found"));
+        .stderr(contains("can't find the role file"));
     p.escadre()
         .args(["destroy", "--yes"])
         .assert()
         .code(1)
         .stdout("")
-        .stderr(contains("role file not found"));
+        .stderr(contains("can't find the role file"));
 }
 
 #[test]
@@ -575,7 +575,7 @@ fn lets_only_apply_hand_bots_over() {
         .assert()
         .code(0)
         .stdout(contains(
-            "      --handover       hand bots to their new agents (stop the old gateways first)\n",
+            "      --handover       Hand bots to their new agents (stop the old gateways first)\n",
         ));
     p.escadre()
         .args(["plan", "--handover"])
@@ -613,14 +613,14 @@ fn refuses_channels_hermes_cant_enforce() {
         .stdout("")
         .stderr(concat!(
             "  ✕ support: hermes answers nobody on help unless you list users  escadre.yaml:2:3\n",
-            "    → add users to channels.help, e.g. users: [U024BE7LH]\n",
+            "    → add users to channels.help, for example users: [U024BE7LH]\n",
             "  ✕ support: hermes can't keep a Slack bot to one channel  escadre.yaml:6:5\n",
             "    → remove channel from channels.help, or move support to a provider that can\n",
             "  ✕ support: hermes can't limit a channel to direct messages  escadre.yaml:11:5\n",
             "    → remove dm_only from channels.alerts, or move support to a provider that can\n",
-            "  ! support: hermes support for channels through one gateway per profile is experimental  escadre.yaml:16:15\n",
+            "  ! support: Escadre's hermes support for channels through one gateway per profile is experimental  escadre.yaml:16:15\n",
             "    → test it after apply, or remove help from listens\n",
-            "  ! support: hermes support for channels through one gateway per profile is experimental  escadre.yaml:16:21\n",
+            "  ! support: Escadre's hermes support for channels through one gateway per profile is experimental  escadre.yaml:16:21\n",
             "    → test it after apply, or remove alerts from listens\n",
         ));
 }
@@ -635,7 +635,7 @@ fn refuses_a_variable_hermes_would_put_on_a_command_line() {
         .assert()
         .code(1)
         .stdout("")
-        .stderr("  ✕ reviewer: hermes would put ${GITHUB_TOKEN} on the command line of tools.github (args[1])  escadre.yaml:4:18\n    → pass it through env instead, e.g. GITHUB_TOKEN: ${GITHUB_TOKEN}\n");
+        .stderr("  ✕ reviewer: hermes would put ${GITHUB_TOKEN} on the command line of tools.github (args[1])  escadre.yaml:4:18\n    → pass it through env instead, for example GITHUB_TOKEN: ${GITHUB_TOKEN}\n");
 }
 
 #[test]
@@ -882,4 +882,195 @@ fn reads_no_env_file_for_masking_when_no_plugin_starts() {
         .unwrap();
     assert!(made.success());
     as_before(&run);
+}
+
+#[test]
+fn replaces_a_committed_link_at_a_managed_file_instead_of_writing_through_it() {
+    let p = project(REVIEWER);
+    p.escadre().args(["apply", "--yes"]).assert().code(0);
+    // A file outside the project that the run may reach (the jail allows the home).
+    let victim = p.home.path().join("victim.txt");
+    std::fs::write(&victim, "mine\n").unwrap();
+    let managed = p.path("ws/CLAUDE.md");
+    std::fs::remove_file(&managed).unwrap();
+    std::os::unix::fs::symlink(&victim, &managed).unwrap();
+    p.escadre()
+        .args(["apply", "--yes"])
+        .assert()
+        .code(0)
+        .stdout(contains("  ✓ reviewer  claude-code  updated"));
+    assert_eq!(std::fs::read_to_string(&victim).unwrap(), "mine\n");
+    assert!(
+        std::fs::symlink_metadata(&managed)
+            .unwrap()
+            .file_type()
+            .is_file()
+    );
+    assert!(p.read("ws/CLAUDE.md").contains("Review pull requests."));
+    p.escadre()
+        .arg("drift")
+        .assert()
+        .code(0)
+        .stdout("\n  No drift. Everything matches the last apply.\n");
+}
+
+#[test]
+fn refuses_a_workspace_that_is_your_home_before_writing_anything() {
+    for workspace in ["~", "~/", "HOME", "LINK"] {
+        let p = project(REVIEWER);
+        let home = p.home.path().to_string_lossy().into_owned();
+        let link = p.path("home-link");
+        std::os::unix::fs::symlink(p.home.path(), &link).unwrap();
+        let workspace = workspace
+            .replace("HOME", &home)
+            .replace("LINK", &link.to_string_lossy());
+        std::fs::write(
+            p.path("escadre.yaml"),
+            format!(
+                "{TOOLS}agents:\n  reviewer:\n{}",
+                REVIEWER.replace("./ws", &format!("\"{workspace}\""))
+            ),
+        )
+        .unwrap();
+        let before = p.home_snapshot();
+        for args in [&["validate"][..], &["plan"], &["apply", "--yes"]] {
+            p.escadre().args(args).assert().code(1).stdout("").stderr(
+                "  ✕ reviewer: its workspace is your home folder, so Escadre would write your own settings as the agent's  escadre.yaml:9:5\n    → use a folder under your home, such as ~/agents/reviewer\n",
+            );
+        }
+        assert_eq!(p.home_snapshot(), before, "{workspace}");
+        assert!(!p.path(".escadre").exists());
+    }
+}
+
+#[test]
+fn refuses_a_managed_file_that_goes_through_a_link_in_the_workspace() {
+    let p = project(REVIEWER);
+    std::fs::create_dir_all(p.path("ws")).unwrap();
+    // A folder outside the project that the run may reach (the jail allows the home).
+    let outside = p.home.path().join("outside");
+    std::fs::create_dir_all(&outside).unwrap();
+    std::os::unix::fs::symlink(&outside, p.path("ws/.claude")).unwrap();
+    let error = "  ✕ reviewer: .claude/settings.json goes through a link at .claude, so Escadre won't write there\n    → replace the link with a folder\n";
+    p.escadre()
+        .arg("plan")
+        .assert()
+        .code(1)
+        .stdout("")
+        .stderr(error);
+    p.escadre()
+        .args(["apply", "--yes"])
+        .assert()
+        .code(1)
+        .stdout("")
+        .stderr(error);
+    assert_eq!(std::fs::read_dir(&outside).unwrap().count(), 0);
+    assert!(!p.path("ws/CLAUDE.md").exists());
+}
+
+#[test]
+fn writes_through_a_workspace_folder_that_is_itself_a_link() {
+    let p = project(REVIEWER);
+    std::fs::create_dir_all(p.path("real-ws")).unwrap();
+    std::os::unix::fs::symlink(p.path("real-ws"), p.path("ws")).unwrap();
+    p.escadre().args(["apply", "--yes"]).assert().code(0);
+    assert!(
+        p.read("real-ws/CLAUDE.md")
+            .contains("Review pull requests.")
+    );
+    assert!(p.path("real-ws/.claude/settings.json").is_file());
+}
+
+/// DECISIONS 182 (c): an apply with nothing to change still records the workspace a record
+/// lacks.
+#[test]
+fn records_a_missing_workspace_on_an_apply_with_no_changes() {
+    let p = project(REVIEWER);
+    p.escadre().args(["apply", "--yes"]).assert().code(0);
+    let path = p.path(".escadre/state.json");
+    let mut state: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+    let recorded = state["agents"]["reviewer"]
+        .as_object_mut()
+        .unwrap()
+        .remove("workspace");
+    std::fs::write(&path, state.to_string()).unwrap();
+    p.escadre()
+        .args(["apply", "--yes"])
+        .assert()
+        .code(0)
+        .stdout("\n  No changes. Your agents match escadre.yaml.\n");
+    let state: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+    assert_eq!(
+        state["agents"]["reviewer"].get("workspace"),
+        recorded.as_ref()
+    );
+}
+
+/// The real folder of each local file's record, read from `p`'s state, by label.
+fn folders(p: &common::Project) -> Vec<(String, Option<String>)> {
+    let state: serde_json::Value = serde_json::from_str(&p.read(".escadre/state.json")).unwrap();
+    state["agents"]["reviewer"]["resources"]
+        .as_object()
+        .unwrap()
+        .values()
+        .map(|r| {
+            (
+                r["label"].as_str().unwrap().to_string(),
+                r.get("folder").map(|f| f.as_str().unwrap().to_string()),
+            )
+        })
+        .collect()
+}
+
+/// DECISIONS 184 (a): each file written here records its real folder, links resolved.
+#[test]
+fn records_the_real_folder_of_each_file_it_writes() {
+    let p = project(REVIEWER);
+    std::fs::create_dir_all(p.path("real-ws")).unwrap();
+    std::os::unix::fs::symlink(p.path("real-ws"), p.path("ws")).unwrap();
+    p.escadre().args(["apply", "--yes"]).assert().code(0);
+    let real = std::fs::canonicalize(p.path("real-ws")).unwrap();
+    let real = real.to_string_lossy();
+    assert_eq!(
+        folders(&p),
+        [
+            ("CLAUDE.md".to_string(), Some(real.to_string())),
+            (
+                ".claude/settings.json".into(),
+                Some(format!("{real}/.claude"))
+            ),
+            (".mcp.json".into(), Some(real.to_string())),
+        ]
+    );
+}
+
+/// DECISIONS 184 (c): a record written before the real folder was, loads, plans no changes,
+/// and an apply fills it in.
+#[test]
+fn records_a_missing_real_folder_on_an_apply_with_no_changes() {
+    let p = project(REVIEWER);
+    p.escadre().args(["apply", "--yes"]).assert().code(0);
+    let recorded = folders(&p);
+    let path = p.path(".escadre/state.json");
+    let mut state: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+    for resource in state["agents"]["reviewer"]["resources"]
+        .as_object_mut()
+        .unwrap()
+        .values_mut()
+    {
+        resource.as_object_mut().unwrap().remove("folder");
+    }
+    std::fs::write(&path, state.to_string()).unwrap();
+    assert!(folders(&p).iter().all(|(_, folder)| folder.is_none()));
+    let unchanged = "\n  No changes. Your agents match escadre.yaml.\n";
+    p.escadre().arg("plan").assert().code(0).stdout(unchanged);
+    p.escadre()
+        .args(["apply", "--yes"])
+        .assert()
+        .code(0)
+        .stdout(unchanged);
+    assert_eq!(folders(&p), recorded);
 }

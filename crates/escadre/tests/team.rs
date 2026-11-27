@@ -39,7 +39,7 @@ fn suggests_quotes_for_an_owner_written_with_a_bare_at() {
         .assert()
         .code(1)
         .stdout("")
-        .stderr("  ✕ unexpected character: `@'  escadre.yaml:4:12\n    → put values that start with @ in quotes, e.g. owner: \"@alice\"\n");
+        .stderr("  ✕ unexpected character: `@'  escadre.yaml:4:12\n    → put values that start with @ in quotes, for example owner: \"@alice\"\n");
 }
 
 #[test]
@@ -65,7 +65,7 @@ fn reports_people_and_state_problems_without_an_agent() {
         .assert()
         .code(1)
         .stdout("")
-        .stderr(format!("  ✕ \"refs/escadre/state/eu\" isn't a valid state prefix  escadre.yaml:3:3\n    → use refs/ and lowercase names other than state and lock, e.g. refs/escadre/eu\n  ✕ \"@acme/support\" is a team, and people lists persons  escadre.yaml:5:3\n    → remove it from people\n  ✕ \"bob\" isn't a Slack member ID  escadre.yaml:7:5\n    → copy the member ID from the person's Slack profile, e.g. U024BE7LH\n  ! reviewer has no owner  escadre.yaml:9:3\n{ADD_OWNERS}"));
+        .stderr(format!("  ✕ \"refs/escadre/state/eu\" isn't a valid state prefix  escadre.yaml:3:3\n    → use refs/ and lowercase names other than state and lock, for example refs/escadre/eu\n  ✕ \"@acme/support\" is a team, and people lists persons  escadre.yaml:5:3\n    → remove it from people\n  ✕ \"bob\" isn't a Slack member ID  escadre.yaml:7:5\n    → copy the member ID from the person's Slack profile, for example U024BE7LH\n  ! reviewer has no owner  escadre.yaml:9:3\n{ADD_OWNERS}"));
 }
 
 #[test]
@@ -116,7 +116,7 @@ fn never_prints_a_secret_looking_people_key_or_owner() {
         .assert()
         .code(1)
         .stdout("")
-        .stderr("  ✕ a people key is a team, and people lists persons (it looks like it holds a secret, so it isn't shown)  escadre.yaml:2:3\n    → remove it from people\n  ✕ people key isn't an email or a @handle (it looks like it holds a secret, so it isn't shown)  escadre.yaml:5:3\n    → use an email, or a quoted \"@handle\"\n  ✕ \"bob\" isn't a Telegram user ID  escadre.yaml:7:5\n    → use the numeric ID, e.g. 123456789\n  ✕ two people keys are the same person (they look like they hold a secret, so they aren't shown)  escadre.yaml:8:3\n    → keep one\n  ✕ reviewer: isn't an email, a @handle or a @org/team (it looks like it holds a secret, so it isn't shown)  escadre.yaml:12:5\n    → use an email, or a quoted \"@handle\" or \"@org/team\"\n");
+        .stderr("  ✕ a people key is a team, and people lists persons (it looks like it holds a secret, so it isn't shown)  escadre.yaml:2:3\n    → remove it from people\n  ✕ people key isn't an email or a @handle (it looks like it holds a secret, so it isn't shown)  escadre.yaml:5:3\n    → use an email, or a quoted \"@handle\"\n  ✕ \"bob\" isn't a Telegram user ID  escadre.yaml:7:5\n    → use the numeric ID, for example 123456789\n  ✕ two people keys are the same person (they look like they hold a secret, so they aren't shown)  escadre.yaml:8:3\n    → keep one\n  ✕ reviewer: isn't an email, a @handle or a @org/team (it looks like it holds a secret, so it isn't shown)  escadre.yaml:12:5\n    → use an email, or a quoted \"@handle\" or \"@org/team\"\n");
     let out = p.escadre().args(["validate", "--json"]).output().unwrap();
     let stdout = String::from_utf8(out.stdout).unwrap();
     assert_eq!(out.status.code(), Some(1));
@@ -153,7 +153,7 @@ fn never_prints_a_secret_looking_people_key_or_owner() {
                     "severity": "error",
                     "code": "people/bad-id",
                     "message": "\"bob\" isn't a Telegram user ID",
-                    "fix": "use the numeric ID, e.g. 123456789",
+                    "fix": "use the numeric ID, for example 123456789",
                     "path": ["people"],
                     "location": at(7, 5)
                 },
@@ -284,7 +284,7 @@ fn keeps_other_warnings_as_warnings_under_strict() {
     let p = project_with(
         "people: {}\nchannels:\n  alerts:\n    type: telegram\n    token: ${ALERTS_BOT_TOKEN}\n    users: [123456789]\nagents:\n  support:\n    provider: hermes\n    role: ./reviewer.md\n    listens: [alerts]\n",
     );
-    let experimental = "  ! support: hermes support for channels through one gateway per profile is experimental  escadre.yaml:11:15\n    → test it after apply, or remove alerts from listens\n";
+    let experimental = "  ! support: Escadre's hermes support for channels through one gateway per profile is experimental  escadre.yaml:11:15\n    → test it after apply, or remove alerts from listens\n";
     p.escadre()
         .arg("validate")
         .assert()

@@ -104,7 +104,7 @@ fn profile_with(env: &str) -> MemoryFs {
 fn sharing() -> Row {
     warning(
         "hermes/experimental",
-        "hermes support for sharing config.yaml with Hermes is experimental",
+        "Escadre's hermes support for sharing config.yaml with Hermes is experimental",
         "after apply, check that hermes -p support starts and that escadre drift stays clean",
     )
 }
@@ -167,7 +167,7 @@ fn warns_about_a_profile_escadre_creates_itself() {
         [
             warning(
                 "hermes/experimental",
-                "hermes support for profiles created without hermes profile create is experimental",
+                "Escadre's hermes support for profiles created without hermes profile create is experimental",
                 "after apply, run hermes -p support once to check that it starts",
             ),
             sharing(),
@@ -655,7 +655,7 @@ fn reports_everything_in_table_order() {
     let missing = inspect(&agent, &MemoryFs::new());
     assert_eq!(
         missing[0].message,
-        "hermes support for profiles created without hermes profile create is experimental"
+        "Escadre's hermes support for profiles created without hermes profile create is experimental"
     );
 }
 
