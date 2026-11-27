@@ -4,12 +4,7 @@ Plan every pull request. Apply every merge to `main`.
 
 Copy this directory to the root of the repository that holds your agents.
 
-Escadre isn't published yet, so the workflow's two `Install escadre` steps fail until the first release. Once it's out, set `ESCADRE_VERSION` at the top of the workflow to that release. Until then, build Escadre from its repository in each of those steps instead:
-
-```yaml
-      - name: Install escadre
-        run: cargo install --locked --git https://github.com/escadre/escadre escadre
-```
+Escadre isn't published yet, so the workflow's two `Install escadre` steps fail until the first release. Once it's out, set `ESCADRE_VERSION` at the top of the workflow to that release. Until then, try the workflow's commands on your machine with a build of Escadre, as [Running Your Build](../../CONTRIBUTING.md#running-your-build) shows.
 
 ## Secrets
 

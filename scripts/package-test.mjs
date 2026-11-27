@@ -4,7 +4,7 @@
 import { spawnSync } from "node:child_process";
 import { chmodSync, copyFileSync, cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { dirname, join } from "node:path";
+import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 
 const repo = join(dirname(fileURLToPath(import.meta.url)), "..");
@@ -171,7 +171,8 @@ function check(label, binary, extraEnv = {}) {
 
 if (!existsSync(platformDir)) fail(`there's no npm/cli-${platform} package`);
 must("cargo", ["build", "--release", "--locked", "-p", "escadre"], { cwd: repo, stdio: ["ignore", "inherit", "inherit"] });
-const binary = join(repo, "target/release/escadre");
+// Cargo builds into CARGO_TARGET_DIR when it is set, relative to the repository.
+const binary = join(resolve(repo, process.env.CARGO_TARGET_DIR || "target"), "release/escadre");
 
 // Stage the two packages as they would be published. Only this platform's binary package is built,
 // so the launcher keeps only that optional dependency and the install stays offline.
