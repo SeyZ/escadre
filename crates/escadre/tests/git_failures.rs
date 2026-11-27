@@ -114,15 +114,19 @@ fn paused(pause: &Path) -> PathBuf {
 fn lets_exactly_one_of_two_applies_take_the_shared_lock() {
     let s = applied_then(|c| c.to_string());
     rewrite_role(&s);
-    // A barrier: each lock push marks its arrival, then waits (at most 30 s) until two have
-    // arrived, so both reach the hook before either lands.
+    // A barrier: each lock-taking push (a new value that isn't all zeros) marks its arrival,
+    // then waits (at most 30 s) until two have arrived, so both reach the hook before either
+    // lands. A push that saw the other one marks `met`; a timeout doesn't.
     let arrivals = s.remote.path().join("arrivals");
+    let met = s.remote.path().join("met");
     std::fs::create_dir(&arrivals).unwrap();
+    std::fs::create_dir(&met).unwrap();
     s.hook(
         "pre-receive",
         &format!(
-            "#!/bin/sh\nwhile read old new ref; do\n  if [ \"$ref\" = refs/escadre/lock ]; then\n    touch '{dir}'/$$\n    n=0\n    while [ \"$(ls '{dir}' | wc -l)\" -lt 2 ] && [ $n -lt 600 ]; do sleep 0.05; n=$((n + 1)); done\n  fi\ndone\nexit 0\n",
-            dir = arrivals.display()
+            "#!/bin/sh\nwhile read old new ref; do\n  case \"$ref:$new\" in\n    refs/escadre/lock:*[1-9a-f]*)\n      touch '{a}'/$$\n      n=0\n      while [ \"$(ls '{a}' | wc -l)\" -lt 2 ] && [ $n -lt 600 ]; do sleep 0.05; n=$((n + 1)); done\n      if [ \"$(ls '{a}' | wc -l)\" -ge 2 ]; then touch '{m}'/$$; fi;;\n  esac\ndone\nexit 0\n",
+            a = arrivals.display(),
+            m = met.display()
         ),
     );
     let first = s.spawn(&["apply", "--yes"], &[("ESCADRE_WHO", "first")]);
@@ -162,8 +166,14 @@ fn lets_exactly_one_of_two_applies_take_the_shared_lock() {
     );
     assert!(outs[1 - winner].stdout.is_empty());
     assert_eq!(s.on_origin(LOCK), None);
-    // Both lock pushes met at the barrier (the winner's release is a third).
-    assert!(std::fs::read_dir(&arrivals).unwrap().count() >= 2);
+    // Exactly the two lock-taking pushes arrived (the winner's release isn't one), and each left
+    // the wait because the other had arrived.
+    let count = |dir: &Path| std::fs::read_dir(dir).unwrap().count();
+    assert_eq!(
+        (count(&arrivals), count(&met)),
+        (2, 2),
+        "both lock pushes waited in the hook for each other"
+    );
 }
 
 /// Starts `apply --yes` with `ESCADRE_WHO=killed`, waits until it holds the lock right before its
