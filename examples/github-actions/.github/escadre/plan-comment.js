@@ -10,6 +10,7 @@ const NOTES = { changed: "changed outside Escadre", deleted: "deleted outside Es
 // GitHub refuses a comment over 65,536 characters. This leaves room for the note.
 const LIMIT = 65000;
 const TOO_LONG = "The plan is too long for a comment. See the job log.";
+const HEADER = ["| | Agent | Provider | Owner | Changes |", "|---|---|---|---|---|"];
 const NAMED = { "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;" };
 
 function flat(text) {
@@ -95,7 +96,7 @@ function render(doc) {
   } else if (changes.length === 0) {
     out.push("No changes. escadre.yaml matches the recorded state.");
   } else {
-    out.push("| | Agent | Provider | Owner | Changes |", "|---|---|---|---|---|");
+    out.push(...HEADER);
     for (const c of changes) {
       // A name read from the state can be hidden (null in --json); code() keeps any other name,
       // mentions and links included, as plain text.
@@ -135,6 +136,9 @@ function fit(body) {
     length += line.length + 1;
     if (/^`{3,}$/.test(line)) fence = fence === null ? line : null;
   }
+  // A table cut before its first row goes too, with the blank lines above it.
+  if (kept.at(-1) === HEADER[1]) kept.splice(-2);
+  while (kept.at(-1) === "") kept.pop();
   if (fence !== null) kept.push(fence);
   return kept.join("\n") + end;
 }
