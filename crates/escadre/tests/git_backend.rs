@@ -32,7 +32,7 @@ const NO_LOCK: &str = "  ! there's no lock to remove  escadre.yaml:1:1\n";
 const REMOVED: &str = "\n  ✓ Removed lock 3f9a1c07b2de, taken by alice@laptop for escadre apply at 2026-11-10 14:03 UTC.\n";
 const LOCAL_IGNORED: &str = "  ! Escadre keeps the state in origin and ignores .escadre/state.json  escadre.yaml:1:1\n    → delete .escadre/state.json, or bring it in with escadre state push .escadre/state.json\n";
 const DIRTY: &str = "  ✕ reviewer.md isn't committed, so the state couldn't name the commit it came from  escadre.yaml:1:1\n    → commit and push it, then rerun\n";
-const DETACHED: &str = "  ✕ HEAD is detached, so this checkout isn't on a branch  escadre.yaml:1:1\n    → switch to the branch you apply from, e.g. git switch main\n";
+const DETACHED: &str = "  ✕ HEAD is detached, so this checkout isn't on a branch  escadre.yaml:1:1\n    → switch to the branch you apply from, for example git switch main\n";
 const SHALLOW: &str = "  ✕ this checkout is shallow, so Escadre can't check which commits the state came from  escadre.yaml:1:1\n    → fetch the full history with git fetch --unshallow (actions/checkout: fetch-depth: 0)\n";
 
 fn run(cmd: &mut assert_cmd::Command) -> (Option<i32>, String, String) {

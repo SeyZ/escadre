@@ -264,10 +264,10 @@ fn keeps_the_readme_channel_switch_true() {
         .code(1)
         .stdout("")
         .stderr(contains(
-            "    → add users to channels.support, e.g. users: [U024BE7LH]\n",
+            "    → add users to channels.support, for example users: [U024BE7LH]\n",
         ))
         .stderr(contains(
-            "    → add users to channels.alerts, e.g. users: [123456789]\n",
+            "    → add users to channels.alerts, for example users: [123456789]\n",
         ));
 
     std::fs::write(&config, patch(&yaml, diff)).unwrap();
@@ -368,7 +368,7 @@ fn keeps_the_readme_managed_agents_examples_true() {
         .assert()
         .code(0)
         .stdout(create)
-        .stderr("  ! researcher: ANTHROPIC_API_KEY isn't set, so plan skips the checks that need its value  escadre.yaml:7:5\n    → set it for a full plan; apply needs it\n");
+        .stderr("  ! researcher: ANTHROPIC_API_KEY isn't set, so plan skips the checks that need its value  escadre.yaml:7:5\n    → export it or add it to .env for a full plan; apply needs it\n");
     run(None, &["apply", "--yes"])
         .assert()
         .code(1)
@@ -478,7 +478,7 @@ fn keeps_the_readme_managed_agents_examples_true() {
         .assert()
         .code(0)
         .stdout(create)
-        .stderr("  ! researcher: PROD_ANTHROPIC_API_KEY isn't set, so plan skips the checks that need its value  escadre.yaml:3:5\n    → set it for a full plan; apply needs it\n");
+        .stderr("  ! researcher: PROD_ANTHROPIC_API_KEY isn't set, so plan skips the checks that need its value  escadre.yaml:3:5\n    → export it or add it to .env for a full plan; apply needs it\n");
     assert!(prod.calls().is_empty(), "nothing was sent without the key");
     run(Some(("PROD_ANTHROPIC_API_KEY", README_PROD_KEY)), &["apply", "--yes"])
         .assert()
@@ -980,7 +980,7 @@ fn lists_kimi_as_an_experimental_provider() {
         (
             stdio("    args: [\"--token\", \"${DOCS_TOKEN}\"]\n"),
             "kimi would put ${DOCS_TOKEN} on the command line of tools.docs (args[1])  escadre.yaml:4:23",
-            "pass it through env instead, e.g. DOCS_TOKEN: ${DOCS_TOKEN}",
+            "pass it through env instead, for example DOCS_TOKEN: ${DOCS_TOKEN}",
         ),
         (
             "    url: https://mcp.example.com/${DOCS_TOKEN}\n".to_string(),

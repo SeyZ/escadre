@@ -130,7 +130,7 @@ fn lock_id(value: &str) -> Result<String, String> {
     if escadre_core::is_lock_id(value) {
         Ok(value.to_string())
     } else {
-        Err("a lock id is 12 lowercase hex digits, e.g. 3f9a1c07b2de".into())
+        Err("a lock id is 12 lowercase hex digits, for example 3f9a1c07b2de".into())
     }
 }
 

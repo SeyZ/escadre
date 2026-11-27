@@ -164,7 +164,7 @@ fn refuses_a_malformed_lock_id_as_a_usage_error() {
             .code(1)
             .stdout("")
             .stderr(format!(
-                "error: invalid value '{id}' for '--force-unlock <id>': a lock id is 12 lowercase hex digits, e.g. 3f9a1c07b2de\n\nFor more information, try '--help'.\n"
+                "error: invalid value '{id}' for '--force-unlock <id>': a lock id is 12 lowercase hex digits, for example 3f9a1c07b2de\n\nFor more information, try '--help'.\n"
             ));
         p.escadre()
             .args(["state", "unlock", id])
@@ -172,7 +172,7 @@ fn refuses_a_malformed_lock_id_as_a_usage_error() {
             .code(1)
             .stdout("")
             .stderr(format!(
-                "error: invalid value '{id}' for '<id>': a lock id is 12 lowercase hex digits, e.g. 3f9a1c07b2de\n\nFor more information, try '--help'.\n"
+                "error: invalid value '{id}' for '<id>': a lock id is 12 lowercase hex digits, for example 3f9a1c07b2de\n\nFor more information, try '--help'.\n"
             ));
     }
     for command in ["plan", "drift", "validate"] {

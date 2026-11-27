@@ -179,12 +179,12 @@ fn refuses_a_variable_on_the_command_line() {
             reviewer_started(),
             variable(
                 "kimi would put ${GITHUB_BIN} on the command line of tools.github (command)",
-                "pass it through env instead, e.g. GITHUB_BIN: ${GITHUB_BIN}",
+                "pass it through env instead, for example GITHUB_BIN: ${GITHUB_BIN}",
                 &["tools".into(), "github".into(), "command".into()],
             ),
             variable(
                 "kimi would put ${GITHUB_TOKEN} on the command line of tools.github (args[1])",
-                "pass it through env instead, e.g. GITHUB_TOKEN: ${GITHUB_TOKEN}",
+                "pass it through env instead, for example GITHUB_TOKEN: ${GITHUB_TOKEN}",
                 &["tools".into(), "github".into(), "args".into(), 1.into()],
             ),
         ]
@@ -230,7 +230,7 @@ fn checks_the_variables_of_a_server_it_leaves_out() {
             reviewer_started(),
             variable(
                 "kimi would put ${GITHUB_TOKEN} on the command line of tools.github (args[0])",
-                "pass it through env instead, e.g. GITHUB_TOKEN: ${GITHUB_TOKEN}",
+                "pass it through env instead, for example GITHUB_TOKEN: ${GITHUB_TOKEN}",
                 &["tools".into(), "github".into(), "args".into(), 0.into()],
             ),
         ]

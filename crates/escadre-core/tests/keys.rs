@@ -92,7 +92,7 @@ fn warns_once_per_key_that_plan_runs_without() {
             "secret/unresolved",
             format!("{name} isn't set, so plan skips the checks that need its value"),
         )
-        .with_fix("set it for a full plan; apply needs it")
+        .with_fix("export it or add it to .env for a full plan; apply needs it")
     };
     assert_eq!(
         values.diagnostics,

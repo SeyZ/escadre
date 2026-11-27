@@ -62,7 +62,7 @@ pub fn check(agent: &AgentSpec) -> Vec<Diagnostic> {
     match &agent.model {
         None => push(
             Diagnostic::error(format!("{p}/needs-model"), format!("{p} needs a model"))
-                .with_fix("add model, e.g. model: claude-opus-5-5"),
+                .with_fix("add model, for example model: claude-opus-5-5"),
             at(&[]),
         ),
         Some(model) if !model_id(model) => push(

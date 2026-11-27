@@ -286,7 +286,7 @@ rejects! {
     rejects_a_scoped_name_that_isnt_official: agents("    provider: \"@acme/fake\"\n    role: ./roles/reviewer.md\n"), &[]
         => "provider/unknown", "unknown provider \"@acme/fake\"", Some("available providers: fake");
     rejects_a_missing_role: agents("    provider: fake\n    role: ./roles/missing.md\n"), &[]
-        => "role/not-found", "role file not found: ./roles/missing.md", None;
+        => "role/not-found", "can't find the role file ./roles/missing.md", None;
     rejects_a_skill_without_skill_md: agents(&format!("{REVIEWER}    skills: [./skills/empty]\n")), &[("skills/empty/notes.md", "x")]
         => "skill/no-skill-md", "./skills/empty has no SKILL.md", None;
     rejects_duplicate_skill_names: agents(&format!("{REVIEWER}    skills: [./skills/code-review, ./other/code-review]\n")),

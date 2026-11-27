@@ -518,7 +518,7 @@ impl<'a> Resolver<'a> {
                     ),
                 )
                 .with_fix(format!(
-                    "set the user and port on the host itself, e.g. deploy@{}:2222",
+                    "set the user and port on the host itself, for example deploy@{}:2222",
                     host.host
                 ));
                 self.push(d, here);
@@ -534,8 +534,11 @@ impl<'a> Resolver<'a> {
         {
             let d = Diagnostic::error(
                 "target/identity-not-found",
-                format!("identity file not found: {written}"),
-            );
+                format!("can't find the identity file {written}"),
+            )
+            .with_fix(format!(
+                "check identity in targets.{name}, or create the key"
+            ));
             self.push(d, at(&["identity".into()]));
         }
         (self.diagnostics.len() == errors_before).then(|| ResolvedTarget {
@@ -828,7 +831,7 @@ impl<'a> Resolver<'a> {
                 self.push(
                     Diagnostic::error(
                         "role/not-found",
-                        format!("role file not found: {}", raw.role),
+                        format!("can't find the role file {}", raw.role),
                     ),
                     at(&["role".into()]),
                 );

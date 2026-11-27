@@ -57,9 +57,9 @@ const PLAN: &str = "
 
 /// What `plan` warns about with §6.1's config and no Slack token set.
 const WARNINGS: &str = "  ! support: SLACK_BOT_TOKEN isn't set, so plan skips the checks that need its value  escadre.yaml:8:5
-    → set it for a full plan; apply needs it
+    → export it or add it to .env for a full plan; apply needs it
   ! support: SLACK_APP_TOKEN isn't set, so plan skips the checks that need its value  escadre.yaml:9:5
-    → set it for a full plan; apply needs it
+    → export it or add it to .env for a full plan; apply needs it
   ! triager: codex runs shell commands without asking, inside its sandbox  escadre.yaml:30:3
     → add shell to allow or deny to make this explicit
   ! support on ops-1.internal: ~/.openclaw/openclaw.json stores secrets in plaintext: SLACK_BOT_TOKEN, SLACK_APP_TOKEN  escadre.yaml:12:3

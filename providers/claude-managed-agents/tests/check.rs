@@ -85,7 +85,7 @@ fn needs_a_full_model_id_and_no_budget() {
         [error(
             "needs-model",
             "claude-managed-agents needs a model",
-            Some("add model, e.g. model: claude-opus-5-5"),
+            Some("add model, for example model: claude-opus-5-5"),
             &["agents", "researcher"]
         )]
     );

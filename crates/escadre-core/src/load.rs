@@ -366,7 +366,7 @@ pub fn load_import_config(source: &str, path: &Path, display_path: &str) -> Load
 }
 
 /// M9 spec §3.1's fix for an `owner` written with a bare `@`.
-const QUOTE_OWNER: &str = "put values that start with @ in quotes, e.g. owner: \"@alice\"";
+const QUOTE_OWNER: &str = "put values that start with @ in quotes, for example owner: \"@alice\"";
 
 /// The fix when the error points at a plain scalar starting with `@`, which YAML reserves: M9 spec
 /// §3.1's for an `owner` value, `quote it: "@alice":` for a key (hidden when it looks like a

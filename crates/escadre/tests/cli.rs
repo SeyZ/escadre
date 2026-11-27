@@ -248,19 +248,19 @@ fn stops_on_resolve_errors_before_computing_a_plan() {
         .assert()
         .code(1)
         .stdout("")
-        .stderr(contains("role file not found"));
+        .stderr(contains("can't find the role file"));
     p.escadre()
         .args(["apply", "--yes"])
         .assert()
         .code(1)
         .stdout("")
-        .stderr(contains("role file not found"));
+        .stderr(contains("can't find the role file"));
     p.escadre()
         .args(["destroy", "--yes"])
         .assert()
         .code(1)
         .stdout("")
-        .stderr(contains("role file not found"));
+        .stderr(contains("can't find the role file"));
 }
 
 #[test]
@@ -613,7 +613,7 @@ fn refuses_channels_hermes_cant_enforce() {
         .stdout("")
         .stderr(concat!(
             "  ✕ support: hermes answers nobody on help unless you list users  escadre.yaml:2:3\n",
-            "    → add users to channels.help, e.g. users: [U024BE7LH]\n",
+            "    → add users to channels.help, for example users: [U024BE7LH]\n",
             "  ✕ support: hermes can't keep a Slack bot to one channel  escadre.yaml:6:5\n",
             "    → remove channel from channels.help, or move support to a provider that can\n",
             "  ✕ support: hermes can't limit a channel to direct messages  escadre.yaml:11:5\n",
@@ -635,7 +635,7 @@ fn refuses_a_variable_hermes_would_put_on_a_command_line() {
         .assert()
         .code(1)
         .stdout("")
-        .stderr("  ✕ reviewer: hermes would put ${GITHUB_TOKEN} on the command line of tools.github (args[1])  escadre.yaml:4:18\n    → pass it through env instead, e.g. GITHUB_TOKEN: ${GITHUB_TOKEN}\n");
+        .stderr("  ✕ reviewer: hermes would put ${GITHUB_TOKEN} on the command line of tools.github (args[1])  escadre.yaml:4:18\n    → pass it through env instead, for example GITHUB_TOKEN: ${GITHUB_TOKEN}\n");
 }
 
 #[test]

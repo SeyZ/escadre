@@ -311,7 +311,7 @@ fn applies_the_spec_example_end_to_end() {
     assert_eq!(
         stderr,
         format!(
-            "  ! researcher: ANTHROPIC_API_KEY isn't set, so plan skips the checks that need its value  escadre.yaml:10:5\n    → set it for a full plan; apply needs it\n{WARNINGS}"
+            "  ! researcher: ANTHROPIC_API_KEY isn't set, so plan skips the checks that need its value  escadre.yaml:10:5\n    → export it or add it to .env for a full plan; apply needs it\n{WARNINGS}"
         )
     );
     assert_eq!(
@@ -435,7 +435,7 @@ fn plans_and_checks_drift_without_the_key() {
         "You research questions.\n",
     )
     .unwrap();
-    let unresolved = "  ! researcher: ANTHROPIC_API_KEY isn't set, so plan skips the checks that need its value  escadre.yaml:10:5\n    → set it for a full plan; apply needs it\n";
+    let unresolved = "  ! researcher: ANTHROPIC_API_KEY isn't set, so plan skips the checks that need its value  escadre.yaml:10:5\n    → export it or add it to .env for a full plan; apply needs it\n";
     assert_eq!(
         SWEEP.check(&mut keyless(&f, &server), &["plan"]),
         (
@@ -889,7 +889,7 @@ fn sends_another_checkout_to_the_state_that_manages_the_agent() {
         "GETs only"
     );
     // Without the key, plan can't see the account, so the agent reads as new.
-    let unresolved = "  ! researcher: ANTHROPIC_API_KEY isn't set, so plan skips the checks that need its value  escadre.yaml:10:5\n    → set it for a full plan; apply needs it\n";
+    let unresolved = "  ! researcher: ANTHROPIC_API_KEY isn't set, so plan skips the checks that need its value  escadre.yaml:10:5\n    → export it or add it to .env for a full plan; apply needs it\n";
     assert_eq!(
         SWEEP.check(&mut keyless(&second, &server), &["plan"]),
         (Some(0), PLAN.into(), format!("{unresolved}{WARNINGS}"))

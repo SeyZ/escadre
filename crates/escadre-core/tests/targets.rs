@@ -147,8 +147,9 @@ fn expands_tilde_in_identity_locally() {
         vec![
             Diagnostic::error(
                 "target/identity-not-found",
-                "identity file not found: ~/.ssh/ci"
+                "can't find the identity file ~/.ssh/ci"
             )
+            .with_fix("check identity in targets.ci, or create the key")
             .with_path(vec!["targets".into(), "ci".into(), "identity".into()])
             .with_location(Location {
                 file: "escadre.yaml".into(),
@@ -282,8 +283,9 @@ fn rejects_bad_targets() {
         &on_target("    hosts: [x]\n    identity: ./keys/missing\n"),
         Diagnostic::error(
             "target/identity-not-found",
-            "identity file not found: ./keys/missing",
-        ),
+            "can't find the identity file ./keys/missing",
+        )
+        .with_fix("check identity in targets.ci, or create the key"),
         &[t("targets"), t("ci"), t("identity")],
         4,
         5,
@@ -302,7 +304,7 @@ fn refuses_a_host_key_two_targets_reach_with_different_users_or_ports() {
         "target/conflicting-host",
         "ci-1.internal is in targets a and b with different users or ports",
     )
-    .with_fix("set the user and port on the host itself, e.g. deploy@ci-1.internal:2222");
+    .with_fix("set the user and port on the host itself, for example deploy@ci-1.internal:2222");
     let at = [t("targets"), t("b"), t("hosts"), 1.into()];
     assert_rejected(&two("    user: deploy\n", ""), conflict.clone(), &at, 6, 16);
     assert_rejected(&two("", "    port: 2222\n"), conflict, &at, 5, 16);

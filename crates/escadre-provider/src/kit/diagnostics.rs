@@ -84,9 +84,11 @@ pub fn no_budget(provider: &str, agent: &str) -> Diagnostic {
     )
 }
 
-/// `<p>/no-model`: the fix names `binary`, then `, e.g. <example>` when there is one.
+/// `<p>/no-model`: the fix names `binary`, then `, for example <example>` when there is one.
 pub fn no_model(provider: &str, agent: &str, binary: &str, example: Option<&str>) -> Diagnostic {
-    let example = example.map(|e| format!(", e.g. {e}")).unwrap_or_default();
+    let example = example
+        .map(|e| format!(", for example {e}"))
+        .unwrap_or_default();
     error(
         format!("{provider}/no-model"),
         format!(

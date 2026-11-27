@@ -744,7 +744,7 @@ impl Values {
                         named(name)
                     ),
                 )
-                .with_fix("set it for a full plan; apply needs it"),
+                .with_fix("export it or add it to .env for a full plan; apply needs it"),
                 ValueMode::Apply => {
                     Diagnostic::error("secret/missing", format!("{} isn't set", named(name)))
                         .with_fix("export it, or add it to .env next to escadre.yaml")

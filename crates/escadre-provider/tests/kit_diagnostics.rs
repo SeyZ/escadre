@@ -80,13 +80,13 @@ fn says_the_model_comes_from_your_own_settings_with_each_provider_s_example() {
             "grok-build",
             "grok",
             Some("grok -m <model>"),
-            "remove model, and pick it when you start grok, e.g. grok -m <model>",
+            "remove model, and pick it when you start grok, for example grok -m <model>",
         ),
         (
             "kimi",
             "kimi",
             Some("kimi --model <alias>"),
-            "remove model, and pick it when you start kimi, e.g. kimi --model <alias>",
+            "remove model, and pick it when you start kimi, for example kimi --model <alias>",
         ),
         (
             "cursor",

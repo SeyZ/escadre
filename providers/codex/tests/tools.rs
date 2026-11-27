@@ -230,7 +230,9 @@ fn refuses_a_renamed_variable_for_each_agent_using_the_tool() {
                     "codex/env-rename",
                     "codex can't pass ${GITHUB_TOKEN} as GITHUB_PERSONAL_ACCESS_TOKEN"
                 )
-                .with_fix("use the same name on both sides, e.g. GITHUB_TOKEN: ${GITHUB_TOKEN}")
+                .with_fix(
+                    "use the same name on both sides, for example GITHUB_TOKEN: ${GITHUB_TOKEN}"
+                )
                 .with_agent(name)
                 .with_path(path(&[
                     "tools",

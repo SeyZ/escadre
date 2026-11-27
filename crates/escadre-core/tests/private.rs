@@ -544,7 +544,9 @@ fn asks_for_the_owners_id_in_people_where_it_belongs() {
         found(&yaml, vec![fake()]).0,
         vec![
             Diagnostic::error("people/bad-id", "\"bob\" isn't a Slack member ID")
-                .with_fix("copy the member ID from the person's Slack profile, e.g. U024BE7LH")
+                .with_fix(
+                    "copy the member ID from the person's Slack profile, for example U024BE7LH"
+                )
                 .with_path(path(&["people", "@alice", "slack"]))
         ]
     );
@@ -848,7 +850,7 @@ fn leaves_shared_agents_to_m4s_channel_checks() {
         error(
             "fake/channel-needs-users",
             "fake answers nobody on assistant-dm unless you list users",
-            "add users to channels.assistant-dm, e.g. users: [U024BE7LH]",
+            "add users to channels.assistant-dm, for example users: [U024BE7LH]",
             path(&["channels", "assistant-dm"]),
         ),
         error(

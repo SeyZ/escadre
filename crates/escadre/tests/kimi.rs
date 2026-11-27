@@ -439,7 +439,7 @@ fn never_shows_a_secret_value_on_a_host() {
 /// `secret/unresolved` for `name`, first referenced by its tool at `at` (M4 §2.1).
 fn unresolved(name: &str, at: &str) -> String {
     format!(
-        "  ! reviewer: {name} isn't set, so plan skips the checks that need its value  escadre.yaml:{at}\n    → set it for a full plan; apply needs it\n"
+        "  ! reviewer: {name} isn't set, so plan skips the checks that need its value  escadre.yaml:{at}\n    → export it or add it to .env for a full plan; apply needs it\n"
     )
 }
 

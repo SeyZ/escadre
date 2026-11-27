@@ -642,7 +642,7 @@ fn plans_and_checks_drift_without_any_secret_set() {
     assert_eq!(with_values(&["apply", "--yes"]).0, Some(0));
     let unresolved = |name: &str, at: &str| {
         format!(
-            "  ! support: {name} isn't set, so plan skips the checks that need its value  escadre.yaml:{at}\n    → set it for a full plan; apply needs it\n"
+            "  ! support: {name} isn't set, so plan skips the checks that need its value  escadre.yaml:{at}\n    → export it or add it to .env for a full plan; apply needs it\n"
         )
     };
     // A tool variable's first reference is its tool, `tools.github`, as M4's core locates it.
