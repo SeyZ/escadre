@@ -1059,12 +1059,12 @@ fn lists_kimi_as_an_experimental_provider() {
 /// claim of its note holds: the first `plan` says to trust the workspace, a `$` that doesn't start
 /// a `${NAME}` is refused, `web.search` must be allowed, your own settings and `GROK_CONFIG` stop
 /// `plan` when they could run an asked right without asking, and managed settings warn, a macOS
-/// managed preferences file with `Escadre can't read them`.
+/// managed preferences file with `Escadre can't read them`. It also says Grok Bot isn't supported.
 #[test]
 fn lists_grok_build_as_an_experimental_provider() {
     let readme = std::fs::read_to_string(repo().join("README.md")).unwrap();
     assert!(readme.contains(
-        "| Kimi Code | `@escadre/kimi` | Experimental |\n| Grok Build | `@escadre/grok-build` | Experimental |\n\nExperimental providers"
+        "| Kimi Code | `@escadre/kimi` | Experimental |\n| Grok Build | `@escadre/grok-build` | Experimental |\n\nGrok Bot isn't supported: it has no configuration you can write. Grok Build, xAI's coding CLI, is.\n\nExperimental providers"
     ));
     assert!(readme.contains(GROK_BUILD_NOTE), "{GROK_BUILD_NOTE}");
     let p = empty_project();
@@ -1355,7 +1355,7 @@ const EXPERIMENTAL: [(&str, &str, &str); 12] = [
 #[test]
 fn keeps_the_readme_experimental_providers_true() {
     let readme = std::fs::read_to_string(repo().join("README.md")).unwrap();
-    assert!(readme.contains("| Grok Build | `@escadre/grok-build` | Experimental |\n\nExperimental providers can't enforce every right yet. `plan` fails for each right a provider can't enforce, including the ones you leave out of `rights`, and tells you which levels work there. When something Escadre writes relies on behavior we haven't confirmed, `plan` warns you.\n\n"));
+    assert!(readme.contains("| Grok Build | `@escadre/grok-build` | Experimental |\n\nGrok Bot isn't supported: it has no configuration you can write. Grok Build, xAI's coding CLI, is.\n\nExperimental providers can't enforce every right yet. `plan` fails for each right a provider can't enforce, including the ones you leave out of `rights`, and tells you which levels work there. When something Escadre writes relies on behavior we haven't confirmed, `plan` warns you.\n\n"));
     let experimental: Vec<String> = readme_providers(&readme)
         .into_iter()
         .filter(|(_, _, status)| status == "Experimental")
