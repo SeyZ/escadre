@@ -1319,8 +1319,7 @@ impl<'a> Engine<'a> {
         let record = AgentState {
             provider: name_of.clone(),
             target: target.clone(),
-            // As apply records it, so the agent's files can be removed once it's dropped
-            // (DECISIONS 182 (a)).
+            // As apply records it (DECISIONS 184 (e)).
             workspace: match target {
                 None => resolved
                     .spec

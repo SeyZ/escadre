@@ -1574,35 +1574,19 @@ pub fn compute_plan_with(
         }
     }
 
-    // Every local removal, before anything is deleted, against the workspace the record holds
-    // (DECISIONS 178 (a), 182 (a), (b)).
+    // Every local removal, before anything is deleted, against the real folder its record holds
+    // (DECISIONS 184).
     for change in &changes {
-        let recorded = state
-            .agents
-            .get(&change.agent)
-            .and_then(|a| a.workspace.as_deref())
-            .map(Path::new);
-        let removed = || {
-            change.resources.iter().filter(|r| {
+        let found = change
+            .resources
+            .iter()
+            .filter(|r| {
                 r.action == ResourceAction::Delete
                     && r.host.is_none()
                     && r.account.is_none()
                     && file_path(&r.id).is_some()
             })
-        };
-        let found = removed()
-            .find_map(|r| refused_removal(recorded_folder(state, &change.agent, &r.id), r))
-            .or_else(|| {
-                let mut removed = removed();
-                match recorded {
-                    Some(workspace) => removed.find_map(|resource| {
-                        refused_by_record(workspace, Path::new(file_path(&resource.id)?), resource)
-                    }),
-                    None => (removed.next().is_some()
-                        && needs_workspace(&change.provider, providers))
-                    .then(no_workspace),
-                }
-            });
+            .find_map(|r| refused_removal(recorded_folder(state, &change.agent, &r.id), r));
         if let Some(d) = found {
             diagnostics.push(
                 d.with_agent(&change.agent)
@@ -2079,33 +2063,6 @@ fn refused_under(workspace: &Path, path: &Path, id: &str) -> Option<Diagnostic> 
     })
 }
 
-/// A removal checked against `recorded`, the workspace its record holds (canonical when it was
-/// applied), DECISIONS 182 (a). The id names its file under the workspace as it was written: by
-/// `recorded` itself, or by a folder whose parent still resolves to `recorded`'s. That folder
-/// must still resolve to `recorded` (else the workspace, or a folder above it, now leads
-/// elsewhere), and no folder from it to the file may be a link. A file elsewhere (your tool's
-/// config in your home) isn't the workspace's: its link is followed (DECISIONS 178 (b)).
-fn refused_by_record(
-    recorded: &Path,
-    path: &Path,
-    resource: &ResourceChange,
-) -> Option<Diagnostic> {
-    use crate::paths::canonical;
-    let written = match path.starts_with(recorded) {
-        true => recorded,
-        false => path.ancestors().skip(1).find(|folder| {
-            matches!(
-                (folder.parent(), folder.file_name()),
-                (Some(parent), Some(name)) if canonical(parent).join(name) == recorded
-            )
-        })?,
-    };
-    match canonical(written) == recorded {
-        true => refused_under(written, path, &resource.id),
-        false => Some(moved(resource)),
-    }
-}
-
 /// The real folder state records for the local file `id` of `agent` (DECISIONS 184 (a)).
 fn recorded_folder<'s>(state: &'s State, agent: &str, id: &str) -> Option<&'s str> {
     let record = state
@@ -2156,47 +2113,6 @@ fn refused_removal(recorded: Option<&str>, resource: &ResourceChange) -> Option<
         ),
         Some(_) => None,
     }
-}
-
-/// Whether `provider` needs a workspace: a record of its agents without one was written before
-/// M11 or edited by hand, and gets no local removal (DECISIONS 182 (b)). An agent with no
-/// workspace at all (Hermes) keeps its files outside one.
-fn needs_workspace(provider: &str, providers: &dyn ProviderResolver) -> bool {
-    let Ok(Some(provider)) = providers.resolve_recorded(provider, true) else {
-        return true;
-    };
-    let spec = AgentSpec {
-        name: "probe".into(),
-        provider: provider.name().into(),
-        ..AgentSpec::default()
-    };
-    provider
-        .check(&spec)
-        .iter()
-        .any(|d| d.code.ends_with("/needs-workspace"))
-}
-
-/// `resource/no-workspace`: the record holds no workspace, so nothing local is removed.
-fn no_workspace() -> Diagnostic {
-    Diagnostic::error(
-        "resource/no-workspace",
-        "its record in the state has no workspace, so Escadre won't remove its files",
-    )
-    .with_fix(
-        "put the agent back in escadre.yaml and run escadre apply, then destroy it, or remove its files by hand",
-    )
-}
-
-/// `resource/through-link` for a removal whose file isn't where its record says any more.
-fn moved(resource: &ResourceChange) -> Diagnostic {
-    Diagnostic::error(
-        "resource/through-link",
-        format!(
-            "{} isn't where its record says any more (its workspace leads somewhere else now), so Escadre won't remove it",
-            resource.shown_label()
-        ),
-    )
-    .with_fix("point the workspace back where it was, or remove its files by hand")
 }
 
 /// `resource/through-link` when a folder between `base` (itself allowed to be a link) and the
