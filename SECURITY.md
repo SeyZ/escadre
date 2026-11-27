@@ -37,4 +37,4 @@ Out of scope:
 
 - Vulnerabilities in the agent tools themselves. Report those to each tool's maintainers.
 - Plugins. An `escadre-provider-<name>` on your `PATH` is code you chose to run, so trust it as such.
-- Anyone who can push to your repository rewriting the shared state. That's how shared state works, and the next apply acts on it, so protect `refs/escadre/` like your main branch (see [Shared State](README.md#shared-state)).
+- Anyone who can push to your repository rewriting the shared state. That's how shared state works, and the next apply acts on it, so protect `refs/escadre/` like your main branch (see [Shared State](docs/teams.md#shared-state)).

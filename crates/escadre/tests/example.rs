@@ -15,6 +15,28 @@ fn repo() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("../..")
 }
 
+/// The README, then each docs page in reading order, each starting on a new line, so a test can
+/// find a page by its `\n# Title\n` and a section by its `## ` heading.
+const DOC_PAGES: &[&str] = &[
+    "README.md",
+    "docs/getting-started.md",
+    "docs/switching-providers.md",
+    "docs/machines.md",
+    "docs/channels.md",
+    "docs/teams.md",
+    "docs/supported-providers.md",
+    "docs/cli.md",
+    "docs/how-it-works.md",
+    "docs/state.md",
+];
+
+fn docs() -> String {
+    DOC_PAGES
+        .iter()
+        .map(|page| format!("\n{}", std::fs::read_to_string(repo().join(page)).unwrap()))
+        .collect()
+}
+
 #[test]
 fn keeps_the_example_valid() {
     // Run in a copy of the example, with a fresh home and a cleared environment, so the jail's
@@ -39,7 +61,7 @@ fn keeps_the_example_valid() {
 
 #[test]
 fn keeps_the_readme_getting_started_config_valid() {
-    let readme = std::fs::read_to_string(repo().join("README.md")).unwrap();
+    let readme = docs();
     let start = readme.find("```yaml\n").expect("README has a yaml block") + "```yaml\n".len();
     let yaml = &readme[start..start + readme[start..].find("```").unwrap()];
     let dir = temp_dir();
@@ -73,10 +95,10 @@ fn readme_yaml(readme: &str, heading: &str) -> String {
 
 #[test]
 fn keeps_the_readme_fleet_example_valid() {
-    let readme = std::fs::read_to_string(repo().join("README.md")).unwrap();
+    let readme = docs();
     let dir = temp_dir();
     let path = dir.path().join("escadre.yaml");
-    std::fs::write(&path, readme_yaml(&readme, "## Deploying to Machines")).unwrap();
+    std::fs::write(&path, readme_yaml(&readme, "\n# Deploying to Machines\n")).unwrap();
     let loaded = escadre_core::load_config(&path, "escadre.yaml");
     assert_eq!(loaded.diagnostics, vec![]);
     let raw = loaded.config.unwrap().raw;
@@ -116,7 +138,7 @@ fn readme_output(readme: &str, marker: &str) -> String {
 
 #[test]
 fn keeps_the_readme_provider_switch_true() {
-    let readme = std::fs::read_to_string(repo().join("README.md")).unwrap();
+    let readme = docs();
     let p = Project::in_dir(temp_dir());
     let dir = &p.dir;
     let config = dir.path().join("escadre.yaml");
@@ -147,7 +169,7 @@ fn keeps_the_readme_provider_switch_true() {
         .assert()
         .code(0)
         .stderr("")
-        .stdout(readme_output(&readme, "## Switching Providers"));
+        .stdout(readme_output(&readme, "\n# Switching Providers\n"));
 
     let asking = switched.replace("      deny: [shell]\n", "").replace(
         "ask: [github.add_issue_comment]",
@@ -170,12 +192,12 @@ fn keeps_the_readme_provider_switch_true() {
 
 #[test]
 fn keeps_the_readme_channels_example_valid() {
-    let readme = std::fs::read_to_string(repo().join("README.md")).unwrap();
+    let readme = docs();
     let p = Project::in_dir(temp_dir());
     std::fs::create_dir_all(p.path("roles")).unwrap();
     std::fs::write(p.path("roles/support.md"), "Answer.\n").unwrap();
     let config = p.path("escadre.yaml");
-    std::fs::write(&config, readme_yaml(&readme, "## Channels")).unwrap();
+    std::fs::write(&config, readme_yaml(&readme, "\n# Channels\n")).unwrap();
     p.escadre()
         .arg("validate")
         .arg("--config")
@@ -187,7 +209,7 @@ fn keeps_the_readme_channels_example_valid() {
     assert!(readme.contains("```bash\nnpx escadre apply --handover\n```"));
     assert!(readme.contains("| OpenClaw | `@escadre/openclaw` | Available |"));
     assert!(readme.contains("```json\n{ \"agents\": { \"ownership\": \"explicit\" } }\n```"));
-    assert!(readme.contains("\n### Secrets\n"));
+    assert!(readme.contains("\n## Secrets\n"));
     assert!(
         !readme.contains('\u{2014}'),
         "the README never uses em dashes"
@@ -220,7 +242,7 @@ fn mode(path: &Path) -> u32 {
 
 #[test]
 fn keeps_the_readme_channel_switch_true() {
-    let readme = std::fs::read_to_string(repo().join("README.md")).unwrap();
+    let readme = docs();
     let p = Project::in_dir(temp_dir());
     std::fs::create_dir_all(p.path("roles")).unwrap();
     std::fs::write(p.path("roles/support.md"), "Answer.\n").unwrap();
@@ -235,7 +257,7 @@ fn keeps_the_readme_channel_switch_true() {
     std::fs::create_dir_all(&profile).unwrap();
     std::fs::write(profile.join(".env"), "OPENROUTER_API_KEY=sk-or-example\n").unwrap();
     let config = p.path("escadre.yaml");
-    let yaml = readme_yaml(&readme, "## Channels");
+    let yaml = readme_yaml(&readme, "\n# Channels\n");
     std::fs::write(&config, &yaml).unwrap();
     let run = |args: &[&str]| {
         let mut cmd = p.escadre();
@@ -308,11 +330,11 @@ fn keeps_the_readme_channel_switch_true() {
 #[test]
 fn keeps_the_readme_budget_example_true() {
     // The README's channels example with a budget, which openclaw can't keep.
-    let readme = std::fs::read_to_string(repo().join("README.md")).unwrap();
+    let readme = docs();
     let p = Project::in_dir(temp_dir());
     std::fs::create_dir_all(p.path("roles")).unwrap();
     std::fs::write(p.path("roles/support.md"), "Answer.\n").unwrap();
-    let yaml = readme_yaml(&readme, "## Channels") + "    budget: 50usd/month\n";
+    let yaml = readme_yaml(&readme, "\n# Channels\n") + "    budget: 50usd/month\n";
     std::fs::write(p.path("escadre.yaml"), yaml).unwrap();
     p.escadre()
         .arg("plan")
@@ -344,7 +366,7 @@ fn reaching(
 
 #[test]
 fn keeps_the_readme_managed_agents_examples_true() {
-    let readme = std::fs::read_to_string(repo().join("README.md")).unwrap();
+    let readme = docs();
     let agent = readme_yaml(
         &readme,
         "Claude Managed Agents run in your Anthropic account",
@@ -515,7 +537,7 @@ fn readme_block(readme: &str, marker: &str, command: &str) -> String {
 
 #[test]
 fn keeps_the_readme_init_import_and_status_examples_true() {
-    let readme = std::fs::read_to_string(repo().join("README.md")).unwrap();
+    let readme = docs();
     let tools = Tools::new(&["claude"]);
     // init writes exactly the starter Getting Started shows.
     let p = empty_project();
@@ -621,7 +643,7 @@ fn keeps_the_readme_init_import_and_status_examples_true() {
 /// (`keeps_the_readme_experimental_providers_true` holds it to what experimental means).
 #[test]
 fn lists_gemini_cli_as_an_experimental_provider() {
-    let readme = std::fs::read_to_string(repo().join("README.md")).unwrap();
+    let readme = docs();
     assert!(readme.contains(
         "| Claude Managed Agents | `@escadre/claude-managed-agents` | Available |\n| Gemini CLI | `@escadre/gemini-cli` | Experimental |\n"
     ));
@@ -645,7 +667,7 @@ fn lists_gemini_cli_as_an_experimental_provider() {
 /// (DECISIONS 124), and what it doesn't check.
 #[test]
 fn lists_cursor_as_an_experimental_provider() {
-    let readme = std::fs::read_to_string(repo().join("README.md")).unwrap();
+    let readme = docs();
     assert!(readme.contains(
         "| Gemini CLI | `@escadre/gemini-cli` | Experimental |\n| Cursor | `@escadre/cursor` | Experimental |\n"
     ));
@@ -709,7 +731,7 @@ fn lists_cursor_as_an_experimental_provider() {
 /// for OpenCode runs only `opencode --version`.
 #[test]
 fn lists_opencode_as_an_experimental_provider() {
-    let readme = std::fs::read_to_string(repo().join("README.md")).unwrap();
+    let readme = docs();
     assert!(readme.contains(
         "| Cursor | `@escadre/cursor` | Experimental |\n| OpenCode | `@escadre/opencode` | Experimental |\n"
     ));
@@ -786,7 +808,7 @@ fn lists_opencode_as_an_experimental_provider() {
 /// settings that would undo the agent's rules.
 #[test]
 fn lists_pi_as_an_experimental_provider() {
-    let readme = std::fs::read_to_string(repo().join("README.md")).unwrap();
+    let readme = docs();
     assert!(readme.contains(
         "| OpenCode | `@escadre/opencode` | Experimental |\n| Pi | `@escadre/pi` | Experimental |\n"
     ));
@@ -912,7 +934,7 @@ fn lists_pi_as_an_experimental_provider() {
 /// other characters warns, and a long denied tool name under an allowed server is refused.
 #[test]
 fn lists_kimi_as_an_experimental_provider() {
-    let readme = std::fs::read_to_string(repo().join("README.md")).unwrap();
+    let readme = docs();
     assert!(readme.contains(
         "| Pi | `@escadre/pi` | Experimental |\n| Kimi Code | `@escadre/kimi` | Experimental |\n"
     ));
@@ -1062,7 +1084,7 @@ fn lists_kimi_as_an_experimental_provider() {
 /// managed preferences file with `Escadre can't read them`. It also says Grok Bot isn't supported.
 #[test]
 fn lists_grok_build_as_an_experimental_provider() {
-    let readme = std::fs::read_to_string(repo().join("README.md")).unwrap();
+    let readme = docs();
     assert!(readme.contains(
         "| Kimi Code | `@escadre/kimi` | Experimental |\n| Grok Build | `@escadre/grok-build` | Experimental |\n\nGrok Bot isn't supported: it has no configuration you can write. Grok Build, xAI's coding CLI, is.\n\nExperimental providers"
     ));
@@ -1194,7 +1216,7 @@ fn readme_providers(readme: &str) -> Vec<(String, String, String)> {
 /// provider`'s fix lists them, and every provider the intro names has a row.
 #[test]
 fn keeps_the_readme_providers_table_in_built_in_order() {
-    let readme = std::fs::read_to_string(repo().join("README.md")).unwrap();
+    let readme = docs();
     assert!(readme.contains("\n\nDefine your agents in a single file and deploy them to Claude Code, Codex, OpenCode, OpenClaw, Hermes and more. Review every change before it ships. Move an agent to another provider by changing one line.\n\n"));
     let p = empty_project();
     std::fs::write(p.path("reviewer.md"), "Review pull requests.\n").unwrap();
@@ -1354,7 +1376,7 @@ const EXPERIMENTAL: [(&str, &str, &str); 12] = [
 /// naming the levels that work there, or warns where Escadre relies on unconfirmed behavior.
 #[test]
 fn keeps_the_readme_experimental_providers_true() {
-    let readme = std::fs::read_to_string(repo().join("README.md")).unwrap();
+    let readme = docs();
     assert!(readme.contains("| Grok Build | `@escadre/grok-build` | Experimental |\n\nGrok Bot isn't supported: it has no configuration you can write. Grok Build, xAI's coding CLI, is.\n\nExperimental providers can't enforce every right yet. `plan` fails for each right a provider can't enforce, including the ones you leave out of `rights`, and tells you which levels work there. When something Escadre writes relies on behavior that isn't confirmed yet, `plan` warns you.\n\n"));
     let experimental: Vec<String> = readme_providers(&readme)
         .into_iter()
@@ -1394,7 +1416,7 @@ fn keeps_the_readme_experimental_providers_true() {
 /// and the first `plan` still says to trust it, since the tool skips what Escadre wrote until then.
 #[test]
 fn keeps_the_readme_trust_note_true() {
-    let readme = std::fs::read_to_string(repo().join("README.md")).unwrap();
+    let readme = docs();
     assert!(readme.contains("`plan` warns you.\n\nSome tools load an agent's settings only after you trust its workspace, the first time you run them there. Escadre never relies on that trust for an agent's rights: anything that would only hold once you trust the folder is an error in `plan`. Trust the folder anyway, or the tool skips the tools and skills Escadre wrote.\n\nOn Cursor, "));
     let tools = Tools::new(&["pi", "grok"]);
     // A deny Pi would skip until you trust the workspace is an error.
@@ -1429,7 +1451,7 @@ fn keeps_the_readme_trust_note_true() {
 /// only `opencode.json`, destroys only codex's own file and trust table, and keeps `AGENTS.md`.
 #[test]
 fn keeps_the_readme_shared_agents_md_true() {
-    let readme = std::fs::read_to_string(repo().join("README.md")).unwrap();
+    let readme = docs();
     assert!(readme.contains("  1 to create, 1 to destroy\n```\n\nTools that read the same `AGENTS.md` share it, so switching between them keeps that file and rewrites only what differs.\n\nRole, skills,"));
     let rights =
         "    rights:\n      allow: [files.read]\n      ask: [files.write]\n      deny: [shell]\n";
@@ -1501,7 +1523,7 @@ fn keeps_the_readme_shared_agents_md_true() {
 /// workspaces, and the README's own command, as your shell would run it, previews the one there.
 #[test]
 fn keeps_the_readme_import_path_example_true() {
-    let readme = std::fs::read_to_string(repo().join("README.md")).unwrap();
+    let readme = docs();
     let sentence = "Some tools don't keep a list of their workspaces. Point `import` at them with `npx escadre import --provider opencode --path ~/agents/reviewer`.";
     assert!(readme.contains(&format!(
         "  Run escadre import --yes to bring it under management.\n```\n\n{sentence}\n\n"
@@ -1548,12 +1570,15 @@ fn keeps_the_readme_import_path_example_true() {
     tools.assert_only_version();
 }
 
-/// The code blocks of the README section under `heading`, up to the next `## ` heading.
+/// The code blocks of the docs section under `heading`, up to the next `## ` heading or page.
 fn readme_blocks(readme: &str, heading: &str) -> Vec<String> {
     let section = &readme[readme.find(heading).expect("README has the section")..];
-    let section = &section[..section[heading.len()..]
-        .find("\n## ")
-        .map_or(section.len(), |end| end + heading.len())];
+    let rest = &section[heading.len()..];
+    let end = [rest.find("\n## "), rest.find("\n# ")]
+        .into_iter()
+        .flatten()
+        .min();
+    let section = &section[..end.map_or(section.len(), |end| end + heading.len())];
     section
         .split("```\n")
         .skip(1)
@@ -1568,8 +1593,8 @@ fn readme_blocks(readme: &str, heading: &str) -> Vec<String> {
 /// the link, keeping its mode.
 #[test]
 fn keeps_the_readme_workspaces_and_links_true() {
-    let readme = std::fs::read_to_string(repo().join("README.md")).unwrap();
-    let blocks = readme_blocks(&readme, "### Workspaces and Links");
+    let readme = docs();
+    let blocks = readme_blocks(&readme, "\n## Workspaces and Links\n");
     let [home, link, moved, gone] = blocks.as_slice() else {
         panic!("{blocks:?}");
     };

@@ -1,7 +1,7 @@
 //! `examples/github-actions` (M9 spec §10, §11): valid under `--strict`, planned offline before
 //! its first apply, a workflow that gives pull requests no secret and applies only `main`, a
-//! CODEOWNERS file in step with `escadre owners`, kept out of `init`; and the README's Teams
-//! section (§12). Nothing here runs the workflow: it's read as YAML, offline.
+//! CODEOWNERS file in step with `escadre owners`, kept out of `init`; and the Teams guide
+//! (§12). Nothing here runs the workflow: it's read as YAML, offline.
 
 mod common;
 
@@ -347,7 +347,7 @@ fn says_what_a_ruleset_must_still_allow() {
     let sentence =
         "must still let the apply job update `escadre/state` and create and delete `escadre/lock`";
     for readme in [
-        read(&repo().join("README.md")),
+        read(&repo().join("docs/teams.md")),
         read(&example().join("README.md")),
     ] {
         assert!(readme.contains(sentence), "{sentence}");
@@ -386,18 +386,15 @@ fn keeps_the_example_out_of_init() {
 }
 
 #[test]
-fn keeps_the_readme_teams_section_as_written() {
-    let readme = read(&repo().join("README.md"));
-    let start = readme.find("\n## Teams\n").expect("a Teams section");
-    let end = readme[start + 1..]
-        .find("\n## ")
-        .map_or(readme.len(), |i| start + 1 + i);
-    let teams = &readme[start..end];
+fn keeps_the_teams_guide_as_written() {
+    let teams = read(&repo().join("docs/teams.md"));
+    let teams = teams.as_str();
+    assert!(teams.starts_with("# Teams\n"), "a Teams page");
     assert!(
-        readme[..start].contains("\n## Channels\n"),
-        "after Channels"
+        read(&repo().join("docs/README.md")).contains("- [Teams](teams.md)"),
+        "the docs index links it"
     );
-    for heading in ["### Shared State", "### Pull Requests"] {
+    for heading in ["\n## Shared State\n", "\n## Pull Requests\n"] {
         assert!(teams.contains(heading), "{heading}");
     }
     let mut rest = teams;
@@ -411,14 +408,15 @@ fn keeps_the_readme_teams_section_as_written() {
     }
     assert_eq!(blocks, 3);
     assert!(teams.contains("npx escadre plan --offline"));
-    assert!(teams.contains("[`examples/github-actions`](examples/github-actions)"));
-    assert!(readme.contains(
+    assert!(teams.contains("[`examples/github-actions`](../examples/github-actions)"));
+    assert!(read(&repo().join("docs/cli.md")).contains(
         "| `escadre destroy` | Remove agents |\n| `escadre owners` | Print CODEOWNERS lines for your agents |\n"
     ));
-    assert!(readme.contains(
+    let how = read(&repo().join("docs/how-it-works.md"));
+    assert!(how.contains(
         "There's no server to run and nothing to host. On a team, the state file lives in your git repository, next to your agents."
     ));
-    for text in [readme.clone(), read(&example().join("README.md"))] {
+    for text in [teams.to_string(), read(&example().join("README.md"))] {
         assert!(!text.contains('\u{2014}'), "no em dashes");
     }
 }

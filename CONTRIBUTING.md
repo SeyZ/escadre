@@ -75,12 +75,12 @@ Put `target/debug` on your `PATH` to run it as `escadre` from any directory.
 - `providers/pi`: the `pi` provider.
 - `npm/`: the `escadre` npm launcher and one binary package per platform.
 - `examples/`: complete configurations. `pnpm test` validates and plans each one.
-- `docs/`: the guide to [Writing a Provider](docs/providers.md).
+- `docs/`: the user guides, linked from [docs/README.md](docs/README.md), and the guide to [Writing a Provider](docs/providers.md). The tests in `crates/escadre/tests/example.rs` run the README's and the guides' examples against the binary.
 - `scripts/`: the package and example tests, and a generator for the provider kit's JSON fixtures.
 
 ## Adding a Provider
 
-Each built-in provider is a crate under `providers/<name>`, registered in `crates/escadre/src/providers.rs`, with its own tests including the conformance suite, and a row in the README's Providers table. [Writing a Provider](docs/providers.md#built-in-providers) walks through each step. If you'd rather ship it yourself, the same guide shows how to write a plugin.
+Each built-in provider is a crate under `providers/<name>`, registered in `crates/escadre/src/providers.rs`, with its own tests including the conformance suite, a row in the table of [Supported Providers](docs/supported-providers.md), and its name in the README's Providers table. [Writing a Provider](docs/providers.md#built-in-providers) walks through each step. If you'd rather ship it yourself, the same guide shows how to write a plugin.
 
 Before you start, open an issue with the tool's official docs, so we can agree on what the provider can enforce.
 
@@ -111,6 +111,6 @@ Keep each commit to one change, and explain why in the body when the subject can
 
 A good bug report has the output of `escadre --version`, the provider and its tool's version, your OS, a redacted `escadre.yaml`, and the command you ran with its full output. Remove every token, key and password before you post.
 
-A good pull request does one thing, says why, and links its issue. It adds tests, passes `pnpm lint`, updates the README or the guide when behavior changes, and holds no real secret in a fixture. For anything larger than a fix, open an issue first.
+A good pull request does one thing, says why, and links its issue. It adds tests, passes `pnpm lint`, updates the README or the guides in `docs/` when behavior changes, and holds no real secret in a fixture. For anything larger than a fix, open an issue first.
 
 To report a vulnerability, don't open an issue: follow [SECURITY.md](SECURITY.md).

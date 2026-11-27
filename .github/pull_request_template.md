@@ -6,5 +6,5 @@
 
 - [ ] Tests added for the change
 - [ ] `pnpm lint` is clean
-- [ ] Docs updated (README, `docs/providers.md`) when behavior changes
+- [ ] Docs updated (README, `docs/`) when behavior changes
 - [ ] No real secrets in fixtures or test output
