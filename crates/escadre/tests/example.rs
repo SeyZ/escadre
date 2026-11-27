@@ -1212,12 +1212,12 @@ fn readme_providers(readme: &str) -> Vec<(String, String, String)> {
         .collect()
 }
 
-/// The intro names OpenCode, the table has one row per built-in in the order `unknown
-/// provider`'s fix lists them, and every provider the intro names has a row.
+/// The providers table has one row per built-in in the order `unknown provider`'s fix lists
+/// them, and the README's short table names each of them once.
 #[test]
 fn keeps_the_readme_providers_table_in_built_in_order() {
     let readme = docs();
-    assert!(readme.contains("\n\nDefine your agents in a single file and deploy them to Claude Code, Codex, OpenCode, OpenClaw, Hermes and more. Review every change before it ships. Move an agent to another provider by changing one line.\n\n"));
+    assert!(readme.contains("\n\nEscadre is infrastructure as code for AI agents.\n\n"));
     let p = empty_project();
     std::fs::write(p.path("reviewer.md"), "Review pull requests.\n").unwrap();
     std::fs::write(
@@ -1240,13 +1240,34 @@ fn keeps_the_readme_providers_table_in_built_in_order() {
     let rows = readme_providers(&readme);
     let listed: Vec<String> = rows.iter().map(|(_, package, _)| package.clone()).collect();
     assert_eq!(listed, packages, "one row per built-in, in their order");
-    for name in ["Claude Code", "Codex", "OpenCode", "OpenClaw", "Hermes"] {
-        assert!(
-            rows.iter()
-                .any(|(provider, _, _)| provider.starts_with(name)),
-            "the intro names {name}, which has a row"
-        );
+    let front = std::fs::read_to_string(repo().join("README.md")).unwrap();
+    let header = "| Available | Experimental |\n|---|---|\n| ";
+    let start = front.find(header).expect("the README's providers table") + header.len();
+    let cells: Vec<&str> = front[start..]
+        .lines()
+        .next()
+        .unwrap()
+        .split(" | ")
+        .collect();
+    let [available, experimental] = cells.as_slice() else {
+        panic!("{cells:?}");
+    };
+    let mut named: Vec<(String, String)> = Vec::new();
+    for (cell, status) in [(available, "Available"), (experimental, "Experimental")] {
+        for name in cell.trim_end_matches(" |").split(", ") {
+            named.push((name.to_string(), status.to_string()));
+        }
     }
+    let mut expected: Vec<(String, String)> = rows
+        .iter()
+        .map(|(provider, _, status)| (provider.clone(), status.clone()))
+        .collect();
+    expected.sort();
+    named.sort();
+    assert_eq!(
+        named, expected,
+        "the README names every provider with its status"
+    );
     // Past U+2000, only the marks the CLI output blocks use: that keeps out emojis, which
     // also live in U+2600-27BF (✅), and em dashes.
     let unexpected: Vec<char> = readme

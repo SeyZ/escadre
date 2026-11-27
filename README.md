@@ -16,7 +16,14 @@
 
 Escadre is infrastructure as code for AI agents.
 
-Define your agents in a single file and deploy them to Claude Code, Codex, OpenCode, OpenClaw, Hermes and more. Review every change before it ships. Move an agent to another provider by changing one line.
+Every agent tool has its own config: `.claude/settings.json`, `config.toml`, `openclaw.json`. Add a few agents and a few machines, and you're copying permissions by hand. Nobody reviews them. Nobody knows what drifted.
+
+Define your agents once in `escadre.yaml`. `escadre plan` shows every change. `escadre apply` ships it.
+
+- **Review permissions like code.** Every change goes through a pull request.
+- **Switch tools in one line.** Claude Code today, Codex tomorrow.
+- **Nothing dropped silently.** If a tool can't enforce a rule, the plan fails.
+- **Nothing to host.** A CLI and a state file. It deploys over the `ssh` you already use.
 
 <p align="center">
   <img alt="escadre plan and apply a Claude Code agent, then move it to Codex by changing one line" src=".github/assets/demo.gif" width="800">
@@ -54,14 +61,6 @@ npx escadre apply
 ```
 
 Already have agents? `npx escadre import` brings them under management. The [Getting Started guide](docs/getting-started.md) walks through both.
-
-## Why Escadre
-
-- **One file for every tool.** Roles, skills, MCP tools, rights and channels live in `escadre.yaml`. Escadre writes each tool's native configuration.
-- **Review before it ships.** `plan` shows the exact diff. `plan --offline` runs in a pull request with no secrets, and every merge applies. See [Teams](docs/teams.md).
-- **Switch providers in one line.** Change `provider:` and the role, skills, tools, rights and channels move with the agent. See [Switching Providers](docs/switching-providers.md).
-- **Nothing dropped silently.** When a provider can't enforce what your file asks for, `plan` fails and names the line to change. An agent never gets more access by moving.
-- **Nothing to host.** Escadre is a CLI and a state file. It deploys over the `ssh` you already use, or through a provider's API. See [How It Works](docs/how-it-works.md).
 
 ## Providers
 
