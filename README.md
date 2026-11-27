@@ -85,7 +85,7 @@ Role, skills, tools, rights and channels move with the agent. If a provider can'
 
 ```
 $ npx escadre plan
-  ✕ support: openclaw has no spend limits, but budget is set  escadre.yaml:16:5
+  ✕ support: openclaw has no spend limits Escadre can set, but budget is set  escadre.yaml:16:5
     → remove budget, or move support to a provider that supports it
 ```
 

@@ -79,7 +79,7 @@ pub fn check(agent: &AgentSpec) -> Vec<Diagnostic> {
         push(
             Diagnostic::error(
                 format!("{p}/no-budget"),
-                format!("{p} has no spend limits per agent, but budget is set"),
+                format!("{p} has no spend limits Escadre can set, but budget is set"),
             )
             .with_fix(format!(
                 "remove budget, or move {a} to a provider that supports it"

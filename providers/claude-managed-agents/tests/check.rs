@@ -134,7 +134,7 @@ fn needs_a_full_model_id_and_no_budget() {
         [
             error(
                 "no-budget",
-                "claude-managed-agents has no spend limits per agent, but budget is set",
+                "claude-managed-agents has no spend limits Escadre can set, but budget is set",
                 Some("remove budget, or move researcher to a provider that supports it"),
                 &["agents", "researcher", "budget"]
             ),

@@ -89,7 +89,7 @@ impl Provider for ClaudeCode {
             found.push(
                 Diagnostic::error(
                     "claude-code/no-budget",
-                    "claude-code has no spend limits, but budget is set",
+                    "claude-code has no spend limits Escadre can set, but budget is set",
                 )
                 .with_fix(format!(
                     "remove budget, or move {name} to a provider that supports it"

@@ -642,7 +642,7 @@ fn reports_its_checks_in_table_order() {
         [
             (
                 "hermes/no-budget".into(),
-                "hermes has no spend limits, but budget is set".into(),
+                "hermes has no spend limits Escadre can set, but budget is set".into(),
                 Some("remove budget, or move default to a provider that supports it".into()),
                 path(&["agents", "default", "budget"])
             ),

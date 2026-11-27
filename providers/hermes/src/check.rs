@@ -27,7 +27,7 @@ pub fn check(agent: &AgentSpec) -> Vec<Diagnostic> {
         push(
             Diagnostic::error(
                 "hermes/no-budget",
-                "hermes has no spend limits, but budget is set",
+                "hermes has no spend limits Escadre can set, but budget is set",
             )
             .with_fix(format!(
                 "remove budget, or move {name} to a provider that supports it"

@@ -1016,7 +1016,7 @@ fn has_no_spend_limits_and_no_tools_of_its_own() {
         [
             row(
                 "openclaw/no-budget",
-                "openclaw has no spend limits, but budget is set",
+                "openclaw has no spend limits Escadre can set, but budget is set",
                 "remove budget, or move support to a provider that supports it",
                 "agents.support.budget"
             ),
