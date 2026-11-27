@@ -378,14 +378,14 @@ fn names_secret_looking_homes_through_their_variables() {
         assert!(!text.contains(token) && !text.contains("x-ghp"), "{text}");
     }
     assert_eq!(out.status.code(), Some(0));
-    for (var, binary) in [
-        ("KIMI_CODE_HOME", "kimi"),
-        ("PI_CODING_AGENT_DIR", "pi"),
-        ("CURSOR_CONFIG_DIR", "agent"),
-        ("XDG_CONFIG_HOME", "opencode"),
+    for (provider, var, binary) in [
+        ("kimi", "KIMI_CODE_HOME", "kimi"),
+        ("pi", "PI_CODING_AGENT_DIR", "pi"),
+        ("cursor", "CURSOR_CONFIG_DIR", "agent"),
+        ("opencode", "XDG_CONFIG_HOME", "opencode"),
     ] {
         let row = format!(
-            "  ! the folder {var} names exists, but {binary} isn't on PATH\n    → add its directory to PATH\n"
+            "  ! left {provider} out: the folder {var} names exists, but {binary} isn't on PATH\n    → add its directory to PATH\n"
         );
         assert!(stderr.contains(&row), "{var}: {stderr}");
     }

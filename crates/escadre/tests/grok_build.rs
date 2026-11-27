@@ -654,7 +654,7 @@ fn names_a_grok_home_that_looks_like_a_secret_through_its_variable() {
         (
             Some(0),
             "\n  ✓ assistant  claude-code\n\n  Wrote escadre.yaml and roles/assistant.md. Run escadre plan to see what they set up.\n".to_string(),
-            format!("{row}{none}")
+            format!("  ! left grok-build out: {}{none}", row.trim_start_matches("  ! "))
         )
     );
     let (code, stdout, stderr) = run(&empty_project(), &["init", "--json"]);
@@ -677,7 +677,12 @@ fn names_a_grok_home_that_looks_like_a_secret_through_its_variable() {
             "command": "init",
             "ok": true,
             "diagnostics": [
-                not_on_path,
+                {
+                    "severity": "warning",
+                    "code": "grok-build/not-on-path",
+                    "message": "left grok-build out: the folder GROK_HOME names exists, but grok isn't on PATH",
+                    "fix": "add its directory to PATH"
+                },
                 {
                     "severity": "warning",
                     "code": "init/none-detected",

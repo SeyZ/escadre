@@ -694,7 +694,7 @@ fn reports_its_checks_in_table_order() {
                 "hermes/variable".into(),
                 "hermes would put ${GITHUB_TOKEN} on the command line of tools.github (args[1])"
                     .into(),
-                Some("pass it through env instead, e.g. GITHUB_TOKEN: ${GITHUB_TOKEN}".into()),
+                Some("pass it through env instead, for example GITHUB_TOKEN: ${GITHUB_TOKEN}".into()),
                 path(&["tools", "github", "args", "1"])
             ),
             (

@@ -176,7 +176,7 @@ fn doesnt_count_a_hermes_that_never_ran() {
         .code(0)
         .stdout(format!("\n  ✓ assistant  claude-code\n{WROTE}"))
         .stderr(format!(
-            "  ! hermes is on PATH, but ~/.hermes/config.yaml doesn't exist, so Hermes Agent hasn't run here\n    → run hermes once, or ignore this if that hermes is another tool\n{NONE}"
+            "  ! left hermes out: can't find ~/.hermes/config.yaml, so Hermes Agent hasn't run here\n    → run hermes once, then rerun, or ignore this if that hermes is another tool\n{NONE}"
         ));
     assert!(tools.runs().is_empty(), "that hermes never ran");
 }

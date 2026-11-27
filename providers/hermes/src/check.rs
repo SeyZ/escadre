@@ -237,7 +237,7 @@ fn exposed_variables(tool: &ToolSpec) -> Vec<(Diagnostic, Vec<PathSegment>)> {
                 ),
             )
             .with_fix(format!(
-                "pass it through env instead, e.g. {variable}: ${{{variable}}}"
+                "pass it through env instead, for example {variable}: ${{{variable}}}"
             )),
         };
         found.push((d, at));
