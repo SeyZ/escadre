@@ -668,10 +668,18 @@ fn round_trips_every_field_byte_for_byte_through_save_and_read() {
 #[test]
 fn of_two_stores_locking_at_once_exactly_one_wins() {
     let fixture = GitFixture::new();
-    // Both pushes see no lock, then wait in the remote's hook: only the ref update decides.
+    // Both pushes see no lock, then meet in the remote's hook: each lock-taking push marks its
+    // arrival and waits (at most 30 s) until two have arrived, so only the ref update decides.
+    // A push that saw the other one marks `met`; a timeout doesn't.
+    let (arrivals, met) = (
+        fixture.dir.path().join("arrivals"),
+        fixture.dir.path().join("met"),
+    );
+    std::fs::create_dir(&arrivals).unwrap();
+    std::fs::create_dir(&met).unwrap();
     hook(
         &fixture.origin.join("hooks/pre-receive"),
-        "#!/bin/sh\nsleep 1\n",
+        &barrier_hook(&arrivals, &met),
     );
     let start = Arc::new(Barrier::new(2));
     let runs: Vec<_> = [record(), other()]
@@ -701,6 +709,26 @@ fn of_two_stores_locking_at_once_exactly_one_wins() {
         ),
         won[0].to_json()
     );
+    assert_eq!(
+        (count(&arrivals), count(&met)),
+        (2, 2),
+        "both lock pushes waited in the hook for each other"
+    );
+}
+
+/// A `pre-receive` hook: each push taking `refs/escadre/lock` (a new value that isn't all zeros)
+/// touches `arrivals/$$` and waits, at most 30 s, until two have arrived; it touches `met/$$`
+/// only when it left the wait because two had.
+fn barrier_hook(arrivals: &Path, met: &Path) -> String {
+    format!(
+        "#!/bin/sh\nwhile read old new ref; do\n  case \"$ref:$new\" in\n    refs/escadre/lock:*[1-9a-f]*)\n      touch '{a}'/$$\n      n=0\n      while [ \"$(ls '{a}' | wc -l)\" -lt 2 ] && [ $n -lt 600 ]; do sleep 0.05; n=$((n + 1)); done\n      if [ \"$(ls '{a}' | wc -l)\" -ge 2 ]; then touch '{m}'/$$; fi;;\n  esac\ndone\nexit 0\n",
+        a = arrivals.display(),
+        m = met.display()
+    )
+}
+
+fn count(dir: &Path) -> usize {
+    std::fs::read_dir(dir).unwrap().count()
 }
 
 #[test]
