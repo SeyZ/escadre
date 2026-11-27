@@ -1547,3 +1547,137 @@ fn keeps_the_readme_import_path_example_true() {
     assert_eq!(runs, ["opencode"], "only import's detect ran it, once");
     tools.assert_only_version();
 }
+
+/// The code blocks of the README section under `heading`, up to the next `## ` heading.
+fn readme_blocks(readme: &str, heading: &str) -> Vec<String> {
+    let section = &readme[readme.find(heading).expect("README has the section")..];
+    let section = &section[..section[heading.len()..]
+        .find("\n## ")
+        .map_or(section.len(), |end| end + heading.len())];
+    section
+        .split("```\n")
+        .skip(1)
+        .step_by(2)
+        .map(str::to_string)
+        .collect()
+}
+
+/// Workspaces and Links: each output block is what the binary prints, and each claim between
+/// them holds: a link at a managed file in the workspace is replaced and its target left alone,
+/// and a tool's config outside the workspace that links into your dotfiles is written through
+/// the link, keeping its mode.
+#[test]
+fn keeps_the_readme_workspaces_and_links_true() {
+    let readme = std::fs::read_to_string(repo().join("README.md")).unwrap();
+    let blocks = readme_blocks(&readme, "### Workspaces and Links");
+    let [home, link, moved, gone] = blocks.as_slice() else {
+        panic!("{blocks:?}");
+    };
+    let tools = Tools::new(&["claude", "codex"]);
+    let agent = |provider: &str, workspace: &str| {
+        format!(
+            "version: 1\n\nagents:\n  reviewer:\n    provider: {provider}\n    workspace: {workspace}\n    role: ./roles/reviewer.md\n"
+        )
+    };
+    let p = empty_project();
+    std::fs::create_dir_all(p.path("roles")).unwrap();
+    std::fs::write(p.path("roles/reviewer.md"), "Review pull requests.\n").unwrap();
+    let plan = |p: &Project, config: &str| {
+        std::fs::write(p.path("escadre.yaml"), config).unwrap();
+        p.escadre_with(&tools).arg("plan").output().unwrap()
+    };
+    let home_folder = p.home.path().to_str().unwrap().to_string();
+    for workspace in ["\"~\"", "~/", home_folder.as_str()] {
+        let out = plan(&p, &agent("claude-code", workspace));
+        assert_eq!(out.status.code(), Some(1), "{workspace}");
+        assert_eq!(String::from_utf8(out.stderr).unwrap(), *home, "{workspace}");
+    }
+
+    // A folder in the workspace that is a link.
+    let elsewhere = p.home.path().join("elsewhere");
+    std::fs::create_dir_all(&elsewhere).unwrap();
+    std::fs::create_dir_all(p.path("agents/reviewer")).unwrap();
+    std::os::unix::fs::symlink(&elsewhere, p.path("agents/reviewer/.claude")).unwrap();
+    let out = plan(&p, &agent("claude-code", "./agents/reviewer"));
+    assert_eq!(out.status.code(), Some(1));
+    assert_eq!(String::from_utf8(out.stderr).unwrap(), *link);
+    std::fs::remove_file(p.path("agents/reviewer/.claude")).unwrap();
+    p.escadre_with(&tools)
+        .args(["apply", "--yes"])
+        .assert()
+        .code(0);
+
+    // A managed file replaced with a link becomes a file again; its target is left alone.
+    let mine = p.home.path().join("mine.md");
+    std::fs::write(&mine, "mine\n").unwrap();
+    std::fs::remove_file(p.path("agents/reviewer/CLAUDE.md")).unwrap();
+    std::os::unix::fs::symlink(&mine, p.path("agents/reviewer/CLAUDE.md")).unwrap();
+    p.escadre_with(&tools)
+        .args(["apply", "--yes"])
+        .assert()
+        .code(0);
+    let claude = std::fs::symlink_metadata(p.path("agents/reviewer/CLAUDE.md")).unwrap();
+    assert!(claude.file_type().is_file());
+    assert_eq!(std::fs::read_to_string(&mine).unwrap(), "mine\n");
+
+    // The workspace now resolves to another folder: the removal is refused.
+    std::fs::rename(p.path("agents/reviewer"), p.path("agents/old")).unwrap();
+    std::fs::create_dir_all(p.path("agents/other")).unwrap();
+    for name in ["CLAUDE.md", ".mcp.json"] {
+        let _ = std::fs::copy(
+            p.path(&format!("agents/old/{name}")),
+            p.path(&format!("agents/other/{name}")),
+        );
+    }
+    std::os::unix::fs::symlink("other", p.path("agents/reviewer")).unwrap();
+    let out = p
+        .escadre_with(&tools)
+        .args(["destroy", "--yes"])
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(1));
+    assert_eq!(String::from_utf8(out.stderr).unwrap(), *moved);
+
+    // A file already gone: destroy says so, on stderr.
+    std::fs::remove_file(p.path("agents/reviewer")).unwrap();
+    std::fs::rename(p.path("agents/old"), p.path("agents/reviewer")).unwrap();
+    std::fs::remove_file(p.path("agents/reviewer/CLAUDE.md")).unwrap();
+    let out = p
+        .escadre_with(&tools)
+        .args(["destroy", "--yes"])
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(0));
+    assert_eq!(String::from_utf8(out.stderr).unwrap(), *gone);
+
+    // A tool's config in the home that links into dotfiles: written through, mode kept.
+    let p = empty_project();
+    std::fs::create_dir_all(p.path("roles")).unwrap();
+    std::fs::write(p.path("roles/reviewer.md"), "Review pull requests.\n").unwrap();
+    let dotfiles = p.home.path().join("dotfiles/config.toml");
+    std::fs::create_dir_all(dotfiles.parent().unwrap()).unwrap();
+    std::fs::write(&dotfiles, "model = \"x\"\n").unwrap();
+    std::fs::set_permissions(&dotfiles, std::fs::Permissions::from_mode(0o640)).unwrap();
+    std::fs::create_dir_all(p.home.path().join(".codex")).unwrap();
+    let config = p.home.path().join(".codex/config.toml");
+    std::os::unix::fs::symlink("../dotfiles/config.toml", &config).unwrap();
+    std::fs::write(p.path("escadre.yaml"), agent("codex", "./agents/reviewer")).unwrap();
+    p.escadre_with(&tools)
+        .args(["apply", "--yes"])
+        .assert()
+        .code(0);
+    assert!(
+        std::fs::symlink_metadata(&config)
+            .unwrap()
+            .file_type()
+            .is_symlink()
+    );
+    let written = std::fs::metadata(&dotfiles).unwrap();
+    assert_eq!(written.permissions().mode() & 0o777, 0o640);
+    assert!(
+        std::fs::read_to_string(&dotfiles)
+            .unwrap()
+            .contains("trust_level = \"trusted\"")
+    );
+    assert!(readme.contains("Outside the workspace, links are followed: when your tool's config in your home, such as `~/.codex/config.toml`, links into your dotfiles, Escadre writes the file the link points to, keeps its mode, and leaves the link in place."));
+}
