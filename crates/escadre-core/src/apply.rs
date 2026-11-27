@@ -552,9 +552,10 @@ impl Run<'_> {
     }
 
     /// Removes `resource`, of `change`, unless this apply wrote its file: that remove would undo
-    /// the write.
+    /// the write. A local file that isn't there any more leaves a warning: the run never reports
+    /// a removal it couldn't do as a silent success (DECISIONS 185 (a), 186 (b)).
     fn remove(
-        &self,
+        &mut self,
         change: &AgentChange,
         resource: &ResourceChange,
         provider: &dyn Provider,
@@ -564,6 +565,22 @@ impl Run<'_> {
             return Ok(());
         }
         let (ctx, id) = reach(change, resource, provider, self.hosts)?;
+        let local = resource.host.is_none() && resource.account.is_none();
+        if let Some(path) = crate::plan::file_path(id).filter(|_| local)
+            && !ctx.fs.exists(path)?
+        {
+            let gone = Diagnostic::warning(
+                "resource/gone",
+                format!(
+                    "{} isn't there anymore, so Escadre had nothing to remove",
+                    resource.shown_label()
+                ),
+            );
+            self.warnings
+                .entry(change_key(change))
+                .or_default()
+                .push(gone);
+        }
         provider.remove(id, &ctx)
     }
 

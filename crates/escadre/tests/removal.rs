@@ -173,7 +173,13 @@ fn removes_nothing_from_a_moved_project_and_refuses_a_link_where_it_was() {
         }
         std::fs::rename(&moved, p.dir.path()).unwrap();
         match linked {
-            false => assert_eq!((out.status.code(), stderr.as_str()), (Some(0), "")),
+            false => assert_eq!(
+                (out.status.code(), stderr),
+                (
+                    Some(0),
+                    nothing_to_remove(&["CLAUDE.md", ".claude/settings.json", ".mcp.json"])
+                )
+            ),
             true => {
                 assert_eq!(
                     (out.status.code(), stderr),
@@ -501,4 +507,56 @@ fn refuses_to_remove_from_another_folder_than_the_recorded_one() {
     set_each(&p, "folder", Some("/"));
     refused(&p, true, &elsewhere("CLAUDE.md"), "folder /");
     assert!(p.path("ws/CLAUDE.md").exists());
+}
+
+/// The warnings of DECISIONS 185 (a), 186 (b) for `labels`, as stderr shows them.
+fn nothing_to_remove(labels: &[&str]) -> String {
+    labels
+        .iter()
+        .map(|label| {
+            format!("  ! reviewer: {label} isn't there anymore, so Escadre had nothing to remove\n")
+        })
+        .collect()
+}
+
+/// DECISIONS 186 (b): a removal that finds nothing says so, for a deleted workspace, a deleted
+/// file and a dangling link on the way.
+#[test]
+fn warns_when_a_removal_finds_nothing_to_remove() {
+    let all = ["CLAUDE.md", ".claude/settings.json", ".mcp.json"];
+    // (case, what's done after apply, whether the agent is dropped, the labels warned)
+    let cases: [(&str, fn(&Project), bool, &[&str]); 3] = [
+        (
+            "workspace",
+            |p| std::fs::remove_dir_all(p.path("ws")).unwrap(),
+            false,
+            &all,
+        ),
+        (
+            "file",
+            |p| std::fs::remove_file(p.path("ws/CLAUDE.md")).unwrap(),
+            true,
+            &["CLAUDE.md"],
+        ),
+        (
+            "dangling",
+            |p| swap(&p.path("ws/.claude"), &p.home.path().join("nowhere")),
+            false,
+            &[".claude/settings.json"],
+        ),
+    ];
+    for (case, change, drop, warned) in cases {
+        let p = project(REVIEWER);
+        assert_eq!(run(&p, &["apply", "--yes"]), (Some(0), String::new()));
+        change(&p);
+        let outcome = match drop {
+            true => {
+                configure(&p, None, "");
+                run(&p, &["apply", "--yes"])
+            }
+            false => run(&p, &["destroy", "--yes"]),
+        };
+        assert_eq!(outcome, (Some(0), nothing_to_remove(warned)), "{case}");
+        assert!(!p.path("ws/.mcp.json").exists(), "{case}");
+    }
 }
