@@ -1,4 +1,4 @@
-//! `escadre state push <FILE>` (M9 spec §7.6, §7.10): replace the state with a file, under the
+//! `escadre state push <file>` (M9 spec §7.6, §7.10): replace the state with a file, under the
 //! lock, with both backends: strict checks, a prompt, `--yes`, `--json`, the re-serialized bytes,
 //! all four trailers, and the takeover of a state saved ahead of `main`.
 
@@ -462,12 +462,12 @@ fn describes_state_push_in_help() {
     )
     .unwrap();
     assert!(
-        help.contains("Usage: escadre state push [OPTIONS] <FILE>"),
+        help.contains("Usage: escadre state push [OPTIONS] <file>"),
         "{help}"
     );
     // Under the State heading, as on apply, destroy and import.
     assert!(
-        help.contains("\nState:\n      --force-unlock <ID>  Remove the lock an interrupted run left, then continue\n"),
+        help.contains("\nState:\n      --force-unlock <id>  Remove the lock an interrupted run left, then continue\n"),
         "{help}"
     );
     let help = String::from_utf8(
@@ -479,7 +479,7 @@ fn describes_state_push_in_help() {
     )
     .unwrap();
     assert!(
-        help.contains("\n  <ID>  The lock's id, as the message about it names it\n"),
+        help.contains("\n  <id>  The lock's id, as the message about it names it\n"),
         "{help}"
     );
     let out = p.escadre().args(["state", "push"]).output().unwrap();

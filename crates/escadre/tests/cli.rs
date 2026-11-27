@@ -575,7 +575,7 @@ fn lets_only_apply_hand_bots_over() {
         .assert()
         .code(0)
         .stdout(contains(
-            "      --handover       hand bots to their new agents (stop the old gateways first)\n",
+            "      --handover       Hand bots to their new agents (stop the old gateways first)\n",
         ));
     p.escadre()
         .args(["plan", "--handover"])

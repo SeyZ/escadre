@@ -27,7 +27,7 @@ pub struct Cli {
 pub enum Command {
     /// Create a starter escadre.yaml for the tools on this machine
     Init {
-        /// copy an example project instead
+        /// Copy an example project instead
         #[arg(long, value_name = "name")]
         example: Option<String>,
     },
@@ -45,11 +45,11 @@ pub enum Command {
     },
     /// Apply changes
     Apply {
-        /// hand bots to their new agents (stop the old gateways first)
+        /// Hand bots to their new agents (stop the old gateways first)
         #[arg(long)]
         handover: bool,
         /// Remove the lock an interrupted run left, then continue
-        #[arg(long, value_name = "ID", value_parser = lock_id, help_heading = "State")]
+        #[arg(long, value_name = "id", value_parser = lock_id, help_heading = "State")]
         force_unlock: Option<String>,
         /// Start the shared state from nothing (first apply only)
         #[arg(long, help_heading = "State")]
@@ -59,25 +59,25 @@ pub enum Command {
     Drift,
     /// Bring existing agents under management
     Import {
-        /// only these agents
+        /// Only these agents
         #[arg(value_name = "name")]
         names: Vec<String>,
-        /// look for one provider's agents only
-        #[arg(long, value_name = "p")]
+        /// Look for one provider's agents only
+        #[arg(long, value_name = "provider")]
         provider: Option<String>,
-        /// look on a target instead of this machine
+        /// Look on a target instead of this machine
         #[arg(long, value_name = "target")]
         on: Option<String>,
         #[arg(long, value_name = "dir", help = crate::import::path_help())]
         path: Vec<String>,
-        /// import the one agent named under another name
+        /// Import the one agent named under another name
         #[arg(long = "as", value_name = "name")]
         rename: Option<String>,
         /// Owner of the imported agents
-        #[arg(long, value_name = "OWNER")]
+        #[arg(long, value_name = "owner")]
         owner: Option<String>,
         /// Remove the lock an interrupted run left, then continue
-        #[arg(long, value_name = "ID", value_parser = lock_id, help_heading = "State")]
+        #[arg(long, value_name = "id", value_parser = lock_id, help_heading = "State")]
         force_unlock: Option<String>,
         /// Start the shared state from nothing (when there's none yet)
         #[arg(long, help_heading = "State")]
@@ -90,13 +90,13 @@ pub enum Command {
     /// Remove agents
     Destroy {
         /// Remove the lock an interrupted run left, then continue
-        #[arg(long, value_name = "ID", value_parser = lock_id, help_heading = "State")]
+        #[arg(long, value_name = "id", value_parser = lock_id, help_heading = "State")]
         force_unlock: Option<String>,
     },
     /// Print CODEOWNERS lines for your agents
     Owners {
         /// Also list this owner on every line
-        #[arg(long, value_name = "OWNER")]
+        #[arg(long, value_name = "owner")]
         add: Vec<String>,
     },
     /// Work on the state and its lock directly
@@ -110,16 +110,17 @@ pub enum Command {
 pub enum StateCommand {
     /// Replace the state with a file, under the lock
     Push {
-        #[arg(value_name = "FILE")]
+        /// The state file to save, such as a copy you edited
+        #[arg(value_name = "file")]
         file: PathBuf,
         /// Remove the lock an interrupted run left, then continue
-        #[arg(long, value_name = "ID", value_parser = lock_id, help_heading = "State")]
+        #[arg(long, value_name = "id", value_parser = lock_id, help_heading = "State")]
         force_unlock: Option<String>,
     },
     /// Remove a lock an interrupted run left
     Unlock {
         /// The lock's id, as the message about it names it
-        #[arg(value_name = "ID", value_parser = lock_id)]
+        #[arg(value_name = "id", value_parser = lock_id)]
         id: String,
     },
 }

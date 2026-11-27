@@ -238,9 +238,9 @@ fn refuses_a_bad_owner_flag_before_anything_and_takes_owner_on_import_only() {
     )
     .unwrap();
     for (flag, text) in [
-        ("--owner <OWNER>", "Owner of the imported agents"),
+        ("--owner <owner>", "Owner of the imported agents"),
         (
-            "--force-unlock <ID>",
+            "--force-unlock <id>",
             "Remove the lock an interrupted run left, then continue",
         ),
         (
@@ -249,7 +249,7 @@ fn refuses_a_bad_owner_flag_before_anything_and_takes_owner_on_import_only() {
         ),
         (
             "--path <dir>",
-            "also look in this workspace, with --provider set to claude-code, codex, gemini-cli, cursor, opencode, pi, kimi or grok-build",
+            "Also look in this workspace, with --provider set to claude-code, codex, gemini-cli, cursor, opencode, pi, kimi or grok-build",
         ),
     ] {
         assert!(

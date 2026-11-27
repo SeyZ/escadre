@@ -333,7 +333,7 @@ fn path_providers(builtins: &[Arc<dyn Provider>]) -> String {
 /// does.
 pub fn path_help() -> String {
     format!(
-        "also look in this workspace, with --provider set to {}",
+        "Also look in this workspace, with --provider set to {}",
         path_providers(&crate::providers::builtins())
     )
 }

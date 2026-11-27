@@ -569,14 +569,14 @@ fn describes_owners_and_add_in_help_and_takes_add_nowhere_else() {
     );
     assert!(
         help.lines()
-            .any(|l| l.trim_start().starts_with("--add <OWNER>  ")
+            .any(|l| l.trim_start().starts_with("--add <owner>  ")
                 && l.ends_with("  Also list this owner on every line")),
         "{help}"
     );
     let (code, stdout, stderr) = owners(&mut p.escadre(), &["--add"]);
     assert_eq!((code, stdout), (Some(1), String::new()));
     assert!(
-        stderr.contains("a value is required for '--add <OWNER>'"),
+        stderr.contains("a value is required for '--add <owner>'"),
         "{stderr}"
     );
     let out = p
