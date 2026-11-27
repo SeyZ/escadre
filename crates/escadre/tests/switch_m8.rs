@@ -86,7 +86,7 @@ const CURSOR: Pair = Pair {
     provider: "cursor",
     rights: &[("allow", "shell")],
     on_codex: "",
-    checked: "  ! reviewer: cursor support for allowing shell with Shell(*) is experimental  escadre.yaml:20:7
+    checked: "  ! reviewer: Escadre's cursor support for allowing shell with Shell(*) is experimental  escadre.yaml:20:7
     → check after apply that agent runs it without asking, or remove it from allow
   ! reviewer: cursor may not ask before files.write, web.search when escadre.yaml doesn't list them  escadre.yaml:19:5
     → list them where cursor can enforce them, or check its behavior after apply
@@ -197,7 +197,7 @@ const GEMINI_CLI: Pair = Pair {
     checked: "  ! reviewer: gemini-cli may not ask before shell, web.fetch, web.search when escadre.yaml doesn't list them  escadre.yaml:19:5
     → list them where gemini-cli can enforce them, or check its behavior after apply
 ",
-    first_apply: "  ! reviewer: gemini-cli support for workspace settings in folders it hasn't trusted is experimental
+    first_apply: "  ! reviewer: Escadre's gemini-cli support for workspace settings in folders it hasn't trusted is experimental
     → after apply, run gemini in ~/agents/reviewer, trust the folder if it asks, and check /settings
 ",
     codex_config: CODEX_WRITE,
@@ -515,7 +515,7 @@ fn gemini_cli_switch(p: &Project, created: Vec<Value>) -> String {
             {
                 "severity": "warning",
                 "code": "gemini-cli/experimental",
-                "message": "gemini-cli support for workspace settings in folders it hasn't trusted is experimental",
+                "message": "Escadre's gemini-cli support for workspace settings in folders it hasn't trusted is experimental",
                 "fix": "after apply, run gemini in ~/agents/reviewer, trust the folder if it asks, and check /settings",
                 "agent": "reviewer",
                 "path": ["agents", "reviewer"]
@@ -1029,7 +1029,7 @@ const UNLISTED: [Unlisted; 6] = [
         valid: true,
         without_home: "",
         home: &[],
-        inspected: "  ! reviewer: gemini-cli support for workspace settings in folders it hasn't trusted is experimental
+        inspected: "  ! reviewer: Escadre's gemini-cli support for workspace settings in folders it hasn't trusted is experimental
     → after apply, run gemini in ~/agents/reviewer, trust the folder if it asks, and check /settings
 ",
         note: "",
@@ -1141,15 +1141,15 @@ const UNLISTED: [Unlisted; 6] = [
     },
     Unlisted {
         provider: "kimi",
-        checked: "  ! reviewer: kimi support for agents started with kimi --agent-file is experimental  escadre.yaml:13:3
+        checked: "  ! reviewer: Escadre's kimi support for agents started with kimi --agent-file is experimental  escadre.yaml:13:3
     → start reviewer in ~/agents/reviewer with kimi --agent-file .kimi-code/agents/reviewer.md; plain kimi doesn't load its rights
-  ! reviewer: kimi support for project skills in .kimi-code/skills is experimental  escadre.yaml:17:5
+  ! reviewer: Escadre's kimi support for project skills in .kimi-code/skills is experimental  escadre.yaml:17:5
     → check that kimi lists reviewer's skills after apply
 ",
         valid: true,
         without_home: "",
         home: &[],
-        inspected: "  ! reviewer: kimi support for workspaces it hasn't been asked to trust is experimental
+        inspected: "  ! reviewer: Escadre's kimi support for workspaces it hasn't been asked to trust is experimental
     → after apply, start reviewer as kimi --agent-file shows, trust the folder if it asks, and check its tools
 ",
         note: "      → start it in its workspace with kimi --agent-file .kimi-code/agents/reviewer.md\n",

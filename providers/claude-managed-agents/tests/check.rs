@@ -43,13 +43,13 @@ fn warns_about_the_spec_example_in_check_order() {
             ),
             warning(
                 "experimental",
-                "claude-managed-agents support for rights, which a session can override, is experimental",
+                "Escadre's claude-managed-agents support for rights, which a session can override, is experimental",
                 "start sessions with the agent's id and no agent_with_overrides, so they use its latest version",
                 &["agents", "researcher", "rights"],
             ),
             warning(
                 "experimental",
-                "claude-managed-agents support for custom skills is experimental",
+                "Escadre's claude-managed-agents support for custom skills is experimental",
                 "after apply, check that researcher lists cite-sources in the account",
                 &["agents", "researcher", "skills"],
             ),
@@ -421,7 +421,7 @@ fn checks_skills_as_the_skills_api_does() {
             ),
             warning(
                 "experimental",
-                "claude-managed-agents support for custom skills is experimental",
+                "Escadre's claude-managed-agents support for custom skills is experimental",
                 "after apply, check that researcher lists x in the account",
                 &["agents", "researcher", "skills"]
             ),
@@ -470,7 +470,7 @@ fn refuses_a_skill_folder_name_it_cant_upload() {
             ),
             warning(
                 "experimental",
-                "claude-managed-agents support for custom skills is experimental",
+                "Escadre's claude-managed-agents support for custom skills is experimental",
                 "after apply, check that researcher lists a\"b in the account",
                 &["agents", "researcher", "skills"]
             ),
@@ -534,7 +534,7 @@ fn refuses_empty_and_dot_skill_paths() {
     }));
     expected.push(warning(
         "experimental",
-        "claude-managed-agents support for custom skills is experimental",
+        "Escadre's claude-managed-agents support for custom skills is experimental",
         "after apply, check that researcher lists  in the account",
         &["agents", "researcher", "skills"],
     ));

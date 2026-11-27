@@ -228,7 +228,7 @@ impl Expected {
     fn on_hermes(&self, unshared: bool) -> String {
         let shared = if unshared {
             format!(
-                "  ! {}: hermes support for sharing config.yaml with Hermes is experimental  {}\n    → after apply, check that hermes -p support starts and that escadre drift stays clean\n",
+                "  ! {}: Escadre's hermes support for sharing config.yaml with Hermes is experimental  {}\n    → after apply, check that hermes -p support starts and that escadre drift stays clean\n",
                 self.inspected(),
                 self.at(9, 3),
             )
@@ -236,7 +236,7 @@ impl Expected {
             String::new()
         };
         format!(
-            "  ! support: hermes support for channels through one gateway per profile is experimental  {}\n    → test it after apply, or remove help from listens\n{shared}  ! {}: profile support stores secrets in plaintext: SLACK_BOT_TOKEN, SLACK_APP_TOKEN, OPENROUTER_API_KEY  {}\n    → keep ~/.hermes/profiles/support readable only by you (Escadre writes its files there with mode 600)\n",
+            "  ! support: Escadre's hermes support for channels through one gateway per profile is experimental  {}\n    → test it after apply, or remove help from listens\n{shared}  ! {}: profile support stores secrets in plaintext: SLACK_BOT_TOKEN, SLACK_APP_TOKEN, OPENROUTER_API_KEY  {}\n    → keep ~/.hermes/profiles/support readable only by you (Escadre writes its files there with mode 600)\n",
             self.at(13, 15),
             self.inspected(),
             self.at(9, 3),

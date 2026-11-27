@@ -38,9 +38,9 @@ const SWEEP: Canaries = Canaries {
 /// §9's `plan` stderr.
 const WARNINGS: &str = "  ! researcher: claude-managed-agents takes tool credentials from a vault when a session starts, so Escadre doesn't send the Authorization header of tools.docs  escadre.yaml:6:7
     → add a static_bearer credential for https://mcp.example.com/mcp to the vault your sessions use
-  ! researcher: claude-managed-agents support for rights, which a session can override, is experimental  escadre.yaml:15:5
+  ! researcher: Escadre's claude-managed-agents support for rights, which a session can override, is experimental  escadre.yaml:15:5
     → start sessions with the agent's id and no agent_with_overrides, so they use its latest version
-  ! researcher: claude-managed-agents support for custom skills is experimental  escadre.yaml:13:5
+  ! researcher: Escadre's claude-managed-agents support for custom skills is experimental  escadre.yaml:13:5
     → after apply, check that researcher lists cite-sources in the account
 ";
 /// §9's `plan` stdout.

@@ -39,7 +39,7 @@ const SETTINGS: &str = r#"{
 
 /// What `validate` prints for §4.3's example: allowing `files.read` is experimental, the
 /// unlisted rights get `default` mode, unverified, and shell commands get around the `ask`.
-const CHECKED: &str = "  ! reviewer: gemini-cli support for allowing files.read, which relies on Gemini CLI's built-in policy, is experimental  escadre.yaml:20:7
+const CHECKED: &str = "  ! reviewer: Escadre's gemini-cli support for allowing files.read, which relies on Gemini CLI's built-in policy, is experimental  escadre.yaml:20:7
     → check that reviewer reads files without asking after apply, or remove files.read from allow
   ! reviewer: gemini-cli may not ask before shell, web.fetch, web.search, github.* when escadre.yaml doesn't list them  escadre.yaml:19:5
     → list them where gemini-cli can enforce them, or check its behavior after apply
@@ -69,7 +69,7 @@ fn config() -> String {
 /// ` on <host>`.
 fn untrusted(host: &str) -> String {
     format!(
-        "  ! reviewer{host}: gemini-cli support for workspace settings in folders it hasn't trusted is experimental\n    → after apply, run gemini in ~/agents/reviewer, trust the folder if it asks, and check /settings\n"
+        "  ! reviewer{host}: Escadre's gemini-cli support for workspace settings in folders it hasn't trusted is experimental\n    → after apply, run gemini in ~/agents/reviewer, trust the folder if it asks, and check /settings\n"
     )
 }
 

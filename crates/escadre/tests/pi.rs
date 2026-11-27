@@ -55,9 +55,9 @@ const MCP: &str = r#"{
 
 /// What `validate` prints for §7.3's example: `pi/experimental` twice, for the model selection
 /// and for the variable after `Bearer` in `docs`'s header.
-const CHECKED: &str = "  ! reviewer: pi support for model selection through defaultProvider and defaultModel is experimental  escadre.yaml:15:5
+const CHECKED: &str = "  ! reviewer: Escadre's pi support for model selection through defaultProvider and defaultModel is experimental  escadre.yaml:15:5
     → check the model pi shows after apply
-  ! reviewer: pi support for a variable after Bearer in a header (tools.docs.headers.Authorization) is experimental  escadre.yaml:10:7
+  ! reviewer: Escadre's pi support for a variable after Bearer in a header (tools.docs.headers.Authorization) is experimental  escadre.yaml:10:7
     → check that the server accepts reviewer's calls after apply
 ";
 const VALID: &str = "\n  ✓ escadre.yaml is valid (1 agent)\n";
@@ -226,9 +226,9 @@ const IMPORTED: &str = "\n  ✓ reviewer  pi  imported\n\n  Done. 1 imported.\n"
 /// The `escadre.yaml` import writes for it.
 const IMPORTED_CONFIG: &str = "version: 1\n\ntools:\n  github:\n    command: npx\n    args: [-y, \"@modelcontextprotocol/server-github\"]\n    env:\n      GITHUB_PERSONAL_ACCESS_TOKEN: ${GITHUB_TOKEN}\n  docs:\n    url: \"https://mcp.example.com/mcp\"\n    headers:\n      Authorization: \"Bearer ${DOCS_TOKEN}\"\n\nagents:\n  reviewer:\n    provider: pi\n    workspace: ~/agents/reviewer\n    model: anthropic/claude-opus-4-6\n    role: ./roles/reviewer.md\n    skills: [./skills/code-review]\n    tools: [github, docs]\n    rights:\n      allow: [shell, files.read, files.write, \"github.*\", \"docs.*\"]\n      deny: [github.merge_pull_request]\n";
 /// What `check` says of the imported agent: the same two warnings, at its lines.
-const IMPORTED_CHECKED: &str = "  ! reviewer: pi support for model selection through defaultProvider and defaultModel is experimental  escadre.yaml:18:5
+const IMPORTED_CHECKED: &str = "  ! reviewer: Escadre's pi support for model selection through defaultProvider and defaultModel is experimental  escadre.yaml:18:5
     → check the model pi shows after apply
-  ! reviewer: pi support for a variable after Bearer in a header (tools.docs.headers.Authorization) is experimental  escadre.yaml:12:7
+  ! reviewer: Escadre's pi support for a variable after Bearer in a header (tools.docs.headers.Authorization) is experimental  escadre.yaml:12:7
     → check that the server accepts reviewer's calls after apply
 ";
 const REWRITE: &str = "(Escadre will rewrite its formatting on the next apply)";
@@ -296,7 +296,7 @@ fn imports_the_workspace_it_wrote_and_plans_no_changes() {
         .assert()
         .code(0)
         .stderr("")
-        .stdout("\n  ✓ escadre.yaml is valid (1 agent)\n  ! reviewer: pi support for model selection through defaultProvider and defaultModel is experimental  escadre.yaml:18:5\n    → check the model pi shows after apply\n  ! reviewer: pi support for a variable after Bearer in a header (tools.docs.headers.Authorization) is experimental  escadre.yaml:12:7\n    → check that the server accepts reviewer's calls after apply\n  ✓ .escadre/state.json is readable (1 agent) and not in use\n  ! DOCS_TOKEN isn't set here, and reviewer's tool docs reads it when it runs  escadre.yaml:12:7\n    → export it where you run pi\n  ✓ pi 1.5.1 on this machine\n  ✓ 1 agent checked where it runs, nothing to report\n\n  All checks passed, 3 warnings.\n");
+        .stdout("\n  ✓ escadre.yaml is valid (1 agent)\n  ! reviewer: Escadre's pi support for model selection through defaultProvider and defaultModel is experimental  escadre.yaml:18:5\n    → check the model pi shows after apply\n  ! reviewer: Escadre's pi support for a variable after Bearer in a header (tools.docs.headers.Authorization) is experimental  escadre.yaml:12:7\n    → check that the server accepts reviewer's calls after apply\n  ✓ .escadre/state.json is readable (1 agent) and not in use\n  ! DOCS_TOKEN isn't set here, and reviewer's tool docs reads it when it runs  escadre.yaml:12:7\n    → export it where you run pi\n  ✓ pi 1.5.1 on this machine\n  ✓ 1 agent checked where it runs, nothing to report\n\n  All checks passed, 3 warnings.\n");
     let runs: Vec<String> = tools.runs().into_iter().map(|run| run.args).collect();
     assert_eq!(runs, ["--version"], "doctor ran pi once");
     tools.assert_only_version();

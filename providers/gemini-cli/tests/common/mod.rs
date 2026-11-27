@@ -165,7 +165,7 @@ pub fn unverified(rights: &str) -> Diagnostic {
 pub fn files_read_experimental() -> Diagnostic {
     Diagnostic::warning(
         "gemini-cli/experimental",
-        "gemini-cli support for allowing files.read, which relies on Gemini CLI's built-in policy, is experimental",
+        "Escadre's gemini-cli support for allowing files.read, which relies on Gemini CLI's built-in policy, is experimental",
     )
     .with_fix("check that reviewer reads files without asking after apply, or remove files.read from allow")
     .with_agent("reviewer")

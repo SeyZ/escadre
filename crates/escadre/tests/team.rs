@@ -284,7 +284,7 @@ fn keeps_other_warnings_as_warnings_under_strict() {
     let p = project_with(
         "people: {}\nchannels:\n  alerts:\n    type: telegram\n    token: ${ALERTS_BOT_TOKEN}\n    users: [123456789]\nagents:\n  support:\n    provider: hermes\n    role: ./reviewer.md\n    listens: [alerts]\n",
     );
-    let experimental = "  ! support: hermes support for channels through one gateway per profile is experimental  escadre.yaml:11:15\n    → test it after apply, or remove alerts from listens\n";
+    let experimental = "  ! support: Escadre's hermes support for channels through one gateway per profile is experimental  escadre.yaml:11:15\n    → test it after apply, or remove alerts from listens\n";
     p.escadre()
         .arg("validate")
         .assert()

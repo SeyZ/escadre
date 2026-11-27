@@ -311,7 +311,7 @@ pub(crate) fn capability_diagnostics(
     let experimental = |feature: &str, fix: String, path: Vec<PathSegment>| {
         Diagnostic::warning(
             format!("{p}/experimental"),
-            format!("{p} support for {feature} is experimental"),
+            format!("Escadre's {p} support for {feature} is experimental"),
         )
         .with_fix(fix)
         .with_agent(agent)

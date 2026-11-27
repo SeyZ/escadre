@@ -43,7 +43,9 @@ fn unlisted_web_search() -> Diagnostic {
 fn experimental(right: &str, rule: &str) -> Diagnostic {
     warning(
         "grok-build/experimental",
-        &format!("grok-build support for allowing {right} with a bare {rule} rule is experimental"),
+        &format!(
+            "Escadre's grok-build support for allowing {right} with a bare {rule} rule is experimental"
+        ),
         DERIVED_FIX,
         &["rights", "allow"],
     )

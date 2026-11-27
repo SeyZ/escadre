@@ -618,9 +618,9 @@ fn refuses_channels_hermes_cant_enforce() {
             "    → remove channel from channels.help, or move support to a provider that can\n",
             "  ✕ support: hermes can't limit a channel to direct messages  escadre.yaml:11:5\n",
             "    → remove dm_only from channels.alerts, or move support to a provider that can\n",
-            "  ! support: hermes support for channels through one gateway per profile is experimental  escadre.yaml:16:15\n",
+            "  ! support: Escadre's hermes support for channels through one gateway per profile is experimental  escadre.yaml:16:15\n",
             "    → test it after apply, or remove help from listens\n",
-            "  ! support: hermes support for channels through one gateway per profile is experimental  escadre.yaml:16:21\n",
+            "  ! support: Escadre's hermes support for channels through one gateway per profile is experimental  escadre.yaml:16:21\n",
             "    → test it after apply, or remove alerts from listens\n",
         ));
 }

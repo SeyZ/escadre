@@ -712,7 +712,7 @@ fn lets_a_private_agent_listen_where_listening_is_experimental() {
             vec![
                 Diagnostic::warning(
                     "fake/experimental",
-                    "fake support for channels through one gateway is experimental"
+                    "Escadre's fake support for channels through one gateway is experimental"
                 )
                 .with_fix("test it after apply, or remove assistant-dm from listens")
                 .with_agent("assistant")
@@ -732,7 +732,7 @@ fn lets_a_private_agent_listen_where_listening_is_experimental() {
             vec![
                 Diagnostic::warning(
                     "fake/experimental",
-                    "fake support for direct message limits is experimental"
+                    "Escadre's fake support for direct message limits is experimental"
                 )
                 .with_fix("test it after apply, or remove assistant-dm from listens")
                 .with_agent("assistant")

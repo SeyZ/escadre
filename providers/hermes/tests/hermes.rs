@@ -683,7 +683,7 @@ fn reports_its_checks_in_table_order() {
             ),
             (
                 "hermes/experimental".into(),
-                "hermes support for turning off toolsets is experimental".into(),
+                "Escadre's hermes support for turning off toolsets is experimental".into(),
                 Some(
                     "after apply, check that default still has the tools it needs, MCP tools included"
                         .into()

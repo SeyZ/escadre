@@ -326,7 +326,7 @@ impl Look<'_> {
             found.push(
                 Diagnostic::warning(
                     "hermes/experimental",
-                    "hermes support for profiles created without hermes profile create is experimental",
+                    "Escadre's hermes support for profiles created without hermes profile create is experimental",
                 )
                 .with_fix(format!(
                     "after apply, run hermes -p {name} once to check that it starts"
@@ -342,7 +342,7 @@ impl Look<'_> {
             found.push(
                 Diagnostic::warning(
                     "hermes/experimental",
-                    "hermes support for sharing config.yaml with Hermes is experimental",
+                    "Escadre's hermes support for sharing config.yaml with Hermes is experimental",
                 )
                 .with_fix(format!(
                     "after apply, check that hermes -p {name} starts and that escadre drift stays clean"

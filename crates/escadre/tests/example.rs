@@ -276,7 +276,7 @@ fn keeps_the_readme_channel_switch_true() {
         .code(0)
         .stdout(readme_output(&readme, marker))
         .stderr(contains(
-            "hermes support for channels through one gateway per profile is experimental",
+            "Escadre's hermes support for channels through one gateway per profile is experimental",
         ));
     run(&["apply", "--yes"]).assert().code(1).stdout("");
     run(&["apply", "--yes", "--handover"])
@@ -694,7 +694,7 @@ fn lists_cursor_as_an_experimental_provider() {
         .arg("plan")
         .assert()
         .code(0)
-        .stderr("  ! reviewer: cursor support for allowing shell with Shell(*) is experimental  escadre.yaml:11:7
+        .stderr("  ! reviewer: Escadre's cursor support for allowing shell with Shell(*) is experimental  escadre.yaml:11:7
     → check after apply that agent runs it without asking, or remove it from allow
   ! reviewer: cursor may not ask before files.write, web.search when escadre.yaml doesn't list them  escadre.yaml:10:5
     → list them where cursor can enforce them, or check its behavior after apply
@@ -746,7 +746,7 @@ fn lists_opencode_as_an_experimental_provider() {
         .arg("plan")
         .assert()
         .code(0)
-        .stderr("  ! reviewer: opencode support for model variants (#…) is experimental  escadre.yaml:5:5\n    → it works on opencode 2.x; on 1.x, remove the #… from model\n")
+        .stderr("  ! reviewer: Escadre's opencode support for model variants (#…) is experimental  escadre.yaml:5:5\n    → it works on opencode 2.x; on 1.x, remove the #… from model\n")
         .stdout("\n  ~ reviewer  opencode  update\n      ~ opencode.json\n\n  1 to update\n");
     // Looking for OpenCode runs `opencode --version` and nothing else.
     let tools = Tools::new(&["opencode"]);
@@ -755,7 +755,7 @@ fn lists_opencode_as_an_experimental_provider() {
         .assert()
         .code(0)
         .stderr("")
-        .stdout("\n  ✓ escadre.yaml is valid (1 agent)\n  ! reviewer: opencode support for model variants (#…) is experimental  escadre.yaml:5:5\n    → it works on opencode 2.x; on 1.x, remove the #… from model\n  ✓ .escadre/state.json is readable (1 agent) and not in use\n  ✓ opencode 1.1.53 on this machine\n  ✓ 1 agent checked where it runs, nothing to report\n\n  All checks passed, 1 warning.\n");
+        .stdout("\n  ✓ escadre.yaml is valid (1 agent)\n  ! reviewer: Escadre's opencode support for model variants (#…) is experimental  escadre.yaml:5:5\n    → it works on opencode 2.x; on 1.x, remove the #… from model\n  ✓ .escadre/state.json is readable (1 agent) and not in use\n  ✓ opencode 1.1.53 on this machine\n  ✓ 1 agent checked where it runs, nothing to report\n\n  All checks passed, 1 warning.\n");
     let runs: Vec<String> = tools.runs().into_iter().map(|run| run.args).collect();
     assert_eq!(runs, ["--version"]);
     tools.assert_only_version();
@@ -804,7 +804,7 @@ fn lists_pi_as_an_experimental_provider() {
             "    url: https://mcp.example.com/mcp\n    headers:\n{lines}"
         ))
     };
-    let bearer = "  ! reviewer: pi support for a variable after Bearer in a header (tools.docs.headers.Authorization) is experimental  escadre.yaml:5:7\n    → check that the server accepts reviewer's calls after apply\n";
+    let bearer = "  ! reviewer: Escadre's pi support for a variable after Bearer in a header (tools.docs.headers.Authorization) is experimental  escadre.yaml:5:7\n    → check that the server accepts reviewer's calls after apply\n";
     // A whole variable, or one after `Bearer` in a header, is accepted.
     std::fs::write(
         p.path("escadre.yaml"),
@@ -929,7 +929,7 @@ fn lists_kimi_as_an_experimental_provider() {
             "    url: https://mcp.example.com/mcp\n    headers:\n      Authorization: \"{value}\"\n"
         )
     };
-    let started = "  ! reviewer: kimi support for agents started with kimi --agent-file is experimental  escadre.yaml:7:3\n    → start reviewer in ~/ws with kimi --agent-file .kimi-code/agents/reviewer.md; plain kimi doesn't load its rights\n";
+    let started = "  ! reviewer: Escadre's kimi support for agents started with kimi --agent-file is experimental  escadre.yaml:7:3\n    → start reviewer in ~/ws with kimi --agent-file .kimi-code/agents/reviewer.md; plain kimi doesn't load its rights\n";
     // The values go into `mcp.json`, mode 600 and git-ignored, and `plan` says the agent can read
     // them; `apply` prints the command to start the agent with.
     std::fs::write(
@@ -938,7 +938,7 @@ fn lists_kimi_as_an_experimental_provider() {
     )
     .unwrap();
     let plaintext = "  ! reviewer: .kimi-code/mcp.json in reviewer's workspace stores secrets in plaintext: DOCS_TOKEN, and reviewer can read it with its own file tools\n    → keep the workspace private (Escadre writes the file with mode 600 and lists it in .kimi-code/.gitignore)\n";
-    let untrusted = "  ! reviewer: kimi support for workspaces it hasn't been asked to trust is experimental\n    → after apply, start reviewer as kimi --agent-file shows, trust the folder if it asks, and check its tools\n";
+    let untrusted = "  ! reviewer: Escadre's kimi support for workspaces it hasn't been asked to trust is experimental\n    → after apply, start reviewer as kimi --agent-file shows, trust the folder if it asks, and check its tools\n";
     let out = p
         .escadre()
         .env("DOCS_TOKEN", "docs-example-456")
@@ -1024,7 +1024,7 @@ fn lists_kimi_as_an_experimental_provider() {
         .assert()
         .code(0)
         .stdout("\n  ✓ escadre.yaml is valid (1 agent)\n")
-        .stderr(format!("{started}  ! reviewer: kimi support for allowing MCP tools whose names hold characters other than letters and digits is experimental (docs.get_page)  escadre.yaml:13:7\n    → check after apply that kimi offers the tool\n"));
+        .stderr(format!("{started}  ! reviewer: Escadre's kimi support for allowing MCP tools whose names hold characters other than letters and digits is experimental (docs.get_page)  escadre.yaml:13:7\n    → check after apply that kimi offers the tool\n"));
     let out = p
         .escadre()
         .env("DOCS_TOKEN", "docs-example-456")
@@ -1252,14 +1252,14 @@ const EXPERIMENTAL: [(&str, &str, &str); 12] = [
         "    rights: {}\n",
         "  ! reviewer: gemini-cli may not ask before shell, web.fetch, web.search when escadre.yaml doesn't list them  escadre.yaml:6:5
     → list them where gemini-cli can enforce them, or check its behavior after apply
-  ! reviewer: gemini-cli support for workspace settings in folders it hasn't trusted is experimental
+  ! reviewer: Escadre's gemini-cli support for workspace settings in folders it hasn't trusted is experimental
     → after apply, run gemini in ~/agents/reviewer, trust the folder if it asks, and check /settings
 ",
     ),
     (
         "gemini-cli",
         "    rights:\n      allow: [files.read]\n      deny: [shell]\n",
-        "  ! reviewer: gemini-cli support for allowing files.read, which relies on Gemini CLI's built-in policy, is experimental  escadre.yaml:7:7
+        "  ! reviewer: Escadre's gemini-cli support for allowing files.read, which relies on Gemini CLI's built-in policy, is experimental  escadre.yaml:7:7
     → check that reviewer reads files without asking after apply, or remove files.read from allow
   ✕ reviewer: escadre can't deny shell on gemini-cli yet  escadre.yaml:8:7
     → remove it from deny, or move reviewer to a provider that can deny it
@@ -1279,7 +1279,7 @@ const EXPERIMENTAL: [(&str, &str, &str); 12] = [
     (
         "cursor",
         "    rights:\n      allow: [shell]\n      deny: [files.write]\n",
-        "  ! reviewer: cursor support for allowing shell with Shell(*) is experimental  escadre.yaml:7:7
+        "  ! reviewer: Escadre's cursor support for allowing shell with Shell(*) is experimental  escadre.yaml:7:7
     → check after apply that agent runs it without asking, or remove it from allow
   ✕ reviewer: escadre can't deny files.write on cursor yet  escadre.yaml:8:7
     → remove it from deny, or move reviewer to a provider that can deny it
@@ -1316,9 +1316,9 @@ const EXPERIMENTAL: [(&str, &str, &str); 12] = [
     (
         "kimi",
         "    rights: {}\n",
-        "  ! reviewer: kimi support for agents started with kimi --agent-file is experimental  escadre.yaml:2:3
+        "  ! reviewer: Escadre's kimi support for agents started with kimi --agent-file is experimental  escadre.yaml:2:3
     → start reviewer in ~/agents/reviewer with kimi --agent-file .kimi-code/agents/reviewer.md; plain kimi doesn't load its rights
-  ! reviewer: kimi support for workspaces it hasn't been asked to trust is experimental
+  ! reviewer: Escadre's kimi support for workspaces it hasn't been asked to trust is experimental
     → after apply, start reviewer as kimi --agent-file shows, trust the folder if it asks, and check its tools
 ",
     ),
@@ -1327,7 +1327,7 @@ const EXPERIMENTAL: [(&str, &str, &str); 12] = [
         "    rights:\n      ask: [shell]\n",
         "  ✕ reviewer: escadre can't make kimi ask before shell yet  escadre.yaml:7:7
     → move shell to allow (kimi's default mode still asks before it, unless you start kimi with --yolo or --auto) or to deny
-  ! reviewer: kimi support for agents started with kimi --agent-file is experimental  escadre.yaml:2:3
+  ! reviewer: Escadre's kimi support for agents started with kimi --agent-file is experimental  escadre.yaml:2:3
     → start reviewer in ~/agents/reviewer with kimi --agent-file .kimi-code/agents/reviewer.md; plain kimi doesn't load its rights
 ",
     ),
@@ -1341,7 +1341,7 @@ const EXPERIMENTAL: [(&str, &str, &str); 12] = [
     (
         "grok-build",
         "    rights:\n      allow: [shell, web.search]\n      ask: [files.write]\n",
-        "  ! reviewer: grok-build support for allowing shell with a bare Bash rule is experimental  escadre.yaml:7:7
+        "  ! reviewer: Escadre's grok-build support for allowing shell with a bare Bash rule is experimental  escadre.yaml:7:7
     → check after apply that grok runs it without asking, or remove it from allow
   ✕ reviewer: escadre can't make grok-build ask before files.write yet  escadre.yaml:8:7
     → remove it from ask; grok-build then asks on its own

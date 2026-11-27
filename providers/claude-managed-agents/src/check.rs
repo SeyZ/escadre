@@ -236,7 +236,7 @@ pub fn check(agent: &AgentSpec) -> Vec<Diagnostic> {
         push(
             Diagnostic::warning(
                 format!("{p}/experimental"),
-                format!("{p} support for rights, which a session can override, is experimental"),
+                format!("Escadre's {p} support for rights, which a session can override, is experimental"),
             )
             .with_fix("start sessions with the agent's id and no agent_with_overrides, so they use its latest version"),
             at(&["rights".into()]),
@@ -378,7 +378,7 @@ pub fn check(agent: &AgentSpec) -> Vec<Diagnostic> {
         push(
             Diagnostic::warning(
                 format!("{p}/experimental"),
-                format!("{p} support for custom skills is experimental"),
+                format!("Escadre's {p} support for custom skills is experimental"),
             )
             .with_fix(format!(
                 "after apply, check that {a} lists {} in the account",

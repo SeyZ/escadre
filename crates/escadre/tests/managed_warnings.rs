@@ -14,7 +14,7 @@ use serde_json::{Value, json};
 const CONFIG: &str = "agents:\n  researcher:\n    provider: claude-managed-agents\n    model: claude-opus-5-5\n    role: ./researcher.md\n    skills: [./skills/cite-sources]\n";
 const SKILL_MD: &str =
     "---\nname: cite-sources\ndescription: Cite every claim with a link to its source.\n---\n";
-const EXPERIMENTAL: &str = "  ! researcher: claude-managed-agents support for custom skills is experimental  escadre.yaml:6:5\n    → after apply, check that researcher lists cite-sources in the account\n";
+const EXPERIMENTAL: &str = "  ! researcher: Escadre's claude-managed-agents support for custom skills is experimental  escadre.yaml:6:5\n    → after apply, check that researcher lists cite-sources in the account\n";
 /// The canary key: no output may show it.
 const KEY: &str = "sk-ant-canary-5e1b7c";
 
@@ -291,7 +291,7 @@ fn puts_account_warnings_at_their_agent_in_json() {
 #[test]
 fn locates_warnings_only_for_agents_still_in_escadre_yaml() {
     let (p, server, labels) = two_agents();
-    let experimental = "  ! writer: claude-managed-agents support for custom skills is experimental  escadre.yaml:6:5\n    → after apply, check that writer lists cite-sources in the account\n";
+    let experimental = "  ! writer: Escadre's claude-managed-agents support for custom skills is experimental  escadre.yaml:6:5\n    → after apply, check that writer lists cite-sources in the account\n";
     // researcher leaves escadre.yaml, so apply archives it and deletes its two skills.
     std::fs::write(
         p.path("escadre.yaml"),

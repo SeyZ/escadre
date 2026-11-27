@@ -475,7 +475,7 @@ fn stops_on_the_configs_errors_and_leaves_its_warnings_to_validate() {
     let validate = p.escadre().arg("validate").output().unwrap();
     let warnings = String::from_utf8(validate.stderr).unwrap();
     assert!(
-        warnings.contains("  ! researcher: claude-managed-agents support for rights"),
+        warnings.contains("  ! researcher: Escadre's claude-managed-agents support for rights"),
         "{warnings}"
     );
     assert_eq!(owners(&mut p.escadre(), &[]).2, "");
@@ -490,7 +490,7 @@ fn stops_on_the_configs_errors_and_leaves_its_warnings_to_validate() {
     let validate = p.escadre().arg("validate").output().unwrap();
     let all = String::from_utf8(validate.stderr).unwrap();
     assert!(
-        all.contains("  ! researcher: claude-managed-agents"),
+        all.contains("  ! researcher: Escadre's claude-managed-agents"),
         "{all}"
     );
     assert_eq!(

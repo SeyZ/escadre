@@ -816,7 +816,7 @@ fn hashed() -> Vec<(AgentSpec, Vec<Row>)> {
     };
     let experimental = row(
         "openclaw/experimental",
-        "openclaw support for workspace skills is experimental",
+        "Escadre's openclaw support for workspace skills is experimental",
         "check that support lists its skills after apply",
         "agents.support.skills",
     );
@@ -1114,7 +1114,7 @@ fn calls_workspace_skills_experimental() {
         codes(&agent),
         [row(
             "openclaw/experimental",
-            "openclaw support for workspace skills is experimental",
+            "Escadre's openclaw support for workspace skills is experimental",
             "check that support lists its skills after apply",
             "agents.support.skills"
         )]

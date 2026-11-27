@@ -99,7 +99,7 @@ pub fn check(agent: &AgentSpec) -> Vec<Diagnostic> {
         push(
             Diagnostic::warning(
                 "hermes/experimental",
-                "hermes support for turning off toolsets is experimental",
+                "Escadre's hermes support for turning off toolsets is experimental",
             )
             .with_fix(format!(
                 "after apply, check that {name} still has the tools it needs, MCP tools included"

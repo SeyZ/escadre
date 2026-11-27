@@ -68,9 +68,9 @@ const VALUES: &[(&str, &str)] = &[
 
 /// What `validate` prints for §8.3's example: `kimi/experimental` twice, for the agent file you
 /// start it with and for its project skills.
-const CHECKED: &str = "  ! reviewer: kimi support for agents started with kimi --agent-file is experimental  escadre.yaml:13:3
+const CHECKED: &str = "  ! reviewer: Escadre's kimi support for agents started with kimi --agent-file is experimental  escadre.yaml:13:3
     → start reviewer in ~/agents/reviewer with kimi --agent-file .kimi-code/agents/reviewer.md; plain kimi doesn't load its rights
-  ! reviewer: kimi support for project skills in .kimi-code/skills is experimental  escadre.yaml:17:5
+  ! reviewer: Escadre's kimi support for project skills in .kimi-code/skills is experimental  escadre.yaml:17:5
     → check that kimi lists reviewer's skills after apply
 ";
 const VALID: &str = "\n  ✓ escadre.yaml is valid (1 agent)\n";
@@ -117,7 +117,7 @@ fn stored_in_plaintext(host: &str, names: &str) -> String {
 /// What `inspect` adds while state has no record of the agent (§8.8).
 fn untrusted(host: &str) -> String {
     format!(
-        "  ! reviewer{host}: kimi support for workspaces it hasn't been asked to trust is experimental\n    → after apply, start reviewer as kimi --agent-file shows, trust the folder if it asks, and check its tools\n"
+        "  ! reviewer{host}: Escadre's kimi support for workspaces it hasn't been asked to trust is experimental\n    → after apply, start reviewer as kimi --agent-file shows, trust the folder if it asks, and check its tools\n"
     )
 }
 
@@ -552,9 +552,9 @@ const IMPORTED: &str = "\n  ✓ reviewer  kimi  imported\n\n  Done. 1 imported. 
 /// The `escadre.yaml` import writes for it.
 const IMPORTED_CONFIG: &str = "version: 1\n\ntools:\n  github:\n    command: npx\n    args: [-y, \"@modelcontextprotocol/server-github\"]\n    env:\n      GITHUB_PERSONAL_ACCESS_TOKEN: ${GITHUB_PERSONAL_ACCESS_TOKEN}\n  docs:\n    url: \"https://mcp.example.com/mcp\"\n    headers:\n      Authorization: \"Bearer ${DOCS_TOKEN}\"\n\nagents:\n  reviewer:\n    provider: kimi\n    workspace: ~/agents/reviewer\n    role: ./roles/reviewer.md\n    skills: [./skills/code-review]\n    tools: [github, docs]\n    rights:\n      allow: [files.read, files.write, \"github.*\", \"docs.*\"]\n      deny: [shell, web.fetch, web.search, github.merge_pull_request]\n";
 /// What `check` says of the imported agent: the same two warnings, at its lines.
-const IMPORTED_CHECKED: &str = "  ! reviewer: kimi support for agents started with kimi --agent-file is experimental  escadre.yaml:15:3
+const IMPORTED_CHECKED: &str = "  ! reviewer: Escadre's kimi support for agents started with kimi --agent-file is experimental  escadre.yaml:15:3
     → start reviewer in ~/agents/reviewer with kimi --agent-file .kimi-code/agents/reviewer.md; plain kimi doesn't load its rights
-  ! reviewer: kimi support for project skills in .kimi-code/skills is experimental  escadre.yaml:19:5
+  ! reviewer: Escadre's kimi support for project skills in .kimi-code/skills is experimental  escadre.yaml:19:5
     → check that kimi lists reviewer's skills after apply
 ";
 /// `import/literal-value` for the `-y` the github server passes (M7 §7.4, R24).

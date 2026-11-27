@@ -73,7 +73,7 @@ fn content<'a>(resources: &'a [Resource], label: &str) -> Option<&'a str> {
 fn model_experimental() -> Diagnostic {
     Diagnostic::warning(
         "pi/experimental",
-        "pi support for model selection through defaultProvider and defaultModel is experimental",
+        "Escadre's pi support for model selection through defaultProvider and defaultModel is experimental",
     )
     .with_fix("check the model pi shows after apply")
     .with_agent("reviewer")
@@ -139,7 +139,7 @@ fn warns_twice_for_section_7_3_s_example_model_selection_and_a_variable_after_be
             model_experimental(),
             Diagnostic::warning(
                 "pi/experimental",
-                "pi support for a variable after Bearer in a header (tools.docs.headers.Authorization) is experimental",
+                "Escadre's pi support for a variable after Bearer in a header (tools.docs.headers.Authorization) is experimental",
             )
             .with_fix("check that the server accepts reviewer's calls after apply")
             .with_agent("reviewer")

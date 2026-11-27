@@ -177,7 +177,7 @@ fn other_skills(place: &str, skills: &str) -> Diagnostic {
 fn trust() -> Diagnostic {
     warning(
         "kimi/experimental",
-        "kimi support for workspaces it hasn't been asked to trust is experimental",
+        "Escadre's kimi support for workspaces it hasn't been asked to trust is experimental",
         "after apply, start reviewer as kimi --agent-file shows, trust the folder if it asks, and check its tools",
     )
 }

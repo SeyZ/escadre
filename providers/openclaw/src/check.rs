@@ -97,7 +97,7 @@ pub fn check(agent: &AgentSpec) -> Vec<Diagnostic> {
         push(
             Diagnostic::warning(
                 "openclaw/experimental",
-                "openclaw support for workspace skills is experimental",
+                "Escadre's openclaw support for workspace skills is experimental",
             )
             .with_fix(format!("check that {name} lists its skills after apply")),
             &["skills"],

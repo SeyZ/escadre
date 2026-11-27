@@ -417,9 +417,9 @@ fn warns_once_per_agent_and_key_about_experimental_support() {
     assert_eq!(
         shown(&out.channel_diagnostics),
         [
-            "trying/experimental | oncall | trying support for Telegram chat limits is experimental | test it after apply, or remove chats from channels.ops | 5:5",
-            "trying/experimental | oncall | trying support for channels through one gateway per profile is experimental | test it after apply, or remove ops from listens | 13:15",
-            "trying/experimental | oncall | trying support for channels through one gateway per profile is experimental | test it after apply, or remove alerts from listens | 13:20",
+            "trying/experimental | oncall | Escadre's trying support for Telegram chat limits is experimental | test it after apply, or remove chats from channels.ops | 5:5",
+            "trying/experimental | oncall | Escadre's trying support for channels through one gateway per profile is experimental | test it after apply, or remove ops from listens | 13:15",
+            "trying/experimental | oncall | Escadre's trying support for channels through one gateway per profile is experimental | test it after apply, or remove alerts from listens | 13:20",
         ]
     );
     assert_eq!(out.agents.len(), 1, "warnings don't stop the agent");
@@ -454,7 +454,7 @@ fn uses_a_channel_listed_twice_once_and_reports_capability_diagnostics_once() {
     assert_eq!(
         shown(&out.channel_diagnostics),
         [
-            "picky/experimental | oncall | picky support for chat limits is experimental | test it after apply, or remove chats from channels.ops | 5:5",
+            "picky/experimental | oncall | Escadre's picky support for chat limits is experimental | test it after apply, or remove chats from channels.ops | 5:5",
             "channel/listed-twice | oncall | oncall lists channel \"ops\" twice | - | 10:20",
             "channel/listed-twice | oncall | oncall lists channel \"ops\" twice | - | 10:25",
         ]

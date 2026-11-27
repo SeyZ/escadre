@@ -239,7 +239,7 @@ pub fn experimental(
 ) -> Diagnostic {
     Diagnostic::warning(
         format!("{provider}/experimental"),
-        format!("{provider} support for {feature} is experimental"),
+        format!("Escadre's {provider} support for {feature} is experimental"),
     )
     .with_fix(fix)
     .with_agent(agent)

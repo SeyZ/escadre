@@ -1279,7 +1279,9 @@ fn masks_a_plugins_feature_texts_and_labels_never_its_ids() {
     let (code, _, stderr) = l.run(&["validate"]);
     assert_eq!(code, Some(0));
     assert!(
-        stderr.contains("leaky support for beta listening for ${DOCS_TOKEN} is experimental"),
+        stderr.contains(
+            "Escadre's leaky support for beta listening for ${DOCS_TOKEN} is experimental"
+        ),
         "{stderr}"
     );
     let (_, stdout, _) = l.run(&["plan", "--json"]);

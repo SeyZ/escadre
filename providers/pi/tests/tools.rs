@@ -25,7 +25,7 @@ fn bearer(tool: &str, header: &str) -> Diagnostic {
     Diagnostic::warning(
         "pi/experimental",
         format!(
-            "pi support for a variable after Bearer in a header (tools.{tool}.headers.{header}) is experimental"
+            "Escadre's pi support for a variable after Bearer in a header (tools.{tool}.headers.{header}) is experimental"
         ),
     )
     .with_fix("check that the server accepts reviewer's calls after apply")
@@ -363,7 +363,7 @@ fn leaves_an_env_key_or_header_name_that_looks_like_a_secret_out_of_every_row() 
             Diagnostic::warning(
                 "pi/experimental",
                 format!(
-                    "pi support for a variable after Bearer in a header (an entry of tools.docs.headers) is experimental {hidden}"
+                    "Escadre's pi support for a variable after Bearer in a header (an entry of tools.docs.headers) is experimental {hidden}"
                 ),
             )
             .with_fix("check that the server accepts reviewer's calls after apply")

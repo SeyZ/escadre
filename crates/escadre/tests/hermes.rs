@@ -33,11 +33,11 @@ fn config_yaml(home: &str, token: &str) -> String {
 const ENV_AFTER: &str = "OPENROUTER_API_KEY=sk-or-example\n\n# BEGIN escadre:channels.help\nSLACK_BOT_TOKEN=xoxb-1-example\nSLACK_APP_TOKEN=xapp-1-example\nSLACK_ALLOWED_USERS=U024BE7LH,U0G9QF9C6\n# END escadre:channels.help\n";
 
 /// §4.5's stderr for `plan`.
-const WARNINGS: &str = "  ! support: hermes support for channels through one gateway per profile is experimental  escadre.yaml:24:15
+const WARNINGS: &str = "  ! support: Escadre's hermes support for channels through one gateway per profile is experimental  escadre.yaml:24:15
     → test it after apply, or remove help from listens
-  ! support: hermes support for turning off toolsets is experimental  escadre.yaml:23:7
+  ! support: Escadre's hermes support for turning off toolsets is experimental  escadre.yaml:23:7
     → after apply, check that support still has the tools it needs, MCP tools included
-  ! support: hermes support for sharing config.yaml with Hermes is experimental  escadre.yaml:16:3
+  ! support: Escadre's hermes support for sharing config.yaml with Hermes is experimental  escadre.yaml:16:3
     → after apply, check that hermes -p support starts and that escadre drift stays clean
   ! support: profile support stores secrets in plaintext: SLACK_BOT_TOKEN, SLACK_APP_TOKEN, GITHUB_TOKEN, OPENROUTER_API_KEY  escadre.yaml:16:3
     → keep ~/.hermes/profiles/support readable only by you (Escadre writes its files there with mode 600)
@@ -124,7 +124,7 @@ fn applies_the_hermes_example_end_to_end() {
     escadre(&["validate"])
         .assert()
         .code(0)
-        .stderr("  ! support: hermes support for channels through one gateway per profile is experimental  escadre.yaml:24:15\n    → test it after apply, or remove help from listens\n  ! support: hermes support for turning off toolsets is experimental  escadre.yaml:23:7\n    → after apply, check that support still has the tools it needs, MCP tools included\n")
+        .stderr("  ! support: Escadre's hermes support for channels through one gateway per profile is experimental  escadre.yaml:24:15\n    → test it after apply, or remove help from listens\n  ! support: Escadre's hermes support for turning off toolsets is experimental  escadre.yaml:23:7\n    → after apply, check that support still has the tools it needs, MCP tools included\n")
         .stdout("\n  ✓ escadre.yaml is valid (1 agent)\n");
     escadre(&["plan"])
         .assert()
@@ -236,8 +236,8 @@ fn applies_the_hermes_example_on_a_host() {
                 .replace("escadre.yaml:23:7", "escadre.yaml:27:7")
                 .replace("escadre.yaml:16:3", "escadre.yaml:19:3")
                 .replace(
-                    "  ! support: hermes support for sharing",
-                    "  ! support on ops-1.internal: hermes support for sharing",
+                    "  ! support: Escadre's hermes support for sharing",
+                    "  ! support on ops-1.internal: Escadre's hermes support for sharing",
                 )
                 .replace(
                     "  ! support: profile support",
@@ -323,7 +323,7 @@ fn writes_the_profile_where_hermes_home_says() {
     assert_eq!(
         stderr,
         format!(
-            "  ! support: hermes support for profiles created without hermes profile create is experimental\n    → after apply, run hermes -p support once to check that it starts\n  ! support: hermes support for sharing config.yaml with Hermes is experimental\n    → after apply, check that hermes -p support starts and that escadre drift stays clean\n  ! support: profile support has no model API key or sign-in yet\n    → add your API key to {root_path}/profiles/support/.env, outside Escadre's block\n"
+            "  ! support: Escadre's hermes support for profiles created without hermes profile create is experimental\n    → after apply, run hermes -p support once to check that it starts\n  ! support: Escadre's hermes support for sharing config.yaml with Hermes is experimental\n    → after apply, check that hermes -p support starts and that escadre drift stays clean\n  ! support: profile support has no model API key or sign-in yet\n    → add your API key to {root_path}/profiles/support/.env, outside Escadre's block\n"
         )
     );
     assert_eq!(run(&mut escadre(&["apply", "--yes"])).0, Some(0));
@@ -652,7 +652,7 @@ fn plans_and_checks_drift_without_any_secret_set() {
         unresolved("SLACK_BOT_TOKEN", "11:5"),
         unresolved("SLACK_APP_TOKEN", "12:5"),
         WARNINGS.replace(
-            "  ! support: hermes support for sharing config.yaml with Hermes is experimental  escadre.yaml:16:3\n    → after apply, check that hermes -p support starts and that escadre drift stays clean\n",
+            "  ! support: Escadre's hermes support for sharing config.yaml with Hermes is experimental  escadre.yaml:16:3\n    → after apply, check that hermes -p support starts and that escadre drift stays clean\n",
             ""
         )
     );
@@ -835,9 +835,9 @@ fn fails_closed_destroying_over_a_duplicated_block() {
     );
     assert_eq!(
         stderr,
-        "  ! support: hermes support for channels through one gateway per profile is experimental  escadre.yaml:24:15
+        "  ! support: Escadre's hermes support for channels through one gateway per profile is experimental  escadre.yaml:24:15
     → test it after apply, or remove help from listens
-  ! support: hermes support for turning off toolsets is experimental  escadre.yaml:23:7
+  ! support: Escadre's hermes support for turning off toolsets is experimental  escadre.yaml:23:7
     → after apply, check that support still has the tools it needs, MCP tools included
   ! support's gateway keeps answering on help until it restarts  escadre.yaml:9:3
     → restart support's hermes gateway (hermes -p support gateway) right after apply
