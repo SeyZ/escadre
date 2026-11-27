@@ -4,6 +4,13 @@ Plan every pull request. Apply every merge to `main`.
 
 Copy this directory to the root of the repository that holds your agents.
 
+Escadre isn't published yet, so the workflow's two `Install escadre` steps fail until the first release. Once it's out, set `ESCADRE_VERSION` at the top of the workflow to that release. Until then, build Escadre from its repository in each of those steps instead:
+
+```yaml
+      - name: Install escadre
+        run: cargo install --locked --git https://github.com/escadre/escadre escadre
+```
+
 ## Secrets
 
 Create an environment named `production` in your repository's settings, limit its deployment branches to `main`, and add these to it, not to the repository:
@@ -19,7 +26,7 @@ Only jobs running on `main` can use that environment, so a branch that edits the
 
 Then protect `main`: require the `plan` check, and require a review from code owners.
 
-## What happens
+## What Happens
 
 - Every pull request runs `escadre plan --offline` and posts the result as a comment, with each agent's owner. Pull requests from forks and from Dependabot get the same plan in the job log, without the comment.
 - CODEOWNERS asks the platform team to review `escadre.yaml`, and each agent's owner to review its role. An approval from anyone listed on a line counts.
@@ -40,13 +47,13 @@ The state and its lock then show up as the branches `escadre/state` and `escadre
 
 The state lives in `origin` by default. To keep it in another repository, set `remote` to a remote name, a URL or a path outside this checkout, written in full: Escadre refuses a path inside the checkout, and one that starts with `~`.
 
-## The first apply
+## The First Apply
 
 Run this workflow from the Actions tab, on `main`, with **First apply with shared state** checked. If you already ran Escadre with a local state, run `escadre state push .escadre/state.json` from an up-to-date `main` instead.
 
 OpenClaw on `agents-1.internal` needs `"agents": { "ownership": "explicit" }` in its `openclaw.json` before the first apply that reaches it.
 
-## When an apply stops
+## When an Apply Stops
 
 - **A bot moves** to another agent, provider or machine: stop the old gateway, then run the workflow by hand with **I stopped the old gateways** checked.
 - **A lock is left** by a cancelled or timed-out run: run the workflow by hand with the lock id from the error in **Remove the lock an interrupted run left**, or run `escadre state unlock <id>` from your checkout. Only do this once you know that run has stopped: a run that is still going can save after you remove its lock.
