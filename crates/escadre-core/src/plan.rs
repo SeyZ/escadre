@@ -1,7 +1,7 @@
 use std::borrow::Cow;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fmt;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use escadre_provider::{
     AgentSpec, ChangeAction, Diagnostic, Error, HostInfo, InspectState, PathSegment, Provider,
@@ -1577,6 +1577,19 @@ pub fn compute_plan_with(
     // Every local removal, before anything is deleted, against the real folder its record holds
     // (DECISIONS 184).
     for change in &changes {
+        let declared = agents
+            .iter()
+            .find(|a| a.spec.name == change.agent && a.target.is_none())
+            .and_then(|a| a.spec.workspace.as_deref());
+        let recorded = state
+            .agents
+            .get(&change.agent)
+            .and_then(|a| a.workspace.as_deref());
+        let workspaces: Vec<PathBuf> = declared
+            .into_iter()
+            .chain(recorded)
+            .map(PathBuf::from)
+            .collect();
         let found = change
             .resources
             .iter()
@@ -1586,7 +1599,9 @@ pub fn compute_plan_with(
                     && r.account.is_none()
                     && file_path(&r.id).is_some()
             })
-            .find_map(|r| refused_removal(recorded_folder(state, &change.agent, &r.id), r));
+            .find_map(|r| {
+                refused_removal(recorded_folder(state, &change.agent, &r.id), r, &workspaces)
+            });
         if let Some(d) = found {
             diagnostics.push(
                 d.with_agent(&change.agent)
@@ -2046,21 +2061,38 @@ fn through_workspace_link(spec: &AgentSpec, rendered: &[Resource]) -> Option<Dia
 /// (an id with `#`), a link at the file itself, since only part of it is Escadre's
 /// (DECISIONS 180 (c)).
 fn refused_under(workspace: &Path, path: &Path, id: &str) -> Option<Diagnostic> {
-    link_on_the_way(workspace, path).or_else(|| {
-        let keyed = id.contains('#');
-        let linked = std::fs::symlink_metadata(path).is_ok_and(|m| m.file_type().is_symlink());
-        let relative = path.strip_prefix(workspace).ok()?;
-        (keyed && linked).then(|| {
-            Diagnostic::error(
-                "resource/through-link",
-                format!(
-                    "{} is a link, so Escadre won't edit the block it manages there",
-                    relative.display()
-                ),
-            )
-            .with_fix("replace the link with a copy of the file it points to")
-        })
+    link_on_the_way(workspace, path).or_else(|| linked_block(workspace, path, id))
+}
+
+/// `resource/through-link` for a managed block (an id with `#`) whose file `path`, in
+/// `workspace`, is a link, whatever it leads to: only part of the file is Escadre's, so it's
+/// neither replaced nor followed (DECISIONS 180 (c), 186 (a)). Shown relative to `workspace`.
+fn linked_block(workspace: &Path, path: &Path, id: &str) -> Option<Diagnostic> {
+    let linked = std::fs::symlink_metadata(path).is_ok_and(|m| m.file_type().is_symlink());
+    let relative = path.strip_prefix(workspace).ok()?;
+    (id.contains('#') && linked).then(|| {
+        Diagnostic::error(
+            "resource/through-link",
+            format!(
+                "{} is a link, so Escadre won't edit the block it manages there",
+                relative.display()
+            ),
+        )
+        .with_fix("replace the link with a copy of the file it points to")
     })
+}
+
+/// `resource/through-link` for a local file whose path the file system can't resolve (a link
+/// that loops), refused before anything is written or removed (DECISIONS 186 (c)).
+fn unresolvable(id: &str, label: &str, error: &std::io::Error, act: &str) -> Diagnostic {
+    let path = file_path(id).unwrap_or(label);
+    Diagnostic::error(
+        "resource/through-link",
+        format!(
+            "{label} goes through a link Escadre can't follow ({error}), so Escadre won't {act}"
+        ),
+    )
+    .with_fix(format!("fix the links on the way to {path}"))
 }
 
 /// The real folder state records for the local file `id` of `agent` (DECISIONS 184 (a)).
@@ -2077,10 +2109,16 @@ fn recorded_folder<'s>(state: &'s State, agent: &str, id: &str) -> Option<&'s st
 }
 
 /// A local removal (or the rewrite that removes a managed block) checked against `recorded`, the
-/// real folder Escadre wrote the file to (DECISIONS 184 (b), (c)): the file's folder must still
-/// resolve to it, else a link on the way changed since. Without a recorded folder nothing can be
-/// checked, so nothing is removed.
-fn refused_removal(recorded: Option<&str>, resource: &ResourceChange) -> Option<Diagnostic> {
+/// real folder Escadre wrote the file to (DECISIONS 184 (b), (c), 186): the file's folder must
+/// still resolve to it, else a link on the way changed since. Without a recorded folder nothing
+/// can be checked, so nothing is removed. In one of `workspaces` (the agent's declared and
+/// recorded ones), a managed block's file that is a link is refused whatever its target, and a
+/// path the file system can't resolve is refused too.
+fn refused_removal(
+    recorded: Option<&str>,
+    resource: &ResourceChange,
+    workspaces: &[PathBuf],
+) -> Option<Diagnostic> {
     let label = resource.shown_label();
     let Some(recorded) = recorded else {
         return Some(
@@ -2093,27 +2131,44 @@ fn refused_removal(recorded: Option<&str>, resource: &ResourceChange) -> Option<
             ),
         );
     };
-    if crate::fs::real_folder(&resource.id).as_deref() == Some(recorded) {
-        return None;
+    let path = Path::new(file_path(&resource.id)?);
+    let real = path.parent().map(crate::paths::canonical);
+    let linked = workspaces.iter().find_map(|workspace| {
+        let at = match real.as_deref() {
+            Some(real) if !path.starts_with(workspace) && real.starts_with(workspace) => {
+                real.join(path.file_name()?)
+            }
+            _ => path.to_path_buf(),
+        };
+        linked_block(workspace, &at, &resource.id)
+    });
+    if linked.is_some() {
+        return linked;
     }
-    // A managed block's label names its file, then the block: `config.toml (trust)`.
-    let path = match resource.id.contains('#') {
-        true => label
-            .rsplit_once(" (")
-            .map_or(label.as_str(), |(file, _)| file),
-        false => label.as_str(),
-    };
-    Some(
-        Diagnostic::error(
-            "resource/through-link",
-            format!(
-                "{label} now resolves to another folder than the one Escadre wrote to, so Escadre won't remove it"
-            ),
-        )
-        .with_fix(format!(
-            "check the links on the way to {path}, or remove it by hand"
-        )),
-    )
+    match crate::fs::resolved_folder(&resource.id)? {
+        Err(error) => Some(unresolvable(&resource.id, &label, &error, "remove it")),
+        Ok(now) if now == recorded => None,
+        Ok(_) => {
+            // A managed block's label names its file, then the block: `config.toml (trust)`.
+            let shown = match resource.id.contains('#') {
+                true => label
+                    .rsplit_once(" (")
+                    .map_or(label.as_str(), |(file, _)| file),
+                false => label.as_str(),
+            };
+            Some(
+                Diagnostic::error(
+                    "resource/through-link",
+                    format!(
+                        "{label} now resolves to another folder than the one Escadre wrote to, so Escadre won't remove it"
+                    ),
+                )
+                .with_fix(format!(
+                    "check the links on the way to {shown}, or remove it by hand"
+                )),
+            )
+        }
+    }
 }
 
 /// `resource/through-link` when a folder between `base` (itself allowed to be a link) and the

@@ -344,16 +344,77 @@ fn refuses_a_link_at_a_file_holding_a_managed_block_in_the_workspace() {
     std::fs::remove_file(codex_home.join("config.toml")).unwrap();
     std::os::unix::fs::symlink(&outside, codex_home.join("config.toml")).unwrap();
     let error = "  ✕ reviewer: ch/config.toml is a link, so Escadre won't edit the block it manages there\n    → replace the link with a copy of the file it points to\n";
-    // Rewriting the block (any plan renders it), then removing it (DECISIONS 184 (b)).
-    for args in [&["plan"][..], &["apply", "--yes"]] {
+    // Rewriting the block (any plan renders it), then removing it (DECISIONS 186 (a)).
+    for args in [&["plan"][..], &["apply", "--yes"], &["destroy", "--yes"]] {
         run(args).assert().code(1).stdout("").stderr(error);
     }
-    run(&["destroy", "--yes"])
-        .assert()
-        .code(1)
-        .stdout("")
-        .stderr(moved_block(&codex_home));
     assert_eq!(std::fs::read_to_string(&outside).unwrap(), theirs);
+}
+
+const LINKED_BLOCK: &str = "  ✕ reviewer: ch/config.toml is a link, so Escadre won't edit the block it manages there\n    → replace the link with a copy of the file it points to\n";
+
+/// review-redesign R1 (DECISIONS 186 (a)): a link at the block's file in the workspace whose
+/// target goes through another link and back up (`L/../config.toml`), and one to a file in the
+/// same folder, are refused on removal, for a declared destroy and for a drop.
+#[test]
+fn refuses_to_remove_a_block_through_any_link_at_its_file_in_the_workspace() {
+    for (case, drop) in [
+        ("dotdot", false),
+        ("dotdot", true),
+        ("same", false),
+        ("same", true),
+    ] {
+        let p = project_with(&reviewer("codex"));
+        let codex_home = std::fs::canonicalize(p.dir.path()).unwrap().join("ws/ch");
+        let run = |args: &[&str]| {
+            let out = p
+                .escadre()
+                .env("CODEX_HOME", &codex_home)
+                .args(args)
+                .output()
+                .unwrap();
+            (out.status.code(), String::from_utf8(out.stderr).unwrap())
+        };
+        assert_eq!(run(&["apply", "--yes"]).0, Some(0));
+        let config = codex_home.join("config.toml");
+        let theirs = format!(
+            "# victim keeps this\n{}",
+            std::fs::read_to_string(&config).unwrap()
+        );
+        let victim = match case {
+            "dotdot" => {
+                let outside = p.home.path().join("outside");
+                std::fs::create_dir_all(outside.join("sub")).unwrap();
+                std::os::unix::fs::symlink(outside.join("sub"), codex_home.join("L")).unwrap();
+                outside.join("config.toml")
+            }
+            _ => codex_home.join("user.toml"),
+        };
+        std::fs::write(&victim, &theirs).unwrap();
+        std::fs::remove_file(&config).unwrap();
+        let target = match case {
+            "dotdot" => "L/../config.toml",
+            _ => "user.toml",
+        };
+        std::os::unix::fs::symlink(target, &config).unwrap();
+        let outcome = match drop {
+            true => {
+                std::fs::write(p.path("escadre.yaml"), "agents: {}\n").unwrap();
+                run(&["apply", "--yes"])
+            }
+            false => run(&["destroy", "--yes"]),
+        };
+        assert_eq!(
+            outcome,
+            (Some(1), LINKED_BLOCK.to_string()),
+            "{case} {drop}"
+        );
+        assert_eq!(
+            std::fs::read_to_string(&victim).unwrap(),
+            theirs,
+            "{case} {drop}"
+        );
+    }
 }
 
 /// DECISIONS 184 (b): removing the trust block from `codex_home/config.toml`, refused.
@@ -405,9 +466,15 @@ fn refuses_a_dropped_agents_block_through_a_link_in_its_workspace() {
         std::fs::write(p.path("escadre.yaml"), "agents: {}\n").unwrap();
         let out = run(&["apply", "--yes"]).output().unwrap();
         let stderr = String::from_utf8(out.stderr).unwrap();
+        // A link at the file in the recorded workspace is refused whatever its target; with a
+        // hand-edited workspace, its target's folder still isn't the recorded one.
+        let error = match (at_file, strip) {
+            (true, false) => LINKED_BLOCK.to_string(),
+            _ => moved_block(&codex_home),
+        };
         assert_eq!(
             (out.status.code(), stderr),
-            (Some(1), moved_block(&codex_home)),
+            (Some(1), error),
             "{at_file} {strip}"
         );
         assert_eq!(
@@ -416,4 +483,36 @@ fn refuses_a_dropped_agents_block_through_a_link_in_its_workspace() {
             "{at_file}"
         );
     }
+}
+
+/// DECISIONS 186 (a): the folder a removal checks is resolved by the file system, so a `..` after
+/// a link goes up from the link's target. Your Codex config outside the workspace, linked after
+/// apply through `L/../config.toml`, leads to another folder, and its block isn't removed there.
+#[test]
+fn resolves_a_dot_dot_after_a_link_the_way_the_file_system_does() {
+    let p = project_with(&reviewer("codex"));
+    p.escadre().args(["apply", "--yes"]).assert().code(0);
+    let codex = p.home.path().join(".codex");
+    let config = codex.join("config.toml");
+    let outside = p.home.path().join("outside");
+    std::fs::create_dir_all(outside.join("sub")).unwrap();
+    let theirs = format!(
+        "# victim keeps this\n{}",
+        std::fs::read_to_string(&config).unwrap()
+    );
+    std::fs::write(outside.join("config.toml"), &theirs).unwrap();
+    std::os::unix::fs::symlink(outside.join("sub"), codex.join("L")).unwrap();
+    std::fs::remove_file(&config).unwrap();
+    std::os::unix::fs::symlink("L/../config.toml", &config).unwrap();
+    let out = p.escadre().args(["destroy", "--yes"]).output().unwrap();
+    let stderr = String::from_utf8(out.stderr).unwrap();
+    assert_eq!(out.status.code(), Some(1), "{stderr}");
+    assert!(
+        stderr.contains("~/.codex/config.toml (trust) now resolves to another folder"),
+        "{stderr}"
+    );
+    assert_eq!(
+        std::fs::read_to_string(outside.join("config.toml")).unwrap(),
+        theirs
+    );
 }

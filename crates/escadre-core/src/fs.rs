@@ -192,25 +192,43 @@ impl FileSystem for LocalFs {
     }
 }
 
-/// The file a change to the local resource `id` touches (DECISIONS 184 (a)): for a managed
-/// block (an id with `#`), edited through a link at its file, the file that link leads to; any
-/// other file is replaced or removed without following a link at it. `None` for an id that
-/// names no local file.
-fn touched(id: &str) -> Option<std::path::PathBuf> {
-    let path = Path::new(crate::plan::file_path(id)?);
-    Some(match id.contains('#') {
-        true => followed(path),
-        false => path.to_path_buf(),
-    })
+/// `path` resolved by the file system, each component through the kernel, as `canonicalize`
+/// does: a `..` is never folded as text, so one after a link goes up from the link's target. A
+/// missing tail (a folder or file not there, or a dangling link) is kept as written under its
+/// nearest existing ancestor. Fails for a path the kernel can't resolve otherwise, such as a link
+/// that loops.
+fn resolved(path: &Path) -> std::io::Result<std::path::PathBuf> {
+    match std::fs::canonicalize(path) {
+        Err(e) if matches!(e.kind(), ErrorKind::NotFound | ErrorKind::NotADirectory) => {
+            match (path.parent(), path.file_name()) {
+                (Some(parent), Some(name)) => Ok(resolved(parent)?.join(name)),
+                _ => Err(e),
+            }
+        }
+        found => found,
+    }
 }
 
-/// The real folder of the local resource `id`: the folder of the file it touches, links
-/// resolved. State records it when Escadre writes the file, and a removal compares it again. A
-/// folder that doesn't exist (not created yet, or gone) resolves through its nearest existing
-/// ancestor: a write then creates it there, and a removal finds nothing in it to remove.
+/// The real folder of the local resource `id` (DECISIONS 184 (a), 186 (a)), resolved by the file
+/// system: for a managed block (an id with `#`), edited through a link at its file, the folder of
+/// the file that link leads to; any other file is replaced or removed without following a link at
+/// it, so its own folder. `None` for an id that names no local file. State records it when
+/// Escadre writes the file, and a removal compares it again. A folder that doesn't exist resolves
+/// through its nearest existing ancestor: a write then creates it there, and a removal finds
+/// nothing in it to remove.
+pub(crate) fn resolved_folder(id: &str) -> Option<std::io::Result<String>> {
+    let path = Path::new(crate::plan::file_path(id)?);
+    let folder = match id.contains('#') {
+        true => resolved(path).map(|file| file.parent().map(Path::to_path_buf)),
+        false => path.parent().map(resolved).transpose(),
+    };
+    let folder = folder.transpose()?;
+    Some(folder.map(|f| f.to_string_lossy().into_owned()))
+}
+
+/// [`resolved_folder`] for what state records: `None` when it can't be resolved.
 pub(crate) fn real_folder(id: &str) -> Option<String> {
-    let folder = crate::paths::canonical(touched(id)?.parent()?);
-    Some(folder.to_string_lossy().into_owned())
+    resolved_folder(id)?.ok()
 }
 
 /// Where `path` leads when it is a link, followed to the end as written (dangling or not), else
