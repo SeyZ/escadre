@@ -636,6 +636,7 @@ fn lists_gemini_cli_as_an_experimental_provider() {
         .arg("validate")
         .assert()
         .code(0)
+        .stderr("  ! reviewer: gemini-cli may not ask before shell, web.fetch, web.search when escadre.yaml doesn't list them  escadre.yaml:6:5\n    → list them where gemini-cli can enforce them, or check its behavior after apply\n  ! reviewer: reviewer can get around its files.write rules through shell commands, which run without asking  escadre.yaml:6:5\n    → move reviewer to a provider that can deny shell or ask before it\n")
         .stdout("\n  ✓ escadre.yaml is valid (1 agent)\n");
 }
 
@@ -656,13 +657,14 @@ fn lists_cursor_as_an_experimental_provider() {
         "agents:\n  reviewer:\n    provider: \"@escadre/cursor\"\n    workspace: ./ws\n    role: ./reviewer.md\n    rights:\n      ask: [shell]\n",
     )
     .unwrap();
+    let unlisted = "  ! reviewer: cursor may not ask before files.write, web.search when escadre.yaml doesn't list them  escadre.yaml:6:5\n    → list them where cursor can enforce them, or check its behavior after apply\n";
     p.escadre()
         .arg("validate")
         .assert()
         .code(0)
+        .stderr(unlisted)
         .stdout("\n  ✓ escadre.yaml is valid (1 agent)\n");
     // Asking needs allowlist mode in your Cursor CLI config.
-    let unlisted = "  ! reviewer: cursor may not ask before files.write, web.search when escadre.yaml doesn't list them  escadre.yaml:6:5\n    → list them where cursor can enforce them, or check its behavior after apply\n";
     p.escadre()
         .arg("plan")
         .assert()
@@ -699,7 +701,7 @@ fn lists_cursor_as_an_experimental_provider() {
   ! reviewer: Cursor's editor loads reviewer's MCP servers but not its rules, so they apply only to the agent command
     → use reviewer with agent, not in the editor
 ")
-        .stdout(contains("  + reviewer  cursor  create\n"));
+        .stdout("\n  + reviewer  cursor  create\n      + allow  shell\n\n  1 to create\n");
 }
 
 /// The README lists OpenCode as experimental under the package name the binary takes, and each

@@ -441,24 +441,28 @@ fn says_import_needs_a_path_to_find_gemini_cli_workspaces() {
 fn hides_a_dotted_settings_name_that_looks_like_a_secret() {
     let token = "ghp_abcdefghijklmnopqrstuvwxyz0123456789";
     let hidden = "(it looks like it holds a secret, so it isn't shown)";
-    for (servers, row) in [
+    for (servers, row, fix) in [
         (
             format!(r#""github": {{"command": "npx", "env": {{"X.{token}": "debug"}}}}"#),
             format!("server github keeps a secret in the file: env {hidden}"),
+            "rename that env key, then rerun escadre import",
         ),
         (
             format!(
                 r#""docs": {{"httpUrl": "https://mcp.example.com/mcp", "headers": {{"X.{token}": "reviewers"}}}}"#
             ),
             format!("server docs keeps a secret in the file: header {hidden}"),
+            "rename that header, then rerun escadre import",
         ),
         (
             format!(r#""x.{token}": {{"command": "npx"}}"#),
             format!("has a server name Escadre can't use {hidden}"),
+            "rename it with lowercase letters, digits and dashes (not shell, files or web)",
         ),
         (
             format!(r#""github": {{"command": "npx", "x.{token}": 1}}"#),
             format!("server github uses settings Escadre doesn't manage {hidden}"),
+            "remove them, then rerun escadre import",
         ),
     ] {
         let tools = Tools::new(&["gemini"]);
@@ -474,28 +478,34 @@ fn hides_a_dotted_settings_name_that_looks_like_a_secret() {
         let mut all = String::new();
         for args in [&[][..], &["--json"], &["--yes"]] {
             let out = import(&p, &tools, args).output().unwrap();
-            assert_eq!(out.status.code(), Some(0), "{args:?}");
-            let printed = String::from_utf8(out.stdout.clone()).unwrap()
-                + &String::from_utf8(out.stderr).unwrap();
-            // Each run shows the row in its own output: `--json` gives the label and the
-            // message apart.
+            let (stdout, stderr) = (
+                String::from_utf8(out.stdout).unwrap(),
+                String::from_utf8(out.stderr).unwrap(),
+            );
+            assert_eq!(
+                (out.status.code(), stderr.as_str()),
+                (Some(0), ""),
+                "{args:?}"
+            );
+            // Each run shows the row as its only reason: `--json` gives the label, the message
+            // and the fix apart.
             if args == ["--json"] {
-                let document: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
-                let rows = &document["candidates"][0]["reasons"];
-                assert!(
-                    rows.as_array()
-                        .unwrap()
-                        .iter()
-                        .any(|r| r["label"] == ".gemini/settings.json" && r["message"] == row),
+                let document: serde_json::Value = serde_json::from_str(&stdout).unwrap();
+                assert_eq!(
+                    document["candidates"][0]["reasons"],
+                    serde_json::json!([{"label": ".gemini/settings.json", "message": row, "fix": fix}]),
                     "{document}"
                 );
             } else {
-                assert!(
-                    printed.contains(&format!("      .gemini/settings.json {row}\n")),
-                    "{printed}"
+                assert_eq!(
+                    stdout,
+                    format!(
+                        "\n  ✕ reviewer  gemini-cli  ~/agents/reviewer\n      .gemini/settings.json {row}\n        → {fix}\n\n  1 can't be imported\n"
+                    ),
+                    "{args:?}"
                 );
             }
-            all += &printed;
+            all += &stdout;
         }
         all += &std::fs::read_to_string(p.path("escadre.yaml")).unwrap_or_default();
         for part in [token.to_string(), token.to_uppercase()] {
