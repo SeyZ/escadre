@@ -525,7 +525,8 @@ fn nothing_to_remove(labels: &[&str]) -> String {
 fn warns_when_a_removal_finds_nothing_to_remove() {
     let all = ["CLAUDE.md", ".claude/settings.json", ".mcp.json"];
     // (case, what's done after apply, whether the agent is dropped, the labels warned)
-    let cases: [(&str, fn(&Project), bool, &[&str]); 3] = [
+    type Case<'a> = (&'a str, fn(&Project), bool, &'a [&'a str]);
+    let cases: [Case; 3] = [
         (
             "workspace",
             |p| std::fs::remove_dir_all(p.path("ws")).unwrap(),

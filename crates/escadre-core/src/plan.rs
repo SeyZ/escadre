@@ -2128,15 +2128,15 @@ fn refused_removal(
         );
     };
     let path = Path::new(file_path(&resource.id)?);
-    let real = path.parent().map(crate::paths::canonical);
+    // The file as its id names it, and under its folder's real path, so a recorded (canonical)
+    // workspace matches an id written through a link.
+    let real = path
+        .parent()
+        .zip(path.file_name())
+        .map(|(folder, name)| crate::paths::canonical(folder).join(name));
     let linked = workspaces.iter().find_map(|workspace| {
-        let at = match real.as_deref() {
-            Some(real) if !path.starts_with(workspace) && real.starts_with(workspace) => {
-                real.join(path.file_name()?)
-            }
-            _ => path.to_path_buf(),
-        };
-        linked_block(workspace, &at, &resource.id)
+        linked_block(workspace, path, &resource.id)
+            .or_else(|| linked_block(workspace, real.as_deref()?, &resource.id))
     });
     if linked.is_some() {
         return linked;
