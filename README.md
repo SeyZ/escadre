@@ -26,7 +26,7 @@ Define your agents once in `escadre.yaml`. `escadre plan` shows every change. `e
 - **Nothing to host.** A CLI and a state file. It deploys over the `ssh` you already use.
 
 <p align="center">
-  <img alt="escadre plan and apply a Claude Code agent, then move it to Codex by changing one line" src=".github/assets/demo.gif" width="800">
+  <img alt="escadre applies a Claude Code agent, stops its move to Codex because Codex can't ask before shell, then moves it once shell is denied" src=".github/assets/demo.gif" width="800">
 </p>
 
 ## Getting Started
