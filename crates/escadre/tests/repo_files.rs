@@ -682,22 +682,20 @@ fn issue_forms_parse_and_have_what_github_needs() {
     );
 }
 
-/// Whether a `uses:` value pins an action by full commit SHA, with its version or `stable` in a
-/// comment: `owner/repo@<40 hex> # v1.2.3`.
+/// Whether a `uses:` value pins an action by full commit SHA, with its version in a comment:
+/// `owner/repo@<40 hex> # v1.2.3`. For `dtolnay/rust-toolchain` the comment is the toolchain
+/// branch instead: `stable` or a Rust version such as `1.88`.
 fn is_pinned_action(value: &str) -> bool {
     let is_name = |s: &str| {
         !s.is_empty()
             && s.chars()
                 .all(|c| c.is_ascii_alphanumeric() || "_.-".contains(c))
     };
-    let is_version = |v: &str| {
-        v == "stable"
-            || v.strip_prefix('v').is_some_and(|numbers| {
-                numbers
-                    .split('.')
-                    .all(|n| !n.is_empty() && n.chars().all(|c| c.is_ascii_digit()))
-            })
+    let is_numbers = |v: &str| {
+        v.split('.')
+            .all(|n| !n.is_empty() && n.chars().all(|c| c.is_ascii_digit()))
     };
+    let is_toolchain = |v: &str| v == "stable" || (v.starts_with("1.") && is_numbers(v));
     let Some((action, version)) = value.split_once(" # ") else {
         return false;
     };
@@ -711,7 +709,11 @@ fn is_pinned_action(value: &str) -> bool {
         && is_name(name)
         && sha.len() == 40
         && sha.chars().all(|c| matches!(c, '0'..='9' | 'a'..='f'))
-        && is_version(version)
+        && if repo == "dtolnay/rust-toolchain" {
+            is_toolchain(version)
+        } else {
+            version.strip_prefix('v').is_some_and(is_numbers)
+        }
 }
 
 /// The value of every `uses:` key in a workflow, comment included.
@@ -733,6 +735,7 @@ fn is_pinned_action_accepts_only_a_commit_and_its_version() {
         format!("actions/checkout@{sha} # v7.0.1"),
         format!("actions/setup-node@{sha} # v6"),
         format!("dtolnay/rust-toolchain@{sha} # stable"),
+        format!("dtolnay/rust-toolchain@{sha} # 1.88"),
         format!("Swatinem/rust-cache@{sha} # v2.8.2"),
     ] {
         assert!(is_pinned_action(&pinned), "{pinned}");
@@ -745,6 +748,11 @@ fn is_pinned_action_accepts_only_a_commit_and_its_version() {
         format!("actions/checkout@{sha} # 7.0.1"),
         format!("actions/checkout@{sha} # v7."),
         format!("actions/checkout@{sha} # main"),
+        format!("actions/checkout@{sha} # stable"),
+        format!("actions/checkout@{sha} # 1.88"),
+        format!("dtolnay/rust-toolchain@{sha} # v1.88"),
+        format!("dtolnay/rust-toolchain@{sha} # 1."),
+        format!("dtolnay/rust-toolchain@{sha} # nightly"),
         format!("actions/checkout@{} # v7", &sha[..39]),
         format!("actions/checkout@{} # v7", sha.to_uppercase()),
         format!("checkout@{sha} # v7"),
@@ -794,6 +802,51 @@ fn ci_pins_every_action_by_commit() {
     ] {
         assert!(ci.contains(promised), "ci.yml lacks {promised:?}");
     }
+}
+
+#[test]
+fn ci_builds_and_tests_on_the_promised_rust_version() {
+    let rust_version = read("Cargo.toml")
+        .lines()
+        .find_map(|line| line.strip_prefix("rust-version = "))
+        .map(|v| v.trim_matches('"').to_string())
+        .expect("Cargo.toml has no rust-version");
+    let ci = read(".github/workflows/ci.yml");
+    let workflow = parse_yaml(&ci).unwrap_or_else(|e| panic!("ci.yml: {e}"));
+    let job = workflow
+        .get("jobs")
+        .and_then(|jobs| jobs.get("msrv"))
+        .expect("ci.yml has no msrv job");
+    assert_eq!(
+        job.get("runs-on").and_then(Yaml::text),
+        Some("ubuntu-latest")
+    );
+    let Some(Yaml::Seq(steps)) = job.get("steps") else {
+        panic!("the msrv job has no steps");
+    };
+    let values = |key: &str| -> Vec<&str> {
+        steps
+            .iter()
+            .filter_map(|step| step.get(key).and_then(Yaml::text))
+            .collect()
+    };
+    let toolchain: Vec<&str> = values("uses")
+        .into_iter()
+        .filter(|uses| uses.starts_with("dtolnay/rust-toolchain@"))
+        .collect();
+    assert_eq!(toolchain.len(), 1, "the msrv job installs one toolchain");
+    // The pin's comment names the branch it was resolved from: the promised version.
+    assert!(
+        action_uses(&ci).contains(&format!("{} # {rust_version}", toolchain[0]).as_str()),
+        "the msrv job doesn't pin dtolnay/rust-toolchain at {rust_version}"
+    );
+    assert_eq!(
+        values("run"),
+        [
+            "cargo build --workspace --locked",
+            "cargo test --workspace --locked"
+        ]
+    );
 }
 
 #[test]
