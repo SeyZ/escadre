@@ -609,25 +609,45 @@ fn issue_form_problems(form: &Yaml) -> Vec<String> {
             return problems;
         }
     };
-    let mut ids = BTreeSet::new();
+    let (mut ids, mut labels) = (BTreeSet::new(), BTreeSet::new());
     for (index, item) in items.iter().enumerate() {
         let kind = item.get("type").and_then(Yaml::text).unwrap_or_default();
         if !FORM_ITEM_TYPES.contains(&kind) {
             problems.push(format!("body[{index}] has type {kind:?}"));
         }
-        if let Some(id) = item.get("id").and_then(Yaml::text)
-            && !ids.insert(id)
-        {
-            problems.push(format!("body[{index}] repeats id {id:?}"));
+        if let Some(id) = item.get("id").and_then(Yaml::text) {
+            if !id
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_'))
+            {
+                problems.push(format!(
+                    "body[{index}] has id {id:?}: use only letters, digits, - and _"
+                ));
+            }
+            if !ids.insert(id) {
+                problems.push(format!("body[{index}] repeats id {id:?}"));
+            }
         }
         let attributes = item.get("attributes");
         let field = if kind == "markdown" { "value" } else { "label" };
-        if attributes
-            .and_then(|a| a.get(field))
-            .and_then(Yaml::text)
-            .is_none_or(str::is_empty)
-        {
+        let text = attributes.and_then(|a| a.get(field)).and_then(Yaml::text);
+        if text.is_none_or(str::is_empty) {
             problems.push(format!("body[{index}] has no attributes.{field}"));
+        }
+        if let Some(label) = text.filter(|_| kind != "markdown")
+            && !labels.insert(label)
+        {
+            problems.push(format!("body[{index}] repeats label {label:?}"));
+        }
+        if kind != "textarea" && attributes.and_then(|a| a.get("render")).is_some() {
+            problems.push(format!(
+                "body[{index}] has attributes.render, which only a textarea takes"
+            ));
+        }
+        if matches!(kind, "markdown" | "checkboxes") && item.get("validations").is_some() {
+            problems.push(format!(
+                "body[{index}] has validations, which a {kind} item doesn't take"
+            ));
         }
         let options = attributes.and_then(|a| a.get("options"));
         let has_options = matches!(options, Some(Yaml::Seq(list)) if !list.is_empty());
@@ -686,7 +706,33 @@ fn issue_form_problems_names_what_github_needs() {
             "name: A\ndescription: B\nbody: [{type: input, id: a, attributes: {label: x}}, {type: input, id: a, attributes: {label: y}}]\n",
             "body[1] repeats id \"a\"",
         ),
+        (
+            "name: A\ndescription: B\nbody: [{type: input, attributes: {label: x, render: shell}}]\n",
+            "body[0] has attributes.render, which only a textarea takes",
+        ),
+        (
+            "name: A\ndescription: B\nbody: [{type: markdown, attributes: {value: x}, validations: {required: true}}]\n",
+            "body[0] has validations, which a markdown item doesn't take",
+        ),
+        (
+            "name: A\ndescription: B\nbody: [{type: checkboxes, attributes: {label: x, options: [{label: y}]}, validations: {required: true}}]\n",
+            "body[0] has validations, which a checkboxes item doesn't take",
+        ),
+        (
+            "name: A\ndescription: B\nbody: [{type: input, id: a.b, attributes: {label: x}}]\n",
+            "body[0] has id \"a.b\": use only letters, digits, - and _",
+        ),
+        (
+            "name: A\ndescription: B\nbody: [{type: input, id: a, attributes: {label: x}}, {type: textarea, id: b, attributes: {label: x}}]\n",
+            "body[1] repeats label \"x\"",
+        ),
     ];
+    // A textarea's render and an input's validations are fine.
+    let fine = "name: A\ndescription: B\nbody: [{type: textarea, id: a_1-b, attributes: {label: x, render: shell}, validations: {required: true}}, {type: input, attributes: {label: y}, validations: {required: false}}]\n";
+    assert_eq!(
+        issue_form_problems(&parse_yaml(fine).unwrap()),
+        Vec::<String>::new()
+    );
     for (form, problem) in cases {
         assert_eq!(
             issue_form_problems(&parse_yaml(form).unwrap()),
@@ -723,6 +769,24 @@ fn issue_forms_parse_and_have_what_github_needs() {
             assert_eq!(issue_form_problems(&yaml), Vec::<String>::new(), "{path}");
         }
     }
+
+    // The bug report asks for `escadre --version`, always.
+    let bug = parse_yaml(&read(".github/ISSUE_TEMPLATE/bug_report.yml")).unwrap();
+    let Some(Yaml::Seq(items)) = bug.get("body") else {
+        panic!("bug_report.yml has no body");
+    };
+    let version = items
+        .iter()
+        .find(|item| item.get("id").and_then(Yaml::text) == Some("version"))
+        .expect("bug_report.yml has no version field");
+    assert_eq!(
+        version
+            .get("validations")
+            .and_then(|v| v.get("required"))
+            .and_then(Yaml::text),
+        Some("true"),
+        "bug_report.yml's version field isn't required"
+    );
 
     let config = parse_yaml(&read(".github/ISSUE_TEMPLATE/config.yml")).unwrap();
     assert_eq!(
