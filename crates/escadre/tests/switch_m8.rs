@@ -1013,6 +1013,8 @@ struct Unlisted {
     inspected: &'static str,
     /// What `apply` says under the created agent (M6 §4.3), or nothing.
     note: &'static str,
+    /// Every file in `W` after the switch: the provider's, none of `claude-code`'s.
+    files: &'static [&'static str],
     /// The files that hold what each unlisted right gets, by path in `W`.
     narrowest: &'static [(&'static str, &'static str)],
 }
@@ -1031,6 +1033,7 @@ const UNLISTED: [Unlisted; 6] = [
     → after apply, run gemini in ~/agents/reviewer, trust the folder if it asks, and check /settings
 ",
         note: "",
+        files: &[".agents/skills/code-review/SKILL.md", ".gemini/settings.json", "GEMINI.md"],
         narrowest: &[(
             ".gemini/settings.json",
             r#"{
@@ -1067,6 +1070,7 @@ const UNLISTED: [Unlisted; 6] = [
     → use reviewer with agent, not in the editor
 ",
         note: "",
+        files: &[".cursor/cli.json", ".cursor/mcp.json", ".cursor/skills/code-review/SKILL.md", "AGENTS.md"],
         narrowest: &[(
             ".cursor/cli.json",
             "{\n  \"permissions\": {\n    \"allow\": [],\n    \"deny\": []\n  }\n}\n",
@@ -1080,6 +1084,7 @@ const UNLISTED: [Unlisted; 6] = [
         home: &[],
         inspected: "",
         note: "",
+        files: &[".opencode/skills/code-review/SKILL.md", "AGENTS.md", "opencode.json"],
         narrowest: &[(
             "opencode.json",
             r#"{
@@ -1131,6 +1136,7 @@ const UNLISTED: [Unlisted; 6] = [
         home: &[],
         inspected: "",
         note: "",
+        files: &[],
         narrowest: &[],
     },
     Unlisted {
@@ -1147,6 +1153,7 @@ const UNLISTED: [Unlisted; 6] = [
     → after apply, start reviewer as kimi --agent-file shows, trust the folder if it asks, and check its tools
 ",
         note: "      → start it in its workspace with kimi --agent-file .kimi-code/agents/reviewer.md\n",
+        files: &[".kimi-code/agents/reviewer.md", ".kimi-code/skills/code-review/SKILL.md"],
         narrowest: &[(
             ".kimi-code/agents/reviewer.md",
             "---\nname: reviewer\ndescription: \"Managed by Escadre. Edit escadre.yaml instead.\"\ntools: [\"Read\", \"Grep\", \"Glob\", \"ReadMediaFile\"]\ndisallowedTools: [\"Bash\", \"Write\", \"Edit\", \"FetchURL\", \"WebSearch\", \"mcp__github__*\"]\nsubagents: []\n---\n\nYou review pull requests.\n",
@@ -1162,6 +1169,7 @@ const UNLISTED: [Unlisted; 6] = [
         home: &[],
         inspected: "",
         note: "",
+        files: &[],
         narrowest: &[],
     },
 ];
@@ -1229,11 +1237,12 @@ fn never_widens_an_unlisted_right_silently(case: &Unlisted) {
         .stderr(checked)
         .stdout(switched_with_note(case.provider, "claude-code", case.note));
     let written = files_under(&w);
-    let left: Vec<&String> = written
-        .keys()
-        .filter(|k| *k == "CLAUDE.md" || *k == ".mcp.json" || k.starts_with(".claude/"))
-        .collect();
-    assert_eq!(left, Vec::<&String>::new(), "claude-code's files are gone");
+    assert_eq!(
+        written.keys().map(String::as_str).collect::<Vec<_>>(),
+        case.files,
+        "{}: claude-code's files are gone and nothing else is there",
+        case.provider
+    );
     for (path, content) in case.narrowest {
         assert_eq!(
             written.get(*path).map(String::as_str),
