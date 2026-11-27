@@ -2082,17 +2082,13 @@ fn linked_block(workspace: &Path, path: &Path, id: &str) -> Option<Diagnostic> {
     })
 }
 
-/// `resource/through-link` for a local file whose path the file system can't resolve (a link
-/// that loops), refused before anything is written or removed (DECISIONS 186 (c)).
-fn unresolvable(id: &str, label: &str, error: &std::io::Error, act: &str) -> Diagnostic {
-    let path = file_path(id).unwrap_or(label);
-    Diagnostic::error(
-        "resource/through-link",
-        format!(
-            "{label} goes through a link Escadre can't follow ({error}), so Escadre won't {act}"
-        ),
-    )
-    .with_fix(format!("fix the links on the way to {path}"))
+/// The file `label` names: a managed block's label names its file, then the block
+/// (`config.toml (trust)`).
+fn file_of_label<'l>(id: &str, label: &'l str) -> &'l str {
+    match id.contains('#') {
+        true => label.rsplit_once(" (").map_or(label, |(file, _)| file),
+        false => label,
+    }
 }
 
 /// The real folder state records for the local file `id` of `agent` (DECISIONS 184 (a)).
@@ -2145,29 +2141,30 @@ fn refused_removal(
     if linked.is_some() {
         return linked;
     }
+    let file = file_of_label(&resource.id, &label);
     match crate::fs::resolved_folder(&resource.id)? {
-        Err(error) => Some(unresolvable(&resource.id, &label, &error, "remove it")),
         Ok(now) if now == recorded => None,
-        Ok(_) => {
-            // A managed block's label names its file, then the block: `config.toml (trust)`.
-            let shown = match resource.id.contains('#') {
-                true => label
-                    .rsplit_once(" (")
-                    .map_or(label.as_str(), |(file, _)| file),
-                false => label.as_str(),
-            };
-            Some(
-                Diagnostic::error(
-                    "resource/through-link",
-                    format!(
-                        "{label} now resolves to another folder than the one Escadre wrote to, so Escadre won't remove it"
-                    ),
-                )
-                .with_fix(format!(
-                    "check the links on the way to {shown}, or remove it by hand"
-                )),
+        // A link that loops (DECISIONS 186 (c)): refused here, before anything is removed.
+        Err(error) => Some(
+            Diagnostic::error(
+                "resource/through-link",
+                format!(
+                    "{label} goes through a link Escadre can't follow ({error}), so Escadre won't remove it"
+                ),
             )
-        }
+            .with_fix(format!("fix the links on the way to {file}")),
+        ),
+        Ok(_) => Some(
+            Diagnostic::error(
+                "resource/through-link",
+                format!(
+                    "{label} now resolves to another folder than the one Escadre wrote to, so Escadre won't remove it"
+                ),
+            )
+            .with_fix(format!(
+                "check the links on the way to {file}, or remove it by hand"
+            )),
+        ),
     }
 }
 

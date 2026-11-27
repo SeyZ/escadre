@@ -516,3 +516,19 @@ fn resolves_a_dot_dot_after_a_link_the_way_the_file_system_does() {
         theirs
     );
 }
+
+/// DECISIONS 186 (c): a link that loops on the way to a file Escadre would write is refused at
+/// plan time, before any write.
+#[test]
+fn refuses_a_looping_link_before_writing_anything() {
+    let p = project_with(&reviewer("codex"));
+    std::os::unix::fs::symlink(".codex", p.home.path().join(".codex")).unwrap();
+    for args in [&["plan"][..], &["apply", "--yes"]] {
+        let out = p.escadre().args(args).output().unwrap();
+        let stderr = String::from_utf8(out.stderr).unwrap();
+        assert_eq!(out.status.code(), Some(1), "{args:?}: {stderr}");
+        assert!(stderr.contains("/.codex/config.toml"), "{args:?}: {stderr}");
+    }
+    assert!(!p.path("ws").exists());
+    assert!(!p.path(".escadre").exists());
+}

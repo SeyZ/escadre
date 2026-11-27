@@ -560,3 +560,43 @@ fn warns_when_a_removal_finds_nothing_to_remove() {
         assert!(!p.path("ws/.mcp.json").exists(), "{case}");
     }
 }
+
+/// review-redesign m1, DECISIONS 186 (c): a link that loops on the way to a file is refused at
+/// plan time, before anything is removed, so destroy never stops halfway.
+#[test]
+fn refuses_a_looping_link_before_removing_anything() {
+    let p = project(REVIEWER);
+    assert_eq!(run(&p, &["apply", "--yes"]), (Some(0), String::new()));
+    std::fs::remove_dir_all(p.path("ws/.claude")).unwrap();
+    std::os::unix::fs::symlink(".claude", p.path("ws/.claude")).unwrap();
+    // A declared plan already refuses the link on its way to a write (DECISIONS 177 (b)); a
+    // destroy, and a plan or apply once the agent is dropped, refuse the loop.
+    let dropped = |args: &[&str]| {
+        configure(&p, None, "");
+        let outcome = run(&p, args);
+        configure(&p, Some("./ws"), "");
+        outcome
+    };
+    for (args, outcome) in [
+        (&["destroy", "--yes"][..], run(&p, &["destroy", "--yes"])),
+        (&["plan"], dropped(&["plan"])),
+        (&["apply", "--yes"], dropped(&["apply", "--yes"])),
+    ] {
+        let (code, stderr) = outcome;
+        assert_eq!(code, Some(1), "{args:?}: {stderr}");
+        assert!(
+            stderr.starts_with(
+                "  ✕ reviewer: .claude/settings.json goes through a link Escadre can't follow ("
+            ),
+            "{args:?}: {stderr}"
+        );
+        assert!(
+            stderr.ends_with(
+                "), so Escadre won't remove it\n    → fix the links on the way to .claude/settings.json\n"
+            ),
+            "{args:?}: {stderr}"
+        );
+    }
+    assert!(p.path("ws/CLAUDE.md").exists());
+    assert!(p.path("ws/.mcp.json").exists());
+}
