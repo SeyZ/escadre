@@ -67,14 +67,17 @@ $ escadre apply --yes
       "resources": {
         "file:<DIR>/ws/CLAUDE.md": {
           "label": "CLAUDE.md",
+          "folder": "<DIR>/ws",
           "hash": "sha256-670331d63d5fd5d8aa9ee6ffcf15d52de6dc7fc8065128764d87cbbd921ff455"
         },
         "file:<DIR>/ws/.claude/settings.json": {
           "label": ".claude/settings.json",
+          "folder": "<DIR>/ws/.claude",
           "hash": "sha256-2d014f9a8021ecfeeb780d484a0815fcd0a6c8738b960c4a723a31d932546ba0"
         },
         "file:<DIR>/ws/.mcp.json": {
           "label": ".mcp.json",
+          "folder": "<DIR>/ws",
           "hash": "sha256-ecf6e9d5c2ad90cc4544d876ea5888d9be7b0fab7b8efaf13cb6417046c03d73"
         }
       }

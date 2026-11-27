@@ -137,9 +137,20 @@ fn run_phases(
             agent.workspace = Some(workspace.clone());
         }
     }
+    // The real folder a record of an unchanged file lacks (DECISIONS 184 (c)).
+    for (name, id, folder) in &plan.folders {
+        if let Some(recorded) = state
+            .agents
+            .get_mut(name)
+            .and_then(|a| a.resources.get_mut(id))
+        {
+            recorded.folder = Some(folder.clone());
+        }
+    }
     let refreshed = refresh_connections(&mut state, hosts)
         || !plan.stale_hashes.is_empty()
-        || !plan.workspaces.is_empty();
+        || !plan.workspaces.is_empty()
+        || !plan.folders.is_empty();
     // A plan without changes saves these with its inputs, after the last phase (M9 spec §7.1).
     let unsaved = refreshed && plan.changes.is_empty();
     if refreshed && !unsaved {
@@ -248,11 +259,16 @@ fn refresh_connections(state: &mut State, hosts: &dyn Hosts) -> bool {
     changed
 }
 
-/// What state records for a written resource: the hash of its placeholder render, names only.
+/// What state records for a written resource: the hash of its placeholder render, names only,
+/// and for a file on this machine its real folder (DECISIONS 184 (a)).
 fn recorded(resource: &ResourceChange, hosts: &dyn Hosts) -> ResourceState {
     let reached = resource.host.as_deref().and_then(|key| hosts.host(key));
+    let local = resource.host.is_none() && resource.account.is_none();
     ResourceState {
         label: resource.label.clone(),
+        folder: local
+            .then(|| crate::fs::written_folder(&resource.id))
+            .flatten(),
         host: resource.host.clone(),
         user: reached.and_then(|h| h.user.clone()),
         port: reached.and_then(|h| h.port),

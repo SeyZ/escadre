@@ -59,7 +59,8 @@ impl Shape {
             ],
             Shape::Rights => &["allow", "ask", "deny"],
             Shape::Resource => &[
-                "label", "host", "user", "port", "account", "channel", "bot", "vars", "hash",
+                "label", "folder", "host", "user", "port", "account", "channel", "bot", "vars",
+                "hash",
             ],
             Shape::Retiring => &["provider", "target", "resources"],
             Shape::Released => &[
@@ -269,7 +270,7 @@ impl Check<'_> {
                 })
             }
             (Shape::Rights, _) => each(is_right, "a right"),
-            (Shape::Agent, "workspace") => one(
+            (Shape::Agent, "workspace") | (Shape::Resource, "folder") => one(
                 |w| w.starts_with('/') && is_printable(w) && w.chars().count() <= PATH_MAX,
                 "an absolute path of at most 4096 characters",
             ),

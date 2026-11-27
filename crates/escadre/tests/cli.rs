@@ -1298,3 +1298,70 @@ fn records_a_missing_workspace_on_an_apply_with_no_changes() {
         recorded.as_ref()
     );
 }
+
+/// The real folder of each local file's record, read from `p`'s state, by label.
+fn folders(p: &common::Project) -> Vec<(String, Option<String>)> {
+    let state: serde_json::Value = serde_json::from_str(&p.read(".escadre/state.json")).unwrap();
+    state["agents"]["reviewer"]["resources"]
+        .as_object()
+        .unwrap()
+        .values()
+        .map(|r| {
+            (
+                r["label"].as_str().unwrap().to_string(),
+                r.get("folder").map(|f| f.as_str().unwrap().to_string()),
+            )
+        })
+        .collect()
+}
+
+/// DECISIONS 184 (a): each file written here records its real folder, links resolved.
+#[test]
+fn records_the_real_folder_of_each_file_it_writes() {
+    let p = project(REVIEWER);
+    std::fs::create_dir_all(p.path("real-ws")).unwrap();
+    std::os::unix::fs::symlink(p.path("real-ws"), p.path("ws")).unwrap();
+    p.escadre().args(["apply", "--yes"]).assert().code(0);
+    let real = std::fs::canonicalize(p.path("real-ws")).unwrap();
+    let real = real.to_string_lossy();
+    assert_eq!(
+        folders(&p),
+        [
+            ("CLAUDE.md".to_string(), Some(real.to_string())),
+            (
+                ".claude/settings.json".into(),
+                Some(format!("{real}/.claude"))
+            ),
+            (".mcp.json".into(), Some(real.to_string())),
+        ]
+    );
+}
+
+/// DECISIONS 184 (c): a record written before the real folder was, loads, plans no changes,
+/// and an apply fills it in.
+#[test]
+fn records_a_missing_real_folder_on_an_apply_with_no_changes() {
+    let p = project(REVIEWER);
+    p.escadre().args(["apply", "--yes"]).assert().code(0);
+    let recorded = folders(&p);
+    let path = p.path(".escadre/state.json");
+    let mut state: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+    for resource in state["agents"]["reviewer"]["resources"]
+        .as_object_mut()
+        .unwrap()
+        .values_mut()
+    {
+        resource.as_object_mut().unwrap().remove("folder");
+    }
+    std::fs::write(&path, state.to_string()).unwrap();
+    assert!(folders(&p).iter().all(|(_, folder)| folder.is_none()));
+    let unchanged = "\n  No changes. Your agents match escadre.yaml.\n";
+    p.escadre().arg("plan").assert().code(0).stdout(unchanged);
+    p.escadre()
+        .args(["apply", "--yes"])
+        .assert()
+        .code(0)
+        .stdout(unchanged);
+    assert_eq!(folders(&p), recorded);
+}

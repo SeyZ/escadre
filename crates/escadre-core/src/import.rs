@@ -1858,10 +1858,15 @@ impl<'a> Engine<'a> {
                     }
                     continue;
                 }
+                // Where the file is now, as apply records a file it writes (DECISIONS 184).
+                let folder = (key.is_none() && account.is_none())
+                    .then(|| crate::fs::written_folder(&id))
+                    .flatten();
                 round.records.push((
                     id,
                     ResourceState {
                         label: resource.label.clone(),
+                        folder,
                         host: key.map(String::from),
                         user: reached.and_then(|h| h.user.clone()),
                         port: reached.and_then(|h| h.port),

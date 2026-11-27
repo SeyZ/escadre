@@ -92,18 +92,19 @@ fn imports_an_identical_workspace_and_plans_no_changes() {
     assert_eq!(tree(&ws), before, "not a byte of the agent changed");
     let state: Value = serde_json::from_str(&p.read(".escadre/state.json")).unwrap();
     let w = ws.display();
+    let real = std::fs::canonicalize(&ws).unwrap().display().to_string();
     assert_eq!(
         state,
         json!({
             "version": 1,
             "agents": { "reviewer": {
                 "provider": "claude-code",
-                "workspace": std::fs::canonicalize(&ws).unwrap().display().to_string(),
+                "workspace": real,
                 "rights": { "allow": ["files.read"], "ask": [], "deny": ["shell"] },
                 "resources": {
-                    format!("file:{w}/CLAUDE.md"): { "label": "CLAUDE.md", "hash": hash_content(&before["CLAUDE.md"]) },
-                    format!("file:{w}/.claude/settings.json"): { "label": ".claude/settings.json", "hash": hash_content(&before[".claude/settings.json"]) },
-                    format!("file:{w}/.claude/skills/code-review/SKILL.md"): { "label": ".claude/skills/code-review/SKILL.md", "hash": hash_content(SKILL) }
+                    format!("file:{w}/CLAUDE.md"): { "label": "CLAUDE.md", "folder": real, "hash": hash_content(&before["CLAUDE.md"]) },
+                    format!("file:{w}/.claude/settings.json"): { "label": ".claude/settings.json", "folder": format!("{real}/.claude"), "hash": hash_content(&before[".claude/settings.json"]) },
+                    format!("file:{w}/.claude/skills/code-review/SKILL.md"): { "label": ".claude/skills/code-review/SKILL.md", "folder": format!("{real}/.claude/skills/code-review"), "hash": hash_content(SKILL) }
                 }
             }}
         })

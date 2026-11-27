@@ -575,6 +575,10 @@ pub struct Plan {
     /// (canonical), so even an apply without changes fills it in (DECISIONS 182 (c)). Never
     /// serialized.
     pub workspaces: IndexMap<String, String>,
+    /// M11: for a configured agent on this machine, each local file its record keeps unchanged
+    /// without a real folder (written before DECISIONS 184), as (agent, id, folder), so an apply
+    /// fills it in and the file can be removed later. Never serialized.
+    pub folders: Vec<(String, String, String)>,
     /// M9: the engine that made it. An offline plan is never applied.
     pub mode: PlanMode,
     /// M9: the agents whose record the plan took from `State.imported` (spec §7.7), which the
@@ -886,6 +890,7 @@ pub fn compute_plan_with(
     let recorded = inputs.config.filter(|config| team_features(config));
     let mut refresh = IndexMap::new();
     let mut workspaces = IndexMap::new();
+    let mut folders = Vec::new();
 
     // One pass: inspect and render each placement, record what it renders, buffer diagnostics.
     for agent in agents {
@@ -1429,6 +1434,18 @@ pub fn compute_plan_with(
             blocked_agents.insert(name.clone());
             continue;
         }
+        // The real folder a record of a file kept as it is lacks (DECISIONS 184 (c)).
+        if let (None, Some(record)) = (&target, same_provider) {
+            let lacking = record.resources.iter().filter(|(id, r)| {
+                r.folder.is_none()
+                    && r.host.is_none()
+                    && r.account.is_none()
+                    && !resources.iter().any(|c| &c.id == *id)
+            });
+            folders.extend(lacking.filter_map(|(id, _)| {
+                Some((name.clone(), id.clone(), crate::fs::written_folder(id)?))
+            }));
+        }
 
         // The other record (the one being switched from, or still retiring) goes once this
         // agent's files are written. What it takes over is rendered, so kept; an id the agent's
@@ -1672,6 +1689,7 @@ pub fn compute_plan_with(
             stale_hashes,
             refresh,
             workspaces,
+            folders,
             mode: PlanMode::Online,
             imported: Vec::new(),
         },

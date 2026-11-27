@@ -192,6 +192,30 @@ impl FileSystem for LocalFs {
     }
 }
 
+/// The file a change to the local resource `id` touches (DECISIONS 184 (a)): for a managed
+/// block (an id with `#`), edited through a link at its file, the file that link leads to; any
+/// other file is replaced or removed without following a link at it. `None` for an id that
+/// names no local file.
+fn touched(id: &str) -> Option<std::path::PathBuf> {
+    let path = Path::new(crate::plan::file_path(id)?);
+    Some(match id.contains('#') {
+        true => followed(path),
+        false => path.to_path_buf(),
+    })
+}
+
+/// What state records as the real folder of the local resource `id` when Escadre writes it:
+/// the folder of the file it touches, links resolved. A folder not created yet resolves through
+/// its nearest existing ancestor, as the write then creates it.
+pub(crate) fn written_folder(id: &str) -> Option<String> {
+    let folder = touched(id)?.parent()?.to_path_buf();
+    Some(
+        crate::paths::canonical(&folder)
+            .to_string_lossy()
+            .into_owned(),
+    )
+}
+
 /// Where `path` leads when it is a link, followed to the end as written (dangling or not), else
 /// `path`. More than 40 links stop at the last one, whose write then fails.
 fn followed(path: &Path) -> std::path::PathBuf {

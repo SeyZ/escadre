@@ -141,6 +141,11 @@ pub struct RightsState {
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ResourceState {
     pub label: String,
+    /// M11: for a file on this machine, the real folder Escadre wrote it to (its parent folder,
+    /// links resolved, when it was written); a removal there is refused once that folder resolves
+    /// elsewhere (DECISIONS 184). Unset elsewhere, and in records written before it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub folder: Option<String>,
     /// The host key of a remote resource; unset for this machine.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub host: Option<String>,
