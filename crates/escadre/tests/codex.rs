@@ -344,15 +344,29 @@ fn refuses_a_link_at_a_file_holding_a_managed_block_in_the_workspace() {
     std::fs::remove_file(codex_home.join("config.toml")).unwrap();
     std::os::unix::fs::symlink(&outside, codex_home.join("config.toml")).unwrap();
     let error = "  ✕ reviewer: ch/config.toml is a link, so Escadre won't edit the block it manages there\n    → replace the link with a copy of the file it points to\n";
-    // Rewriting the block (any plan renders it) and removing it.
-    for args in [&["plan"][..], &["apply", "--yes"], &["destroy", "--yes"]] {
+    // Rewriting the block (any plan renders it), then removing it (DECISIONS 184 (b)).
+    for args in [&["plan"][..], &["apply", "--yes"]] {
         run(args).assert().code(1).stdout("").stderr(error);
     }
+    run(&["destroy", "--yes"])
+        .assert()
+        .code(1)
+        .stdout("")
+        .stderr(moved_block(&codex_home));
     assert_eq!(std::fs::read_to_string(&outside).unwrap(), theirs);
 }
 
-/// DECISIONS 182 (d), N3: a Codex home inside the workspace is workspace files once the agent is
-/// dropped too: a link at that folder, or at the file holding the block, is refused.
+/// DECISIONS 184 (b): removing the trust block from `codex_home/config.toml`, refused.
+fn moved_block(codex_home: &std::path::Path) -> String {
+    let file = codex_home.join("config.toml");
+    let file = file.display();
+    format!(
+        "  ✕ reviewer: {file} (trust) now resolves to another folder than the one Escadre wrote to, so Escadre won't remove it\n    → check the links on the way to {file}, or remove it by hand\n"
+    )
+}
+
+/// fix2 J2 and the m2 variant, fix3 P2: once the agent is dropped, a link at its Codex home,
+/// or at the file holding the block, is refused, whatever the recorded workspace says.
 #[test]
 fn refuses_a_dropped_agents_block_through_a_link_in_its_workspace() {
     for (at_file, strip) in [(false, false), (true, false), (false, true), (true, true)] {
@@ -365,14 +379,12 @@ fn refuses_a_dropped_agents_block_through_a_link_in_its_workspace() {
         };
         run(&["apply", "--yes"]).assert().code(0);
         if strip {
-            // A record without its workspace, as one written before M11.
+            // A hand-edited workspace that has nothing to do with the files.
             let path = p.path(".escadre/state.json");
             let mut state: serde_json::Value =
                 serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
-            state["agents"]["reviewer"]
-                .as_object_mut()
-                .unwrap()
-                .remove("workspace");
+            let elsewhere = p.home.path().join("elsewhere");
+            state["agents"]["reviewer"]["workspace"] = elsewhere.to_string_lossy().as_ref().into();
             std::fs::write(&path, state.to_string()).unwrap();
         }
         let outside = p.home.path().join("outside/och");
@@ -392,13 +404,12 @@ fn refuses_a_dropped_agents_block_through_a_link_in_its_workspace() {
         }
         std::fs::write(p.path("escadre.yaml"), "agents: {}\n").unwrap();
         let out = run(&["apply", "--yes"]).output().unwrap();
-        assert_eq!(out.status.code(), Some(1), "{at_file}");
         let stderr = String::from_utf8(out.stderr).unwrap();
-        let named = match strip {
-            false => "ch/config.toml",
-            true => "its record in the state has no workspace",
-        };
-        assert!(stderr.contains(named), "{at_file} {strip}: {stderr}");
+        assert_eq!(
+            (out.status.code(), stderr),
+            (Some(1), moved_block(&codex_home)),
+            "{at_file} {strip}"
+        );
         assert_eq!(
             std::fs::read_to_string(outside.join("config.toml")).unwrap(),
             theirs,

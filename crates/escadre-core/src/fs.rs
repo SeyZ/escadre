@@ -216,6 +216,14 @@ pub(crate) fn written_folder(id: &str) -> Option<String> {
     )
 }
 
+/// The real folder of the local resource `id` now, for a removal to compare with the one state
+/// records; `None` when that folder can't be resolved (it, or a folder above it, is gone).
+pub(crate) fn current_folder(id: &str) -> Option<String> {
+    let folder = touched(id)?.parent()?.to_path_buf();
+    let real = std::fs::canonicalize(folder).ok()?;
+    Some(real.to_string_lossy().into_owned())
+}
+
 /// Where `path` leads when it is a link, followed to the end as written (dangling or not), else
 /// `path`. More than 40 links stop at the last one, whose write then fails.
 fn followed(path: &Path) -> std::path::PathBuf {

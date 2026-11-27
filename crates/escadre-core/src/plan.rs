@@ -1582,19 +1582,27 @@ pub fn compute_plan_with(
             .get(&change.agent)
             .and_then(|a| a.workspace.as_deref())
             .map(Path::new);
-        let mut removed = change.resources.iter().filter(|r| {
-            r.action == ResourceAction::Delete
-                && r.host.is_none()
-                && r.account.is_none()
-                && file_path(&r.id).is_some()
-        });
-        let found = match recorded {
-            Some(workspace) => removed.find_map(|resource| {
-                refused_by_record(workspace, Path::new(file_path(&resource.id)?), resource)
-            }),
-            None => (removed.next().is_some() && needs_workspace(&change.provider, providers))
-                .then(no_workspace),
+        let removed = || {
+            change.resources.iter().filter(|r| {
+                r.action == ResourceAction::Delete
+                    && r.host.is_none()
+                    && r.account.is_none()
+                    && file_path(&r.id).is_some()
+            })
         };
+        let found = removed()
+            .find_map(|r| refused_removal(recorded_folder(state, &change.agent, &r.id), r))
+            .or_else(|| {
+                let mut removed = removed();
+                match recorded {
+                    Some(workspace) => removed.find_map(|resource| {
+                        refused_by_record(workspace, Path::new(file_path(&resource.id)?), resource)
+                    }),
+                    None => (removed.next().is_some()
+                        && needs_workspace(&change.provider, providers))
+                    .then(no_workspace),
+                }
+            });
         if let Some(d) = found {
             diagnostics.push(
                 d.with_agent(&change.agent)
@@ -2095,6 +2103,58 @@ fn refused_by_record(
     match canonical(written) == recorded {
         true => refused_under(written, path, &resource.id),
         false => Some(moved(resource)),
+    }
+}
+
+/// The real folder state records for the local file `id` of `agent` (DECISIONS 184 (a)).
+fn recorded_folder<'s>(state: &'s State, agent: &str, id: &str) -> Option<&'s str> {
+    let record = state
+        .agents
+        .get(agent)
+        .or_else(|| state.imported.get(agent))?;
+    record
+        .records()
+        .find_map(|r| r.resources.get(id))?
+        .folder
+        .as_deref()
+}
+
+/// A local removal (or the rewrite that removes a managed block) checked against `recorded`, the
+/// real folder Escadre wrote the file to (DECISIONS 184 (b), (c)): the file's folder must still
+/// resolve to it, else a link on the way changed since. Without a recorded folder, or once the
+/// folder is gone, nothing can be checked, so nothing is removed.
+fn refused_removal(recorded: Option<&str>, resource: &ResourceChange) -> Option<Diagnostic> {
+    let label = resource.shown_label();
+    let unchecked = |message: String| {
+        Diagnostic::error("resource/no-folder", message)
+            .with_fix("run escadre apply with it still in escadre.yaml first, or remove it by hand")
+    };
+    let Some(recorded) = recorded else {
+        return Some(unchecked(format!(
+            "{label} has no folder recorded in the state, so Escadre won't remove it"
+        )));
+    };
+    match crate::fs::current_folder(&resource.id) {
+        None => Some(unchecked(format!(
+            "the folder of {label} is gone, so Escadre can't check it and won't remove it"
+        ))),
+        Some(now) if now != recorded => Some(
+            Diagnostic::error(
+                "resource/through-link",
+                format!(
+                    "{label} now resolves to another folder than the one Escadre wrote to, so Escadre won't remove it"
+                ),
+            )
+            .with_fix(format!(
+                "check the links on the way to {}, or remove it by hand",
+                // A managed block's label names its file, then the block: `config.toml (trust)`.
+                match resource.id.contains('#') {
+                    true => label.rsplit_once(" (").map_or(label.as_str(), |(file, _)| file),
+                    false => label.as_str(),
+                }
+            )),
+        ),
+        Some(_) => None,
     }
 }
 

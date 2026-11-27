@@ -513,13 +513,16 @@ impl Run<'_> {
         }
     }
 
-    /// Writes what `change` writes in this phase, in render order.
+    /// Writes what `change` writes in this phase, in render order. A local file whose real
+    /// folder the write changed (a link at it replaced, not followed) records the new one, and
+    /// that is saved (DECISIONS 184 (a)).
     fn write_all(
         &mut self,
         change: &AgentChange,
         channel: bool,
         provider: &dyn Provider,
     ) -> Result<()> {
+        let mut moved = false;
         for resource in written(change, channel) {
             write(change, resource, provider, self.hosts)?;
             self.wrote.insert(reached_place(
@@ -527,6 +530,23 @@ impl Run<'_> {
                 resource.host.as_deref(),
                 &resource.id,
             ));
+            let Some(record) = self
+                .state
+                .agents
+                .get_mut(&change.agent)
+                .and_then(|a| a.resources.get_mut(&resource.id))
+                .filter(|r| r.folder.is_some())
+            else {
+                continue;
+            };
+            let folder = crate::fs::written_folder(&resource.id);
+            if record.folder != folder {
+                record.folder = folder;
+                moved = true;
+            }
+        }
+        if moved {
+            self.save()?;
         }
         Ok(())
     }
