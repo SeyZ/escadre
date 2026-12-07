@@ -247,7 +247,7 @@ dependencies = [
 
 [[package]]
 name = "escadre"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "assert_cmd",
  "clap",
@@ -274,7 +274,7 @@ dependencies = [
 
 [[package]]
 name = "escadre-claude-code"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "escadre-provider",
  "indexmap",
@@ -283,7 +283,7 @@ dependencies = [
 
 [[package]]
 name = "escadre-claude-managed-agents"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "escadre-claude-managed-agents",
  "escadre-provider",
@@ -294,7 +294,7 @@ dependencies = [
 
 [[package]]
 name = "escadre-codex"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "escadre-provider",
  "indexmap",
@@ -303,7 +303,7 @@ dependencies = [
 
 [[package]]
 name = "escadre-core"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "escadre-claude-code",
  "escadre-provider",
@@ -318,7 +318,7 @@ dependencies = [
 
 [[package]]
 name = "escadre-cursor"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "escadre-provider",
  "indexmap",
@@ -327,7 +327,7 @@ dependencies = [
 
 [[package]]
 name = "escadre-fake-tool"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "escadre-core",
  "escadre-provider",
@@ -336,7 +336,7 @@ dependencies = [
 
 [[package]]
 name = "escadre-gemini-cli"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "escadre-provider",
  "indexmap",
@@ -347,7 +347,7 @@ dependencies = [
 
 [[package]]
 name = "escadre-grok-build"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "escadre-provider",
  "indexmap",
@@ -357,7 +357,7 @@ dependencies = [
 
 [[package]]
 name = "escadre-hermes"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "escadre-provider",
  "indexmap",
@@ -367,7 +367,7 @@ dependencies = [
 
 [[package]]
 name = "escadre-kimi"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "escadre-provider",
  "indexmap",
@@ -377,7 +377,7 @@ dependencies = [
 
 [[package]]
 name = "escadre-openclaw"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "escadre-provider",
  "serde_json",
@@ -385,7 +385,7 @@ dependencies = [
 
 [[package]]
 name = "escadre-opencode"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "escadre-provider",
  "indexmap",
@@ -394,7 +394,7 @@ dependencies = [
 
 [[package]]
 name = "escadre-pi"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "escadre-provider",
  "indexmap",
@@ -403,7 +403,7 @@ dependencies = [
 
 [[package]]
 name = "escadre-provider"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "escadre-provider",
  "indexmap",

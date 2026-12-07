@@ -18,6 +18,9 @@ function binary() {
   if (process.env.ESCADRE_BINARY) return process.env.ESCADRE_BINARY;
   const name = packages[platform];
   if (!name) {
+    if (process.platform === "win32") {
+      fail("escadre runs on macOS and Linux. On Windows, install Node.js and run npm install --global escadre inside WSL 2.");
+    }
     fail(`escadre has no prebuilt binary for ${platform}. To run it, ${fromSource}`);
   }
   try {

@@ -35,13 +35,13 @@ Linux binaries run without a system glibc dependency. SSH targets still need a P
 Use an exact version in CI:
 
 ```bash
-npm install --global escadre@0.1.0
+npm install --global escadre@0.1.1
 ```
 
 To keep the version in a project's lockfile:
 
 ```bash
-npm install --save-dev --save-exact escadre@0.1.0
+npm install --save-dev --save-exact escadre@0.1.1
 npx escadre --version
 ```
 
@@ -61,13 +61,13 @@ Download the archive for your platform and `SHA256SUMS` from [GitHub Releases](h
 For example, after downloading the macOS Apple Silicon archive:
 
 ```bash
-shasum -a 256 escadre-v0.1.0-darwin-arm64.tar.gz
+shasum -a 256 escadre-v0.1.1-darwin-arm64.tar.gz
 ```
 
 Compare the result with that archive's entry in `SHA256SUMS`, then extract and install:
 
 ```bash
-tar -xzf escadre-v0.1.0-darwin-arm64.tar.gz
+tar -xzf escadre-v0.1.1-darwin-arm64.tar.gz
 mkdir -p ~/.local/bin
 install -m 755 escadre ~/.local/bin/escadre
 ```

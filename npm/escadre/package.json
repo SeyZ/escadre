@@ -1,6 +1,6 @@
 {
   "name": "escadre",
-  "version": "0.1.0",
+  "version": "0.1.1",
   "description": "Infrastructure as code for AI agents",
   "license": "MIT",
   "bin": {
@@ -11,10 +11,10 @@
     "schema.json"
   ],
   "optionalDependencies": {
-    "@seyz/escadre-darwin-arm64": "0.1.0",
-    "@seyz/escadre-darwin-x64": "0.1.0",
-    "@seyz/escadre-linux-arm64": "0.1.0",
-    "@seyz/escadre-linux-x64": "0.1.0"
+    "@seyz/escadre-darwin-arm64": "0.1.1",
+    "@seyz/escadre-darwin-x64": "0.1.1",
+    "@seyz/escadre-linux-arm64": "0.1.1",
+    "@seyz/escadre-linux-x64": "0.1.1"
   },
   "repository": {
     "type": "git",
