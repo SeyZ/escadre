@@ -671,6 +671,20 @@ pub struct ToolRun {
     pub pid: String,
 }
 
+/// The example `name`, which `cargo test` builds into `examples/` next to `escadre`, wherever
+/// Cargo keeps the test binaries themselves.
+pub fn example_binary(name: &str) -> PathBuf {
+    let example = Path::new(env!("CARGO_BIN_EXE_escadre"))
+        .with_file_name("examples")
+        .join(name);
+    assert!(
+        example.is_file(),
+        "{} is missing: run `cargo test -p escadre` (it builds examples)",
+        example.display()
+    );
+    example
+}
+
 /// `path`, once it's the fake tool's binary: a CLI test run on its own doesn't build it.
 pub fn fake_tool_at(path: &Path) -> std::path::PathBuf {
     assert!(

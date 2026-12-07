@@ -432,18 +432,7 @@ fn never_asks_a_community_provider_to_inspect_render_or_read() {
     ));
     std::fs::write(p.path(".env"), "NOTES_TOKEN=notes-canary-5b2e\n").unwrap();
     let bin = temp_dir();
-    let real = std::env::current_exe().unwrap();
-    let real = real
-        .parent()
-        .unwrap()
-        .parent()
-        .unwrap()
-        .join("examples/escadre-provider-example");
-    assert!(
-        real.is_file(),
-        "{} is missing: run `cargo test -p escadre`",
-        real.display()
-    );
+    let real = common::example_binary("escadre-provider-example");
     let log = bin.path().join("requests.log");
     let plugin = bin.path().join("escadre-provider-example");
     let script = SEALED_PLUGIN

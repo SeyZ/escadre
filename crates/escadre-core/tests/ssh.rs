@@ -272,10 +272,11 @@ fn reports_a_real_remote_failure_through_sh() {
     std::fs::write(home.join("file"), "x").unwrap();
     let d = error_of(fs.write(home.join("file/x.md").to_str().unwrap(), "x"));
     assert_eq!(d.code, "ssh/failed");
-    // The prefix is "command failed on ci-1.internal: " (33 chars) and stderr must follow.
+    // The prefix is "command failed on ci-1.internal: " (33 chars) and stderr must follow. Its
+    // wording is the system's: not every mkdir names the path it couldn't create.
     assert!(
         d.message.starts_with("command failed on ci-1.internal: ")
-            && d.message.contains("file")
+            && d.message.contains("mkdir")
             && d.message.len() > 33,
         "{}",
         d.message

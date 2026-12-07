@@ -876,11 +876,11 @@ fn bounds_plugin_shutdown_time() {
     // Its child keeps stderr open for 30 s after the plugin exits: Escadre waits 500 ms for it.
     // `set -m` starts the child in a group of its own, out of reach of the plugin's group kill.
     let held = "set -m\n/bin/sleep 30 &\nset +m";
-    let program = sh_plugin(
-        &dir,
-        "sleeper",
-        &format!("{held}\n{}", answering("sleeper", "")),
-    );
+    // Right after the shebang, which must stay the first line: Linux won't run the script else.
+    let holding = |name: &str| {
+        answering(name, "").replacen("#!/bin/sh\n", &format!("#!/bin/sh\n{held}\n"), 1)
+    };
+    let program = sh_plugin(&dir, "sleeper", &holding("sleeper"));
     let start = Instant::now();
     let provider = ExternalProvider::spawn("sleeper", &program, path, sink.clone()).unwrap();
     drop(provider);
@@ -891,11 +891,7 @@ fn bounds_plugin_shutdown_time() {
     );
 
     // The same when the handshake fails.
-    let program = sh_plugin(
-        &dir,
-        "badname",
-        &format!("{held}\n{}", answering("wrong", "")),
-    );
+    let program = sh_plugin(&dir, "badname", &holding("wrong"));
     let start = Instant::now();
     let _ = ExternalProvider::spawn("badname", &program, path, sink);
     let took = start.elapsed();

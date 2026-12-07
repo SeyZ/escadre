@@ -8,21 +8,9 @@ use std::path::PathBuf;
 use common::{Fleet, project_with};
 use tempfile::TempDir;
 
-/// The example plugin, built by `cargo test` next to this test's binary.
+/// The example plugin, built by `cargo test`.
 fn example_plugin() -> PathBuf {
-    let exe = std::env::current_exe().unwrap();
-    let plugin = exe
-        .parent()
-        .unwrap()
-        .parent()
-        .unwrap()
-        .join("examples/escadre-provider-example");
-    assert!(
-        plugin.is_file(),
-        "{} is missing: run `cargo test -p escadre` (it builds examples)",
-        plugin.display()
-    );
-    plugin
+    common::example_binary("escadre-provider-example")
 }
 
 const CONFIG: &str = "targets:\n  ci:\n    hosts: [ci-1.internal]\n  prod:\n    api_key: ${PROD_ANTHROPIC_API_KEY}\nagents:\n  reviewer:\n    provider: claude-code\n    on: ci\n    workspace: ~/agents/reviewer\n    role: ./reviewer.md\n  helper:\n    provider: example\n    workspace: ./helper\n    role: ./reviewer.md\n";

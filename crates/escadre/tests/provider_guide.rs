@@ -36,21 +36,9 @@ fn blocks(markdown: &str, lang: &str) -> Vec<String> {
     found
 }
 
-/// The guide's plugin, built next to this test's binary.
+/// The guide's plugin, built by `cargo test`.
 fn notes_plugin() -> PathBuf {
-    let exe = std::env::current_exe().unwrap();
-    let plugin = exe
-        .parent()
-        .unwrap()
-        .parent()
-        .unwrap()
-        .join("examples/escadre-provider-notes");
-    assert!(
-        plugin.is_file(),
-        "{} is missing: run `cargo test -p escadre` (it builds examples)",
-        plugin.display()
-    );
-    plugin
+    common::example_binary("escadre-provider-notes")
 }
 
 #[test]

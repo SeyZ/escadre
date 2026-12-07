@@ -6,21 +6,9 @@ use common::Project;
 use predicates::str::contains;
 use tempfile::TempDir;
 
-/// The example plugin, built by `cargo test` next to this test's binary.
+/// The example plugin, built by `cargo test`.
 fn example_plugin() -> PathBuf {
-    let exe = std::env::current_exe().unwrap();
-    let plugin = exe
-        .parent()
-        .unwrap()
-        .parent()
-        .unwrap()
-        .join("examples/escadre-provider-example");
-    assert!(
-        plugin.is_file(),
-        "{} is missing: run `cargo test -p escadre` (it builds examples)",
-        plugin.display()
-    );
-    plugin
+    common::example_binary("escadre-provider-example")
 }
 
 /// A project with agents `a` and `b` on the `example` provider, and a `PATH` holding only the plugin.

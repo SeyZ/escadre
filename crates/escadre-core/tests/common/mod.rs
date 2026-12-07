@@ -724,9 +724,9 @@ impl SshRunner for FakeSsh {
             .spawn()
             .unwrap();
         let mut stdin = child.stdin.take().unwrap();
-        stdin
-            .write_all(input.unwrap_or_default().as_bytes())
-            .unwrap();
+        // A script that fails before it reads its input closes the pipe first, as the real
+        // runner allows: what it printed is the result, not the broken pipe.
+        let _ = stdin.write_all(input.unwrap_or_default().as_bytes());
         drop(stdin);
         let out = child.wait_with_output().unwrap();
         SshOutput {
