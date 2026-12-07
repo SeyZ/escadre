@@ -2,7 +2,7 @@
 // Build the exact npm tarballs used by package tests, CI, and publication.
 import { createHash } from "node:crypto";
 import { execFileSync, spawnSync } from "node:child_process";
-import { chmodSync, copyFileSync, cpSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from "node:fs";
+import { chmodSync, copyFileSync, cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
@@ -16,7 +16,7 @@ function json(path) {
 }
 
 function run(command, args, options = {}) {
-  return execFileSync(command, args, { encoding: "utf8", stdio: ["ignore", "pipe", "inherit"], ...options });
+  return execFileSync(command, args, { encoding: "utf8", maxBuffer: 64 * 1024 * 1024, stdio: ["ignore", "pipe", "inherit"], ...options });
 }
 
 export function releaseVersion() {
@@ -132,8 +132,19 @@ export function checksums(output) {
   const expected = [...archives, ...tarballs].sort();
   const actual = readdirSync(output).filter((name) => name !== "SHA256SUMS").sort();
   if (JSON.stringify(actual) !== JSON.stringify(expected)) throw new Error("The release must contain exactly five npm packages and four binary archives.");
+  for (const platform of platforms) {
+    const archive = join(output, `escadre-v${version}-${platform}.tar.gz`);
+    const native = join(output, tarballName(`@seyz/escadre-${platform}`, version));
+    const binary = run("tar", ["-xOf", archive, "escadre"], { encoding: "buffer" });
+    const packed = run("tar", ["-xOf", native, "package/bin/escadre"], { encoding: "buffer" });
+    if (!binary.equals(packed)) throw new Error(`Standalone and npm binaries differ for ${platform}.`);
+  }
   const lines = expected.map((name) => `${createHash("sha256").update(readFileSync(join(output, name))).digest("hex")}  ${name}\n`);
-  writeFileSync(join(output, "SHA256SUMS"), lines.join(""));
+  const checksumFile = join(output, "SHA256SUMS");
+  if (existsSync(checksumFile) && readFileSync(checksumFile, "utf8") !== lines.join("")) {
+    throw new Error("Release artifacts do not match SHA256SUMS.");
+  }
+  writeFileSync(checksumFile, lines.join(""));
 }
 
 function publishedIntegrity(name, version) {

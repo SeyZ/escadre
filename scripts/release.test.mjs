@@ -5,7 +5,7 @@ import { chmodSync, copyFileSync, mkdirSync, mkdtempSync, readFileSync, rmSync, 
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { test } from "node:test";
-import { inspectTarball, platforms, releaseVersion, repo, tarballName } from "./release.mjs";
+import { checksums, inspectTarball, platforms, releaseVersion, repo, tarballName } from "./release.mjs";
 
 function fixture(t) {
   const root = mkdtempSync(join(tmpdir(), "escadre-publish-test-"));
@@ -34,6 +34,10 @@ function fixture(t) {
       "package/package.json", "package/LICENSE", "package/README.md",
       ...(platform ? ["package/bin/escadre"] : ["package/bin/escadre.js", "package/schema.json"]),
     ]]);
+    if (platform) {
+      execFileSync("tar", ["-czf", join(output, `escadre-v${version}-${platform}.tar.gz`),
+        "-C", join(stage, "bin"), "escadre", "-C", stage, "LICENSE"]);
+    }
     packages.push({ name, path, integrity: `sha512-${createHash("sha512").update(readFileSync(path)).digest("base64")}` });
   }
   const state = join(root, "registry.json");
@@ -99,4 +103,13 @@ test("rejects a native package whose executable was omitted from the tarball", (
   const source = join(root, `cli-${platforms[0]}`);
   execFileSync("tar", ["-czf", pkg.path, "-C", source, "package/package.json", "package/LICENSE", "package/README.md"]);
   assert.throws(() => inspectTarball(pkg.path, pkg.name, release.version), /missing package\/bin\/escadre/);
+});
+
+test("checks downloaded artifacts against their existing checksums", (t) => {
+  const release = fixture(t);
+  checksums(release.output);
+  const path = join(release.output, "SHA256SUMS");
+  const expected = readFileSync(path, "utf8");
+  writeFileSync(path, expected.replace(/^[a-f0-9]/, (digit) => digit === "0" ? "1" : "0"));
+  assert.throws(() => checksums(release.output), /do not match SHA256SUMS/);
 });
