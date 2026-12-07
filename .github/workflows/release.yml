@@ -74,6 +74,7 @@ jobs:
           node scripts/release.mjs launcher smoke
           mkdir smoke/project
           cd smoke/project
+          npm init --yes
           npm install --offline --ignore-scripts --no-audit --no-fund ../../dist/*.tgz ../*.tgz
           ./node_modules/.bin/escadre --version
           ./node_modules/.bin/escadre validate --config ../../examples/basic/escadre.yaml
