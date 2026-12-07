@@ -17,7 +17,7 @@ fn picks_the_base_url_the_way_the_spec_says() {
             .map(|v| ("ESCADRE_CLOUD_BASE_URL".to_string(), v.to_string()))
             .into_iter()
             .collect();
-        base_url(&CLOUD, &env).map_err(|d| *d)
+        base_url(&CLOUD, &env)
     };
     for (written, effective) in [
         (None, "https://api.cloud.test"),
@@ -60,7 +60,11 @@ fn picks_the_base_url_the_way_the_spec_says() {
         "api.cloud.test",
         "https://[::1",
     ] {
-        assert_eq!(pick(Some(written)), Err(refused.clone()), "{written:?}");
+        assert_eq!(
+            pick(Some(written)),
+            Err(Box::new(refused.clone())),
+            "{written:?}"
+        );
     }
 }
 

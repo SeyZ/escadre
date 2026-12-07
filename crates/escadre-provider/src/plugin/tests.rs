@@ -874,8 +874,13 @@ fn bounds_plugin_shutdown_time() {
     let sink = Arc::new(|_: &str| {});
     let path = Some(dir.as_os_str());
     // Its child keeps stderr open for 30 s after the plugin exits: Escadre waits 500 ms for it.
-    // `set -m` starts the child in a group of its own, out of reach of the plugin's group kill.
-    let held = "set -m\n/bin/sleep 30 &\nset +m";
+    // The child runs in a group of its own, out of reach of the plugin's group kill: `setsid`
+    // where there is one (Linux's dash ignores `set -m` without a terminal), else `set -m`.
+    let held = if std::path::Path::new("/usr/bin/setsid").is_file() {
+        "/usr/bin/setsid /bin/sleep 30 &"
+    } else {
+        "set -m\n/bin/sleep 30 &\nset +m"
+    };
     // Right after the shebang, which must stay the first line: Linux won't run the script else.
     let holding = |name: &str| {
         answering(name, "").replacen("#!/bin/sh\n", &format!("#!/bin/sh\n{held}\n"), 1)
