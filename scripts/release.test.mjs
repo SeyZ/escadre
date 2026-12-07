@@ -49,13 +49,25 @@ const path = process.env.TEST_REGISTRY;
 const state = JSON.parse(fs.readFileSync(path, "utf8"));
 const [command, value] = process.argv.slice(2);
 if (command === "view") {
-  const integrity = state.published[value];
+  let integrity = state.published[value];
+  if (integrity && state.delayed) {
+    state.views ||= {};
+    state.visible ||= {};
+    state.views[value] = (state.views[value] || 0) + 1;
+    if (state.views[value] === 1) integrity = null;
+    else state.visible[value] = true;
+    fs.writeFileSync(path, JSON.stringify(state));
+  }
   console.log(JSON.stringify(integrity || { error: { code: "E404" } }));
   process.exit(integrity ? 0 : 1);
 }
 if (command === "publish") {
   const pkg = state.packages.find((pkg) => pkg.path === value);
   if (!pkg) throw new Error("Unexpected tarball: " + value);
+  if (pkg.name === "escadre" && state.delayed
+    && state.packages.some((p) => p.name !== "escadre" && !state.visible?.[p.name + "@${version}"])) {
+    throw new Error("The launcher was published before its native dependencies became available.");
+  }
   state.published[pkg.name + "@${version}"] = pkg.integrity;
   state.uploads.push(pkg.name);
   fs.writeFileSync(path, JSON.stringify(state));
@@ -94,6 +106,15 @@ test("rejects a conflicting published version before uploading any package", (t)
   assert.equal(result.status, 1);
   assert.match(result.stderr, /already published with different contents/);
   assert.deepEqual(release.read().uploads, [], "all packages must be checked before the first upload");
+});
+
+test("waits for asynchronously processed native packages before publishing the launcher", (t) => {
+  const release = fixture(t);
+  release.save({ ...release.read(), delayed: true });
+  const result = release.publish();
+  assert.equal(result.status, 0, result.stderr);
+  assert.equal(release.read().uploads.length, 5);
+  assert.equal(release.read().visible[`escadre@${release.version}`], true);
 });
 
 test("rejects a native package whose executable was omitted from the tarball", (t) => {

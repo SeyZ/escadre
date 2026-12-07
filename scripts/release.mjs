@@ -161,6 +161,28 @@ function publishedIntegrity(name, version) {
   throw new Error(`npm metadata request failed for ${name}: ${result.stderr}`);
 }
 
+async function waitForPackages(packages, version) {
+  const deadline = Date.now() + 15 * 60 * 1000;
+  let pending = packages;
+  let attempt = 0;
+  while (pending.length) {
+    pending = pending.filter((pkg) => {
+      const integrity = publishedIntegrity(pkg.name, version);
+      if (integrity && integrity !== pkg.integrity) {
+        throw new Error(`${pkg.name}@${version} appeared with different contents.`);
+      }
+      return !integrity;
+    });
+    if (!pending.length) return;
+    const names = pending.map((pkg) => `${pkg.name}@${version}`).join(", ");
+    if (Date.now() >= deadline) {
+      throw new Error(`Still waiting for npm to process ${names}. Check registry availability before retrying with the same tarballs.`);
+    }
+    if (attempt++ % 6 === 0) console.log(`Waiting for npm to process ${names}.`);
+    await new Promise((resolve) => setTimeout(resolve, 5000));
+  }
+}
+
 export async function publishRelease(output) {
   const version = releaseVersion();
   const packages = verifyRelease(output);
@@ -170,19 +192,15 @@ export async function publishRelease(output) {
     if (existing && existing !== pkg.integrity) throw new Error(`${pkg.name}@${version} is already published with different contents.`);
     return !existing;
   });
-  for (const pkg of pending) {
-    console.log(`Publishing ${pkg.name}@${version}`);
-    run("npm", ["publish", pkg.path, "--access", "public", "--tag", "latest", "--registry", registry], { stdio: "inherit" });
-    // Do not expose the launcher until every native dependency can be fetched.
-    let visible = false;
-    for (let attempt = 0; attempt < 12; attempt++) {
-      if (publishedIntegrity(pkg.name, version) === pkg.integrity) {
-        visible = true;
-        break;
-      }
-      await new Promise((resolve) => setTimeout(resolve, 5000));
+  // npm can process uploads asynchronously. Wait for all native dependencies
+  // to become available before exposing the launcher.
+  const batches = [pending.filter((pkg) => pkg.name !== "escadre"), pending.filter((pkg) => pkg.name === "escadre")];
+  for (const batch of batches) {
+    for (const pkg of batch) {
+      console.log(`Publishing ${pkg.name}@${version}`);
+      run("npm", ["publish", pkg.path, "--access", "public", "--tag", "latest", "--registry", registry], { stdio: "inherit" });
     }
-    if (!visible) throw new Error(`${pkg.name}@${version} has not appeared in the registry. Retry with the same tarballs.`);
+    await waitForPackages(batch, version);
   }
   console.log(`All five packages for Escadre ${version} are published and verified.`);
 }

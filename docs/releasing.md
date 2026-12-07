@@ -43,6 +43,8 @@ node scripts/release.mjs publish dist
 
 Use the same checkout that produced the artifacts. Complete npm's authentication prompts when requested. Publication checks all existing versions before writing, publishes the native packages first, and waits for their registry metadata before publishing the launcher.
 
+npm may accept an upload before making it available to install. The script waits up to 15 minutes for each batch: native packages, then the launcher. If that wait expires, check that npm has finished processing the accepted uploads before retrying.
+
 After publication, verify a fresh installation on every supported platform:
 
 ```bash
