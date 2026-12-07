@@ -335,10 +335,9 @@ impl Shared {
 
     /// `script` as `origin`'s hook `name`.
     pub fn hook(&self, name: &str, script: &str) {
-        use std::os::unix::fs::PermissionsExt;
         let path = self.origin().join("hooks").join(name);
         std::fs::write(&path, script).unwrap();
-        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        escadre_provider::testing::executable_fixture(&path);
     }
 
     /// Puts `recording_git` in front of the system's git.

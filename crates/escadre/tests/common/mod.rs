@@ -33,8 +33,7 @@ fn no_ssh() -> &'static Path {
         std::fs::write(&aside, NO_SSH).unwrap();
         #[cfg(unix)]
         {
-            use std::os::unix::fs::PermissionsExt;
-            std::fs::set_permissions(&aside, std::fs::Permissions::from_mode(0o755)).unwrap();
+            escadre_provider::testing::executable_fixture(&aside);
         }
         std::fs::rename(&aside, dir.join("ssh")).unwrap();
         dir
@@ -328,8 +327,7 @@ impl Fleet {
         std::fs::write(&path, script).unwrap();
         #[cfg(unix)]
         {
-            use std::os::unix::fs::PermissionsExt;
-            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+            escadre_provider::testing::executable_fixture(&path);
         }
     }
 

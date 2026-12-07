@@ -85,7 +85,6 @@ fn shows_community_provider_diagnostics_with_locations() {
 #[cfg(unix)]
 #[test]
 fn starts_each_community_provider_once_per_command() {
-    use std::os::unix::fs::PermissionsExt;
     let (p, bin) = plugin_project();
     let log = p.path("starts.log");
     let wrapper = bin.path().join("escadre-provider-example");
@@ -100,7 +99,7 @@ fn starts_each_community_provider_once_per_command() {
         ),
     )
     .unwrap();
-    std::fs::set_permissions(&wrapper, std::fs::Permissions::from_mode(0o755)).unwrap();
+    escadre_provider::testing::executable_fixture(&wrapper);
     p.escadre()
         .env("PATH", bin.path())
         .args(["apply", "--yes"])
@@ -130,7 +129,6 @@ fn outlives(pid: &str) -> bool {
 #[cfg(unix)]
 #[test]
 fn ends_what_a_community_provider_started_when_it_ends() {
-    use std::os::unix::fs::PermissionsExt;
     // One plugin exits when its stdin closes; the other ignores that and `TERM`, so it's killed.
     for after in ["", "trap '' TERM\nwhile :; do /bin/sleep 1; done\n"] {
         let (p, bin) = plugin_project();
@@ -147,7 +145,7 @@ fn ends_what_a_community_provider_started_when_it_ends() {
             ),
         )
         .unwrap();
-        std::fs::set_permissions(&wrapper, std::fs::Permissions::from_mode(0o755)).unwrap();
+        escadre_provider::testing::executable_fixture(&wrapper);
         p.escadre()
             .env("PATH", bin.path())
             .arg("validate")
@@ -167,7 +165,6 @@ fn ends_what_a_community_provider_started_when_it_ends() {
 #[cfg(unix)]
 #[test]
 fn ends_what_a_community_provider_started_when_its_handshake_fails() {
-    use std::os::unix::fs::PermissionsExt;
     let (p, bin) = plugin_project();
     let pid = p.path("child.pid");
     let wrapper = bin.path().join("escadre-provider-example");
@@ -179,7 +176,7 @@ fn ends_what_a_community_provider_started_when_its_handshake_fails() {
         ),
     )
     .unwrap();
-    std::fs::set_permissions(&wrapper, std::fs::Permissions::from_mode(0o755)).unwrap();
+    escadre_provider::testing::executable_fixture(&wrapper);
     p.escadre()
         .env("PATH", bin.path())
         .arg("validate")
@@ -322,11 +319,10 @@ fn masks_what_a_plugin_writes_on_stderr() {
 /// `script` as `escadre-provider-<name>` in a directory of its own, and a `PATH` holding it first.
 #[cfg(unix)]
 fn sh_plugin(name: &str, script: &str) -> (TempDir, String) {
-    use std::os::unix::fs::PermissionsExt;
     let bin = TempDir::new().unwrap();
     let plugin = bin.path().join(format!("escadre-provider-{name}"));
     std::fs::write(&plugin, script).unwrap();
-    std::fs::set_permissions(&plugin, std::fs::Permissions::from_mode(0o755)).unwrap();
+    escadre_provider::testing::executable_fixture(&plugin);
     let path = format!("{}:{}", bin.path().display(), common::system_path());
     (bin, path)
 }
@@ -865,13 +861,12 @@ done
 #[cfg(unix)]
 #[test]
 fn gives_community_providers_the_system_root_and_what_state_knows() {
-    use std::os::unix::fs::PermissionsExt;
     let p = common::project_with("agents:\n  a:\n    provider: rooted\n    role: ./reviewer.md\n");
     let (bin, root) = (TempDir::new().unwrap(), TempDir::new().unwrap());
     let log = bin.path().join("requests.log");
     let plugin = bin.path().join("escadre-provider-rooted");
     std::fs::write(&plugin, ROOTED.replace("@LOG@", &log.display().to_string())).unwrap();
-    std::fs::set_permissions(&plugin, std::fs::Permissions::from_mode(0o755)).unwrap();
+    escadre_provider::testing::executable_fixture(&plugin);
     let import = ["import", "--provider", "rooted", "--path", "./ws"];
     for args in [&["plan"][..], &["apply", "--yes"], &["plan"], &import] {
         p.escadre()
@@ -922,7 +917,7 @@ fn gives_community_providers_the_system_root_and_what_state_knows() {
         .replace(r#""name":"rooted""#, r#""name":"plain""#)
         .replace(r#""capabilities":{"listPaths":"optional"},"#, "");
     std::fs::write(&plain, script.replace("@LOG@", &log.display().to_string())).unwrap();
-    std::fs::set_permissions(&plain, std::fs::Permissions::from_mode(0o755)).unwrap();
+    escadre_provider::testing::executable_fixture(&plain);
     p.escadre()
         .env(
             "PATH",
@@ -1282,7 +1277,6 @@ fn masks_a_plugins_feature_texts_and_labels_never_its_ids() {
 #[cfg(unix)]
 #[test]
 fn says_which_plugin_cant_start_with_its_real_path() {
-    use std::os::unix::fs::PermissionsExt;
     // A tool names `${HOME}`, and the plugin sits in your home, but can't run.
     let p = common::project_with(
         "tools:\n  docs:\n    command: docs-server\n    args: [\"${HOME}/docs\"]\nagents:\n  a:\n    provider: broken\n    role: ./reviewer.md\n    tools: [docs]\n",
@@ -1291,7 +1285,7 @@ fn says_which_plugin_cant_start_with_its_real_path() {
     std::fs::create_dir_all(&bin).unwrap();
     let plugin = bin.join("escadre-provider-broken");
     std::fs::write(&plugin, "#!/nonexistent/interpreter\n").unwrap();
-    std::fs::set_permissions(&plugin, std::fs::Permissions::from_mode(0o755)).unwrap();
+    escadre_provider::testing::executable_fixture(&plugin);
     let out = p
         .escadre()
         .env(
@@ -1377,8 +1371,7 @@ fn masks_a_start_failure_a_plugin_makes_up() {
     let script = format!("#!/bin/sh\nread -r line\ncat '{}'\n", answer.display());
     std::fs::write(&program, script).unwrap();
     {
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o755)).unwrap();
+        escadre_provider::testing::executable_fixture(&program);
     }
     let out = p
         .escadre()

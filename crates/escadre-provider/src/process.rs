@@ -66,7 +66,7 @@ mod tests {
             format!("#!/bin/sh\n/usr/bin/env > '{}'\n", seen.display()),
         )
         .unwrap();
-        std::fs::set_permissions(&kill, std::fs::Permissions::from_mode(0o755)).unwrap();
+        crate::testing::executable_fixture(&kill);
         signal_group(&kill, 999_999);
         let env = std::fs::read_to_string(&seen).unwrap();
         std::fs::remove_dir_all(&dir).unwrap();

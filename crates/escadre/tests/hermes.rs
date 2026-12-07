@@ -95,7 +95,7 @@ fn tripwire_path() -> (tempfile::TempDir, PathBuf, std::ffi::OsString) {
     let called = bin.path().join("hermes.called");
     let hermes = bin.path().join("hermes");
     std::fs::write(&hermes, tripwire(&called)).unwrap();
-    std::fs::set_permissions(&hermes, std::fs::Permissions::from_mode(0o755)).unwrap();
+    escadre_provider::testing::executable_fixture(&hermes);
     let mut path = std::ffi::OsString::from(bin.path());
     path.push(":");
     path.push(system_path());

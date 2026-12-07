@@ -300,8 +300,7 @@ fn spawns_ssh_passing_arguments_and_stdin() {
     std::fs::write(&script, "#!/bin/sh\nprintf '%s\\n' \"$@\"\ncat\nexit 3\n").unwrap();
     #[cfg(unix)]
     {
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+        escadre_provider::testing::executable_fixture(&script);
     }
     let out = SpawnSsh::new(&script).run(&args(&["a b", "c"]), Some("hi"));
     assert_eq!(
@@ -697,8 +696,7 @@ fn starts_ssh_without_the_variables_it_must_not_forward() {
     let script = bin.path().join("ssh");
     std::fs::write(&script, "#!/bin/sh\nprintf '%s' \"${HOME-unset}\"\n").unwrap();
     {
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+        escadre_provider::testing::executable_fixture(&script);
     }
     let out = SpawnSsh::new(&script)
         .without_env(vec!["HOME".into()])

@@ -256,10 +256,9 @@ fn message_of(fixture: &GitFixture, commit: &str) -> String {
 
 /// A hook script at `path`, executable.
 fn hook(path: &Path, script: &str) {
-    use std::os::unix::fs::PermissionsExt;
     std::fs::create_dir_all(path.parent().unwrap()).unwrap();
     std::fs::write(path, script).unwrap();
-    std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755)).unwrap();
+    escadre_provider::testing::executable_fixture(path);
 }
 
 /// A callback for `RecordingGit::pause` that runs `git <args>` in `dir` with the fixture's

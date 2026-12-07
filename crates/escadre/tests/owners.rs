@@ -523,8 +523,7 @@ fn writes_nothing_reads_no_state_and_runs_no_git_or_ssh() {
         .unwrap();
         #[cfg(unix)]
         {
-            use std::os::unix::fs::PermissionsExt;
-            std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+            escadre_provider::testing::executable_fixture(&script);
         }
     }
     // The fakes in front of the harness's own `PATH` (DECISIONS 129 R6).

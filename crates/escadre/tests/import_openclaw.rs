@@ -372,8 +372,7 @@ fn masks_a_value_the_listing_found_in_a_host_error_that_follows() {
     tools.install(&bin, "openclaw");
     std::fs::write(bin.join("cat"), CAT_ONCE).unwrap();
     {
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(bin.join("cat"), std::fs::Permissions::from_mode(0o755)).unwrap();
+        escadre_provider::testing::executable_fixture(bin.join("cat"));
     }
     let (code, stdout, stderr) =
         sweep().check(&mut fleet.escadre(), &["import", "--on", "ci", "helper"]);

@@ -211,8 +211,7 @@ fn never_runs_a_tool_from_the_current_directory() {
         let (p, tools) = machine(1);
         let planted = p.path("claude");
         std::fs::write(&planted, "#!/bin/sh\ntouch \"$0.ran\"\necho 9.9.9\n").unwrap();
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(&planted, std::fs::Permissions::from_mode(0o755)).unwrap();
+        escadre_provider::testing::executable_fixture(&planted);
         p.escadre()
             .env("PATH", tools.search_path(before))
             .arg("init")

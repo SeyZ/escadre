@@ -54,7 +54,7 @@ fn error_of<T: std::fmt::Debug>(result: escadre_provider::Result<T>) -> Diagnost
 fn fake_ps(dir: &Path, body: &str) -> PathBuf {
     let path = dir.join("ps");
     std::fs::write(&path, format!("#!/bin/sh\n{body}\n")).unwrap();
-    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+    escadre_provider::testing::executable_fixture(&path);
     path
 }
 

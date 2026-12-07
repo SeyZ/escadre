@@ -796,8 +796,7 @@ fn hands_each_stderr_line_to_the_sink() {
     )
     .unwrap();
     {
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o755)).unwrap();
+        crate::testing::executable_fixture(&program);
     }
     let lines = Arc::new(Mutex::new(Vec::new()));
     let sink = {
@@ -836,8 +835,7 @@ fn starts_plugins_with_only_path() {
     )
     .unwrap();
     {
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o755)).unwrap();
+        crate::testing::executable_fixture(&program);
     }
     let lines = Arc::new(Mutex::new(Vec::new()));
     let sink = {
@@ -853,10 +851,9 @@ fn starts_plugins_with_only_path() {
 
 /// `script` as an executable `escadre-provider-<name>` in `dir`.
 fn sh_plugin(dir: &std::path::Path, name: &str, script: &str) -> std::path::PathBuf {
-    use std::os::unix::fs::PermissionsExt;
     let program = dir.join(format!("escadre-provider-{name}"));
     std::fs::write(&program, script).unwrap();
-    std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o755)).unwrap();
+    crate::testing::executable_fixture(&program);
     program
 }
 

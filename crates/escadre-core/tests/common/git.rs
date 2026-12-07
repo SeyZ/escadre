@@ -56,25 +56,7 @@ pub fn temp_dir() -> TempDir {
 }
 
 fn make_executable(path: &Path) {
-    use std::os::unix::fs::PermissionsExt;
-    // Other tests can fork while a script is written and inherit its writable descriptor.
-    // Copy in a child and replace the inode, so those descriptors cannot cause ETXTBSY.
-    let stage = tempfile::Builder::new()
-        .prefix("escadre-executable-")
-        .tempdir_in(path.parent().unwrap())
-        .unwrap();
-    let executable = stage.path().join("script");
-    assert!(
-        Command::new("/bin/cp")
-            .env_clear()
-            .arg(path)
-            .arg(&executable)
-            .status()
-            .unwrap()
-            .success()
-    );
-    std::fs::set_permissions(&executable, std::fs::Permissions::from_mode(0o755)).unwrap();
-    std::fs::rename(executable, path).unwrap();
+    escadre_provider::testing::executable_fixture(path);
 }
 
 /// A temp dir holding `home/` (with an empty `home/.gitconfig`), `origin.git` (`git init --bare`,

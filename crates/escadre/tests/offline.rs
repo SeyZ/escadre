@@ -237,8 +237,7 @@ impl Checkout {
         let bin = temp_dir();
         let ssh = bin.path().join("ssh");
         std::fs::write(&ssh, FAILING_SSH).unwrap();
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(&ssh, std::fs::Permissions::from_mode(0o755)).unwrap();
+        escadre_provider::testing::executable_fixture(&ssh);
         Checkout { project, bin }
     }
 
@@ -439,8 +438,7 @@ fn never_asks_a_community_provider_to_inspect_render_or_read() {
         .replace("{log}", &log.display().to_string())
         .replace("{real}", &real.display().to_string());
     std::fs::write(&plugin, script).unwrap();
-    use std::os::unix::fs::PermissionsExt;
-    std::fs::set_permissions(&plugin, std::fs::Permissions::from_mode(0o755)).unwrap();
+    escadre_provider::testing::executable_fixture(&plugin);
     let run = |args: &[&str]| {
         let mut cmd = p.escadre();
         cmd.env(

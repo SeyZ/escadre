@@ -39,9 +39,8 @@ const PROVIDER_VARIABLES: [&str; 13] = [
 const ENVIRONMENT: &str = "ESCADRE_ANTHROPIC_BASE_URL,ESCADRE_SYSTEM_ROOT,ESCADRE_TEST_FS_ROOTS,ESCADRE_TEST_LOOPBACK_ONLY,ESCADRE_TEST_PROBE_TIMEOUT,GITHUB_TOKEN,HOME,NO_COLOR,PATH";
 
 fn executable(path: &Path, script: &str) {
-    use std::os::unix::fs::PermissionsExt;
     std::fs::write(path, script).unwrap();
-    std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755)).unwrap();
+    escadre_provider::testing::executable_fixture(path);
 }
 
 /// A community provider in `sh` rendering `mem:/a/role`. On `inspect`, it appends the request

@@ -11,6 +11,31 @@ use std::sync::{Mutex, MutexGuard};
 
 use crate::{DirEntry, EntryKind, Error, FileSystem, Probe, Result, VersionOutput, is_probe_name};
 
+/// Makes a fixture executable without exposing a writable descriptor to parallel tests.
+///
+/// A concurrent fork can inherit a script's writable descriptor even after the writing test
+/// closes it, causing ETXTBSY on Linux. Copying to a new inode in a child avoids that race.
+pub fn executable_fixture(path: impl AsRef<std::path::Path>) {
+    let path = path.as_ref();
+    let status = std::process::Command::new("/bin/sh")
+        .env_clear()
+        .args([
+            "-c",
+            r#"set -eu
+staged=$(/usr/bin/mktemp "$1.XXXXXX")
+trap '/bin/rm -f "$staged"' EXIT
+/bin/cp "$1" "$staged"
+/bin/chmod 755 "$staged"
+/bin/mv -f "$staged" "$1"
+"#,
+            "escadre-test-fixture",
+        ])
+        .arg(path)
+        .status()
+        .expect("prepare executable fixture");
+    assert!(status.success(), "prepare fixture {}", path.display());
+}
+
 /// The file system an account has: none. Every call fails, so a provider that reaches for one
 /// fails its test instead of reading nothing.
 pub struct NoFiles;
