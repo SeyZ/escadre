@@ -343,22 +343,10 @@ fn runs_escadre_with_home_local_bin_first_on_path() {
 #[should_panic(expected = "agent ran with other arguments")]
 fn fails_when_a_fake_tool_ran_with_anything_but_version() {
     let tools = Tools::new(&["agent"]);
-    let mut command = std::process::Command::new(tools.bin.path().join("agent"));
-    command.arg("--help");
-    let started = std::time::Instant::now();
-    let out = loop {
-        match command.output() {
-            // Linux may briefly keep a freshly copied executable busy. Retry only before
-            // the fake starts; its exit status and the harness assertion must still hold.
-            Err(error)
-                if error.kind() == std::io::ErrorKind::ExecutableFileBusy
-                    && started.elapsed() < Duration::from_secs(5) =>
-            {
-                std::thread::sleep(Duration::from_millis(10));
-            }
-            result => break result.unwrap(),
-        }
-    };
+    let out = std::process::Command::new(tools.bin.path().join("agent"))
+        .arg("--help")
+        .output()
+        .unwrap();
     assert_eq!(out.status.code(), Some(64));
     tools.assert_only_version();
 }

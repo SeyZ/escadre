@@ -30,11 +30,17 @@ impl Tools {
         let log_dir = TempDir::new().unwrap();
         let log = log_dir.path().join("tools.log");
         for name in names {
-            std::fs::copy(
-                env!("CARGO_BIN_EXE_escadre-fake-tool"),
-                bin.path().join(name),
-            )
-            .unwrap();
+            // Keep writable executable descriptors out of the multithreaded test process:
+            // another test's fork could inherit one and cause ETXTBSY before its exec.
+            assert!(
+                Command::new("/bin/cp")
+                    .env_clear()
+                    .arg(env!("CARGO_BIN_EXE_escadre-fake-tool"))
+                    .arg(bin.path().join(name))
+                    .status()
+                    .unwrap()
+                    .success()
+            );
         }
         std::fs::write(
             bin.path().join("fake-tool.log-path"),

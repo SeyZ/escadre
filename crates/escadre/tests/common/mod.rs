@@ -726,7 +726,17 @@ impl Tools {
     /// Copies the fake tool into `dir` (a fake host's `bin`, say) as `name`, logging to this log.
     pub fn install(&self, dir: &Path, name: &str) {
         std::fs::create_dir_all(dir).unwrap();
-        std::fs::copy(Tools::binary(), dir.join(name)).unwrap();
+        // Write in a child so parallel tests cannot inherit the executable's writable fd
+        // between fork and exec, making a later launch fail with ETXTBSY on Linux.
+        assert!(
+            std::process::Command::new("/bin/cp")
+                .env_clear()
+                .arg(Tools::binary())
+                .arg(dir.join(name))
+                .status()
+                .unwrap()
+                .success()
+        );
         if dir != self.bin.path() {
             std::fs::copy(
                 self.bin.path().join("fake-tool.log-path"),
