@@ -391,10 +391,10 @@ fn keeps_the_teams_guide_as_written() {
     let teams = teams.as_str();
     assert!(teams.starts_with("# Teams\n"), "a Teams page");
     assert!(
-        read(&repo().join("docs/README.md")).contains("- [Teams](teams.md)"),
+        read(&repo().join("docs/README.md")).contains("[Teams](teams.md)"),
         "the docs index links it"
     );
-    for heading in ["\n## Shared State\n", "\n## Pull Requests\n"] {
+    for heading in ["\n## Shared state\n", "\n## Pull requests\n"] {
         assert!(teams.contains(heading), "{heading}");
     }
     let mut rest = teams;
@@ -408,14 +408,7 @@ fn keeps_the_teams_guide_as_written() {
     }
     assert_eq!(blocks, 3);
     assert!(teams.contains("npx escadre plan --offline"));
-    assert!(teams.contains("[`examples/github-actions`](../examples/github-actions)"));
-    assert!(read(&repo().join("docs/cli.md")).contains(
-        "| `escadre destroy` | Remove agents |\n| `escadre owners` | Print CODEOWNERS lines for your agents |\n"
-    ));
-    let how = read(&repo().join("docs/how-it-works.md"));
-    assert!(how.contains(
-        "There's no server to run and nothing to host. On a team, the state file lives in your git repository, next to your agents."
-    ));
+    assert!(teams.contains("(../examples/github-actions/README.md)"));
     for text in [teams.to_string(), read(&example().join("README.md"))] {
         assert!(!text.contains('\u{2014}'), "no em dashes");
     }

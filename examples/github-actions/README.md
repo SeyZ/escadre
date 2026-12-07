@@ -2,7 +2,9 @@
 
 Plan every pull request. Apply every merge to `main`.
 
-Copy this directory to the root of the repository that holds your agents.
+Copy this directory, including `.github/`, to the root of the repository that holds your agents. This template is not bundled with `escadre init --example`.
+
+Replace the example SSH hosts and owners in `escadre.yaml` and `.github/CODEOWNERS`. Install and authenticate the agent tools on those hosts. Edit the role files and remove any agents you do not need before enabling the workflow.
 
 Set `ESCADRE_VERSION` at the top of the workflow to the release you want to run. The workflow installs that exact npm version, including its prebuilt binary.
 
@@ -21,14 +23,14 @@ Only jobs running on `main` can use that environment, so a branch that edits the
 
 Then protect `main`: require the `plan` check, and require a review from code owners.
 
-## What Happens
+## What happens
 
 - Every pull request runs `escadre plan --offline` and posts the result as a comment, with each agent's owner. Pull requests from forks and from Dependabot get the same plan in the job log, without the comment.
 - CODEOWNERS asks the platform team to review `escadre.yaml`, and each agent's owner to review its role. An approval from anyone listed on a line counts.
 - Each merge runs `escadre apply --yes` on `main`. Merges and manual runs wait in one queue, and a newer waiting run replaces an older one.
 - The state and its lock live on `refs/escadre/` in this repository. Apply refuses a state saved from a commit `main` doesn't have, so apply from `main`.
 
-## Protect the State
+## Protect the state
 
 Anyone who can push to this repository can rewrite `refs/escadre/state`, and the next apply on `main` acts on it: it reaches every host the state records and uses the key it names, with no pull request to review. Branch protection only covers branches, so treat push access to this repository as access to your hosts, and protect the state like `main`. To bring it under your branch rulesets, set the state's prefix to a branch:
 
@@ -42,13 +44,13 @@ The state and its lock then show up as the branches `escadre/state` and `escadre
 
 The state lives in `origin` by default. To keep it in another repository, set `remote` to a remote name, a URL or a path outside this checkout, written in full: Escadre refuses a path inside the checkout, and one that starts with `~`.
 
-## The First Apply
+## The first apply
 
 Run this workflow from the Actions tab, on `main`, with **First apply with shared state** checked. If you already ran Escadre with a local state, run `escadre state push .escadre/state.json` from an up-to-date `main` instead.
 
 OpenClaw on `agents-1.internal` needs `"agents": { "ownership": "explicit" }` in its `openclaw.json` before the first apply that reaches it.
 
-## When an Apply Stops
+## When an apply stops
 
 - **A bot moves** to another agent, provider or machine: stop the old gateway, then run the workflow by hand with **I stopped the old gateways** checked.
 - **A lock is left** by a cancelled or timed-out run: run the workflow by hand with the lock id from the error in **Remove the lock an interrupted run left**, or run `escadre state unlock <id>` from your checkout. Only do this once you know that run has stopped: a run that is still going can save after you remove its lock.
@@ -66,3 +68,5 @@ Shared state needs git 2.38 or newer, which GitHub's runners have. Use a full cl
 Role files and skills can be links, followed once: a link to another link is refused, so point each one straight at the file.
 
 If your hosts are on a private network, run the apply job on a self-hosted runner that can reach them.
+
+See [Teams](../../docs/teams.md) for ownership and reviews, [State](../../docs/state.md) for migration and recovery, and [Examples](../README.md) for the local setup.

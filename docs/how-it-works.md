@@ -1,10 +1,31 @@
-# How It Works
+# How it works
 
-Escadre is a CLI and a state file. There's no server to run and nothing to host. On a team, the state file lives in your git repository, next to your agents.
+Escadre reads your desired configuration, compares it with managed resources, and applies the difference. It runs as a CLI, with no server or daemon.
 
-Each provider package knows how to read and write its tool's native configuration, over SSH or through an API. Your providers keep running your agents and enforcing their permissions. Escadre writes the configuration, shows you the diff, and tells you when something drifts.
+Each provider reads and writes its tool's native configuration locally, over SSH, or through an API. Your agent tools run the agents and enforce their permissions.
 
-## Workspaces and Links
+## From configuration to resources
+
+1. Escadre loads `escadre.yaml`, role files, and skills.
+2. The provider checks which settings it can enforce and renders the resources it needs.
+3. `plan` compares those resources with recorded state and current content.
+4. `apply` computes a fresh plan, asks for confirmation, writes changes, and updates state.
+
+`plan --offline` compares configuration with recorded state without inspecting live resources. It can still fetch shared state from git. Use `drift` to check for changes made outside Escadre.
+
+State lives in `.escadre/state.json` by default. Teams can share it through a dedicated git ref, separate from their configuration branch. See [State](state.md).
+
+## What Escadre owns
+
+A resource can be a whole file, a marked block, selected JSON keys, or a provider API object. A provider that shares a file preserves the parts it does not manage. Rewriting JSON or JSON5 as plain JSON can remove comments and formatting.
+
+Escadre refuses to overwrite unmanaged resources. Use [import](importing.md) to adopt existing configuration.
+
+Removing an agent from the configuration and applying deletes its recorded resources. `destroy` removes all agents in the selected state. Both include resources adopted by import. Removing a configuration entry alone changes nothing until you apply.
+
+Changes are not transactional across all resources. If an operation fails, inspect the diagnostics and [recovery steps](state.md#recover-from-an-interrupted-apply) before retrying.
+
+## Workspaces and links
 
 Give each agent a folder of its own. A workspace that is your home folder, as `"~"`, `~/` or written out in full, stops `plan`, since the agent's settings would replace yours:
 
@@ -34,3 +55,5 @@ When a file Escadre would remove is already gone, `apply` and `destroy` say so i
 ```
   ! reviewer: CLAUDE.md isn't there anymore, so Escadre had nothing to remove
 ```
+
+[All documentation](README.md)

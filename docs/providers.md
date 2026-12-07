@@ -1,4 +1,4 @@
-# Writing a Provider
+# Writing a provider
 
 ```yaml
 version: 1
@@ -14,9 +14,9 @@ A provider turns one agent definition from `escadre.yaml` into a tool's native c
 
 Escadre's own providers ship inside the `escadre` binary. Anyone can add one as a plugin: an executable named `escadre-provider-notes` on your `PATH`. This guide walks through the contract every provider follows, then how [built-in providers](#built-in-providers) and [plugins](#plugins) plug into it. The [complete example](#a-complete-plugin) is a working plugin you can build from this repository.
 
-## The Provider Trait
+## The provider trait
 
-Every provider implements `Provider` from the `escadre-provider` crate ([`crates/escadre-provider/src/provider.rs`](../crates/escadre-provider/src/provider.rs)). You implement six methods; the rest have defaults.
+Every provider implements `Provider` from the `escadre-provider` crate ([`crates/escadre-provider/src/provider.rs`](../crates/escadre-provider/src/provider.rs)). Implement six required methods; the rest have defaults. These signatures outline the interface; the [complete plugin](#a-complete-plugin) provides runnable code.
 
 ```rust
 impl Provider for Notes {
@@ -68,7 +68,7 @@ Resource {
 
 Each resource has an `id` that's unique and stable, so Escadre can find it again in its state, and a `label` that `plan` prints. A file's id is `file:` followed by its absolute path. Escadre records a hash of each `content` it writes, which is how `plan` and `drift` see changes. Keep secret values out of ids and labels.
 
-### Shared Files
+### Shared files
 
 When a file also belongs to the user or the tool, own only your part of it:
 
@@ -86,7 +86,7 @@ fn passes_the_conformance_suite() {
 
 `escadre_provider::testing` (feature `testing`) holds the conformance suite and an in-memory file system. It checks, for each case, that `render` is pure, ids are unique, labeled and owned, every write reads back exactly, removing twice works and leaves nothing behind, and `check` codes carry the provider's name, plus the rules on variables and secret values.
 
-## Built-In Providers
+## Built-in providers
 
 Each built-in provider is its own crate:
 
@@ -100,7 +100,7 @@ providers/notes/
 1. Create the crate under `providers/<name>`. In the root `Cargo.toml`, add it to the workspace `members` and to `[workspace.dependencies]`, then add it to the dependencies in `crates/escadre/Cargo.toml`.
 2. Register it in `builtins()` in [`crates/escadre/src/providers.rs`](../crates/escadre/src/providers.rs). A built-in name always wins over a plugin with the same name.
 3. Give it its own test suite under `providers/<name>/tests`, including the conformance suite.
-4. Add a row to the Providers table in the [README](../README.md#providers), with the status `Experimental` until its behavior is verified against the tool's official docs.
+4. Add the provider to [Supported providers](supported-providers.md) and the [README](../README.md#providers), with the status `Experimental` until its behavior is verified against the tool's official docs.
 
 Tests never run the real tool and never read your real home: use temp directories and the in-memory file system.
 
@@ -140,7 +140,7 @@ Every method after `remove` is optional: answer error `-32601` (method not found
 
 For `takeWarnings`, `applyNote`, `gatewayName`, `gatewayHint`, `unmanagedFix`, `normalize` and `starter`, any error other than `-32601` becomes Escadre's own `provider/failed`, and your message and `data` are dropped. After a change that's done, it's only a warning, and a failed `starter` means no starter. A `materializes` error is held back and fails that agent's next `render`.
 
-### A Render Request
+### A render request
 
 Each message is one line on the wire, shown here across several. Escadre sends:
 
@@ -162,7 +162,7 @@ The plugin answers:
   "label":"NOTES.md","content":"You review pull requests.\n"}]}}
 ```
 
-### Your Plugin's File System
+### Your plugin's file system
 
 Reach the host through Escadre rather than directly. While Escadre waits on `inspect`, `read`, `write`, `remove`, `detect` or `list`, your plugin can send its own requests on stdout and read the answers on stdin, so the same plugin works on this machine and over SSH:
 
@@ -173,7 +173,7 @@ With `escadre_provider::plugin::serve`, `ctx.fs` sends these for you.
 
 `owns` isn't part of the protocol, so make `read`, `write` and `remove` refuse any id your plugin doesn't write.
 
-### A Complete Plugin
+### A complete plugin
 
 [`crates/escadre-provider/examples/minimal_plugin.rs`](../crates/escadre-provider/examples/minimal_plugin.rs) is the `notes` provider: it writes each agent's role to `NOTES.md` in its workspace. `render` gives one resource:
 
@@ -214,6 +214,7 @@ To try the example, build it and copy it into a directory on your `PATH`, such a
 
 ```bash
 cargo build -p escadre-provider --example minimal_plugin
+mkdir -p ~/.local/bin
 cp target/debug/examples/minimal_plugin ~/.local/bin/escadre-provider-notes
 ```
 
@@ -234,3 +235,5 @@ $ escadre apply --yes
 
   Done. 1 created.
 ```
+
+[All documentation](README.md)

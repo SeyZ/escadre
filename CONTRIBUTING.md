@@ -10,7 +10,7 @@ pnpm release:test
 
 That's everything CI runs, on Ubuntu and macOS. If it passes on your machine, your pull request is ready for review.
 
-## Setting Up
+## Setting up
 
 You need:
 
@@ -18,9 +18,9 @@ You need:
 - Node.js 22, for the npm package test and the GitHub Actions example.
 - git 2.38 or newer. Shared state needs it, and its tests run real git.
 
-The `packageManager` field in `package.json` pins pnpm, and `corepack enable` installs that exact version, so you don't need a global install.
+The `packageManager` field in `package.json` pins pnpm. With Corepack installed, `corepack enable` enables its shims; running `pnpm` selects the pinned version.
 
-## Building and Testing
+## Building and testing
 
 | Command | What it runs |
 |---|---|
@@ -47,7 +47,7 @@ cargo test -p escadre-codex
 
 Run `cargo fmt --all` before you commit.
 
-## Running Your Build
+## Running your build
 
 To run your checkout instead of the published package:
 
@@ -60,7 +60,7 @@ Put `target/debug` on your `PATH` to run it as `escadre` from any directory.
 
 See [Releasing](docs/releasing.md) to build, verify, and publish a version.
 
-## Repository Layout
+## Repository layout
 
 - `crates/escadre`: the CLI, and the end-to-end tests in `crates/escadre/tests`.
 - `crates/escadre-core`: loads, validates, plans and applies an `escadre.yaml`.
@@ -79,16 +79,16 @@ See [Releasing](docs/releasing.md) to build, verify, and publish a version.
 - `providers/pi`: the `pi` provider.
 - `npm/`: the `escadre` npm launcher and one binary package per platform.
 - `examples/`: complete configurations. `pnpm test` validates and plans each one.
-- `docs/`: the user guides, linked from [docs/README.md](docs/README.md), and the guide to [Writing a Provider](docs/providers.md). The tests in `crates/escadre/tests/example.rs` run the README's and the guides' examples against the binary.
+- `docs/`: the user guides, linked from [docs/README.md](docs/README.md), and the guide to [Writing a provider](docs/providers.md). The tests in `crates/escadre/tests/example.rs` run the README's and the guides' examples against the binary.
 - `scripts/`: the package and example tests, and a generator for the provider kit's JSON fixtures.
 
-## Adding a Provider
+## Adding a provider
 
-Each built-in provider is a crate under `providers/<name>`, registered in `crates/escadre/src/providers.rs`, with its own tests including the conformance suite, a row in the table of [Supported Providers](docs/supported-providers.md), and its name in the README's Providers table. [Writing a Provider](docs/providers.md#built-in-providers) walks through each step. If you'd rather ship it yourself, the same guide shows how to write a plugin.
+Each built-in provider is a crate under `providers/<name>`, registered in `crates/escadre/src/providers.rs`, with its own tests including the conformance suite, a row in the table of [Supported providers](docs/supported-providers.md), and its name in the README's Providers table. [Writing a provider](docs/providers.md#built-in-providers) walks through each step. If you'd rather ship it yourself, the same guide shows how to write a plugin.
 
 Before you start, open an issue with the tool's official docs, so we can agree on what the provider can enforce.
 
-## Test Rules
+## Test rules
 
 Tests must never touch your machine or the network:
 
@@ -111,7 +111,7 @@ docs: add the provider guide
 
 Keep each commit to one change, and explain why in the body when the subject can't.
 
-## Issues and Pull Requests
+## Issues and pull requests
 
 A good bug report has the output of `escadre --version`, the provider and its tool's version, your OS, a redacted `escadre.yaml`, and the command you ran with its full output. Remove every token, key and password before you post.
 

@@ -105,3 +105,5 @@ The workflow publishes only from `main`, after all builds and tests pass. It ins
 If publication stops halfway through, retry with the **same tarballs**. Existing versions are skipped only when their npm integrity matches the artifact exactly. A version published with different contents stops the release; it is never overwritten.
 
 Keep the completed workflow's artifacts until the GitHub release is created. Do not rebuild an interrupted release and assume the resulting bytes are identical.
+
+[All documentation](README.md)

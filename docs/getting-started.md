@@ -1,14 +1,20 @@
-# Getting Started
+# Getting started
 
-This guide takes you from nothing to a running agent, then brings the agents you already have under management.
+Configure an agent, review the files Escadre will write, then start it with your agent tool.
 
-Requires Node.js 22 or newer on macOS or Linux, plus the agent tool you want to configure. `npx` downloads the prebuilt binary for your platform. See [Installation](installation.md) for a global install or standalone binary.
+Requires Node.js 22 or newer on macOS or Linux. Install and authenticate your agent tool first. This guide uses Claude Code; see [Supported providers](supported-providers.md) for other tools and their limits.
+
+## Create a configuration
 
 ```bash
-npx escadre init
+mkdir my-agents
+cd my-agents
+npx escadre@latest init
 ```
 
-`init` finds the agent tools on your machine and writes a starter `escadre.yaml` with an agent for each, plus a role file. It asks no questions and never overwrites a file.
+`init` detects ready agent tools on your machine. It writes `escadre.yaml` and `roles/assistant.md`, without prompting or overwriting existing files. If none are ready, it writes a Claude Code starter and tells you to install Claude Code or change the provider.
+
+With only Claude Code detected, the starter contains:
 
 ```yaml
 version: 1
@@ -23,40 +29,49 @@ agents:
       ask: [files.write, shell, web.fetch]
 ```
 
-Preview the changes, then apply them:
+The role file contains your agent's instructions. Edit it before applying. Relative paths resolve from the directory containing `escadre.yaml`.
+
+When several tools are ready, `init` creates one starter per provider, with names such as `claude-code-assistant`. Use the workspace path from your generated file in the commands below.
+
+See [Configuration](configuration.md) to add skills, MCP tools, or a model.
+
+## Preview and apply
 
 ```bash
 npx escadre plan
 npx escadre apply
 ```
 
-To start from an example instead, run `npx escadre init --example basic`.
+`plan` reads the configuration and existing resources. It writes no agent configuration. `apply` computes the plan again, asks for confirmation, and writes the changes.
 
-## Bringing Existing Agents
+For this Claude Code agent, Escadre writes:
 
-Already have agents? `import` finds them and shows what it would add to `escadre.yaml`. Nothing changes until you pass `--yes`.
-
-```
-$ npx escadre import
-
-  + reviewer  claude-code  ~/agents/reviewer
-      + allow  files.read
-      + deny   shell
-      + roles/reviewer.md
-
-  1 to import
-  Run escadre import --yes to bring it under management.
+```text
+my-agents/
+  escadre.yaml                  # Desired agent configuration
+  roles/assistant.md            # Instructions you edit
+  agents/assistant/
+    CLAUDE.md                   # Generated instructions
+    .claude/settings.json       # Generated permissions
+  .escadre/state.json           # Recorded managed resources
 ```
 
-Some tools don't keep a list of their workspaces. Point `import` at them with `npx escadre import --provider opencode --path ~/agents/reviewer`.
+Add `.escadre/` to your `.gitignore`. Keep the role and `escadre.yaml` in git. Edit these source files, then run `plan` and `apply` again to update the agent.
 
-`import` never touches your agents' files. When a file says the same thing Escadre would write but formats it differently, `import` lists it, and your next `apply` rewrites it in Escadre's format. Tokens that OpenClaw, Hermes and Kimi Code keep in their files become variables, and `import` tells you which ones to set. Other tools' files must already read their tokens from variables: when one holds a token, `import` tells you how to move it. When an agent uses something Escadre can't express, `import` leaves it alone and tells you what to change, and that change never gives the agent more access.
+## Start the agent
 
-Once an agent is imported, Escadre manages its files. Running `destroy`, or removing the agent from `escadre.yaml` and running `apply`, deletes them, including the ones that existed before you imported it.
+Start Claude Code in the generated workspace:
 
-`import` copies each agent's instructions and skills into `roles/` and `skills/`, so check both folders for tokens before you commit.
+```bash
+cd agents/assistant
+claude
+```
 
-## Checking Your Agents
+Escadre does not launch the agent or run a daemon. Other providers have different startup or workspace trust requirements; follow their [provider notes](supported-providers.md).
+
+## Checking your agents
+
+Run `status` from your configuration directory or any directory beneath it. For example, a configuration with two agents could report:
 
 ```
 $ npx escadre status
@@ -67,4 +82,14 @@ $ npx escadre status
   2 agents: 1 ok, 1 drifted
 ```
 
-`escadre doctor` checks your setup without changing anything: `escadre.yaml`, the state file, your variables, your SSH hosts, the tools on each machine and your provider accounts. Each problem comes with a fix.
+`escadre doctor` checks `escadre.yaml`, state, variables, SSH hosts, installed tools, and provider accounts. Each problem comes with a fix. Tool detection can run version commands; for OpenCode, that can update its cache.
+
+`status` compares the desired configuration, recorded state, and current resources. `drift` reports resources changed outside Escadre. See the [CLI reference](cli.md#inspect-and-remove-agents) for exit codes and removal commands.
+
+## Bringing existing agents
+
+Use [Importing agents](importing.md) to manage existing workspaces without rewriting their files during import.
+
+To try a complete configuration in a new directory, run `npx escadre init --example basic`. See [Examples](../examples/README.md) for the bundled starter and CI template, or [Installation](installation.md) to install the CLI globally.
+
+[All documentation](README.md)

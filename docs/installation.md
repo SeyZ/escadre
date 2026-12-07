@@ -26,7 +26,7 @@ Install your agent tool separately. Escadre configures it; it does not install t
 | macOS 11 or newer | Apple Silicon, Intel | Native Mach-O executable |
 | Linux | ARM64, x86-64 | Static musl executable |
 
-On Windows, use a supported Linux distribution in WSL 2. There is no native Windows package.
+On Windows, install Node.js and Escadre inside a supported Linux distribution in WSL 2. There is no native Windows package.
 
 Linux binaries run without a system glibc dependency. SSH targets still need a POSIX login shell, the agent tool, and an SSH connection.
 
@@ -84,6 +84,10 @@ npm install --global escadre --include=optional
 
 If you use a registry mirror, it must serve both `escadre` and its `@seyz/escadre-*` dependencies.
 
-**Your platform has no prebuilt binary.** Use one of the platforms above or [build from source](../CONTRIBUTING.md#running-your-build). Source builds require Rust 1.88 or newer.
+**Your platform has no prebuilt binary.** Use one of the platforms above or, on macOS or Linux, [build from source](../CONTRIBUTING.md#running-your-build). Source builds require Rust 1.88 or newer.
 
 **The CLI runs, but an agent cannot be configured.** Run `escadre doctor` in your configuration directory. It checks the tools, credentials, hosts, and accounts your configuration needs.
+
+Continue with [Getting started](getting-started.md) to create and run your first agent.
+
+[All documentation](README.md)

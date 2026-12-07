@@ -1,4 +1,4 @@
-# Switching Providers
+# Switching providers
 
 ```diff
  agents:
@@ -35,3 +35,5 @@ $ npx escadre plan
 ```
 
 Escadre adds a trust entry for the agent's folder to `~/.codex/config.toml` and leaves the rest of that file as you wrote it.
+
+[All documentation](README.md)

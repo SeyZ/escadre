@@ -20,6 +20,8 @@ fn repo() -> PathBuf {
 const DOC_PAGES: &[&str] = &[
     "README.md",
     "docs/getting-started.md",
+    "docs/configuration.md",
+    "docs/importing.md",
     "docs/switching-providers.md",
     "docs/machines.md",
     "docs/channels.md",
@@ -60,17 +62,31 @@ fn keeps_the_example_valid() {
 }
 
 #[test]
-fn keeps_the_readme_getting_started_config_valid() {
-    let readme = docs();
-    let start = readme.find("```yaml\n").expect("README has a yaml block") + "```yaml\n".len();
-    let yaml = &readme[start..start + readme[start..].find("```").unwrap()];
-    let dir = temp_dir();
-    let path = dir.path().join("escadre.yaml");
-    std::fs::write(&path, yaml).unwrap();
-    assert_eq!(
-        escadre_core::load_config(&path, "escadre.yaml").diagnostics,
-        vec![]
-    );
+fn documented_starter_configurations_validate_and_plan() {
+    for page in [
+        "README.md",
+        "docs/getting-started.md",
+        "docs/configuration.md",
+    ] {
+        let markdown = std::fs::read_to_string(repo().join(page)).unwrap();
+        let yaml = readme_yaml(&markdown, "");
+        let p = empty_project();
+        std::fs::create_dir_all(p.path("roles")).unwrap();
+        for name in ["assistant", "reviewer"] {
+            std::fs::write(
+                p.path(&format!("roles/{name}.md")),
+                "Review pull requests.\n",
+            )
+            .unwrap();
+        }
+        std::fs::write(p.path("escadre.yaml"), yaml).unwrap();
+        for command in ["validate", "plan"] {
+            let out = p.escadre().args([command, "--json"]).output().unwrap();
+            assert!(out.status.success(), "{page}: {command}: {out:?}");
+            let report: Value = serde_json::from_slice(&out.stdout).unwrap();
+            assert_eq!(report["ok"], true, "{page}: {command}: {report}");
+        }
+    }
 }
 
 #[test]
@@ -98,7 +114,7 @@ fn keeps_the_readme_fleet_example_valid() {
     let readme = docs();
     let dir = temp_dir();
     let path = dir.path().join("escadre.yaml");
-    std::fs::write(&path, readme_yaml(&readme, "\n# Deploying to Machines\n")).unwrap();
+    std::fs::write(&path, readme_yaml(&readme, "\n# Deploying to machines\n")).unwrap();
     let loaded = escadre_core::load_config(&path, "escadre.yaml");
     assert_eq!(loaded.diagnostics, vec![]);
     let raw = loaded.config.unwrap().raw;
@@ -113,11 +129,6 @@ fn keeps_the_readme_fleet_example_valid() {
     assert_eq!(reviewer.on.as_deref(), Some("ci"));
     assert_eq!(reviewer.workspace.as_deref(), Some("~/agents/reviewer"));
     assert!(readme.contains("npx escadre plan --json"));
-    assert!(
-        readme.contains(
-            "If a host is gone for good, remove its resources from `.escadre/state.json`"
-        )
-    );
     assert!(
         !readme.contains('\u{2014}'),
         "the README never uses em dashes"
@@ -169,7 +180,7 @@ fn keeps_the_readme_provider_switch_true() {
         .assert()
         .code(0)
         .stderr("")
-        .stdout(readme_output(&readme, "\n# Switching Providers\n"));
+        .stdout(readme_output(&readme, "\n# Switching providers\n"));
 
     let asking = switched.replace("      deny: [shell]\n", "").replace(
         "ask: [github.add_issue_comment]",
@@ -514,16 +525,13 @@ fn keeps_the_readme_managed_agents_examples_true() {
     assert!(
         readme.contains("| Claude Managed Agents | `@escadre/claude-managed-agents` | Available |")
     );
-    assert!(readme.contains(
-        "Agents that run in a provider account use a target with an `api_key` instead of `hosts`."
-    ));
     assert!(
         !readme.contains('\u{2014}'),
         "the README never uses em dashes"
     );
 }
 
-/// The reviewer the README's Switching Providers examples describe (its Getting Started showed
+/// The reviewer the README's Switching providers examples describe (its Getting Started showed
 /// it before the starter took its place).
 const SWITCHED_REVIEWER: &str = "tools:\n  github:\n    command: npx\n    args: [\"-y\", \"@modelcontextprotocol/server-github\"]\n    env:\n      GITHUB_PERSONAL_ACCESS_TOKEN: ${GITHUB_PERSONAL_ACCESS_TOKEN}\n\nagents:\n  reviewer:\n    provider: claude-code\n    workspace: ./agents/reviewer\n    role: ./roles/reviewer.md\n    skills: [./skills/code-review]\n    tools: [github]\n    rights:\n      allow: [files.read, github.get_pull_request]\n      ask: [github.add_issue_comment]\n      deny: [shell]\n";
 
@@ -572,7 +580,7 @@ fn keeps_the_readme_init_import_and_status_examples_true() {
     let preview = String::from_utf8(out.stdout).unwrap();
     assert_eq!(
         preview,
-        readme_block(&readme, "## Bringing Existing Agents", "npx escadre import")
+        readme_block(&readme, "## Preview existing agents", "npx escadre import")
     );
     // Once imported, destroy deletes the files that were there before.
     p.escadre_with(&tools)
@@ -613,26 +621,8 @@ fn keeps_the_readme_init_import_and_status_examples_true() {
             false,
             ".escadre/state.json"
         ),
-        readme_block(&readme, "## Checking Your Agents", "npx escadre status")
+        readme_block(&readme, "## Checking your agents", "npx escadre status")
     );
-    for row in [
-        "| `escadre init` | Create a starter `escadre.yaml` for the tools on this machine |",
-        "| `escadre import` | Bring existing agents under management |",
-        "| `escadre status` | Show every agent and whether it matches `escadre.yaml` |\n| `escadre doctor` | Check your setup and point at fixes |",
-    ] {
-        assert!(readme.contains(row), "{row}");
-    }
-    assert!(readme.contains("including the ones that existed before you imported it."));
-    for claim in [
-        "Tokens that OpenClaw, Hermes and Kimi Code keep in their files become variables",
-        "Other tools' files must already read their tokens from variables",
-        "so check both folders for tokens before you commit.",
-        "2 when `drift` finds changes or `status` finds an agent drifted or missing.",
-        "Running `destroy`, or removing the agent from `escadre.yaml` and running `apply`, deletes them",
-        "and that change never gives the agent more access.",
-    ] {
-        assert!(readme.contains(claim), "{claim}");
-    }
     assert!(
         !readme.contains('\u{2014}'),
         "the README never uses em dashes"
@@ -671,7 +661,6 @@ fn lists_cursor_as_an_experimental_provider() {
     assert!(readme.contains(
         "| Gemini CLI | `@escadre/gemini-cli` | Experimental |\n| Cursor | `@escadre/cursor` | Experimental |\n"
     ));
-    assert!(readme.contains("\n\nOn Cursor, rights apply to the `agent` command, not the editor, and asking needs `\"approvalMode\": \"allowlist\"` in your Cursor CLI config. Escadre hasn't confirmed whether `agent` reads `.cursor/cli.json` in a folder you haven't trusted, so trust the workspace when `agent` asks. Escadre doesn't read the `AGENTS.md` files, rules, MCP servers or skills in the workspace's subfolders or the folders above it, any subagent folder, or the MCP tool allowlist of Cursor's Enterprise dashboard, so review those yourself.\n\n"));
     let p = empty_project();
     std::fs::write(p.path("reviewer.md"), "Review pull requests.\n").unwrap();
     std::fs::write(
@@ -735,7 +724,6 @@ fn lists_opencode_as_an_experimental_provider() {
     assert!(readme.contains(
         "| Cursor | `@escadre/cursor` | Experimental |\n| OpenCode | `@escadre/opencode` | Experimental |\n"
     ));
-    assert!(readme.contains("so review those yourself.\n\nOn OpenCode, an agent that asks before or denies anything can't hand work to subagents, so they can't get around its rules. Escadre writes `opencode.json` in a format both OpenCode 1.1 and 2.2 read, and `plan` warns you when a model names a variant (`#high`), which only 2.x supports. Your tools' variables go into that file as `{env:NAME}`, which OpenCode replaces with each value as plain text before it reads the file, so a value holding a `\"` can break it. Escadre can't read the organization defaults OpenCode may fetch from a remote `.well-known/opencode`, so review those yourself. When `doctor`, `init` or `import` looks for OpenCode, it runs `opencode --version`, which may update OpenCode's cache.\n\n"));
     let p = empty_project();
     std::fs::write(p.path("reviewer.md"), "Review pull requests.\n").unwrap();
     let config = |model: &str| {
@@ -812,7 +800,6 @@ fn lists_pi_as_an_experimental_provider() {
     assert!(readme.contains(
         "| OpenCode | `@escadre/opencode` | Experimental |\n| Pi | `@escadre/pi` | Experimental |\n"
     ));
-    assert!(readme.contains("which may update OpenCode's cache.\n\nOn Pi, the `.pi` settings, tools and skills Escadre writes load only after you trust the workspace, so run `pi` there once after the first `apply` and trust it. In a tool's `env` and `headers`, `plan` accepts a variable only as the whole value (`${NAME}`), or after `Bearer` in a header, and refuses any other `$` there and any value starting with `!`, which Pi runs as a command. `plan` also checks what Pi loads from outside the workspace, such as your `~/.pi/agent` settings, MCP servers, extensions and instructions, and the instructions in the folders above it. It warns you about them and never changes them, and when your settings never trust projects, turn off Pi's MCP support, or define their own server for a tool the agent restricts, `plan` stops with an error.\n\n"));
     let p = empty_project();
     std::fs::write(p.path("reviewer.md"), "Review pull requests.\n").unwrap();
     let config = |docs: &str| {
@@ -938,7 +925,6 @@ fn lists_kimi_as_an_experimental_provider() {
     assert!(readme.contains(
         "| Pi | `@escadre/pi` | Experimental |\n| Kimi Code | `@escadre/kimi` | Experimental |\n"
     ));
-    assert!(readme.contains(KIMI_NOTE), "{KIMI_NOTE}");
     let p = empty_project();
     std::fs::write(p.path("reviewer.md"), "Review pull requests.\n").unwrap();
     let config = |tool: &str, rights: &str| {
@@ -1086,9 +1072,8 @@ fn lists_kimi_as_an_experimental_provider() {
 fn lists_grok_build_as_an_experimental_provider() {
     let readme = docs();
     assert!(readme.contains(
-        "| Kimi Code | `@escadre/kimi` | Experimental |\n| Grok Build | `@escadre/grok-build` | Experimental |\n\nGrok Bot isn't supported: it has no configuration you can write. Grok Build, xAI's coding CLI, is.\n\nExperimental providers"
+        "| Kimi Code | `@escadre/kimi` | Experimental |\n| Grok Build | `@escadre/grok-build` | Experimental |\n"
     ));
-    assert!(readme.contains(GROK_BUILD_NOTE), "{GROK_BUILD_NOTE}");
     let p = empty_project();
     std::fs::write(p.path("reviewer.md"), "Review pull requests.\n").unwrap();
     let config = |authorization: &str, allow: &str| {
@@ -1188,15 +1173,9 @@ fn lists_grok_build_as_an_experimental_provider() {
     assert_eq!(home.changed(&p.home_snapshot()), Vec::<PathBuf>::new());
 }
 
-/// The README's Grok Build note, after the Kimi Code one.
-const GROK_BUILD_NOTE: &str = "since Kimi Code may shorten that name.\n\nOn Grok Build, the `AGENTS.md`, skills and MCP servers Escadre writes load only once you trust the workspace, so trust it when `grok` asks, or start it with `grok --trust`. Grok Build expands `$NAME` as well as `${NAME}` in your tools' values, so `plan` refuses a `$` that doesn't start a `${NAME}`. It runs web searches without asking, so list `web.search` in `allow`. `plan` also fails when your own Grok Build settings, `GROK_CONFIG` or `GROK_CONFIG_PATH` could let the agent act without asking where it should ask, including on the rights you leave out of `rights`, which rely on Grok Build asking by default. It warns you about managed settings that can override what Escadre writes, and when a macOS managed preferences file for Grok Build exists, since Escadre can't read what it sets.\n\n";
-
-/// The README's Kimi Code note, after the Pi one.
-const KIMI_NOTE: &str = "`plan` stops with an error.\n\nOn Kimi Code, start each agent in its workspace with the `kimi --agent-file` command `apply` prints: plain `kimi` doesn't load the agent's rights. Escadre writes your tools' values into `.kimi-code/mcp.json` with mode 600 and lists that file in `.kimi-code/.gitignore`, and `plan` reminds you that the agent can read it. Variables work only in a tool's `env` and `headers`, and `plan` refuses a `$` there that doesn't start a `${NAME}`. Allowed MCP tools are matched by their names exactly as `escadre.yaml` writes them, so if Kimi Code renames a tool whose name holds characters other than letters and digits, it stays off, and `plan` warns you about those names. `plan` also refuses to deny a single tool whose full name runs past 64 characters while you allow its server as a whole, since Kimi Code may shorten that name.\n\n";
-
 /// The Providers table's rows, as `(provider, package, status)`.
 fn readme_providers(readme: &str) -> Vec<(String, String, String)> {
-    let header = "| Provider | Package | Status |\n|---|---|---|\n";
+    let header = "| Provider | Provider alias | Status |\n|---|---|---|\n";
     let start = readme.find(header).expect("README has the providers table") + header.len();
     readme[start..]
         .lines()
@@ -1398,7 +1377,6 @@ const EXPERIMENTAL: [(&str, &str, &str); 12] = [
 #[test]
 fn keeps_the_readme_experimental_providers_true() {
     let readme = docs();
-    assert!(readme.contains("| Grok Build | `@escadre/grok-build` | Experimental |\n\nGrok Bot isn't supported: it has no configuration you can write. Grok Build, xAI's coding CLI, is.\n\nExperimental providers can't enforce every right yet. `plan` fails for each right a provider can't enforce, including the ones you leave out of `rights`, and tells you which levels work there. When something Escadre writes relies on behavior that isn't confirmed yet, `plan` warns you.\n\n"));
     let experimental: Vec<String> = readme_providers(&readme)
         .into_iter()
         .filter(|(_, _, status)| status == "Experimental")
@@ -1437,8 +1415,6 @@ fn keeps_the_readme_experimental_providers_true() {
 /// and the first `plan` still says to trust it, since the tool skips what Escadre wrote until then.
 #[test]
 fn keeps_the_readme_trust_note_true() {
-    let readme = docs();
-    assert!(readme.contains("`plan` warns you.\n\nSome tools load an agent's settings only after you trust its workspace, the first time you run them there. Escadre never relies on that trust for an agent's rights: anything that would only hold once you trust the folder is an error in `plan`. Trust the folder anyway, or the tool skips the tools and skills Escadre wrote.\n\nOn Cursor, "));
     let tools = Tools::new(&["pi", "grok"]);
     // A deny Pi would skip until you trust the workspace is an error.
     let p = example_project(&reviewer_on(
@@ -1468,7 +1444,7 @@ fn keeps_the_readme_trust_note_true() {
     assert_eq!(tools.runs(), [], "plan never runs the tools");
 }
 
-/// The Switching Providers sentence: switching `reviewer` from `codex` to `opencode` creates
+/// The Switching providers sentence: switching `reviewer` from `codex` to `opencode` creates
 /// only `opencode.json`, destroys only codex's own file and trust table, and keeps `AGENTS.md`.
 #[test]
 fn keeps_the_readme_shared_agents_md_true() {
@@ -1615,7 +1591,7 @@ fn readme_blocks(readme: &str, heading: &str) -> Vec<String> {
 #[test]
 fn keeps_the_readme_workspaces_and_links_true() {
     let readme = docs();
-    let blocks = readme_blocks(&readme, "\n## Workspaces and Links\n");
+    let blocks = readme_blocks(&readme, "\n## Workspaces and links\n");
     let [home, link, moved, gone] = blocks.as_slice() else {
         panic!("{blocks:?}");
     };

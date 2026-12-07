@@ -12,7 +12,7 @@ Escadre is infrastructure as code for AI agents.
 
 Define roles, skills, MCP tools, and permissions in `escadre.yaml`. Escadre plans the changes and writes each provider's native configuration.
 
-[Documentation](docs/README.md) · [Quick start](#quick-start) · [Providers](#providers) · [Examples](examples)
+[Documentation](docs/README.md) · [Quick start](#quick-start) · [Providers](#providers) · [Examples](examples/README.md)
 
 ## Quick start
 
@@ -34,7 +34,7 @@ escadre init
 
 To run without a global install, use `npx escadre@latest init`. See [Installation](docs/installation.md) for standalone binaries, pinned versions, and updates.
 
-`init` detects installed agent tools and writes `escadre.yaml` and `roles/assistant.md`, without overwriting existing files. Tools that fail its readiness checks are left out.
+`init` detects installed agent tools and writes `escadre.yaml` and `roles/assistant.md`, without overwriting existing files. If no tool is ready, it writes a Claude Code starter with setup instructions.
 
 A Claude Code agent in `escadre.yaml`:
 
@@ -105,7 +105,7 @@ escadre status
 escadre drift
 ```
 
-See [Importing agents](docs/getting-started.md#bringing-existing-agents) and [State](docs/state.md).
+See [Importing agents](docs/importing.md) and [State](docs/state.md).
 
 ## Target machines and provider accounts
 
@@ -147,10 +147,14 @@ To add a provider without rebuilding Escadre, put an `escadre-provider-<name>` e
 
 ## Documentation
 
-- [Getting started](docs/getting-started.md): create, import, and inspect agents.
+Browse the [documentation](docs/README.md), or go straight to a task:
+
+- [Getting started](docs/getting-started.md): configure and run your first agent.
+- [Configuration](docs/configuration.md): every YAML field, paths, skills, tools, and permissions.
 - [CLI reference](docs/cli.md): commands, JSON output, and exit codes.
-- [How it works](docs/how-it-works.md): native configuration, managed files, and filesystem behavior.
-- [Examples](examples): complete configurations, including a code review agent and a GitHub Actions workflow.
+- [State](docs/state.md): shared state, migration, recovery, and locks.
+- [Troubleshooting](docs/troubleshooting.md): setup failures, missing variables, and interrupted applies.
+- [Examples](examples/README.md): complete configurations, including a code review agent and a GitHub Actions workflow.
 
 Run `escadre doctor` to check your configuration, tools, hosts, and accounts. Each reported problem includes a suggested fix.
 
