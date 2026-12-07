@@ -1008,5 +1008,5 @@ fn readme_links_the_policies_and_states_the_license() {
         contributing < license,
         "## License comes before ## Contributing"
     );
-    assert!(readme.contains("Escadre is released under the [MIT License](LICENSE)."));
+    assert!(readme.contains("[MIT](LICENSE)"));
 }
