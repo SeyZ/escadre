@@ -1,5 +1,5 @@
 {
-  "name": "@escadre/cli-darwin-arm64",
+  "name": "@seyz/escadre-darwin-arm64",
   "version": "0.1.0",
   "description": "The escadre binary for darwin arm64",
   "license": "MIT",
@@ -11,5 +11,18 @@
   ],
   "files": [
     "bin"
-  ]
+  ],
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/SeyZ/escadre.git",
+    "directory": "npm/cli-darwin-arm64"
+  },
+  "homepage": "https://github.com/SeyZ/escadre#readme",
+  "bugs": {
+    "url": "https://github.com/SeyZ/escadre/issues"
+  },
+  "publishConfig": {
+    "access": "public",
+    "registry": "https://registry.npmjs.org"
+  }
 }

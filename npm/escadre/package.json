@@ -11,9 +11,34 @@
     "schema.json"
   ],
   "optionalDependencies": {
-    "@escadre/cli-darwin-arm64": "0.1.0",
-    "@escadre/cli-darwin-x64": "0.1.0",
-    "@escadre/cli-linux-arm64": "0.1.0",
-    "@escadre/cli-linux-x64": "0.1.0"
-  }
+    "@seyz/escadre-darwin-arm64": "0.1.0",
+    "@seyz/escadre-darwin-x64": "0.1.0",
+    "@seyz/escadre-linux-arm64": "0.1.0",
+    "@seyz/escadre-linux-x64": "0.1.0"
+  },
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/SeyZ/escadre.git",
+    "directory": "npm/escadre"
+  },
+  "homepage": "https://github.com/SeyZ/escadre#readme",
+  "bugs": {
+    "url": "https://github.com/SeyZ/escadre/issues"
+  },
+  "publishConfig": {
+    "access": "public",
+    "registry": "https://registry.npmjs.org"
+  },
+  "engines": {
+    "node": ">=22"
+  },
+  "keywords": [
+    "ai",
+    "agents",
+    "cli",
+    "infrastructure-as-code",
+    "mcp",
+    "claude",
+    "codex"
+  ]
 }

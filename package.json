@@ -8,6 +8,7 @@
     "typecheck": "cargo check --workspace --all-targets --locked",
     "lint": "cargo fmt --all --check && cargo clippy --workspace --all-targets --locked -- -D warnings",
     "package:test": "node scripts/package-test.mjs",
-    "examples:test": "node scripts/examples-test.mjs"
+    "examples:test": "node scripts/examples-test.mjs",
+    "release:test": "node --test scripts/release.test.mjs"
   }
 }

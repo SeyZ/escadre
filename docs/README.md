@@ -4,6 +4,7 @@ Escadre is infrastructure as code for AI agents. Start with [Getting Started](ge
 
 ## Guides
 
+- [Installation](installation.md): npm, standalone binaries, supported platforms, and updates.
 - [Getting Started](getting-started.md): write your first `escadre.yaml`, plan, apply, and import the agents you already have.
 - [Switching Providers](switching-providers.md): move an agent to another tool by changing one line.
 - [Deploying to Machines](machines.md): deploy agents to hosts over SSH, or to a provider account.

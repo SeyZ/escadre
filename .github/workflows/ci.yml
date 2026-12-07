@@ -3,6 +3,7 @@ name: CI
 on:
   push:
   pull_request:
+  workflow_call:
 
 permissions:
   contents: read
@@ -30,6 +31,7 @@ jobs:
       - run: pnpm build && pnpm test && pnpm typecheck && pnpm lint
       - run: pnpm package:test
       - run: pnpm examples:test
+      - run: pnpm release:test
 
   # The oldest Rust the workspace promises (Cargo.toml's rust-version).
   msrv:

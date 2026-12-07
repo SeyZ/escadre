@@ -539,12 +539,12 @@ fn readme_block(readme: &str, marker: &str, command: &str) -> String {
 fn keeps_the_readme_init_import_and_status_examples_true() {
     let readme = docs();
     let tools = Tools::new(&["claude"]);
-    // init writes exactly the starter Getting Started shows.
+    // init writes exactly the starter Quick start shows.
     let p = empty_project();
     p.escadre_with(&tools).arg("init").assert().code(0);
     assert_eq!(
         p.read("escadre.yaml"),
-        readme_yaml(&readme, "## Getting Started")
+        readme_yaml(&readme, "## Quick start")
     );
     // import shows exactly the preview Bringing Existing Agents shows.
     let p = empty_project();

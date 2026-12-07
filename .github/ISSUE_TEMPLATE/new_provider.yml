@@ -5,7 +5,7 @@ body:
   - type: markdown
     attributes:
       value: |
-        A provider renders one agent definition into a tool's native config. Read the [provider guide](https://github.com/escadre/escadre/blob/main/docs/providers.md) first: you can also ship a provider yourself as a plugin.
+        A provider renders one agent definition into a tool's native config. Read the [provider guide](https://github.com/SeyZ/escadre/blob/main/docs/providers.md) first: you can also ship a provider yourself as a plugin.
   - type: input
     id: tool
     attributes:

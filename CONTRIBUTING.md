@@ -5,6 +5,7 @@ corepack enable
 pnpm build && pnpm test && pnpm typecheck && pnpm lint
 pnpm package:test
 pnpm examples:test
+pnpm release:test
 ```
 
 That's everything CI runs, on Ubuntu and macOS. If it passes on your machine, your pull request is ready for review.
@@ -29,6 +30,7 @@ The `packageManager` field in `package.json` pins pnpm, and `corepack enable` in
 | `pnpm lint` | `cargo fmt --all --check`, then `cargo clippy` with warnings as errors |
 | `pnpm package:test` | Packs the npm package, installs it offline into a temp project and runs it, then does the same with `cargo install --path` |
 | `pnpm examples:test` | Tests the GitHub Actions example's comment script with Node alone |
+| `pnpm release:test` | Checks publication order and retries against a local fake npm registry |
 
 To run one test file while you work, build the fake tool first. `pnpm test` builds it for you, but a focused run doesn't:
 
@@ -47,7 +49,7 @@ Run `cargo fmt --all` before you commit.
 
 ## Running Your Build
 
-Escadre isn't published yet, so run the binary you built:
+To run your checkout instead of the published package:
 
 ```bash
 cargo build --locked
@@ -55,6 +57,8 @@ cargo build --locked
 ```
 
 Put `target/debug` on your `PATH` to run it as `escadre` from any directory.
+
+See [Releasing](docs/releasing.md) to build, verify, and publish a version.
 
 ## Repository Layout
 

@@ -815,7 +815,7 @@ fn issue_forms_parse_and_have_what_github_needs() {
     }
     assert_eq!(
         links[0].get("url").and_then(Yaml::text),
-        Some("https://github.com/escadre/escadre/blob/main/docs/providers.md")
+        Some("https://github.com/SeyZ/escadre/blob/main/docs/providers.md")
     );
 }
 

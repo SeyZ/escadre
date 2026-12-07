@@ -1,5 +1,5 @@
 {
-  "name": "@escadre/cli-linux-arm64",
+  "name": "@seyz/escadre-linux-arm64",
   "version": "0.1.0",
   "description": "The escadre binary for linux arm64",
   "license": "MIT",
@@ -11,5 +11,18 @@
   ],
   "files": [
     "bin"
-  ]
+  ],
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/SeyZ/escadre.git",
+    "directory": "npm/cli-linux-arm64"
+  },
+  "homepage": "https://github.com/SeyZ/escadre#readme",
+  "bugs": {
+    "url": "https://github.com/SeyZ/escadre/issues"
+  },
+  "publishConfig": {
+    "access": "public",
+    "registry": "https://registry.npmjs.org"
+  }
 }

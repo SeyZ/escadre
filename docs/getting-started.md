@@ -2,8 +2,7 @@
 
 This guide takes you from nothing to a running agent, then brings the agents you already have under management.
 
-> [!NOTE]
-> Escadre isn't published yet. To try these commands, build it from source (see [Running Your Build](../CONTRIBUTING.md#running-your-build)) and run `escadre` in place of `npx escadre`.
+Requires Node.js 22 or newer on macOS or Linux, plus the agent tool you want to configure. `npx` downloads the prebuilt binary for your platform. See [Installation](installation.md) for a global install or standalone binary.
 
 ```bash
 npx escadre init

@@ -21,7 +21,7 @@ These are goals, not guarantees:
 
 ## Supported Versions
 
-Escadre is below 1.0, so only the latest release gets security fixes. Upgrade before you report, and say so if the issue is new in that release. Until the first release, report against `main`.
+Escadre is below 1.0, so only the latest release gets security fixes. Upgrade before you report, and say so if the issue is new in that release.
 
 ## Scope
 

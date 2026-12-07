@@ -217,7 +217,7 @@ cargo build -p escadre-provider --example minimal_plugin
 cp target/debug/examples/minimal_plugin ~/.local/bin/escadre-provider-notes
 ```
 
-Write the role file the `escadre.yaml` at the top of this guide points to, then apply it. Until Escadre is published, run the `escadre` you built from this repository (see [Running Your Build](../CONTRIBUTING.md#running-your-build)):
+Install the CLI with `npm install --global escadre`, or use [your local build](../CONTRIBUTING.md#running-your-build). Write the role file the `escadre.yaml` at the top of this guide points to, then apply it:
 
 ```bash
 mkdir -p roles && echo "Review pull requests." > roles/reviewer.md

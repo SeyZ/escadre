@@ -2,15 +2,16 @@
 // Packs the npm launcher and this platform's binary package, installs both into a temp project and
 // checks that the installed escadre runs. Then checks a `cargo install --path` build the same way.
 import { spawnSync } from "node:child_process";
-import { chmodSync, copyFileSync, cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
+import { inspectTarball, packLauncher, packNative } from "./release.mjs";
 
 const repo = join(dirname(fileURLToPath(import.meta.url)), "..");
 const launcher = JSON.parse(readFileSync(join(repo, "npm/escadre/package.json"), "utf8"));
 const platform = `${process.platform}-${process.arch}`;
-const platformName = `@escadre/cli-${platform}`;
+const platformName = `@seyz/escadre-${platform}`;
 const platformDir = join(repo, "npm", `cli-${platform}`);
 const example = join(repo, "examples/basic/escadre.yaml");
 const temp = mkdtempSync(join(tmpdir(), "escadre-package-"));
@@ -174,29 +175,17 @@ must("cargo", ["build", "--release", "--locked", "-p", "escadre"], { cwd: repo, 
 // Cargo builds into CARGO_TARGET_DIR when it is set, relative to the repository.
 const binary = join(resolve(repo, process.env.CARGO_TARGET_DIR || "target"), "release/escadre");
 
-// Stage the two packages as they would be published. Only this platform's binary package is built,
-// so the launcher keeps only that optional dependency and the install stays offline.
-const stage = join(temp, "stage");
-cpSync(join(repo, "npm/escadre"), join(stage, "escadre"), { recursive: true });
-copyFileSync(join(repo, "crates/escadre/schema.json"), join(stage, "escadre/schema.json"));
-copyFileSync(join(repo, "README.md"), join(stage, "escadre/README.md"));
-const staged = { ...launcher, optionalDependencies: { [platformName]: launcher.optionalDependencies[platformName] } };
-writeFileSync(join(stage, "escadre/package.json"), `${JSON.stringify(staged, null, 2)}\n`);
-cpSync(platformDir, join(stage, "cli"), { recursive: true });
-mkdirSync(join(stage, "cli/bin"), { recursive: true });
-copyFileSync(binary, join(stage, "cli/bin/escadre"));
-chmodSync(join(stage, "cli/bin/escadre"), 0o755);
-
+// Install the exact tarballs that release CI publishes, with all optional dependencies intact.
 const packs = join(temp, "packs");
-mkdirSync(packs);
-for (const dir of ["escadre", "cli"]) must("npm", ["pack", "--pack-destination", packs], { cwd: join(stage, dir) });
-const tarballs = readdirSync(packs).map((name) => join(packs, name));
-if (tarballs.length !== 2) fail(`expected 2 tarballs, got ${tarballs.join(", ")}`);
+const native = packNative(platform, binary, packs);
+const cli = packLauncher(packs);
+inspectTarball(native, platformName, launcher.version);
+inspectTarball(cli, launcher.name, launcher.version);
 
 const project = join(temp, "project");
 mkdirSync(project);
 must("npm", ["init", "-y"], { cwd: project });
-must("npm", ["install", "--offline", "--no-audit", "--no-fund", ...tarballs], { cwd: project });
+must("npm", ["install", "--offline", "--ignore-scripts", "--no-audit", "--no-fund", native, cli], { cwd: project });
 const installed = join(project, "node_modules/.bin/escadre");
 check("npm package", installed);
 check("npm launcher with ESCADRE_BINARY", installed, { ESCADRE_BINARY: binary });
@@ -206,7 +195,7 @@ rmSync(join(project, "node_modules", platformName), { recursive: true, force: tr
 const bare = { ...process.env, HOME: home };
 delete bare.ESCADRE_BINARY;
 const missing = run(installed, ["--version"], { env: bare });
-const advice = `${platformName} isn't installed. Reinstall escadre, or build it from source: https://github.com/escadre/escadre/blob/main/CONTRIBUTING.md#running-your-build\n`;
+const advice = `${platformName} isn't installed. Run npm install escadre@${launcher.version} --include=optional (add --global for a global install), or build it from source: https://github.com/SeyZ/escadre/blob/main/CONTRIBUTING.md#running-your-build\n`;
 if (missing.status !== 1 || missing.stdout !== "" || missing.stderr !== advice) {
   fail(`launcher without ${platformName}: expected exit 1 and ${JSON.stringify(advice)} on stderr, got ${missing.status} and ${JSON.stringify(missing.stderr)}`);
 }

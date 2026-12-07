@@ -1,5 +1,5 @@
 blank_issues_enabled: false
 contact_links:
   - name: Provider Guide
-    url: https://github.com/escadre/escadre/blob/main/docs/providers.md
+    url: https://github.com/SeyZ/escadre/blob/main/docs/providers.md
     about: Read how providers work and how to write your own as a plugin.

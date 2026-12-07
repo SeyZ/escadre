@@ -1,44 +1,42 @@
 <div align="center">
-  <a href="https://github.com/escadre/escadre">
+  <a href="https://github.com/SeyZ/escadre">
     <picture>
       <source media="(prefers-color-scheme: dark)" srcset=".github/assets/logo-dark.svg">
       <img alt="Escadre logo" src=".github/assets/logo-light.svg" height="128">
     </picture>
   </a>
   <h1>Escadre</h1>
-
-<a href="docs/supported-providers.md"><img alt="11 providers" src="https://img.shields.io/badge/providers-11-000000.svg?style=for-the-badge&labelColor=000000"></a>
-<a href="LICENSE"><img alt="License: MIT" src="https://img.shields.io/badge/license-MIT-000000.svg?style=for-the-badge&labelColor=000000"></a>
-<a href="CONTRIBUTING.md"><img alt="Built with Rust 1.88 or newer" src="https://img.shields.io/badge/rust-1.88%2B-000000.svg?style=for-the-badge&logo=rust&labelColor=000000"></a>
-<a href="docs/README.md"><img alt="Status: early development" src="https://img.shields.io/badge/status-early%20development-000000.svg?style=for-the-badge&labelColor=000000"></a>
-
 </div>
 
 Escadre is infrastructure as code for AI agents.
 
-Every agent tool has its own config: `.claude/settings.json`, `config.toml`, `openclaw.json`. Add a few agents and a few machines, and you're copying permissions by hand. Nobody reviews them. Nobody knows what drifted.
+Define roles, skills, MCP tools, and permissions in `escadre.yaml`. Escadre plans the changes and writes each provider's native configuration.
 
-Define your agents once in `escadre.yaml`. `escadre plan` shows every change. `escadre apply` ships it.
+[Documentation](docs/README.md) · [Quick start](#quick-start) · [Providers](#providers) · [Examples](examples)
 
-- **Review permissions like code.** Every change goes through a pull request.
-- **Switch tools in one line.** Claude Code today, Codex tomorrow.
-- **Nothing dropped silently.** If a tool can't enforce a rule, the plan fails.
-- **Nothing to host.** A CLI and a state file. It deploys over the `ssh` you already use.
+## Quick start
 
-<p align="center">
-  <img alt="escadre applies a Claude Code agent, stops its move to Codex because Codex can't ask before shell, then moves it once shell is denied" src=".github/assets/demo.gif" width="800">
-</p>
-
-## Getting Started
-
-> [!NOTE]
-> Escadre is in early development and isn't published yet. To try the commands below, build it from source (see [Running Your Build](CONTRIBUTING.md#running-your-build)) and run `escadre` in place of `npx escadre`.
+Install on macOS or Linux with Node.js 22 or newer:
 
 ```bash
-npx escadre init
+npm install --global escadre
 ```
 
-`init` finds the agent tools on your machine and writes a starter `escadre.yaml` with an agent for each:
+npm selects the prebuilt binary for your platform. No Rust toolchain or install scripts are required.
+
+Install your agent tool separately, then create your configuration:
+
+```bash
+mkdir my-agents
+cd my-agents
+escadre init
+```
+
+To run without a global install, use `npx escadre@latest init`. See [Installation](docs/installation.md) for standalone binaries, pinned versions, and updates.
+
+`init` detects installed agent tools and writes `escadre.yaml` and `roles/assistant.md`, without overwriting existing files. Tools that fail its readiness checks are left out.
+
+A Claude Code agent in `escadre.yaml`:
 
 ```yaml
 version: 1
@@ -53,44 +51,117 @@ agents:
       ask: [files.write, shell, web.fetch]
 ```
 
-Preview the changes, then apply them:
+Edit the role file, then preview and apply:
 
 ```bash
-npx escadre plan
-npx escadre apply
+escadre plan
+escadre apply
 ```
 
-Already have agents? `npx escadre import` brings them under management. The [Getting Started guide](docs/getting-started.md) walks through both.
+For this agent, Escadre writes the role to `agents/assistant/CLAUDE.md` and permissions to `agents/assistant/.claude/settings.json`. Start Claude Code in that workspace.
+
+Escadre configures agents; providers run them and enforce their permissions. Local state lives in `.escadre/state.json`. Keep `.escadre/` out of git, or configure [shared state](docs/teams.md#shared-state).
+
+## Review changes before applying
+
+`plan` shows changes to roles, tools, and permissions before `apply` writes them.
+
+Unsupported rights stop the plan. Experimental behavior produces warnings.
+
+Changing providers starts with one line:
+
+```diff
+ agents:
+   assistant:
+-    provider: claude-code
++    provider: codex
+```
+
+This change fails the plan for the starter above: Escadre's Codex provider cannot ask before running shell commands. Move `shell` to `allow` or `deny` to proceed.
+
+<p align="center">
+  <img alt="Escadre applies a Claude Code agent, rejects a move to Codex while shell requires approval, then completes the move after shell is denied" src=".github/assets/demo.gif" width="800">
+</p>
+
+See [Switching providers](docs/switching-providers.md).
+
+## Bring existing agents under management
+
+Preview the agents Escadre can import, then write the configuration:
+
+```bash
+escadre import
+escadre import --yes
+```
+
+Import copies instructions and skills into your configuration directory and records existing agent files without changing them.
+
+Removing an imported agent from `escadre.yaml` and applying deletes its managed files, including files that predate the import.
+
+Check for changes made outside Escadre:
+
+```bash
+escadre status
+escadre drift
+```
+
+See [Importing agents](docs/getting-started.md#bringing-existing-agents) and [State](docs/state.md).
+
+## Target machines and provider accounts
+
+An agent without `on` is configured locally. Add a target to configure it on SSH hosts or in a provider account.
+
+| Target | How it works |
+| --- | --- |
+| Local workspace | Writes native configuration on your machine. |
+| SSH hosts | Writes agent files using your existing `ssh`, keys, and SSH config. |
+| Provider account | Creates and updates managed agents through the provider's API. |
+
+Escadre needs no server or daemon. SSH hosts need the agent tool and a POSIX login shell; Escadre does not install the tool or start its processes.
+
+See [Deploying to machines](docs/machines.md). For Slack and Telegram agents, see [Channels](docs/channels.md).
+
+## Plan in pull requests
+
+Keep roles, skills, and `escadre.yaml` in git. Use the `git` state backend to share state through a dedicated git ref, with a lock around each apply.
+
+```bash
+escadre plan --offline --json
+```
+
+This compares your configuration with recorded state without contacting agent hosts or provider accounts. It does not check live drift.
+
+The [GitHub Actions example](examples/github-actions) posts plans on pull requests and applies merges to `main` from a protected environment. See [Teams](docs/teams.md) for ownership, shared state, and setup requirements.
 
 ## Providers
+
+All 11 built-in providers ship in the Escadre binary.
 
 | Available | Experimental |
 |---|---|
 | Claude Code, Codex, OpenClaw, Hermes Agent, Claude Managed Agents | Gemini CLI, Cursor, OpenCode, Pi, Kimi Code, Grok Build |
 
-Official providers ship inside the `escadre` binary, and anyone can publish one as a plugin. See [Supported Providers](docs/supported-providers.md) for what each one enforces, and the [provider guide](docs/providers.md) to write your own.
+Capabilities vary by provider, including those marked available. See [Supported providers](docs/supported-providers.md) for permission mappings, experimental features, and setup requirements.
+
+To add a provider without rebuilding Escadre, put an `escadre-provider-<name>` executable on your `PATH` and reference it as `provider: <name>`. See [Writing a provider](docs/providers.md).
 
 ## Documentation
 
-- [Getting Started](docs/getting-started.md): your first agent, and importing the ones you have
-- [Switching Providers](docs/switching-providers.md): move an agent to another tool
-- [Deploying to Machines](docs/machines.md): SSH hosts and provider accounts
-- [Channels](docs/channels.md): Slack and Telegram bots, and secrets
-- [Teams](docs/teams.md): owners, shared state in git, and pull requests
-- [CLI](docs/cli.md), [State](docs/state.md) and [How It Works](docs/how-it-works.md)
+- [Getting started](docs/getting-started.md): create, import, and inspect agents.
+- [CLI reference](docs/cli.md): commands, JSON output, and exit codes.
+- [How it works](docs/how-it-works.md): native configuration, managed files, and filesystem behavior.
+- [Examples](examples): complete configurations, including a code review agent and a GitHub Actions workflow.
 
-Complete configurations live in [`examples/`](examples). Start one with `npx escadre init --example basic`.
+Run `escadre doctor` to check your configuration, tools, hosts, and accounts. Each reported problem includes a suggested fix.
 
 ## Contributing
 
-Escadre is early, and design feedback is the most useful contribution right now. Open an issue, especially if you know a provider's internals well.
-
-[CONTRIBUTING.md](CONTRIBUTING.md) explains how to build and test Escadre and what a good pull request contains. To add a provider, start with the [provider guide](docs/providers.md).
+See [CONTRIBUTING.md](CONTRIBUTING.md) to build, test, or add a provider. Open an issue to discuss configuration design or provider behavior.
 
 ## Security
 
-If you find a security vulnerability in Escadre, **_report it privately and don't open a public issue_**. [SECURITY.md](SECURITY.md) explains how.
+Report vulnerabilities privately using [SECURITY.md](SECURITY.md).
 
 ## License
 
-Escadre is released under the [MIT License](LICENSE).
+[MIT](LICENSE)
