@@ -876,30 +876,69 @@ fn bounds_plugin_shutdown_time() {
     // Its child keeps stderr open for 30 s after the plugin exits: Escadre waits 500 ms for it.
     // The child runs in a group of its own, out of reach of the plugin's group kill: `setsid`
     // where there is one (Linux's dash ignores `set -m` without a terminal), else `set -m`.
-    let held = if std::path::Path::new("/usr/bin/setsid").is_file() {
-        "/usr/bin/setsid /bin/sleep 30 &"
-    } else {
-        "set -m\n/bin/sleep 30 &\nset +m"
-    };
-    // Right after the shebang, which must stay the first line: Linux won't run the script else.
+    // Wait for the child to enter its own group before answering initialize. Otherwise drop
+    // can kill it before setsid runs, and the stderr pipe closes without exercising the bound.
     let holding = |name: &str| {
-        answering(name, "").replacen("#!/bin/sh\n", &format!("#!/bin/sh\n{held}\n"), 1)
+        let ready = dir.join(format!("{name}.ready"));
+        let pid = dir.join(format!("{name}.pid"));
+        assert!(
+            std::process::Command::new("/usr/bin/mkfifo")
+                .env_clear()
+                .arg(&ready)
+                .status()
+                .unwrap()
+                .success()
+        );
+        let child = sh_plugin(
+            &dir,
+            &format!("{name}-holder"),
+            &format!(
+                "#!/bin/sh\necho $$ > '{}'\nprintf 'ready\\n' > '{}'\nexec /bin/sleep 30\n",
+                pid.display(),
+                ready.display()
+            ),
+        );
+        let held = if std::path::Path::new("/usr/bin/setsid").is_file() {
+            format!("/usr/bin/setsid /bin/sh '{}' &", child.display())
+        } else {
+            format!("set -m\n/bin/sh '{}' &\nset +m", child.display())
+        };
+        let wait = format!("{held}\nread ready < '{}'\n", ready.display());
+        (
+            answering(name, "").replacen("#!/bin/sh\n", &format!("#!/bin/sh\n{wait}"), 1),
+            pid,
+        )
     };
-    let program = sh_plugin(&dir, "sleeper", &holding("sleeper"));
-    let start = Instant::now();
+    let stop_holder = |pid: &std::path::Path| {
+        let pid = std::fs::read_to_string(pid).unwrap();
+        let _ = std::process::Command::new("/bin/kill")
+            .env_clear()
+            .args(["-KILL", pid.trim()])
+            .status();
+    };
+    let (script, pid) = holding("sleeper");
+    let program = sh_plugin(&dir, "sleeper", &script);
     let provider = ExternalProvider::spawn("sleeper", &program, path, sink.clone()).unwrap();
+    let start = Instant::now();
     drop(provider);
     let took = start.elapsed();
+    stop_holder(&pid);
     assert!(
         took >= Duration::from_millis(500) && took < Duration::from_secs(10),
         "drop took {took:?}"
     );
 
     // The same when the handshake fails.
-    let program = sh_plugin(&dir, "badname", &holding("wrong"));
+    let (script, pid) = holding("wrong");
+    let program = sh_plugin(&dir, "badname", &script);
     let start = Instant::now();
-    let _ = ExternalProvider::spawn("badname", &program, path, sink);
+    let result = ExternalProvider::spawn("badname", &program, path, sink);
     let took = start.elapsed();
+    stop_holder(&pid);
+    assert!(
+        result.is_err(),
+        "the wrong provider name must fail the handshake"
+    );
     assert!(
         took >= Duration::from_millis(500) && took < Duration::from_secs(10),
         "the failed start took {took:?}"
